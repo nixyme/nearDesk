@@ -1454,6 +1454,9 @@ class RustdeskImpl {
       required int ptr,
       dynamic hint}) {}
 
+  void sessionGpuTextureFailed(
+      {required UuidValue sessionId, required int display, dynamic hint}) {}
+
   Future<void> queryOnlines({required List<String> ids, dynamic hint}) {
     return Future(() =>
         js.context.callMethod('setByName', ['query_onlines', jsonEncode(ids)]));

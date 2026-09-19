@@ -2302,6 +2302,14 @@ pub fn session_register_gpu_texture(
     ))
 }
 
+pub fn session_gpu_texture_failed(session_id: SessionID, display: usize) -> SyncReturn<()> {
+    #[cfg(feature = "vram")]
+    super::flutter::texture_fallback::texture_failed(session_id, display);
+    #[cfg(not(feature = "vram"))]
+    let _ = (session_id, display);
+    SyncReturn(())
+}
+
 pub fn query_onlines(ids: Vec<String>) {
     let _ = flutter::async_tasks::query_onlines(ids);
 }

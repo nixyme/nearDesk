@@ -2661,6 +2661,8 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    #[cfg(all(feature = "flutter", feature = "vram"))]
+    pixelbuffer_only: bool,
 }
 
 impl VideoHandler {
@@ -2693,6 +2695,8 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            #[cfg(all(feature = "flutter", feature = "vram"))]
+            pixelbuffer_only: false,
         }
     }
 
@@ -2759,6 +2763,8 @@ impl VideoHandler {
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
         let luid = Self::get_adapter_luid();
+        #[cfg(all(feature = "flutter", feature = "vram"))]
+        let luid = if self.pixelbuffer_only { None } else { luid };
         let format = format.unwrap_or(self.decoder.format());
         self.decoder = Decoder::new(format, luid);
         self.fail_counter = 0;
@@ -2890,6 +2896,8 @@ pub struct LoginConfigHandler {
     pub last_auto_fps: Option<usize>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
+    #[cfg(all(feature = "flutter", feature = "vram"))]
+    pub(crate) gpu_texture_fallback: crate::flutter::texture_fallback::FailedDisplays,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
@@ -3014,6 +3022,10 @@ impl LoginConfigHandler {
         }
         self.switch_uuid = switch_uuid;
         self.adapter_luid = adapter_luid;
+        #[cfg(all(feature = "flutter", feature = "vram"))]
+        {
+            self.gpu_texture_fallback = Default::default();
+        }
         self.selected_windows_session_id = None;
         self.shared_password = shared_password;
         self.record_state = false;
@@ -4017,7 +4029,9 @@ pub(crate) fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
+        #[cfg(all(feature = "flutter", feature = "vram"))]
+        let mut texture_recovery = crate::flutter::texture_fallback::Recovery::default();
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
@@ -4028,6 +4042,24 @@ pub(crate) fn start_video_thread<F, T>(
                         let vf = *vf;
                         session.send(Data::VideoQueueReady);
                         let display = vf.display as usize;
+                        #[cfg(all(feature = "flutter", feature = "vram"))]
+                        let vf = {
+                            let mut vf = vf;
+                            let failed = session.lc.read().unwrap()
+                                .gpu_texture_fallback.contains(display);
+                            let recording = video_handler.as_ref().is_some_and(|h| h.record);
+                            if !texture_recovery.prepare(&mut vf, failed, recording) {
+                                if texture_recovery.refresh_due(std::time::Instant::now()) {
+                                    session.refresh_video(display as _);
+                                }
+                                // Keep an existing decoder/recorder's reference chain intact
+                                // until the keyframe permits switching the output safely.
+                                if video_handler.is_none() {
+                                    continue;
+                                }
+                            }
+                            vf
+                        };
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
@@ -4041,6 +4073,11 @@ pub(crate) fn start_video_thread<F, T>(
                             video_handler = Some(handler);
                         }
                         if let Some(handler) = video_handler.as_mut() {
+                            #[cfg(all(feature = "flutter", feature = "vram"))]
+                            if texture_recovery.pixelbuffer_only && !handler.pixelbuffer_only {
+                                handler.pixelbuffer_only = true;
+                                handler.reset(Some(format));
+                            }
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;

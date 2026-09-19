@@ -205,6 +205,8 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 }
 
 mod first_frame;
+#[cfg(feature = "vram")]
+pub(crate) mod texture_fallback;
 pub(crate) mod view_visibility;
 
 #[derive(Default)]
@@ -519,9 +521,10 @@ impl VideoRenderer {
             self.pending_frames.defer(display, RenderType::Texture);
             return false;
         }
-        if let Some(func) = &self.on_texture_func {
-            unsafe { func(info.gpu_output_ptr as _, texture) };
-        }
+        let Some(func) = &self.on_texture_func else {
+            return false;
+        };
+        unsafe { func(info.gpu_output_ptr as _, texture) };
         if info.notify_render_type != Some(RenderType::Texture) {
             info.notify_render_type = Some(RenderType::Texture);
             true
@@ -1764,6 +1767,8 @@ pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usiz
 #[inline]
 pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _output_ptr: usize) {
     #[cfg(feature = "vram")]
+    let mut failed = false;
+    #[cfg(feature = "vram")]
     for s in sessions::get_sessions() {
         if let Some(h) = s
             .ui_handler
@@ -1773,11 +1778,14 @@ pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _ou
             .get(&_session_id)
         {
             h.renderer.register_gpu_output(_display, _output_ptr);
+            failed = _output_ptr != 0 && h.renderer.on_texture_func.is_none();
             break;
         }
     }
     #[cfg(feature = "vram")]
-    if _output_ptr != 0 {
+    if failed {
+        texture_fallback::texture_failed(_session_id, _display);
+    } else if _output_ptr != 0 {
         first_frame::texture_ready(_session_id, _display, RenderType::Texture);
     }
 }
