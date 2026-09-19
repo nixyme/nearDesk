@@ -409,9 +409,16 @@ async fn real_udp_silence_finishes_within_probe_deadline() {
     })
     .unwrap();
     timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
-    assert!(now.elapsed() >= PROBE_TIMEOUT);
+    // Silence is bounded by the transaction timeout, which is deliberately shorter than the probe
+    // budget: the verdict must be reached while budget remains, so that a blocked endpoint still
+    // fails over to the next attempt in time instead of consuming the whole window.
+    assert!(now.elapsed() < PROBE_TIMEOUT, "silence should not consume the whole budget");
+    assert!(now.elapsed() >= BINDING_TIMEOUT, "silence should not be declared instantly");
     assert!(!cache.lock().unwrap().in_flight);
     assert!(cache.lock().unwrap().candidate(Instant::now()).is_none());
+    // And the silence is classified rather than merely recorded — this is the "blocked" verdict,
+    // which is what distinguishes a firewall on this machine from a missing prefix.
+    assert_eq!(cache.lock().unwrap().state, Ipv6State::Blocked);
 }
 
 #[tokio::test]
@@ -624,4 +631,39 @@ async fn cold_discovery_never_blocks_the_parallel_ipv4_attempt() {
     assert_eq!(waiter.await.unwrap(), None);
     assert!(now.elapsed() <= PROBE_TIMEOUT + Duration::from_millis(1));
     job.await.unwrap();
+}
+
+#[test]
+fn verdict_matrix_maps_each_failure_class_distinctly() {
+    // The point of the matrix: failure classes that all look like "no address" from the outside
+    // must not collapse into one verdict, because they have different remedies — and two of them
+    // cannot be fixed from this machine at all.
+    let cases = [
+        (ProbeFailure::StackUnavailable, Ipv6State::OsDisabled),
+        (ProbeFailure::NoGlobalPrefix, Ipv6State::NoPrefix),
+        (ProbeFailure::OutboundBlocked, Ipv6State::Blocked),
+    ];
+    for (failure, expected) in cases {
+        let error: anyhow::Error = failure.into();
+        assert_eq!(verdict_for(&error), expected, "{failure} was misclassified");
+    }
+    // An error we do not recognise must not be promoted to a fault.
+    assert_eq!(verdict_for(&anyhow::anyhow!("unrelated")), Ipv6State::Unverified);
+}
+
+#[test]
+fn a_fresh_cache_is_unverified_not_broken() {
+    // "Not measured yet" must not read as a fault. An assistant that presents the absence of a
+    // measurement as a broken network sends the user off to fix nothing.
+    assert_eq!(ProbeCache::default().state, Ipv6State::Unverified);
+}
+
+#[test]
+fn invalidate_clears_the_previous_verdict() {
+    // A network change invalidates the verdict along with the address: a stale "blocked" must not
+    // survive into a working network, nor a stale "ready" into a broken one.
+    let mut cache = ProbeCache::default();
+    cache.state = Ipv6State::Blocked;
+    cache.invalidate();
+    assert_eq!(cache.state, Ipv6State::Unverified);
 }

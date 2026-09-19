@@ -1058,7 +1058,14 @@ pub fn check_software_update() {
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
-    if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
+    // Opt-in, not opt-out.
+    //
+    // This request goes to a third-party endpoint, and the product's privacy principle
+    // (`需求05-干净与AI友好.md`「干净」) is that nothing leaves the machine without the user having
+    // asked for it. `config::option2bool` cannot express that: for an `enable-` prefixed option it
+    // returns `value != "N"`, so an absent value means "enabled". The check is therefore written
+    // out explicitly, requiring the user to have chosen it.
+    if opt == "Y" {
         std::thread::spawn(move || allow_err!(do_check_software_update()));
     }
 }

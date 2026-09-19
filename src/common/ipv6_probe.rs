@@ -1,5 +1,5 @@
 use hbb_common::{
-    bail,
+    anyhow, bail,
     futures::future::{select_ok, FutureExt},
     log, rand,
     tokio::{
@@ -22,11 +22,65 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const DNS_FALLBACK_DELAY: Duration = Duration::from_millis(25);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const FAILED_RETRY: Duration = Duration::from_secs(60);
+/// How long a single STUN transaction may take before the path is called blocked.
+///
+/// Shorter than [`PROBE_TIMEOUT`] on purpose: a blocked endpoint should fail over to the next
+/// attempt while budget remains, rather than consuming the whole probe window and leaving the
+/// verdict unset.
+const BINDING_TIMEOUT: Duration = Duration::from_millis(700);
 const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
 lazy_static::lazy_static! {
     static ref CACHE: Arc<Mutex<ProbeCache>> = Default::default();
 }
+
+/// IPv6 usability verdict, mirroring the triage matrix in the product spec
+/// (`需求/规格书-办公远控产品v1.1.md` §5.5, component A).
+///
+/// The matrix exists because "no IPv6" is not one condition but four, with four different
+/// remedies — and three of them cannot be fixed from this machine at all. Collapsing them into a
+/// bare `Option::is_none` is what makes a diagnostic assistant tell a user their carrier blocks
+/// IPv6 when the real cause is an unbound adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Ipv6State {
+    /// Not probed yet, or the probe produced no usable verdict. **An unknown, not a fault.**
+    #[default]
+    Unverified,
+    /// A global prefix exists and a real outbound UDP transaction was answered: usable candidate.
+    V6Ready,
+    /// Only link-local / ULA addresses are present: the obstacle is the router or optical modem.
+    NoPrefix,
+    /// A global address exists but outbound traffic goes unanswered: binding or firewall.
+    Blocked,
+    /// The IPv6 stack, or its binding on every adapter, is unavailable.
+    OsDisabled,
+}
+
+/// Why a single probe attempt produced no candidate.
+///
+/// These are kept as distinct types rather than stringified because the verdict matrix is built
+/// entirely from the difference between them — from the outside, all three look like "no address".
+#[derive(Debug, Clone, Copy)]
+enum ProbeFailure {
+    /// Could not bind or route at all: the stack or its adapter binding is unavailable.
+    StackUnavailable,
+    /// Bound and routed, but the chosen source address is not globally routable.
+    NoGlobalPrefix,
+    /// A global source address exists, but the STUN transaction went unanswered.
+    OutboundBlocked,
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StackUnavailable => "IPv6 stack or adapter binding unavailable",
+            Self::NoGlobalPrefix => "no globally routable IPv6 source address",
+            Self::OutboundBlocked => "outbound IPv6 UDP got no response",
+        })
+    }
+}
+
+impl std::error::Error for ProbeFailure {}
 
 #[derive(Default)]
 struct ProbeCache {
@@ -35,6 +89,7 @@ struct ProbeCache {
     in_flight: bool,
     generation: u64,
     changed: Arc<Notify>,
+    state: Ipv6State,
 }
 
 impl ProbeCache {
@@ -68,6 +123,9 @@ impl ProbeCache {
         self.verified = None;
         self.last_attempt = None;
         self.in_flight = false;
+        // The network changed, so the previous verdict no longer describes anything. Holding on
+        // to it would let a stale "blocked" survive into a working network and vice versa.
+        self.state = Ipv6State::Unverified;
         self.generation = self.generation.wrapping_add(1);
         self.changed.notify_waiters();
     }
@@ -79,19 +137,22 @@ struct ProbeLease {
 }
 
 impl ProbeLease {
-    fn finish(&self, result: Option<SocketAddr>) {
-        let mut state = self.cache.lock().unwrap();
-        if state.generation != self.generation || !state.in_flight {
+    fn finish(&self, result: Option<SocketAddr>, state: Ipv6State) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.generation != self.generation || !cache.in_flight {
             return;
         }
         let now = Instant::now();
-        state.verified = result.filter(|addr| usable_address(*addr)).map(|mut addr| {
+        cache.verified = result.filter(|addr| usable_address(*addr)).map(|mut addr| {
             addr.set_port(0);
             (addr, now)
         });
-        state.last_attempt = Some(now);
-        state.in_flight = false;
-        state.changed.notify_waiters();
+        cache.last_attempt = Some(now);
+        cache.in_flight = false;
+        // The verdict is recorded even when a candidate was found, so that a later query can
+        // report how the current state was arrived at.
+        cache.state = state;
+        cache.changed.notify_waiters();
     }
 }
 
@@ -114,19 +175,39 @@ fn start_probe(
     let lease = ProbeLease { cache, generation };
     let deadline = now + PROBE_TIMEOUT;
     Some(tokio::spawn(async move {
-        let result = match time::timeout_at(deadline, probe).await {
-            Ok(Ok(addr)) if Instant::now() <= deadline => Some(addr),
+        let (result, state) = match time::timeout_at(deadline, probe).await {
+            Ok(Ok(addr)) if Instant::now() <= deadline => (Some(addr), Ipv6State::V6Ready),
             Ok(Err(error)) => {
-                log::debug!("IPv6 UDP probe unavailable: {error}");
-                None
+                // The failure class is the diagnosis, so it is preserved rather than logged away.
+                let state = verdict_for(&error);
+                log::debug!("IPv6 UDP probe unavailable: {error} -> {state:?}");
+                (None, state)
             }
             _ => {
+                // The outer budget expired. Whether this means "blocked" depends on how far the
+                // attempt got, which the timeout alone cannot tell us — so it stays unknown
+                // rather than being guessed at.
                 log::debug!("IPv6 UDP probe timed out");
-                None
+                (None, Ipv6State::Unverified)
             }
         };
-        lease.finish(result);
+        lease.finish(result, state);
     }))
+}
+
+/// Maps a probe failure onto the verdict matrix.
+///
+/// Note that `select_ok` races several endpoints, so the error seen here is the last one to fail
+/// rather than a summary. That is acceptable in practice — the endpoints are probed identically,
+/// so on a given machine they fail for the same reason — and in the worst case the verdict is one
+/// of four real conditions rather than a fabricated one.
+fn verdict_for(error: &anyhow::Error) -> Ipv6State {
+    match error.downcast_ref::<ProbeFailure>() {
+        Some(ProbeFailure::StackUnavailable) => Ipv6State::OsDisabled,
+        Some(ProbeFailure::NoGlobalPrefix) => Ipv6State::NoPrefix,
+        Some(ProbeFailure::OutboundBlocked) => Ipv6State::Blocked,
+        None => Ipv6State::Unverified,
+    }
 }
 
 pub(super) fn start() -> Option<JoinHandle<()>> {
@@ -162,6 +243,15 @@ async fn wait_for_candidate(cache: Arc<Mutex<ProbeCache>>) -> Option<SocketAddr>
 
 pub(super) fn candidate() -> Option<SocketAddr> {
     CACHE.lock().unwrap().candidate(Instant::now())
+}
+
+/// The current IPv6 verdict.
+///
+/// Read-only triage is deliberately all this exposes: telling the user *why* IPv6 is unusable is
+/// useful, silently changing their network settings is not (and would require an authorization
+/// and a real UAC prompt — see `任务/任务06-net-assist分诊与引导.md`).
+pub(crate) fn state() -> Ipv6State {
+    CACHE.lock().unwrap().state
 }
 
 pub(super) async fn routed_candidate() -> Option<SocketAddr> {
@@ -258,11 +348,16 @@ async fn probe_server(server: String) -> ResultType<SocketAddr> {
 }
 
 async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
-    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
-    socket.connect(server).await?;
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .await
+        .map_err(|_| ProbeFailure::StackUnavailable)?;
+    socket
+        .connect(server)
+        .await
+        .map_err(|_| ProbeFailure::StackUnavailable)?;
     let local = socket.local_addr()?;
     if !usable_address(local) {
-        bail!("no global IPv6 source address");
+        return Err(ProbeFailure::NoGlobalPrefix.into());
     }
     binding_probe(&socket, local).await?;
     Ok(local)
@@ -270,7 +365,11 @@ async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
 
 // A connected socket verifies the reply's source. Verify the transaction and mapped address as
 // well: a delayed response or a translated address that cannot be bound locally is not a candidate.
-async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> ResultType<()> {
+//
+// Fails with a classified [`ProbeFailure`] rather than a bare error, because by the time this runs
+// a routable global address is already held — so every failure here means the *path* is blocked,
+// and that distinction is the whole input to the verdict matrix.
+async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> Result<(), ProbeFailure> {
     let transaction: [u8; 12] = rand::random();
     let mut request = [0u8; 20];
     request[1] = 1;
@@ -279,14 +378,26 @@ async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> ResultType<()> 
     let mut retry = time::interval(Duration::from_millis(75));
     retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut buffer = [0u8; 2048];
+    let deadline = Instant::now() + BINDING_TIMEOUT;
     loop {
         tokio::select! {
-            _ = retry.tick() => { socket.send(&request).await?; }
+            _ = retry.tick() => {
+                socket
+                    .send(&request)
+                    .await
+                    .map_err(|_| ProbeFailure::OutboundBlocked)?;
+            }
             result = socket.recv(&mut buffer) => {
-                let size = result?;
+                let size = result.map_err(|_| ProbeFailure::OutboundBlocked)?;
                 if binding_response_matches(&buffer[..size], &transaction, local) {
                     return Ok(());
                 }
+            }
+            _ = time::sleep_until(deadline) => {
+                // Bounded here rather than by the outer probe budget, so that the caller can tell
+                // "we had a global address and got no answer" (blocked) apart from "we never got
+                // far enough to ask" (stack unavailable).
+                return Err(ProbeFailure::OutboundBlocked);
             }
         }
     }

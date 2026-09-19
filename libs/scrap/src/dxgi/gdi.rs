@@ -23,12 +23,28 @@ use winapi::{
 
 const PIXEL_WIDTH: i32 = 4;
 
+/// GDI 采集是否把 CAPTUREBLT 并入 BitBlt 光栅操作（即是否抓取分层窗口）。
+///
+/// 默认 `false`：CAPTUREBLT 会把系统光标一起抓进帧里，导致两个问题——
+/// ① 光标闪烁；② **鼠标每次移动都改变采集帧内容**，触发整帧编码与发送。
+/// Windows 上 `is_cursor_embedded()` 恒为 false（光标由主控端本地绘制），
+/// 采集端本就无需光标，故默认关闭。
+///
+/// 代价：某些分层窗口（自绘菜单、悬浮提示）可能漏采。需要时设
+/// `RUSTDESK_GDI_CAPTUREBLT=1` 恢复上游行为。
+fn captureblt_enabled() -> bool {
+    std::env::var("RUSTDESK_GDI_CAPTUREBLT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 pub struct CapturerGDI {
     screen_dc: HDC,
     dc: HDC,
     bmp: HBITMAP,
     width: i32,
     height: i32,
+    capture_layered: bool,
 }
 
 impl CapturerGDI {
@@ -83,12 +99,20 @@ impl CapturerGDI {
                 bmp,
                 width,
                 height,
+                capture_layered: captureblt_enabled(),
             })
         }
     }
 
     pub fn frame(&self, data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
+            // 见 `captureblt_enabled()`：默认不并入 CAPTUREBLT，避免把系统光标
+            // 抓进帧里（GDI 路径下会导致光标闪烁，且鼠标移动即产生新帧）。
+            let rop = if self.capture_layered {
+                SRCCOPY | CAPTUREBLT
+            } else {
+                SRCCOPY
+            };
             let res = BitBlt(
                 self.dc,
                 0,
@@ -98,7 +122,7 @@ impl CapturerGDI {
                 self.screen_dc,
                 0,
                 0,
-                SRCCOPY | CAPTUREBLT, // CAPTUREBLT enable layered window but also make cursor blinking
+                rop,
             );
             if res == 0 {
                 return Err("Failed to copy screen to Windows buffer".into());
