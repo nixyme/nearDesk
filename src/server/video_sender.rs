@@ -30,6 +30,11 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct VideoSender {
     pending: Option<Pending>,
+    /// Frame identities of the message currently in flight, for the T2 tap.
+    ///
+    /// Remembered rather than re-derived at completion because the completion point (`Event::Sent`)
+    /// carries no message: by the time the flush resolves, the only remaining reference is here.
+    pending_frames: Vec<i64>,
 }
 
 impl VideoSender {
@@ -37,10 +42,25 @@ impl VideoSender {
         self.pending.is_none()
     }
 
+    /// Records T2 for the message that just left the sender.
+    fn tap_sent(&mut self) {
+        if self.pending_frames.is_empty() {
+            return;
+        }
+        for pts in self.pending_frames.drain(..) {
+            crate::video_instrument::tap(crate::video_instrument::Stage::Sent, pts, 0);
+        }
+    }
+
     pub async fn start(&mut self, stream: &mut Stream, message: Arc<Message>) -> ResultType<()> {
         if !self.is_idle() {
             bail!("a video send is already pending");
         }
+        self.pending_frames = if crate::video_instrument::enabled() {
+            crate::video_instrument::message_frame_pts(&message)
+        } else {
+            Vec::new()
+        };
         match stream {
             Stream::Tcp(tcp) => {
                 let mut bytes = message.write_to_bytes()?;
@@ -68,7 +88,14 @@ impl VideoSender {
                     stream: webrtc.clone(),
                 });
             }
-            Stream::WebSocket(_) => stream.send(message.as_ref()).await?,
+            Stream::WebSocket(_) => {
+                stream.send(message.as_ref()).await?;
+                // This arm completes the send inside `start` and never produces an `Event::Sent`, so
+                // T2 has to be recorded here. Leaving it to the shared completion point below would
+                // drop every frame on the WebSocket transport -- an under-count that looks exactly
+                // like a working measurement.
+                self.tap_sent();
+            }
         }
         Ok(())
     }
@@ -122,7 +149,13 @@ impl VideoSender {
             }
             None => Event::Received(stream.next().await),
         };
-        if matches!(event, Event::Sent(_)) {
+        if let Event::Sent(result) = &event {
+            // T2 is recorded only on success: `Sent(Err)` means the frame never reached the socket,
+            // and counting it as sent would hide a real send failure inside the transit time.
+            if result.is_ok() {
+                self.tap_sent();
+            }
+            self.pending_frames.clear();
             self.pending = None;
         }
         event

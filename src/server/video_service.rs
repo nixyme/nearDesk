@@ -860,6 +860,22 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // scrap::would_block_if_equal, so an Ok frame always carries a change.
                     repeat_encode_counter = 0;
                     static_state.on_real_frame();
+                    // T0: a changed frame was captured. The identity is `ms`, the capture loop's own
+                    // millisecond stamp, which is also the value the encoder writes back as the
+                    // frame's `pts` -- so every host-side stage can be joined on it.
+                    //
+                    // This fires before the skip decision, so a frame measured here and then
+                    // deliberately not encoded (VP9 idle skipping) leaves a T0 with no T1. That is
+                    // the truthful record and the harness reads it as "skipped", not "lost": the
+                    // deferred frame is discarded outright and the next capture carries a fresh
+                    // stamp, so two stages never disagree about which frame they describe.
+                    if crate::video_instrument::enabled() {
+                        crate::video_instrument::tap(
+                            crate::video_instrument::Stage::Captured,
+                            ms,
+                            display_idx as i32,
+                        );
+                    }
                     let frame_budget = cadence.observe(Instant::now());
                     if rate_hint_time.elapsed() >= Duration::from_secs(1) {
                         if let Some(rate) = cadence.rate() {
@@ -1419,7 +1435,6 @@ fn handle_one_frame(
                     );
                 }
             }
-            let mut msg = Message::new();
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder

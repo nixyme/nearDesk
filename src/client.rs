@@ -4081,14 +4081,45 @@ pub(crate) fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            // The frame's identity is read before the decoder consumes it, because
+                            // `handle_frame` takes the frame by value and the decoder neither accepts
+                            // nor returns `pts`. It is then reused for both the decode and submit
+                            // taps, so the two stages can never disagree about which frame they
+                            // describe.
+                            let decoded_ids = if crate::video_instrument::enabled() {
+                                crate::video_instrument::frame_pts(&vf)
+                            } else {
+                                Vec::new()
+                            };
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    // T4: decoding produced pixels.
+                                    for pts in &decoded_ids {
+                                        crate::video_instrument::tap(
+                                            crate::video_instrument::Stage::Decoded,
+                                            *pts,
+                                            display as i32,
+                                        );
+                                    }
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
                                         handler.texture.texture,
                                         pixelbuffer,
                                     );
+                                    // T5: the pixels were handed to the UI layer. This is the last
+                                    // moment this side can observe: the texture upload lives in a
+                                    // third-party Flutter plugin and the UI layer may still defer the
+                                    // frame internally (see the deferred-frame path in `flutter.rs`),
+                                    // so T5 is a lower bound on when the user sees the frame, never an
+                                    // exact present time.
+                                    for pts in &decoded_ids {
+                                        crate::video_instrument::tap(
+                                            crate::video_instrument::Stage::Submitted,
+                                            *pts,
+                                            display as i32,
+                                        );
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {

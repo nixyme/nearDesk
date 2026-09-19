@@ -95,11 +95,6 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
-    /// Frame identities carried from arrival (T3) to decode (T4).
-    ///
-    /// A side channel, because the decoder interface accepts encoded bytes and returns pixels --
-    /// threading `pts` through it would touch every codec backend for a diagnostic's sake.
-    frame_ids: crate::video_instrument::FrameIds,
 }
 
 #[derive(Default)]
@@ -149,7 +144,6 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
-            frame_ids: Default::default(),
         }
     }
 
@@ -1329,7 +1323,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                 pts,
                                 vf.display,
                             );
-                            self.frame_ids.push(pts);
                         }
                     }
                     if !self.first_frame {

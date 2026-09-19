@@ -25,10 +25,20 @@
 //! which is why it is recorded rather than trusted: the reconciliation step subtracts the measured
 //! offset instead of assuming the clocks agree.
 //!
-//! **Frame identity travels out of band after T3.** The decoder interface does not accept or return
-//! the frame's `pts` — it takes only the encoded bytes — so the identifying value must be carried
-//! alongside the decode queue (see [`FrameIds`]) rather than through it. Trying to thread `pts`
-//! through the decoder would mean changing a signature shared by every codec backend.
+//! **The join surface is the file, not a side channel.** An earlier design carried frame identities
+//! from arrival to decode through an in-memory queue, on the theory that the decoder interface
+//! neither accepts nor returns the frame's `pts`. That turned out to be unnecessary: the decode
+//! function still holds the frame while it decodes it, so the identity is available locally, and the
+//! arrival tap and the decode tap are in the same process writing the same file with both clocks.
+//! Joining T3 to T4 is a lookup in that file, which cannot desynchronise the way a shared queue can.
+//!
+//! **The identity resets per capture episode.** `pts` is the capture loop's `now - start`, and
+//! `start` is taken when the capture service starts, so it returns to zero on every reconnect, codec
+//! switch and display change. Records therefore carry no epoch: making the wire value unique would
+//! mean changing what the encoder writes, and the encoder is a third-party crate. The reconciliation
+//! step is responsible instead — it splits each side's stream into episodes wherever `pts` decreases,
+//! and compares like with like. A harness that pairs records across an episode boundary by `pts`
+//! alone will match unrelated frames, which is the failure this paragraph exists to prevent.
 //!
 //! ## The stage vocabulary
 //!
@@ -46,10 +56,9 @@
 //! texture upload lives in a third-party Flutter plugin), and inventing one would make the number
 //! look precise while being wrong. See `任务/任务08-自治测试与部署环境.md`.
 
-use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -90,7 +99,6 @@ impl Stage {
 /// atomic and a branch.
 static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static HOST_EPOCH_MS: AtomicI64 = AtomicI64::new(0);
 
 fn sink() -> &'static Option<Mutex<std::fs::File>> {
     SINK.get_or_init(|| {
@@ -187,82 +195,16 @@ pub fn frame_pts(vf: &base::message_proto::VideoFrame) -> Vec<i64> {
     frames.iter().map(|f| f.pts).collect()
 }
 
-/// Carries frame identities from the arrival point to the decode/submit points.
+/// Extracts the frame identities from a whole protocol message.
 ///
-/// The decoder interface takes encoded bytes and returns pixels — it neither accepts nor returns the
-/// frame's `pts`, and changing that would touch every codec backend for the sake of a diagnostic.
-/// So the identity rides alongside the queue: arrivals push, decode results pop.
-///
-/// The queue is bounded and drops the oldest entries when full. That is deliberate: if frames are
-/// being decoded faster than the events are consumed, the honest response is to lose the *oldest*
-/// sample, not to grow memory on a latency-sensitive path.
-#[derive(Default)]
-pub struct FrameIds {
-    inner: Mutex<VecDeque<i64>>,
-}
-
-/// How many outstanding frame identities to remember.
-///
-/// Sized well above the decode queue depth (`video_queue` keeps a handful) so that ordinary jitter
-/// never discards a sample; a bound exists only so that a malfunction cannot turn a diagnostic into
-/// a leak.
-const FRAME_ID_CAPACITY: usize = 256;
-
-impl FrameIds {
-    /// Remembers the `pts` of a frame that has just arrived.
-    pub fn push(&self, pts: i64) {
-        let Ok(mut q) = self.inner.lock() else { return };
-        if q.len() >= FRAME_ID_CAPACITY {
-            q.pop_front();
-        }
-        q.push_back(pts);
+/// The transport hands an `Arc<Message>`, not a `VideoFrame`, so the sender-side tap needs this
+/// unwrapping step. A message that is not a video frame yields nothing rather than an error: the
+/// same send path also carries input, clipboard and file messages, and instrumentation covers video.
+pub fn message_frame_pts(msg: &base::message_proto::Message) -> Vec<i64> {
+    match msg.union.as_ref() {
+        Some(base::message_proto::message::Union::VideoFrame(vf)) => frame_pts(vf),
+        _ => Vec::new(),
     }
-
-    /// Takes the identity of the frame that decoding just produced.
-    ///
-    /// Returns `None` when nothing is outstanding, which happens legitimately: instrumentation may
-    /// be switched on mid-session, or a frame may be dropped before decode.
-    pub fn pop(&self) -> Option<i64> {
-        self.inner.lock().ok()?.pop_front()
-    }
-
-    /// How many identities are outstanding, for diagnosing a mismatch.
-    pub fn len(&self) -> usize {
-        self.inner.lock().map(|q| q.len()).unwrap_or(0)
-    }
-
-    /// Whether nothing is outstanding.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Packs a session epoch and a millisecond offset into one `pts` value.
-///
-/// The existing `pts` is `now - start` in milliseconds, which repeats whenever two frames share a
-/// millisecond and resets to zero when the capture service restarts. As a correlation key across a
-/// long session that is unusable: two different frames would be treated as the same one, which is
-/// exactly the kind of silent measurement error this task exists to remove. The high bits carry a
-/// per-session epoch so that identities stay unique while the field stays `int64` and the wire
-/// format is untouched.
-pub fn pack_pts(epoch: u16, ms: i64) -> i64 {
-    // 48 bits of millisecond offset is ~8900 years; the remaining 16 identify the session.
-    ((epoch as i64) << 48) | (ms & 0x0000_FFFF_FFFF_FFFF)
-}
-
-/// Unpacks a `pts` produced by [`pack_pts`].
-pub fn unpack_pts(pts: i64) -> (u16, i64) {
-    ((pts >> 48) as u16, pts & 0x0000_FFFF_FFFF_FFFF)
-}
-
-/// Records the host's capture epoch, used to make packed `pts` values unique across restarts.
-pub fn set_host_epoch(epoch: u16) {
-    HOST_EPOCH_MS.store(epoch as i64, Ordering::Relaxed);
-}
-
-/// The host epoch recorded by [`set_host_epoch`], for a client reconciling packed values.
-pub fn host_epoch() -> u16 {
-    HOST_EPOCH_MS.load(Ordering::Relaxed) as u16
 }
 
 #[cfg(test)]
@@ -290,40 +232,39 @@ mod tests {
     }
 
     #[test]
-    fn packed_pts_survive_a_round_trip_and_stay_unique_across_epochs() {
-        // The failure this prevents: two frames encoded in the same millisecond, or a service
-        // restart resetting the offset to zero, being treated as the same frame downstream.
-        let a = pack_pts(7, 1234);
-        let b = pack_pts(8, 1234);
-        assert_ne!(a, b, "the same offset in a different epoch must not collide");
-        assert_eq!(unpack_pts(a), (7, 1234));
-        assert_eq!(unpack_pts(b), (8, 1234));
-        // And a large offset must survive, since a long session reaches well past 2^32 ms.
-        let big = pack_pts(1, 3_600_000);
-        assert_eq!(unpack_pts(big), (1, 3_600_000));
-    }
+    fn message_helper_finds_video_frames_and_ignores_other_messages() {
+        // The sender-side tap receives whole protocol messages, and the send path also carries input,
+        // clipboard and file messages. Returning an empty list for those is what keeps the tap from
+        // inventing frames out of unrelated traffic.
+        use base::message_proto::{
+            message, video_frame, EncodedVideoFrame, EncodedVideoFrames, Message, VideoFrame,
+        };
+        use hbb_common::protobuf::Message as _;
 
-    #[test]
-    fn frame_ids_queue_pairs_arrivals_with_decodes_in_order() {
-        let ids = FrameIds::default();
-        assert!(ids.is_empty());
-        ids.push(10);
-        ids.push(20);
-        assert_eq!(ids.pop(), Some(10), "first in, first out");
-        assert_eq!(ids.pop(), Some(20));
-        assert_eq!(ids.pop(), None, "nothing outstanding reports nothing, not a panic");
-    }
+        let mut vf = VideoFrame::new();
+        let mut h264 = EncodedVideoFrames::new();
+        let mut f1 = EncodedVideoFrame::new();
+        f1.pts = 111;
+        let mut f2 = EncodedVideoFrame::new();
+        f2.pts = 222;
+        h264.frames.push(f1);
+        h264.frames.push(f2);
+        vf.union = Some(video_frame::Union::H264s(h264));
 
-    #[test]
-    fn frame_ids_queue_is_bounded() {
-        // A diagnostic must not become a leak when decode events and arrivals disagree.
-        let ids = FrameIds::default();
-        for i in 0..(FRAME_ID_CAPACITY as i64 + 50) {
-            ids.push(i);
-        }
-        assert!(ids.len() <= FRAME_ID_CAPACITY);
-        // The oldest were dropped, so the first pop is not identity zero.
-        assert!(ids.pop().unwrap() > 0);
+        let mut msg = Message::new();
+        msg.union = Some(message::Union::VideoFrame(vf));
+        assert_eq!(message_frame_pts(&msg), vec![111, 222]);
+
+        // A message that is not a video frame: nothing to measure, and no panic.
+        let mut input = Message::new();
+        input.union = Some(message::Union::KeyEvent(base::message_proto::KeyEvent::new()));
+        assert!(message_frame_pts(&input).is_empty());
+
+        // Round-tripping through the wire form is what a real send does, so the traversal must
+        // survive it rather than only working on a hand-built struct.
+        let bytes = msg.write_to_bytes().unwrap();
+        let decoded = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(message_frame_pts(&decoded), vec![111, 222]);
     }
 
     #[test]
