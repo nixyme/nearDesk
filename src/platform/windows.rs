@@ -2759,13 +2759,13 @@ pub fn send_message_to_hnwd(
         let window_name_utf16 = wide_string(window_name);
         let window = FindWindowW(class_name_utf16.as_ptr(), window_name_utf16.as_ptr());
         if window.is_null() {
-            log::warn!("no such window {}:{}", class_name, window_name);
+            // The window title is left out of the log: it names the user's document or web page.
+            log::warn!("no such window (class \"{}\", title withheld)", class_name);
             return false;
         }
         let mut data_struct = COPYDATASTRUCT::default();
         data_struct.dwData = dw_data;
         let mut data_zero: String = data.chars().chain(Some('\0').into_iter()).collect();
-        println!("send {:?}", data_zero);
         data_struct.cbData = data_zero.len() as _;
         data_struct.lpData = data_zero.as_mut_ptr() as _;
         SendMessageW(

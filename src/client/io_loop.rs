@@ -664,7 +664,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 log::info!("send files, is remote {}", is_remote);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
-                    log::debug!("New job {}, write to {} from remote {}", id, to, path);
+                    // File names and paths are withheld from the log: they reveal what the user is
+                    // working on (document names, browser tabs), which the product's privacy
+                    // principle puts in the "never look at" column (需求05-干净与AI友好.md).
+                    // The job id and direction are enough to follow a transfer.
+                    log::debug!("New job {}, write from remote", id);
                     let to = match r#type {
                         fs::JobType::Generic => fs::DataSource::FilePath(PathBuf::from(&to)),
                         fs::JobType::Printer => {
@@ -700,11 +704,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
                         Ok(job) => {
+                            // Paths withheld, count kept — see the note on the write path above.
                             log::debug!(
-                                "New job {}, read {} to remote {}, {} files",
+                                "New job {}, read to remote, {} files",
                                 id,
-                                path,
-                                to,
                                 job.files().len()
                             );
                             self.handler.update_folder_files(
@@ -1532,7 +1535,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             // the error handling until after the borrow scope ends.
                             let mut set_files_err = None;
                             if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
-                                log::info!("job set_files: {:?}", entries);
+                                // The entry list carries file names; only its size is recorded.
+                                log::info!("job set_files: {} entries", entries.len());
                                 if let Err(err) = job.set_files(entries) {
                                     set_files_err = Some(err.to_string());
                                 } else {
