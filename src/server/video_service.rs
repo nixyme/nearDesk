@@ -1407,6 +1407,18 @@ fn handle_one_frame(
             *encode_fail_counter = 0;
             vf.display = display as _;
             encoded_bytes = encoded_frame_bytes(&vf);
+            // T1: encoding finished. This is where the frame's identity becomes observable -- the
+            // encoder writes `pts` into each encoded frame here, and it is the only stage on the
+            // host side whose value is comparable with the client's.
+            if crate::video_instrument::enabled() {
+                for pts in crate::video_instrument::frame_pts(&vf) {
+                    crate::video_instrument::tap(
+                        crate::video_instrument::Stage::Encoded,
+                        pts,
+                        vf.display,
+                    );
+                }
+            }
             let mut msg = Message::new();
             let mut msg = Message::new();
             msg.set_video_frame(vf);

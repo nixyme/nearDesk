@@ -30,6 +30,22 @@ macro_rules! my_println{
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
+    // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
+    //
+    // 为什么需要：Windows 上 `Config::path()` 走 `ProjectDirs`（即 `%APPDATA%\<APP_NAME>`），
+    // `APP_DIR` 在 Windows 被忽略；而 APP_NAME 原先只能由**签名定制客户端配置**修改。
+    // 于是第二个实例必然与第一个共用配置目录 ⇒ 同 ID、同配置、同 IPC 管道名，
+    // 两边抢同一身份注册，无法并行——任务08 的 A/B 部署（测试实例不得干扰生产实例）卡在这里。
+    //
+    // 做法：允许环境变量 `RUSTDESK_APP_NAME` 覆盖 APP_NAME。它会同时改道
+    // 配置目录、日志目录与 IPC 管道名（`\\.\pipe\<APP_NAME>_query*`），三个命名空间一起隔离。
+    // **默认不设置该变量 ⇒ 行为与上游完全一致**，交付产物不受影响；只有显式设置才生效。
+    if let Ok(app_name) = std::env::var("RUSTDESK_APP_NAME") {
+        let app_name = app_name.trim();
+        if !app_name.is_empty() {
+            *config::APP_NAME.write().unwrap() = app_name.to_owned();
+        }
+    }
     if !crate::common::global_init() {
         return None;
     }

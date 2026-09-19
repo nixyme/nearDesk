@@ -95,6 +95,11 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    /// Frame identities carried from arrival (T3) to decode (T4).
+    ///
+    /// A side channel, because the decoder interface accepts encoded bytes and returns pixels --
+    /// threading `pts` through it would touch every codec backend for a diagnostic's sake.
+    frame_ids: crate::video_instrument::FrameIds,
 }
 
 #[derive(Default)]
@@ -144,6 +149,7 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            frame_ids: Default::default(),
         }
     }
 
@@ -1310,6 +1316,22 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    // T3: the encoded frame arrived. Together with the host's T1 this brackets the
+                    // network leg; with the client's T4/T5 it brackets decode and display.
+                    //
+                    // The identities are also stashed here because the decoder interface takes
+                    // encoded bytes and returns pixels -- it neither accepts nor returns `pts`, so
+                    // the frame's identity has to travel beside the queue rather than through it.
+                    if crate::video_instrument::enabled() {
+                        for pts in crate::video_instrument::frame_pts(&vf) {
+                            crate::video_instrument::tap(
+                                crate::video_instrument::Stage::Received,
+                                pts,
+                                vf.display,
+                            );
+                            self.frame_ids.push(pts);
+                        }
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
