@@ -1,0 +1,243 @@
+use super::*;
+
+const BAD_EXCESS_MS: u32 = 80;
+const CLEAN_EXCESS_MS: u32 = 30;
+const HISTORY_MASK: u8 = 0b11_1111;
+const CONFIRM: u32 = 3;
+const URGENT_EXCESS_MS: u32 = 300;
+const RECOVERY_FACTOR: f32 = 1.05;
+const STEP_INTERVAL: Duration = Duration::from_secs(2);
+const STALE_AFTER: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Guard {
+    history: u8,
+    limit: Option<f32>,
+    clean: u8,
+    observed_at: Option<Instant>,
+    changed_at: Option<Instant>,
+}
+
+impl Guard {
+    pub(super) fn observe(&mut self, now: Instant, delay: u32, excess: u32) {
+        if self
+            .observed_at
+            .is_some_and(|at| now.saturating_duration_since(at) > STALE_AFTER)
+        {
+            self.history = 0;
+            self.clean = 0;
+        }
+        self.observed_at = Some(now);
+        // Seconds of delay have their own stronger protection in the parent guard.
+        if delay >= SEVERE_REPLY_MS {
+            self.history = 0;
+            self.clean = 0;
+            return;
+        }
+        let bad = excess >= BAD_EXCESS_MS;
+        self.history = ((self.history << 1) | u8::from(bad)) & HISTORY_MASK;
+        self.clean = if excess < CLEAN_EXCESS_MS {
+            self.clean.saturating_add(1)
+        } else {
+            0
+        };
+        if excess >= URGENT_EXCESS_MS || (bad && self.history.count_ones() >= CONFIRM) {
+            if self
+                .changed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= STEP_INTERVAL)
+            {
+                let factor = if excess >= URGENT_EXCESS_MS { 0.5 } else { 0.75 };
+                self.limit = Some((self.limit.unwrap_or(BR_BEST) * factor).max(BR_MIN_HIGH_RESOLUTION));
+                self.changed_at = Some(now);
+                self.history = 0;
+                self.clean = 0;
+            }
+        } else if self.clean >= VALVE_GOOD_RECOVERY as u8
+            && self
+                .changed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= STEP_INTERVAL)
+        {
+            // A clean interval proves the current budget, not the old congested one.
+            // Probe upward slowly so recovery does not recreate the same backlog.
+            self.limit = self.limit.and_then(|limit| {
+                let next = limit * RECOVERY_FACTOR;
+                (next < BR_BEST).then_some(next)
+            });
+            self.clean = 0;
+            self.history = 0;
+            self.changed_at = self.limit.map(|_| now);
+        }
+    }
+
+    pub(super) fn cap(&self) -> Option<f32> {
+        self.limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(qos: &mut VideoQoS, id: i32, delay: u32) {
+        qos.advance_ms(1000);
+        qos.user_network_delay(id, delay);
+        assert_eq!(qos.spf(), Duration::ZERO);
+    }
+
+    #[test]
+    fn repeated_subsecond_swings_reduce_quality_without_capping_frames() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        for delay in [19, 230, 19, 310, 19] {
+            sample(&mut qos, 1, delay);
+        }
+        assert_eq!(qos.ratio(), BR_BEST);
+        sample(&mut qos, 1, 280);
+        assert_eq!(qos.ratio(), BR_BEST * 0.75);
+        for delay in [19, 230, 19, 310, 19, 280] {
+            sample(&mut qos, 1, delay);
+        }
+        assert_eq!(qos.ratio(), BR_BEST * 0.75 * 0.75);
+    }
+
+    #[test]
+    fn isolated_spikes_and_stable_wan_do_not_lower_quality() {
+        for samples in [vec![350; 60], [19, 250, 19, 19, 19, 19, 19, 19].repeat(10)] {
+            let mut qos = VideoQoS::quality_first();
+            qos.on_connection_open(1);
+            for delay in samples {
+                sample(&mut qos, 1, delay);
+            }
+            assert_eq!(qos.ratio(), BR_BEST);
+        }
+    }
+
+    #[test]
+    fn recovery_needs_clean_feedback_from_the_affected_viewer() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        qos.on_connection_open(2);
+        for delay in [19, 200, 19, 200, 19, 200] {
+            sample(&mut qos, 1, delay);
+        }
+        for _ in 0..10 {
+            sample(&mut qos, 2, 19);
+        }
+        assert_eq!(qos.ratio(), BR_BEST * 0.75);
+        for _ in 0..4 {
+            sample(&mut qos, 1, 19);
+        }
+        assert_eq!(qos.ratio(), BR_BEST * 0.75);
+        sample(&mut qos, 1, 19);
+        assert_eq!(qos.ratio(), BR_BEST * 0.75 * RECOVERY_FACTOR);
+    }
+
+    #[test]
+    fn disconnected_slow_viewer_releases_its_cap() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        qos.on_connection_open(2);
+        for delay in [19, 200, 19, 200, 19, 200] {
+            sample(&mut qos, 1, delay);
+        }
+        qos.on_connection_close(1);
+        assert_eq!(qos.ratio(), BR_BEST);
+    }
+
+    #[test]
+    fn moderate_excess_cannot_masquerade_as_clean_recovery() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        for delay in [19, 200, 19, 200, 19, 200] {
+            sample(&mut qos, 1, delay);
+        }
+        for _ in 0..8 {
+            sample(&mut qos, 1, 69);
+        }
+        assert_eq!(qos.ratio(), BR_BEST * 0.75);
+    }
+
+    #[test]
+    fn stale_spikes_and_burst_feedback_do_not_spend_extra_steps() {
+        let now = Instant::now();
+        let mut guard = Guard::default();
+        guard.observe(now, 200, 181);
+        guard.observe(now, 200, 181);
+        guard.observe(now + STALE_AFTER + Duration::from_secs(1), 200, 181);
+        assert!(guard.cap().is_none());
+        for _ in 0..100 {
+            guard.observe(now + STALE_AFTER + Duration::from_secs(2), 200, 181);
+        }
+        assert_eq!(guard.cap(), Some(BR_BEST * 0.75));
+    }
+
+    #[test]
+    fn jitter_guard_blocks_enhancement_and_static_refinement() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        qos.new_display("screen".into());
+        qos.set_support_changing_quality("screen", true);
+        for delay in [19, 200, 19, 200, 19, 200] {
+            sample(&mut qos, 1, delay);
+        }
+        qos.qf_report_encode("screen", Duration::from_millis(1), None);
+        assert!(qos.qf_quality_for_display("screen") <= BR_BEST * 0.75);
+        assert!(qos.qf_static_quality("screen", BR_SPEED).is_none());
+    }
+
+    #[test]
+    fn nine_hundred_ms_queue_brakes_on_first_feedback_without_a_frame_cap() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        sample(&mut qos, 1, 20);
+        sample(&mut qos, 1, 900);
+        assert_eq!(qos.ratio(), BR_BEST * 0.5);
+        for _ in 0..5 {
+            sample(&mut qos, 1, 20);
+        }
+        assert_eq!(qos.ratio(), BR_BEST * 0.5 * RECOVERY_FACTOR);
+        sample(&mut qos, 1, 900);
+        // A response burst cannot spend another reduction within the cooldown.
+        sample(&mut qos, 1, 900);
+        assert!(qos.ratio() < BR_BEST * 0.5);
+    }
+
+    #[test]
+    fn clean_recovery_probes_capacity_in_small_steps_and_eventually_releases_cap() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        sample(&mut qos, 1, 20);
+        sample(&mut qos, 1, 900);
+        let mut previous = qos.ratio();
+        for _ in 0..100 {
+            sample(&mut qos, 1, 20);
+            let current = qos.ratio();
+            assert!(current >= previous);
+            assert!(current <= previous * RECOVERY_FACTOR + 0.0001);
+            previous = current;
+        }
+        assert_eq!(qos.ratio(), BR_BEST);
+    }
+
+    #[test]
+    fn constrained_link_drains_backlog_without_repeated_large_recovery_bursts() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        sample(&mut qos, 1, 20);
+        // Fluid queue model: requested bitrate / link capacity determines queue
+        // growth. This checks controller stability, not measured device latency.
+        let mut queue_ms = 0.0_f32;
+        let mut late_queues = Vec::new();
+        for second in 0..180 {
+            let capacity = if second < 60 { 0.65 } else { 0.4 } * BR_BEST;
+            queue_ms = (queue_ms + 1000.0 * (qos.ratio() / capacity - 1.0)).max(0.0);
+            sample(&mut qos, 1, 20 + queue_ms as u32);
+            if second > 75 {
+                late_queues.push(queue_ms as u32);
+            }
+        }
+        late_queues.sort_unstable();
+        assert!(late_queues[late_queues.len() * 95 / 100] < 200, "{late_queues:?}");
+        assert!(late_queues.last().copied().unwrap() < 400, "{late_queues:?}");
+    }
+}

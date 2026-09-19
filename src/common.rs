@@ -40,6 +40,8 @@ use crate::{
     ui_interface::{get_api_server as ui_get_api_server, get_option, is_installed, set_option},
 };
 
+mod ipv6_probe;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum GrabState {
     Ready,
@@ -94,7 +96,6 @@ lazy_static::lazy_static! {
     pub static ref SOFTWARE_UPDATE_URL: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_ID: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_NAME: Arc<Mutex<String>> = Default::default();
-    static ref PUBLIC_IPV6_ADDR: Arc<Mutex<(Option<SocketAddr>, Option<Instant>)>> = Default::default();
 }
 
 lazy_static::lazy_static! {
@@ -641,6 +642,7 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    ipv6_probe::invalidate();
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -965,6 +967,59 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
     hbb_common::socket_client::check_port(host, port)
 }
 
+/// Resolve a relay independently of the rendezvous address family. Native
+/// dual-stack names already prefer IPv6 in connect_tcp; an IPv4 literal must
+/// remain usable even when signaling happened over IPv6.
+pub async fn connect_relay_server(
+    relay_server: String,
+    prefer_ipv4: bool,
+) -> ResultType<Stream> {
+    let target = check_port(relay_server, config::RELAY_PORT);
+    let translated = socket_client::ipv4_to_ipv6(target.clone(), prefer_ipv4);
+    match socket_client::connect_tcp(target.clone(), CONNECT_TIMEOUT).await {
+        Ok(stream) => Ok(stream),
+        Err(primary_err) if translated != target => {
+            // Preserve the legacy DNS64/NAT64 escape for IPv6-only networks,
+            // without making an ordinary IPv4 relay depend on third-party DNS.
+            log::debug!(
+                "Native relay connection failed ({}); trying DNS64 fallback",
+                primary_err
+            );
+            socket_client::connect_tcp(translated, CONNECT_TIMEOUT)
+                .await
+                .map_err(|fallback_err| {
+                    anyhow!(
+                        "native relay connection failed ({}), DNS64 fallback failed: {}",
+                        primary_err,
+                        fallback_err
+                    )
+                })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod relay_connection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ipv6_signaling_keeps_an_ipv4_only_relay_reachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = connect_relay_server(address.to_string(), false).await.unwrap();
+        assert!(relay.local_addr().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn explicit_ipv6_relay_survives_ipv4_signaling() {
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = connect_relay_server(address.to_string(), true).await.unwrap();
+        assert!(relay.local_addr().is_ipv6());
+    }
+}
+
 #[inline]
 pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
     hbb_common::socket_client::increase_port(host, offset)
@@ -1187,7 +1242,6 @@ pub fn get_webrtc_enabled() -> bool {
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
     if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
         || key == keys::OPTION_ENABLE_WEBRTC
     {
         if v.is_empty() {
@@ -2473,141 +2527,12 @@ pub fn get_kcp_cc_enabled() -> bool {
     config::option2bool(k, &Config::get_option(k))
 }
 
-// this crate https://github.com/yoshd/stun-client supports nat type
-async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)> {
-    use stunclient::StunClient;
-    let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
-    let socket = UdpSocket::bind(&local_addr).await?;
-    // Resolve via tokio so DNS never blocks the async runtime worker.
-    let Some(stun_addr) = tokio::net::lookup_host(&stun_server)
-        .await?
-        .find(|x| x.is_ipv6())
-    else {
-        bail!(
-            "Failed to resolve STUN ipv6 server address: {}",
-            stun_server
-        );
-    };
-    let client = StunClient::new(stun_addr);
-    let addr = client.query_external_address_async(&socket).await?;
-    Ok(if addr.ip().is_ipv6() {
-        (addr, stun_server)
-    } else {
-        bail!("STUN server returned non-IPv6 address: {}", addr)
-    })
-}
-
-async fn test_bind_ipv6() -> ResultType<SocketAddr> {
-    use hbb_common::futures::future::FutureExt;
-    let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
-    let socket = UdpSocket::bind(local_addr).await?;
-    // Nothing is sent - `connect` only makes the kernel pick a route and a source address - so any
-    // resolvable target answers equally and the whole cost is DNS. Race the lookups rather than
-    // walk them: this is awaited inline on the connection path, not every STUN host publishes a
-    // AAAA, and one resolver that hangs must not decide whether this host has v6.
-    let lookups = hbb_common::webrtc::WebRTCStream::default_stun_servers()
-        .into_iter()
-        .map(|stun| {
-            (async move {
-                let addr = tokio::net::lookup_host(&stun)
-                    .await?
-                    .find(|x| x.is_ipv6())
-                    .ok_or_else(|| {
-                        anyhow!("Failed to resolve STUN ipv6 server address: {}", stun)
-                    })?;
-                Ok::<SocketAddr, hbb_common::anyhow::Error>(addr)
-            })
-            .boxed()
-        })
-        .collect::<Vec<_>>();
-    let (addr, _) = hbb_common::futures::future::select_ok(lookups).await?;
-    socket.connect(addr).await?;
-    Ok(socket.local_addr()?)
-}
-
+// Discovery runs in the background so a slow DNS or IPv6 path never holds up IPv4/relay.
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
-    if PUBLIC_IPV6_ADDR
-        .lock()
-        .unwrap()
-        .1
-        .map(|x| x.elapsed().as_secs() < 60)
-        .unwrap_or(false)
-    {
+    if !get_ipv6_punch_enabled() || is_udp_disabled() || Config::is_proxy() {
         return None;
     }
-    PUBLIC_IPV6_ADDR.lock().unwrap().1 = Some(Instant::now());
-
-    match test_bind_ipv6().await {
-        Ok(mut addr) => {
-            if let std::net::IpAddr::V6(ip) = addr.ip() {
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && (ip.segments()[0] & 0xe000) == 0x2000
-                {
-                    addr.set_port(0);
-                    PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                    log::debug!("Found public IPv6 address locally: {}", addr);
-                }
-            }
-        }
-        Err(e) => {
-            log::warn!("Failed to bind IPv6 socket: {}", e);
-        }
-    }
-    // Interestingly, on my macOS, sometimes my ipv6 works, sometimes not (test with ping6 or https://test-ipv6.com/).
-    // I checked ifconfig, could not see any difference. Both secure ipv6 and temporary ipv6 are there.
-    // So we can not rely on the local ipv6 address queries with if_addrs.
-    // above test_bind_ipv6 is safer, because it can fail in this case.
-    /*
-    std::thread::spawn(|| {
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if let if_addrs::IfAddr::V6(v6) = iface.addr {
-                    let ip = v6.ip;
-                    if !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_multicast()
-                        && !ip.is_unique_local()
-                        && !ip.is_unicast_link_local()
-                        && (ip.segments()[0] & 0xe000) == 0x2000
-                    {
-                        // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
-                        *PUBLIC_IPV6_ADDR.lock().unwrap() =
-                            Some((SocketAddr::from((ip, 0)), Instant::now()));
-                        log::debug!("Found public IPv6 address locally: {}", ip);
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    */
-
-    Some(tokio::spawn(async {
-        use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
-            .into_iter()
-            .map(|stun| stun_ipv6_test(stun).boxed())
-            .collect::<Vec<_>>();
-
-        match select_ok(tests).await {
-            Ok(res) => {
-                let mut addr = res.0 .0;
-                addr.set_port(0); // Set port to 0 to avoid conflicts
-                PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                log::debug!(
-                    "Found public IPv6 address via STUN server {}: {}",
-                    res.0 .1,
-                    addr
-                );
-            }
-            Err(e) => {
-                log::error!("Failed to get public IPv6 address: {}", e);
-            }
-        };
-    }))
+    ipv6_probe::start()
 }
 
 // A punch packet carries a magic and a transaction id so a reply can be *proven* to answer this
@@ -2737,14 +2662,40 @@ fn test_ipv6_sync() {
     std::thread::spawn(func);
 }
 
-pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
-    let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
+// Only the IPv6 branch waits here; the client's independent IPv4 attempt keeps running.
+pub async fn wait_for_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
+    if !get_ipv6_punch_enabled() || is_udp_disabled() || Config::is_proxy() {
         return None;
+    }
+    test_ipv6().await;
+    if let Some(socket) = get_ipv6_socket().await {
+        return Some(socket);
+    }
+    ipv6_probe::wait().await?;
+    get_ipv6_socket().await
+}
+
+pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
+    if !get_ipv6_punch_enabled() || is_udp_disabled() || Config::is_proxy() {
+        return None;
+    }
+    let addr = match ipv6_probe::candidate() {
+        Some(addr) => addr,
+        None => {
+            test_ipv6().await;
+            // The peer handshake, rather than reachability of a public STUN service,
+            // decides whether this routed candidate is actually usable.
+            let addr = ipv6_probe::routed_candidate().await?;
+            log::debug!("Trying routed IPv6 candidate; peer verification pending");
+            addr
+        }
     };
 
     match UdpSocket::bind(addr).await {
         Err(err) => {
-            log::warn!("Failed to create UDP socket for IPv6: {err}");
+            log::debug!("Failed to create UDP socket for IPv6: {err}");
+            ipv6_probe::invalidate_address(addr);
+            test_ipv6().await;
         }
         Ok(socket) => {
             if let Ok(local_addr_v6) = socket.local_addr() {

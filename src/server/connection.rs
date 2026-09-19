@@ -364,6 +364,8 @@ pub struct Connection {
     authorized: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
+    // Held while this is a billed remote-control session (需求4: free daily limit).
+    usage_guard: Option<super::usage_limit::ActiveSessionGuard>,
     require_2fa: Option<totp_rs::TOTP>,
     awaiting_2fa: bool,
     keyboard: bool,
@@ -579,6 +581,7 @@ impl Connection {
             tx_to_cm,
             authorized: false,
             unauthorized_id: Some(unauthorized),
+            usage_guard: None,
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
             audio: Self::permission(keys::OPTION_ENABLE_AUDIO, &control_permissions),
@@ -723,6 +726,7 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut video_sender = video_sender::VideoSender::default();
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -1004,7 +1008,15 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                event = video_sender.next(&mut conn.stream) => {
+                    let res = match event {
+                        video_sender::Event::Received(res) => res,
+                        video_sender::Event::Sent(Ok(())) => continue,
+                        video_sender::Event::Sent(Err(err)) => {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                    };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1058,18 +1070,18 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
+                Some((instant, value)) = rx_video.recv(), if video_sender.is_idle() && rx.is_empty() => {
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    if let Err(err) = video_sender.start(&mut conn.stream, value).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
                 },
-                Some((instant, value)) = rx.recv() => {
+                Some((instant, value)) = rx.recv(), if video_sender.is_idle() => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1124,8 +1136,9 @@ impl Connection {
                         _ => {}
                     }
 
-                    let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
+                    // Clipboard/audio/control writes also share this stream. Keep polling
+                    // incoming input while they flush, just as for a video frame.
+                    if let Err(err) = video_sender.start(&mut conn.stream, msg).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -1154,6 +1167,20 @@ impl Connection {
                             break;
                         }
                     }
+                    // 需求4: bill the wall-clock second this session was live; close all
+                    // billed sessions once the free daily budget is spent.
+                    if conn.usage_guard.is_some() {
+                        if let super::usage_limit::Tick::Exhausted =
+                            super::usage_limit::on_second_tick()
+                        {
+                            conn.send_close_reason_no_retry(
+                                super::usage_limit::FREE_LIMIT_REACHED,
+                            )
+                            .await;
+                            conn.on_close("free daily limit", true).await;
+                            break;
+                        }
+                    }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
                     #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
@@ -1172,7 +1199,11 @@ impl Connection {
                             target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
                             ..Default::default()
                         });
-                        conn.send(msg_out.into()).await;
+                        if video_sender.is_idle() {
+                            conn.send(msg_out.into()).await;
+                        } else {
+                            conn.inner.send(msg_out.into());
+                        }
                     }
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         if let Some(last_test_delay) = conn.last_test_delay {
@@ -1241,6 +1272,11 @@ impl Connection {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
+                        // P0(输入实时性)：交互窗口信号，视频编码自适应据此让路。
+                        super::video_service::VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .qf_note_input_activity();
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1251,6 +1287,10 @@ impl Connection {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        super::video_service::VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .qf_note_input_activity();
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1874,6 +1914,19 @@ impl Connection {
         if !self.connect_port_forward_if_needed().await {
             return false;
         }
+        // 需求4: free version allows 30 minutes of remote control per day. Only
+        // remote-control sessions are billed; file transfer / port forward / camera /
+        // terminal stay free. Rejected before any success response is sent.
+        let is_remote_control = !(self.file_transfer.is_some()
+            || self.is_port_forward()
+            || self.view_camera
+            || self.terminal);
+        if is_remote_control {
+            if let Err(err) = super::usage_limit::try_start_session() {
+                self.send_login_error(err.to_string()).await;
+                return false;
+            }
+        }
         self.authorized = true;
         self.unauthorized_id = None;
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
@@ -1890,6 +1943,9 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        if conn_type == 0 {
+            self.usage_guard = Some(super::usage_limit::ActiveSessionGuard::new());
+        }
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,

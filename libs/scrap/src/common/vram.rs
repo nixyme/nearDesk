@@ -47,9 +47,12 @@ pub struct VRamEncoder {
     encoder: Encoder,
     pub format: DataFormat,
     ctx: EncodeContext,
+    quality: f32,
+    rate_hint: u32,
     bitrate: u32,
     last_frame_len: usize,
     same_bad_len_counter: usize,
+    static_frame: bool,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -73,7 +76,7 @@ impl EncoderApi for VRamEncoder {
                         width: config.width as _,
                         height: config.height as _,
                         kbitrate: bitrate as _,
-                        framerate: 30,
+                        framerate: crate::hwcodec::DEFAULT_FPS,
                         gop,
                     },
                 };
@@ -82,9 +85,12 @@ impl EncoderApi for VRamEncoder {
                         encoder,
                         ctx,
                         format: config.feature.data_format,
+                        quality: config.quality,
+                        rate_hint: crate::performance::REFERENCE_FPS,
                         bitrate,
                         last_frame_len: 0,
                         same_bad_len_counter: 0,
+                        static_frame: false,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -123,7 +129,10 @@ impl EncoderApi for VRamEncoder {
             const MIN_BAD_LEN: usize = 100;
             const MAX_BAD_COUNTER: usize = 30;
             let this_frame_len = frames[0].data.len();
-            if this_frame_len < MIN_BAD_LEN && this_frame_len == self.last_frame_len {
+            if self.static_frame {
+                // A tiny repeated packet is expected once refinement converges.
+                self.same_bad_len_counter = 0;
+            } else if this_frame_len < MIN_BAD_LEN && this_frame_len == self.last_frame_len {
                 self.same_bad_len_counter += 1;
                 if self.same_bad_len_counter >= MAX_BAD_COUNTER {
                     log::info!(
@@ -170,18 +179,39 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
-        let bitrate = Self::bitrate(
+        let base = Self::bitrate(
             self.ctx.f.data_format,
             self.ctx.d.width as _,
             self.ctx.d.height as _,
             ratio,
         );
+        let bitrate = crate::performance::bitrate_at_rate(base, self.rate_hint);
         if bitrate > 0 {
-            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
-                self.bitrate = bitrate;
-            }
+            self.encoder
+                .set_bitrate(bitrate as _)
+                .map_err(|e| anyhow!("VRAM bitrate update failed: {e}"))?;
+            self.bitrate = bitrate;
+            self.quality = ratio;
         }
         Ok(())
+    }
+
+    fn set_rate_hint(&mut self, fps: u32) -> ResultType<()> {
+        let fps = fps
+            .max(crate::performance::REFERENCE_FPS)
+            .min(i32::MAX as u32);
+        // Scale the bitrate only after the driver accepts the matching budget
+        // rate. Otherwise the unchanged nominal rate already preserves bits/frame.
+        if let Err(err) = self.encoder.set_framerate(fps as i32) {
+            log::debug!("VRAM rate hint unsupported: {err}");
+            return Ok(());
+        }
+        self.rate_hint = fps;
+        self.set_quality(self.quality)
+    }
+
+    fn set_static_frame(&mut self, is_static: bool) {
+        self.static_frame = is_static;
     }
 
     fn bitrate(&self) -> u32 {

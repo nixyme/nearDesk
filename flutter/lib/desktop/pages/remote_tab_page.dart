@@ -12,6 +12,9 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import '../widgets/remote_tab_controller.dart';
+import '../widgets/connection_family_badge.dart';
+import '../widgets/remote_tab_view.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
@@ -41,7 +44,7 @@ class ConnectionTabPage extends StatefulWidget {
 
 class _ConnectionTabPageState extends State<ConnectionTabPage> {
   final tabController =
-      Get.put(DesktopTabController(tabType: DesktopTabType.remoteScreen));
+      Get.put<DesktopTabController>(RemoteTabController());
   final contentKey = UniqueKey();
   static const IconData selectedIcon = Icons.desktop_windows_sharp;
   static const IconData unselectedIcon = Icons.desktop_windows_outlined;
@@ -66,6 +69,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     if (peerId != null) {
       ConnectionTypeState.init(peerId!);
       tabController.onSelected = (id) {
+        final state = tabController.state.value;
+        if (state.tabs.isEmpty || state.selected >= state.tabs.length ||
+            state.tabs[state.selected].key != id) return;
         final remotePage = tabController.widget(id);
         if (remotePage is RemotePage) {
           final ffi = remotePage.ffi;
@@ -143,7 +149,10 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           ],
         ),
         selectedBorderColor: MyTheme.accent,
-        pageViewBuilder: (pageView) => pageView,
+        pageViewBuilder: (_) => Container(
+          color: kColorCanvas,
+          child: RemoteTabView(controller: tabController),
+        ),
         labelGetter: DesktopTab.tablabelGetter,
         tabBuilder: (key, icon, label, themeConf) => Obx(() {
           final connectionType = ConnectionTypeState.find(key);
@@ -188,6 +197,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
                   ).paddingOnly(right: 5),
                 ),
                 label,
+                ConnectionFamilyBadge(streamType: connectionType.stream_type.value),
                 unreadMessageCountBuilder(UnreadChatCountState.find(key))
                     .marginOnly(left: 4),
               ],

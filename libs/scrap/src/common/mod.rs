@@ -39,6 +39,9 @@ cfg_if! {
 }
 
 pub mod codec;
+pub mod performance;
+#[cfg(test)]
+mod codec_benchmark;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;

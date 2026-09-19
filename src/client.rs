@@ -9,7 +9,6 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, Host, StreamConfig,
 };
-use crossbeam_queue::ArrayQueue;
 use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
 use ringbuf::{ring_buffer::RbBase, Rb};
@@ -56,7 +55,7 @@ use hbb_common::{
     rand,
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
-    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for},
+    socket_client::{connect_tcp, connect_tcp_local, new_direct_udp_for},
     sodiumoxide::{base64, crypto::sign},
     timeout,
     tokio::{
@@ -103,7 +102,10 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+mod ipv6_priority;
+mod connection_status;
 pub mod screenshot;
+pub(crate) mod video_queue;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -504,13 +506,6 @@ impl Client {
         } else {
             (None, None)
         };
-        // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
-        // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::get_ipv6_socket().await
-        } else {
-            None
-        };
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
@@ -528,6 +523,18 @@ impl Client {
         } else {
             None
         };
+        // Read the verified cache after offer setup gives the background probe time to finish.
+        // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
+        // the controlled side likewise skips v6 when relaying.
+        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+            crate::get_ipv6_socket().await
+        } else {
+            None
+        };
+        let prefer_ipv6 = crate::get_ipv6_punch_enabled()
+            && !crate::is_udp_disabled()
+            && !interface.is_force_relay()
+            && !Config::is_proxy();
         let has_webrtc_offerer = webrtc_offerer.is_some();
         let fut = Self::_start_inner(
             peer.to_owned(),
@@ -547,7 +554,7 @@ impl Client {
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
         if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer)
+            || (udp.0.is_none() && !has_webrtc_offerer && !prefer_ipv6)
             || !tcp_punch_allowed()
         {
             return fut.await;
@@ -572,6 +579,14 @@ impl Client {
             contained,
         )
         .boxed();
+        if prefer_ipv6 {
+            return ipv6_priority::race_session(
+                vec![preferred_fut, fallback_fut],
+                Self::relay_fallback_delay_ms(),
+                |result| (result.0 .4, result.0 .1),
+            )
+            .await;
+        }
         if has_webrtc_offerer {
             return race_transports_prefer_webrtc(
                 preferred_fut,
@@ -873,6 +888,16 @@ impl Client {
                 hbb_common::sleep(0.001).await;
             }
         }
+        // Pick up a cold-cache probe that finished during the rendezvous/NAT work.
+        // Only the primary request owns a stop sender; the TCP fallback stays separate.
+        if ipv6.is_none()
+            && stop_udp_tx.is_some()
+            && crate::get_ipv6_punch_enabled()
+            && !interface.is_force_relay()
+            && !Config::is_proxy()
+        {
+            ipv6 = crate::wait_for_ipv6_socket().await;
+        }
         // Stop UDP NAT test task if still running
         stop_udp_tx.map(|tx| tx.send(()));
         let mut msg_out = RendezvousMessage::new();
@@ -1030,6 +1055,7 @@ impl Client {
                                 }
                             }
                         }
+                        let has_ipv6 = !connect_futures.is_empty();
                         signed_id_pk = rr.pk().into();
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
@@ -1122,7 +1148,14 @@ impl Client {
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
-                            if interface.is_policy_relay() {
+                            if has_ipv6 && !interface.is_policy_relay() {
+                                connect_futures.push(webrtc_fut);
+                                ipv6_priority::race(
+                                    connect_futures, Self::relay_fallback_delay_ms(),
+                                    |result| (result.2, result.3),
+                                )
+                                .await
+                            } else if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
                                 // of delaying an already-ready result for the preference window.
@@ -1142,6 +1175,12 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if has_ipv6 {
+                            ipv6_priority::race(
+                                connect_futures, Self::relay_fallback_delay_ms(),
+                                |result| (result.2, result.3),
+                            )
+                            .await
                         } else {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
@@ -1443,11 +1482,12 @@ impl Client {
                 .boxed(),
             );
         }
+        let has_ipv6 = udp_socket_v6.is_some();
         if let Some(udp_socket_v6) = udp_socket_v6 {
-            direct_futures.push(
+            direct_futures.insert(0,
                 async move {
                     let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
+                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout.max(2000)).await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1478,19 +1518,30 @@ impl Client {
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
-        let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
-            (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
-                )
-                .await
+        let direct_result = if has_ipv6 {
+            if let Some(webrtc_fut) = webrtc_fut {
+                direct_futures.push(webrtc_fut);
             }
-            (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
-            (None, true) => Err(anyhow!("No direct transport available")),
+            ipv6_priority::race(
+                direct_futures, Self::relay_fallback_delay_ms(),
+                |result| (result.2, result.3),
+            )
+            .await
+        } else {
+            match (webrtc_fut, direct_futures.is_empty()) {
+                (Some(webrtc_fut), false) => {
+                    race_transports_prefer_webrtc(
+                        webrtc_fut,
+                        direct_futures,
+                        Self::relay_fallback_delay_ms(),
+                        |r| r.3,
+                    )
+                    .await
+                }
+                (Some(webrtc_fut), true) => webrtc_fut.await,
+                (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+                (None, true) => Err(anyhow!("No direct transport available")),
+            }
         };
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
@@ -1798,12 +1849,9 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        let mut conn = crate::connect_relay_server(relay_server, ipv4)
+            .await
+            .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -3010,7 +3058,15 @@ impl LoginConfigHandler {
     /// Load [`PeerConfig`].
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        let mut config = PeerConfig::load(&self.id);
+        config
+            .options
+            .entry("i444".to_owned())
+            .or_insert_with(|| "Y".to_owned());
+        if config.image_quality != "custom" {
+            config.image_quality = "best".to_owned();
+        }
+        config
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3279,6 +3335,15 @@ impl LoginConfigHandler {
                 BoolOption::No
             }
             .into();
+        } else if name == "i444" {
+            let value = if self.get_toggle_option(&name) {
+                "N"
+            } else {
+                "Y"
+            };
+            config.options.insert(name, value.to_owned());
+            self.save_config(config);
+            return None;
         } else {
             let is_set = self
                 .options
@@ -3343,27 +3408,15 @@ impl LoginConfigHandler {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
-                let mut quality = config.custom_image_quality[0];
-                if !allow_more && quality > 100 {
-                    quality = 50;
-                }
-                quality
+                config.custom_image_quality[0]
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
-            }
         }
+        // Negative means uncapped to this client; older peers ignore it.
+        msg.custom_fps = -1;
         let view_only = self.get_toggle_option("view-only");
         if view_only {
             msg.disable_keyboard = BoolOption::Yes.into();
@@ -3438,7 +3491,9 @@ impl LoginConfigHandler {
     // `get_toggle_option()` is only called in a session.
     // Custom client advanced settings will not effect this function.
     pub fn get_toggle_option(&self, name: &str) -> bool {
-        if name == "show-remote-cursor" {
+        if name == "i444" {
+            self.config.options.get(name).map(String::as_str) != Some("N")
+        } else if name == "show-remote-cursor" {
             self.config.show_remote_cursor.v
         } else if name == "lock-after-session-end" {
             self.config.lock_after_session_end.v
@@ -3551,22 +3606,21 @@ impl LoginConfigHandler {
     ///
     /// * `fps` - The given fps.
     /// * `save_config` - Save the config.
-    pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
+    pub fn set_custom_fps(&mut self, _fps: i32, save_config: bool) -> Message {
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
-            custom_fps: fps,
+            custom_fps: -1,
             ..Default::default()
         });
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         if save_config {
             let mut config = self.load_config();
-            config
-                .options
-                .insert("custom-fps".to_owned(), fps.to_string());
+            config.options.remove("custom-fps");
             self.save_config(config);
         }
-        *self.custom_fps.lock().unwrap() = Some(fps as _);
+        *self.custom_fps.lock().unwrap() = None;
+        self.last_auto_fps = None;
         msg_out
     }
 
@@ -3930,7 +3984,6 @@ impl LoginConfigHandler {
 
 /// Media data.
 pub enum MediaData {
-    VideoQueue,
     VideoFrame(Box<VideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
@@ -3945,14 +3998,12 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
-pub fn start_video_thread<F, T>(
+pub(crate) fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
-    video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_receiver: Arc<video_queue::VideoQueue>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
-    discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -3973,27 +4024,9 @@ pub fn start_video_thread<F, T>(
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
-                                *vf
-                            }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
-                                        continue;
-                                    }
-                                    vf
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                // unreachable!();
-                                continue;
-                            }
-                        };
+                    MediaData::VideoFrame(vf) => {
+                        let vf = *vf;
+                        session.send(Data::VideoQueueReady);
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
@@ -4917,6 +4950,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 /// Data used by the client interface.
 #[derive(Clone)]
 pub enum Data {
+    VideoQueueReady,
     Close,
     RejectInsecureConnection,
     Login((String, String, String, bool)),

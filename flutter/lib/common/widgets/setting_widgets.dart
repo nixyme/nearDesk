@@ -174,7 +174,7 @@ customImageQualitySetting() {
           : (v) {
               bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());
             },
-      showFps: true,
+      showFps: false,
       showMoreQuality: true);
 }
 

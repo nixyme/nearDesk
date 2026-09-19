@@ -51,6 +51,10 @@ class EventToUI_Texture implements EventToUI {
 }
 
 class RustdeskImpl {
+  // Desktop-only visibility control; web keeps its existing renderer.
+  void sessionSetViewVisible(
+      {required UuidValue sessionId, required bool visible, dynamic hint}) {}
+
   Future<void> stopGlobalEventStream({required String appType, dynamic hint}) {
     throw UnimplementedError("stopGlobalEventStream");
   }

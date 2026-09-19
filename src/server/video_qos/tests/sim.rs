@@ -983,6 +983,6 @@ fn replay_recorded_trace_is_independent_of_connection_id() {
         fps
     };
     let expected = replay(1);
-    assert_eq!(expected.last(), Some(&30));
+    assert_eq!(expected.last(), Some(&FPS_TIER_HIGH));
     assert_eq!(replay(1652), expected);
 }

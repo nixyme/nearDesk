@@ -153,7 +153,7 @@ fn apply(qos: &mut VideoQoS, step: Step) {
 /// The viewer's private target, as the controller reads it before a reply.
 fn target(qos: &VideoQoS, id: i32) -> u32 {
     let user = &qos.users[&id];
-    user.delay.fps.unwrap_or(INIT_FPS.min(user.fps_cap()))
+    user.delay.fps.unwrap_or(INIT_FPS.min(qos.user_fps_cap(user)))
 }
 
 fn baseline(qos: &VideoQoS, id: i32) -> Option<u32> {
@@ -185,7 +185,7 @@ fn expected_stream(qos: &VideoQoS) -> u32 {
     let cap = qos
         .users
         .values()
-        .map(|u| u.fps_cap())
+        .map(|u| qos.user_fps_cap(u))
         .min()
         .unwrap_or(FPS);
     fps.clamp(MIN_FPS, cap)
@@ -477,7 +477,7 @@ fn targets_stay_within_caps_and_the_stream_is_their_aggregation() {
                 apply(&mut qos, step);
                 match step {
                     Step::Reply { id, .. } => {
-                        let cap = qos.users[&id].fps_cap();
+                        let cap = qos.user_fps_cap(&qos.users[&id]);
                         let t = target(&qos, id);
                         assert!(
                             (MIN_FPS..=cap).contains(&t),

@@ -360,6 +360,11 @@ pub fn session_set_flutter_option(session_id: SessionID, k: String, v: String) {
     }
 }
 
+pub fn session_set_view_visible(session_id: SessionID, visible: bool) -> SyncReturn<()> {
+    super::flutter::view_visibility::set_view_visible(session_id, visible);
+    SyncReturn(())
+}
+
 pub fn get_next_texture_key() -> SyncReturn<i32> {
     let k = TEXTURE_RENDER_KEY.fetch_add(1, Ordering::SeqCst) + 1;
     SyncReturn(k)

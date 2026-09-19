@@ -204,6 +204,9 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
     -1
 }
 
+mod first_frame;
+pub(crate) mod view_visibility;
+
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
@@ -211,6 +214,7 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    render_suspended: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -280,6 +284,7 @@ struct DisplaySessionInfo {
 // Video Texture Renderer in Flutter
 #[derive(Clone)]
 struct VideoRenderer {
+    pending_frames: first_frame::PendingFrames,
     is_support_multi_ui_session: bool,
     map_display_sessions: Arc<RwLock<HashMap<usize, DisplaySessionInfo>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -332,6 +337,7 @@ impl Default for VideoRenderer {
         };
 
         Self {
+            pending_frames: Default::default(),
             map_display_sessions: Default::default(),
             is_support_multi_ui_session: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -455,9 +461,11 @@ impl VideoRenderer {
             write_lock.get_mut(&display)
         };
         let Some(info) = opt_info else {
+            self.pending_frames.defer(display, RenderType::PixelBuffer);
             return false;
         };
         if info.texture_rgba_ptr == usize::default() {
+            self.pending_frames.defer(display, RenderType::PixelBuffer);
             return false;
         }
 
@@ -504,9 +512,11 @@ impl VideoRenderer {
             write_lock.get_mut(&display)
         };
         let Some(info) = opt_info else {
+            self.pending_frames.defer(display, RenderType::Texture);
             return false;
         };
         if info.gpu_output_ptr == usize::default() {
+            self.pending_frames.defer(display, RenderType::Texture);
             return false;
         }
         if let Some(func) = &self.on_texture_func {
@@ -841,6 +851,9 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        if !self.has_visible_views() {
+            return;
+        }
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
@@ -861,7 +874,7 @@ impl InvokeUiSession for FlutterHandler {
             return;
         }
         for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if session.renderer.on_texture(display, texture) {
+            if !session.render_suspended && session.renderer.on_texture(display, texture) {
                 if let Some(stream) = &session.event_stream {
                     stream.add(EventToUI::Texture(display, true));
                 }
@@ -1189,6 +1202,9 @@ impl FlutterHandler {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
+            if h.render_suspended {
+                continue;
+            }
             // The soft renderer does not support multi-displays session for now.
             if h.displays.len() > 1 {
                 continue;
@@ -1227,7 +1243,7 @@ impl FlutterHandler {
         rgba: &mut scrap::ImageRgb,
     ) {
         for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if use_texture_render || session.displays.len() > 1 {
+            if !session.render_suspended && (use_texture_render || session.displays.len() > 1) {
                 if session.renderer.on_rgba(display, rgba) {
                     if let Some(stream) = &session.event_stream {
                         stream.add(EventToUI::Texture(display, false));
@@ -1740,6 +1756,9 @@ pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usiz
             break;
         }
     }
+    if ptr != 0 {
+        first_frame::texture_ready(session_id, display, RenderType::PixelBuffer);
+    }
 }
 
 #[inline]
@@ -1756,6 +1775,10 @@ pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _ou
             h.renderer.register_gpu_output(_display, _output_ptr);
             break;
         }
+    }
+    #[cfg(feature = "vram")]
+    if _output_ptr != 0 {
+        first_frame::texture_ready(_session_id, _display, RenderType::Texture);
     }
 }
 

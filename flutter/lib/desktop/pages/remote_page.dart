@@ -106,6 +106,7 @@ class _RemotePageState extends State<RemotePage>
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
+  bool? _lastViewVisible;
   final _cursorOverImage = false.obs;
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
@@ -152,8 +153,6 @@ class _RemotePageState extends State<RemotePage>
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
       WidgetsBinding.instance.addObserver(this);
-      _tabStateSubscription =
-          widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
@@ -181,6 +180,9 @@ class _RemotePageState extends State<RemotePage>
     });
     WakelockManager.enable(_uniqueKey);
 
+    _syncRemoteViewVisibility();
+    _tabStateSubscription =
+        widget.tabController?.state.listen(_onRemoteTabStateChanged);
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
     _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
@@ -207,7 +209,9 @@ class _RemotePageState extends State<RemotePage>
     _blockableOverlayState.applyFfi(_ffi);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController?.onSelected?.call(widget.id);
+      if (mounted && _isSelectedTab) {
+        widget.tabController?.onSelected?.call(widget.id);
+      }
     });
 
     // Register callback to cancel debounce timer when relative mouse mode is disabled
@@ -280,6 +284,26 @@ class _RemotePageState extends State<RemotePage>
 
   bool get _isMacOSKeyboardContextActive {
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
+  }
+
+  void _syncRemoteViewVisibility() {
+    if (!isDesktop || isWeb) return;
+    final visible = _isSelectedTab;
+    if (_lastViewVisible == visible) return;
+    bind.sessionSetViewVisible(sessionId: sessionId, visible: visible);
+    _lastViewVisible = visible;
+  }
+
+  void _onRemoteTabStateChanged(DesktopTabState state) {
+    final wasVisible = _lastViewVisible;
+    _syncRemoteViewVisibility();
+    if (isMacOS) {
+      _onMacOSTabStateChanged(state);
+    } else if (wasVisible == true && !_isSelectedTab) {
+      // Hidden tabs stay mounted, so they must release held keys on selection loss.
+      _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
+    }
   }
 
   void _onMacOSTabStateChanged(DesktopTabState _) {
@@ -644,9 +668,9 @@ class _RemotePageState extends State<RemotePage>
       if (closeSession) {
         _releaseMacOSRemoteInput();
       }
-      _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
+    _tabStateSubscription?.cancel();
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 

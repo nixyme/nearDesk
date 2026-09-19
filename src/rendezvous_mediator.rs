@@ -343,6 +343,7 @@ impl RendezvousMediator {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
                         break;
                     }
+                    crate::test_ipv6().await;
                     // The server already told us this device is not deployed. Skip
                     // the whole register / fails / latency / UDP-rebind path until
                     // DEPLOY_RETRY_INTERVAL elapses, otherwise the loop spins every
@@ -546,6 +547,7 @@ impl RendezvousMediator {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
                         break;
                     }
+                    crate::test_ipv6().await;
                     // https://www.emqx.com/en/blog/mqtt-keep-alive
                     if last_recv_msg.elapsed().as_millis() as u64 > rz.keep_alive as u64 * 3 / 2 {
                         bail!("Rendezvous connection is timeout");
@@ -1230,7 +1232,7 @@ async fn start_ipv6(
     meta: ConnectionMeta,
 ) -> bytes::Bytes {
     crate::test_ipv6().await;
-    if let Some((socket, local_addr_v6)) = crate::get_ipv6_socket().await {
+    if let Some((socket, local_addr_v6)) = crate::wait_for_ipv6_socket().await {
         let server = server.clone();
         tokio::spawn(async move {
             allow_err!(

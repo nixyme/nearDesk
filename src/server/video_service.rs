@@ -18,7 +18,11 @@
 // to-do:
 // https://slhck.info/video/2017/03/01/rate-control.html
 
-use super::{display_service::check_display_changed, service::ServiceTmpl, video_qos::VideoQoS, *};
+use super::{
+    display_service::check_display_changed, service::ServiceTmpl,
+    video_qos::{VideoQoS, FLOOR_FPS},
+    *,
+};
 #[cfg(target_os = "linux")]
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
@@ -30,14 +34,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -46,7 +43,7 @@ use scrap::vram::{VRamEncoder, VRamEncoderConfig};
 use scrap::Capturer;
 use scrap::{
     aom::AomEncoderConfig,
-    codec::{Encoder, EncoderCfg},
+    codec::{Encoder, EncoderCfg, Quality},
     record::{Recorder, RecorderContext},
     vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, Display, EncodeInput, TraitCapturer, TraitPixelBuffer,
@@ -59,8 +56,11 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::mpsc,
     time::{self, Duration, Instant},
 };
+
+mod restart;
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
@@ -117,8 +117,8 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetchedNotifierSender = mpsc::Sender<(i32, Option<Instant>)>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<(i32, Option<Instant>)>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -129,7 +129,7 @@ lazy_static::lazy_static! {
     //   Because web client does not send the display index in message `VideoReceived`.
     // 2. The client is closing.
     static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<usize, HashSet<i32>>>> = Default::default();
-    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
+    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Arc::new(Mutex::new(VideoQoS::quality_first()));
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
@@ -201,48 +201,26 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
-        };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
+        let receiver = FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+            .map(|n| n.1.clone());
+        let Some(receiver) = receiver else { return };
+        let receiver = receiver.lock().unwrap();
+        match receiver.recv_timeout(Duration::from_millis(timeout_millis)) {
+            Ok((id, _)) => {
                 fetched_conn_ids.insert(id);
             }
-            Ok(None) => {
-                // this branch would never be reached
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
+        for (id, _) in receiver.try_iter() {
+            fetched_conn_ids.insert(id);
         }
     }
 }
@@ -303,8 +281,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            let (tx, rx) = mpsc::channel();
+            (tx, Arc::new(Mutex::new(rx)))
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -313,7 +291,7 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
     };
-    GenericService::run(&vs, run);
+    GenericService::run(&vs, restart::run);
     vs.sp
 }
 
@@ -721,6 +699,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
+    #[cfg(all(windows, feature = "vram"))]
+    let mut texture_cache = Some(scrap::dxgi::cached_texture::CachedTexture::default());
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
@@ -730,6 +710,24 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_width = c.width;
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut static_state = StaticRefreshState {
+        episode_refreshes: 0,
+        last_refresh_bytes: 0,
+        last_refresh: Instant::now(),
+        interval: read_static_refresh_interval(),
+        pending_frame: false,
+    };
+    // Keep the deferral permission across the intervening encode; otherwise
+    // halving delivery can immediately disengage it and restart the cycle.
+    let mut skip_engaged = false;
+    let mut cadence = scrap::performance::FrameCadence::default();
+    let mut last_rate_hint = 0u32;
+    let mut rate_hint_time = Instant::now();
+    let mut cpu_used: i32 = 7; // VP9 realtime speed; adapted from encode load
+    let mut encode_load_ema: f32 = 0.0;
+    let mut encoded_frames: usize = 0;
+    let mut idle_ticks: usize = 0; // capture timeouts in the current second
+    let mut last_second_rate: usize = 0; // frames delivered in the last second
 
     while sp.ok() {
         #[cfg(windows)]
@@ -742,6 +740,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut send_counter,
             &mut second_instant,
             &sp.name(),
+            &mut idle_ticks,
+            &mut last_second_rate,
         )?;
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
@@ -796,9 +796,18 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        // A capture timeout bounds idle waiting; a new DXGI frame wakes it
+        // immediately. It must never be reused as an active-frame sleep.
+        let capture_timeout = if static_state.pending_frame {
+            Duration::ZERO
+        } else if spf.is_zero() {
+            Duration::from_millis(50)
+        } else {
+            spf
+        };
+        let mut capture_idle = false;
+        let res = match c.frame(capture_timeout) {
             Ok(frame) => {
-                repeat_encode_counter = 0;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
@@ -846,22 +855,113 @@ fn run(vs: VideoService) -> ResultType<()> {
                             bail!("SWITCH");
                         }
                     }
-
+                    // Identical frames never reach here: every pixel-buffer capturer
+                    // (GDI/X11/PipeWire/quartz/camera) turns them into WouldBlock via
+                    // scrap::would_block_if_equal, so an Ok frame always carries a change.
+                    repeat_encode_counter = 0;
+                    static_state.on_real_frame();
+                    let frame_budget = cadence.observe(Instant::now());
+                    if rate_hint_time.elapsed() >= Duration::from_secs(1) {
+                        if let Some(rate) = cadence.rate() {
+                            if last_rate_hint.abs_diff(rate) > (last_rate_hint / 10).max(1) {
+                                match encoder.set_rate_hint(rate) {
+                                    Ok(()) => {
+                                        last_rate_hint = rate;
+                                        VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+                                    }
+                                    Err(err) => log::warn!("encoder rate hint failed: {err}"),
+                                }
+                            }
+                        }
+                        rate_hint_time = Instant::now();
+                    }
+                    let encode_start = Instant::now();
+                    #[cfg(all(windows, feature = "vram"))]
+                    if let scrap::Frame::Texture((texture, rotation)) = &frame {
+                        if let Some(cache) = texture_cache.as_mut() {
+                            if let Err(err) = unsafe { cache.update(*texture, *rotation) } {
+                                log::warn!("GPU idle refinement unavailable: {err}");
+                                texture_cache = None;
+                            }
+                        }
+                    }
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    let send_conn_ids = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        frame,
-                        ms,
-                        &mut encoder,
-                        recorder.clone(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        capture_width,
-                        capture_height,
-                    )?;
-                    frame_controller.set_send(now, send_conn_ids);
-                    send_counter += 1;
+                    let input_active = codec_format == CodecFormat::VP9
+                        && VIDEO_QOS.lock().unwrap().input_active();
+                    // Cache the latest pixels even when its encode is deferred;
+                    // the desktop may become idle immediately after this frame.
+                    skip_engaged = codec_format == CodecFormat::VP9
+                        && should_skip_frame(
+                            encode_load_ema,
+                            frame_budget,
+                            last_second_rate,
+                            first_frame,
+                            client_record || recorder.lock().unwrap().is_some(),
+                            input_active,
+                            skip_engaged,
+                        );
+                    if skip_engaged && !static_state.pending_frame {
+                        static_state.pending_frame = true;
+                    } else {
+                        let (send_conn_ids, encoded_bytes) = handle_one_frame(
+                            display_idx,
+                            &sp,
+                            frame,
+                            ms,
+                            &mut encoder,
+                            recorder.clone(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            capture_width,
+                            capture_height,
+                        )?;
+                        VIDEO_QOS.lock().unwrap().qf_report_encode(
+                            &sp.name(), encode_start.elapsed(), frame_budget,
+                        );
+                        // CPU headroom -> quality: track the per-frame pipeline load
+                        // against the frame budget and adapt the software encoder
+                        // speed every CPU_ADAPT_FRAMES frames. Hardware encoders
+                        // ignore set_speed.
+                        if codec_format == CodecFormat::VP9 && !yuv.is_empty() {
+                            let frame_ms = encode_start.elapsed().as_secs_f32() * 1000.0;
+                            encode_load_ema = if encoded_frames == 0 {
+                                frame_ms
+                            } else {
+                                encode_load_ema * 0.9 + frame_ms * 0.1
+                            };
+                            encoded_frames += 1;
+                            if encoded_frames % CPU_ADAPT_FRAMES == 0
+                                || (input_active && cpu_used < 7)
+                                || (cpu_used < 7 && frame_ms > 8.0)
+                            {
+                                let budget_ms = frame_budget
+                                    .map(|d| d.as_secs_f32() * 1000.0)
+                                    .unwrap_or(encode_load_ema);
+                                let load = if budget_ms > 0.0 {
+                                    encode_load_ema / budget_ms
+                                } else {
+                                    1.0
+                                };
+                                let next = adapt_cpu_used(cpu_used, load, input_active);
+                                let next = VIDEO_QOS.lock().unwrap()
+                                    .qf_compression_speed(&sp.name(), cpu_used, next, load, encode_load_ema.max(frame_ms));
+                                if next != cpu_used {
+                                    if encoder.set_speed(next) {
+                                        log::info!(
+                                            "adapt vp9 cpu-used {} -> {} (load {:.2})",
+                                            cpu_used,
+                                            next,
+                                            load
+                                        );
+                                        cpu_used = next;
+                                    }
+                                }
+                            }
+                        }
+                        static_state.pending_frame &= encoded_bytes == 0;
+                        frame_controller.set_send(now, send_conn_ids);
+                        send_counter += 1;
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -878,6 +978,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                capture_idle = true;
+                idle_ticks += 1;
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -908,24 +1010,50 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
-                    // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
-                        repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                let pending_frame = static_state.pending_frame;
+                if let Some(send_conn_ids) = on_static_frame(
+                    &mut encoder,
+                    quality,
+                    &yuv,
+                    ms,
+                    display_idx,
+                    &sp,
+                    recorder.clone(),
+                    &mut encode_fail_counter,
+                    &mut first_frame,
+                    capture_width,
+                    capture_height,
+                    &mut repeat_encode_counter,
+                    repeat_encode_max,
+                    &mut static_state,
+                )? {
+                    // yuv.is_empty() (texture frames) is filtered inside on_static_frame.
+                    frame_controller.set_send(now, send_conn_ids);
+                    if pending_frame && !static_state.pending_frame {
+                        send_counter += 1;
+                    }
+                }
+                #[cfg(all(windows, feature = "vram"))]
+                if yuv.is_empty() {
+                    if let Some(input) = texture_cache.as_ref().and_then(|cache| cache.input()) {
+                        if let Some(conn_ids) = on_static_texture(
+                            &mut encoder,
+                            quality,
+                            input,
+                            ms,
                             display_idx,
                             &sp,
-                            EncodeInput::YUV(&yuv),
-                            ms,
-                            &mut encoder,
                             recorder.clone(),
                             &mut encode_fail_counter,
                             &mut first_frame,
                             capture_width,
                             capture_height,
-                        )?;
-                        frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
+                            &mut repeat_encode_counter,
+                            repeat_encode_max,
+                            &mut static_state,
+                        )? {
+                            frame_controller.set_send(now, conn_ids);
+                        }
                     }
                 }
             }
@@ -990,8 +1118,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
+        if !spf.is_zero() && elapsed < spf {
             std::thread::sleep(spf - elapsed);
+        } else if capture_idle && elapsed < Duration::from_millis(1) {
+            // Polling backends (GDI/shared memory) have no capture event to wait
+            // for. Back off only when they produced no new frame.
+            std::thread::sleep(Duration::from_millis(1) - elapsed);
         }
     }
 
@@ -1234,6 +1366,17 @@ fn check_privacy_mode_changed(
 }
 
 #[inline]
+// Sum of encoded payload bytes across every codec variant of a video frame.
+fn encoded_frame_bytes(vf: &VideoFrame) -> usize {
+    use video_frame::Union as U;
+    match vf.union.as_ref() {
+        Some(U::Vp8s(f)) | Some(U::Vp9s(f)) | Some(U::Av1s(f)) | Some(U::H264s(f)) | Some(U::H265s(f)) => {
+            f.frames.iter().map(|e| e.data.len()).sum()
+        }
+        _ => 0,
+    }
+}
+
 fn handle_one_frame(
     display: usize,
     sp: &GenericService,
@@ -1245,7 +1388,7 @@ fn handle_one_frame(
     first_frame: &mut bool,
     width: usize,
     height: usize,
-) -> ResultType<HashSet<i32>> {
+) -> ResultType<(HashSet<i32>, usize)> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
@@ -1256,12 +1399,15 @@ fn handle_one_frame(
     })?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
+    let mut encoded_bytes = 0usize;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             vf.display = display as _;
+            encoded_bytes = encoded_frame_bytes(&vf);
+            let mut msg = Message::new();
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder
@@ -1302,7 +1448,7 @@ fn handle_one_frame(
             }
         }
     }
-    Ok(send_conn_ids)
+    Ok((send_conn_ids, encoded_bytes))
 }
 
 #[inline]
@@ -1415,6 +1561,322 @@ pub fn make_display_changed_msg(
     Some(msg_out)
 }
 
+mod resource_policy;
+use resource_policy::{plan_static_encode, with_resource_quality, StaticEncode};
+
+// Interval in milliseconds of the static-refresh watchdog once the picture has
+// converged; 0 disables the whole mechanism. Any value that fails to parse also
+// falls back to the default.
+const MAX_EPISODE_REFRESHES: u32 = 60;
+
+// 收敛判定：修补帧的输出小到（相对画面规模）不值得再修。输出体积是最直接的
+// 反馈——还有可修的残差时编码器必然吐出有分量的帧，画面修到位后残差归零，
+// 输出塌缩到几字节级别的跳过帧。
+fn refresh_converged(last_refresh_bytes: usize, pixels: usize) -> bool {
+    last_refresh_bytes > 0 && last_refresh_bytes.saturating_mul(300) <= pixels
+}
+
+// 静止修补的调度状态。原则：排好优先级后不等待固定时间——空闲 tick 上只要
+// 未收敛就立即修补（最高非实时优先级，逐帧连续执行），收敛即让位归零；
+// interval 只是收敛后的看门狗节奏（给迟到的订阅者兜底），看门狗一旦发现
+// 仍有大残差（输出帧仍有分量）会自动重新武装连续修补阶段。
+struct StaticRefreshState {
+    episode_refreshes: u32,
+    last_refresh_bytes: usize,
+    last_refresh: Instant,
+    interval: Duration,
+    pending_frame: bool,
+}
+
+impl StaticRefreshState {
+    fn on_real_frame(&mut self) {
+        self.episode_refreshes = 0;
+        self.last_refresh_bytes = 0;
+        self.last_refresh = Instant::now();
+    }
+}
+// 用空闲资源换画质/延迟（用户原则：有余力就把画质做好，多占一点 CPU/带宽无感，
+// 画质差/延迟高才有感）：软编 CPU 有余量（编码耗时远低于帧预算）时降低 VP9 的
+// cpu-used（每比特画质更高、更费 CPU）；接近预算说明 CPU 紧张，立即升高
+// cpu-used 保帧率/延迟——先保主（流畅、低延迟），再优化（画质）。
+const CPU_USED_MIN: i32 = 6; // better quality per bit, more CPU
+const CPU_USED_MAX: i32 = 8; // fastest, protects frame rate under load
+const ENCODE_LOAD_LOW: f32 = 0.45;
+const ENCODE_LOAD_HIGH: f32 = 0.75;
+const CPU_ADAPT_FRAMES: usize = 30;
+
+// load = 编码耗时 / 帧预算。保守地一次只动一档，滞回区间（0.45~0.75）不动，
+// 防止在边界来回抖动。
+fn adapt_cpu_used(current: i32, load: f32, input_active: bool) -> i32 {
+    // P0（输入实时性 > 一切）：交互窗口内编码让路——负载偏高即升速，且绝不
+    // 降速（降速 = 更费 CPU 换画质，会挤压输入注入的调度）。
+    if input_active {
+        if load > 0.55 {
+            return (current + 1).min(CPU_USED_MAX);
+        }
+        return current;
+    }
+    if load < ENCODE_LOAD_LOW {
+        (current - 1).max(CPU_USED_MIN)
+    } else if load > ENCODE_LOAD_HIGH {
+        (current + 1).min(CPU_USED_MAX)
+    } else {
+        current
+    }
+}
+
+// Defer at most one VP9 encode when the measured frame budget is tight and
+// delivery has headroom. Input, recording and the first frame bypass deferral.
+fn should_skip_frame(
+    encode_ms: f32,
+    frame_budget: Option<Duration>,
+    delivered_rate: usize,
+    first_frame: bool,
+    recording: bool,
+    input_active: bool,
+    engaged: bool,
+) -> bool {
+    let minimum_rate = FLOOR_FPS.saturating_mul(if engaged { 2 } else { 4 });
+    if first_frame || recording || input_active || delivered_rate < minimum_rate {
+        return false;
+    }
+    frame_budget
+        .is_some_and(|budget| !budget.is_zero() && encode_ms > budget.as_secs_f32() * 1000.0 * 0.70)
+}
+
+fn read_static_refresh_interval() -> Duration {
+    parse_static_refresh_interval(&Config::get_option("static-refresh-interval"))
+}
+
+fn parse_static_refresh_interval(value: &str) -> Duration {
+    Duration::from_millis(value.trim().parse::<u64>().unwrap_or(3000))
+}
+
+// What the static handler should do with one "screen did not change" tick.
+enum StaticAction {
+    // Feed one more identical frame to an encoder that buffers internally.
+    Burst,
+    // Slow-cadence refresh encode of the cached frame.
+    Refresh,
+    Nothing,
+}
+
+fn static_action(
+    latency_free: bool,
+    repeat_encode_counter: usize,
+    repeat_encode_max: usize,
+    interval: Duration,
+    since_last_refresh: Duration,
+    episode_refreshes: u32,
+    last_refresh_bytes: usize,
+    pixels: usize,
+) -> StaticAction {
+    if !latency_free && repeat_encode_counter < repeat_encode_max {
+        return StaticAction::Burst;
+    }
+    if interval.is_zero() {
+        return StaticAction::Nothing;
+    }
+    // 未收敛（或本静止期还没修过）-> 每个空闲 tick 立即修补，不等待；
+    // 已收敛 -> 只剩看门狗节奏，且看门狗修出的大帧会重新武装连续阶段。
+    let not_converged =
+        episode_refreshes == 0 || !refresh_converged(last_refresh_bytes, pixels);
+    if (not_converged && episode_refreshes < MAX_EPISODE_REFRESHES)
+        || since_last_refresh >= interval
+    {
+        StaticAction::Refresh
+    } else {
+        StaticAction::Nothing
+    }
+}
+
+// Temporarily raise the encoder's quality, run one encode inside `f`, then
+// restore. Static refreshes run while bandwidth is idle, so they request
+// zero quantization for software encoders — the refresh frame re-codes the quantization error left in
+// the encoder's own reconstruction, and idle bandwidth pays for the repair.
+fn with_quality_boost<R>(
+    encoder: &mut Encoder,
+    quality: f32,
+    f: impl FnOnce(&mut Encoder) -> R,
+) -> R {
+    let boost = scrap::performance::STATIC_QUALITY.max(quality);
+    let can_boost = boost > quality && encoder.support_changing_quality();
+    if can_boost {
+        allow_err!(encoder.set_quality(boost));
+    }
+    encoder.set_static_frame(true);
+    let r = f(encoder);
+    encoder.set_static_frame(false);
+    if can_boost {
+        allow_err!(encoder.set_quality(quality));
+    }
+    r
+}
+
+// Re-encode the cached frame while the screen is static (capture timeout on
+// DXGI-like capturers, or a bit-identical frame on GDI). Two phases:
+// 1. Encoders that buffer frames internally are fed `repeat_encode_max`
+//    identical frames right after the last real one, as before.
+// 2. Afterwards a slow refresh cadence takes over: the cached frame is
+//    re-encoded with boosted quality, so the quantization error left behind by
+//    the motion period is progressively re-coded and a static document
+//    sharpens over time instead of staying at whatever quality the last
+//    movement had. The refresh also bounds how long a subscriber that joined
+//    while the screen was already static waits for its first frame, because
+//    handle_one_frame's new-subscriber check runs on every encode.
+// Returns the conn ids the refresh was sent to, or None when nothing was due.
+#[allow(clippy::too_many_arguments)]
+fn on_static_frame(
+    encoder: &mut Encoder,
+    quality: f32,
+    yuv: &[u8],
+    ms: i64,
+    display: usize,
+    sp: &GenericService,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+    encode_fail_counter: &mut usize,
+    first_frame: &mut bool,
+    width: usize,
+    height: usize,
+    repeat_encode_counter: &mut usize,
+    repeat_encode_max: usize,
+    state: &mut StaticRefreshState,
+) -> ResultType<Option<HashSet<i32>>> {
+    if yuv.is_empty() {
+        return Ok(None);
+    }
+    let pending = state.pending_frame;
+    let required = pending || *first_frame;
+    let action = if required {
+        StaticAction::Refresh
+    } else {
+        static_action(
+            encoder.latency_free(),
+            *repeat_encode_counter,
+            repeat_encode_max,
+            state.interval,
+            state.last_refresh.elapsed(),
+            state.episode_refreshes,
+            state.last_refresh_bytes,
+            width * height,
+        )
+    };
+    let plan = plan_static_encode(sp, &action, required, quality, state)?;
+    if matches!(plan, StaticEncode::Skip) {
+        return Ok(None);
+    }
+    match action {
+        StaticAction::Burst => *repeat_encode_counter += 1,
+        StaticAction::Refresh if !pending => {
+            state.last_refresh = Instant::now();
+            state.interval = read_static_refresh_interval();
+        }
+        _ => {}
+    }
+    let encode_start = Instant::now();
+    let encode = |encoder: &mut Encoder| {
+        handle_one_frame(
+            display,
+            sp,
+            EncodeInput::YUV(yuv),
+            ms,
+            encoder,
+            recorder,
+            encode_fail_counter,
+            first_frame,
+            width,
+            height,
+        )
+    };
+    let (conn_ids, bytes) = match plan {
+        StaticEncode::Enhance(target) => with_resource_quality(encoder, quality, target, encode)?,
+        _ => encode(encoder)?,
+    };
+    VIDEO_QOS.lock().unwrap().qf_report_encode(&sp.name(), encode_start.elapsed(), None);
+    if pending {
+        state.pending_frame = bytes == 0;
+        state.last_refresh = Instant::now();
+    } else {
+        state.episode_refreshes += 1;
+        // A small packet at an intermediate quality is not final convergence.
+        state.last_refresh_bytes = if matches!(plan, StaticEncode::Enhance(target) if target >= scrap::performance::STATIC_QUALITY) {
+            bytes
+        } else {
+            0
+        };
+    }
+    Ok(Some(conn_ids))
+}
+
+#[cfg(all(windows, feature = "vram"))]
+#[allow(clippy::too_many_arguments)]
+fn on_static_texture(
+    encoder: &mut Encoder,
+    quality: f32,
+    input: EncodeInput<'_>,
+    ms: i64,
+    display: usize,
+    sp: &GenericService,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+    encode_fail_counter: &mut usize,
+    first_frame: &mut bool,
+    width: usize,
+    height: usize,
+    repeat_encode_counter: &mut usize,
+    repeat_encode_max: usize,
+    state: &mut StaticRefreshState,
+) -> ResultType<Option<HashSet<i32>>> {
+    let action = static_action(
+        encoder.latency_free(),
+        *repeat_encode_counter,
+        repeat_encode_max,
+        state.interval,
+        state.last_refresh.elapsed(),
+        state.episode_refreshes,
+        state.last_refresh_bytes,
+        width * height,
+    );
+    let plan = plan_static_encode(sp, &action, *first_frame, quality, state)?;
+    if matches!(plan, StaticEncode::Skip) {
+        return Ok(None);
+    }
+    match action {
+        StaticAction::Burst => *repeat_encode_counter += 1,
+        StaticAction::Refresh => {
+            state.last_refresh = Instant::now();
+            state.interval = read_static_refresh_interval();
+        }
+        StaticAction::Nothing => {}
+    }
+    let encode_start = Instant::now();
+    let encode = |encoder: &mut Encoder| {
+        handle_one_frame(
+            display,
+            sp,
+            input,
+            ms,
+            encoder,
+            recorder,
+            encode_fail_counter,
+            first_frame,
+            width,
+            height,
+        )
+    };
+    let (conn_ids, bytes) = match plan {
+        StaticEncode::Enhance(target) => with_resource_quality(encoder, quality, target, encode)?,
+        _ => encode(encoder)?,
+    };
+    VIDEO_QOS.lock().unwrap().qf_report_encode(&sp.name(), encode_start.elapsed(), None);
+    state.episode_refreshes += 1;
+    state.last_refresh_bytes = if matches!(plan, StaticEncode::Enhance(target) if target >= scrap::performance::STATIC_QUALITY) {
+        bytes
+    } else {
+        0
+    };
+    Ok(Some(conn_ids))
+}
+
 fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
@@ -1423,11 +1885,14 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
+    idle_ticks: &mut usize,
+    last_second_rate: &mut usize,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let requested_quality = video_qos.qf_quality_for_display(name);
+    if *ratio != requested_quality {
+        *ratio = requested_quality;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
@@ -1446,7 +1911,11 @@ fn check_qos(
     if second_instant.elapsed() > Duration::from_secs(1) {
         *second_instant = Instant::now();
         video_qos.update_display_data(&name, *send_counter);
+        // P1（保底帧率 > 画质）：交付节奏汇报给 quality_first 的节奏阀门。
+        video_qos.qf_report_cadence(*send_counter, *idle_ticks);
+        *last_second_rate = *send_counter;
         *send_counter = 0;
+        *idle_ticks = 0;
     }
     drop(video_qos);
     Ok(())
@@ -1523,5 +1992,776 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
         .send((hbb_common::tokio::time::Instant::now(), Arc::new(msg_out)))
     {
         log::error!("Failed to send screenshot, {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scrap::codec::Decoder;
+    use scrap::{ImageFormat, ImageRgb, ImageTexture};
+
+    #[test]
+    fn test_parse_static_refresh_interval() {
+        assert_eq!(
+            parse_static_refresh_interval("5000"),
+            Duration::from_millis(5000)
+        );
+        // 0 disables the refresh cadence.
+        assert_eq!(parse_static_refresh_interval("0"), Duration::ZERO);
+        // unset / garbage falls back to the 3s default
+        assert_eq!(
+            parse_static_refresh_interval(""),
+            Duration::from_millis(3000)
+        );
+        assert_eq!(
+            parse_static_refresh_interval("abc"),
+            Duration::from_millis(3000)
+        );
+        assert_eq!(
+            parse_static_refresh_interval(" 3000 "),
+            Duration::from_millis(3000)
+        );
+    }
+
+    #[test]
+    fn test_adapt_cpu_used() {
+        // spare CPU -> slower speed (better quality), one step at a time
+        assert_eq!(adapt_cpu_used(7, 0.30, false), 6);
+        assert_eq!(adapt_cpu_used(6, 0.10, false), 6, "floor");
+        // tight CPU -> faster speed (protect latency/frame rate)
+        assert_eq!(adapt_cpu_used(6, 0.80, false), 7);
+        assert_eq!(adapt_cpu_used(7, 0.95, false), 8);
+        assert_eq!(adapt_cpu_used(8, 0.99, false), 8, "ceiling");
+        // hysteresis band: hold steady
+        assert_eq!(adapt_cpu_used(7, 0.60, false), 7);
+        assert_eq!(adapt_cpu_used(6, 0.50, false), 6);
+        // P0: while the user is interacting, encoding yields: never slows down
+        // (slowing = more CPU for quality, squeezing input injection), and a
+        // moderate load already raises the speed.
+        assert_eq!(adapt_cpu_used(7, 0.30, true), 7, "no slow-down while typing");
+        assert_eq!(adapt_cpu_used(6, 0.30, true), 6);
+        assert_eq!(adapt_cpu_used(7, 0.60, true), 8, "raises earlier");
+        assert_eq!(adapt_cpu_used(8, 0.99, true), 8);
+    }
+
+    #[test]
+    fn test_should_skip_frame() {
+        let budget = Some(Duration::from_micros(16_667));
+        // A 5 ms encode has ample headroom at 60 Hz, despite being >0.70 ms.
+        assert!(!should_skip_frame(5.0, budget, 60, false, false, false, false));
+        // engage needs 4x the floor (48): a 30 Hz panel never oscillates
+        assert!(
+            !should_skip_frame(15.0, budget, 30, false, false, false, false),
+            "30 Hz has no headroom to trade: engaging would halve it to 15"
+        );
+        assert!(should_skip_frame(15.0, budget, 60, false, false, false, false));
+        // once engaged, sustain holds down to 2x the floor (24)
+        assert!(should_skip_frame(15.0, budget, 30, false, false, false, true));
+        assert!(!should_skip_frame(15.0, budget, 23, false, false, false, true));
+        assert!(!should_skip_frame(
+            15.0,
+            budget,
+            FLOOR_FPS,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_skip_frame(15.0, budget, 47, false, false, false, false));
+        assert!(!should_skip_frame(15.0, None, 60, false, false, false, false));
+        assert!(!should_skip_frame(
+            15.0,
+            Some(Duration::ZERO),
+            60,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_skip_frame(15.0, budget, 60, true, false, false, false));
+        assert!(!should_skip_frame(15.0, budget, 60, false, true, false, false));
+        assert!(!should_skip_frame(15.0, budget, 60, false, false, true, false));
+    }
+
+    #[test]
+    fn deferred_last_update_is_delivered_with_static_refresh_disabled() {
+        use scrap::{GoogleImage, VpxDecoder, VpxDecoderConfig};
+        let (width, height) = (320usize, 180usize);
+        let quality = scrap::performance::STATIC_QUALITY;
+        let mut encoder = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: width as _,
+                height: height as _,
+                quality,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let fmt = encoder.yuvfmt();
+        let mut latest = vec![128u8; height * fmt.stride[2] + fmt.v];
+        for y in 0..height {
+            for x in 0..width {
+                latest[y * fmt.stride[0] + x] = ((x * 17 + y * 31) % 220 + 16) as u8;
+            }
+        }
+        let sp = GenericService::new("deferred-update-test".into(), false);
+        let (tx, mut rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
+        let mut state = StaticRefreshState {
+            episode_refreshes: 0,
+            last_refresh_bytes: 0,
+            last_refresh: Instant::now(),
+            interval: Duration::ZERO,
+            pending_frame: true,
+        };
+        let mut failures = 0;
+        let mut first = true;
+        let mut repeats = 10;
+        let prior = vec![128u8; latest.len()];
+        handle_one_frame(
+            0,
+            &sp,
+            EncodeInput::YUV(&prior),
+            0,
+            &mut encoder,
+            Arc::new(Mutex::new(None)),
+            &mut failures,
+            &mut first,
+            width,
+            height,
+        )
+        .unwrap();
+        let (_, prior_message) = rx.try_recv().unwrap();
+        let Some(message::Union::VideoFrame(prior_vf)) = &prior_message.union else {
+            panic!("initial video expected");
+        };
+        let Some(video_frame::Union::Vp9s(prior_packets)) = &prior_vf.union else {
+            panic!("initial VP9 expected");
+        };
+        let mut decoder = VpxDecoder::new(VpxDecoderConfig {
+            codec: VpxVideoCodecId::VP9,
+        })
+        .unwrap();
+        for packet in &prior_packets.frames {
+            for _ in decoder.decode(&packet.data).unwrap() {}
+        }
+        let result = on_static_frame(
+            &mut encoder,
+            quality,
+            &latest,
+            1,
+            0,
+            &sp,
+            Arc::new(Mutex::new(None)),
+            &mut failures,
+            &mut first,
+            width,
+            height,
+            &mut repeats,
+            10,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(result, Some(HashSet::from([1])));
+        assert!(!state.pending_frame);
+        assert_eq!(state.episode_refreshes, 0, "real update is not enhancement");
+        let (_, message) = rx.try_recv().unwrap();
+        let Some(message::Union::VideoFrame(vf)) = &message.union else {
+            panic!("video expected")
+        };
+        let Some(video_frame::Union::Vp9s(packets)) = &vf.union else {
+            panic!("VP9 expected")
+        };
+        let mut decoded = 0;
+        for packet in &packets.frames {
+            for image in decoder.decode(&packet.data).unwrap() {
+                for y in 0..height {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            image.planes()[0].add(y * image.stride()[0] as usize),
+                            width,
+                        )
+                    };
+                    assert_eq!(row, &latest[y * fmt.stride[0]..y * fmt.stride[0] + width]);
+                }
+                decoded += 1;
+            }
+        }
+        assert_eq!(decoded, 1);
+        assert!(on_static_frame(
+            &mut encoder,
+            quality,
+            &latest,
+            2,
+            0,
+            &sp,
+            Arc::new(Mutex::new(None)),
+            &mut failures,
+            &mut first,
+            width,
+            height,
+            &mut repeats,
+            10,
+            &mut state,
+        )
+        .unwrap()
+        .is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_refresh_converged() {
+        // 640x360 test frame: converged outputs are ~100-600B, meaningful ~1KB+.
+        let px = 640 * 360;
+        assert!(!refresh_converged(1000, px), "1KB still carries repair");
+        assert!(refresh_converged(500, px), "500B is skip-level");
+        // scales with picture size: at 4K a skip-level frame itself is tens of
+        // KB, so the threshold scales with the frame, not an absolute size.
+        assert!(!refresh_converged(40_000, 3840 * 2160), "40KB at 4K carries repair");
+        assert!(refresh_converged(20_000, 3840 * 2160), "20KB at 4K is skip-level");
+    }
+
+    #[test]
+    fn test_static_action_cadence() {
+        let i3s = Duration::from_secs(3);
+        let px = 640 * 360;
+        // Fresh episode: repair on the very first idle tick, no waiting.
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, Duration::ZERO, 0, 0, px),
+            StaticAction::Refresh
+        ));
+        // Still not converged (last refresh was fat): keep repairing every
+        // idle tick immediately.
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, Duration::ZERO, 3, 5000, px),
+            StaticAction::Refresh
+        ));
+        // Converged: yield, only the watchdog cadence remains.
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, Duration::from_secs(1), 5, 300, px),
+            StaticAction::Nothing
+        ));
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, i3s, 5, 300, px),
+            StaticAction::Refresh
+        ));
+        // A fat watchdog frame re-arms the continuous phase (state feedback,
+        // not a timer: the watchdog discovered more damage).
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, Duration::ZERO, 30, 4000, px),
+            StaticAction::Refresh
+        ));
+        // Safety cap: after MAX_EPISODE_REFRESHES only the watchdog remains.
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, Duration::ZERO, MAX_EPISODE_REFRESHES, 999999, px),
+            StaticAction::Nothing
+        ));
+        assert!(matches!(
+            static_action(true, 0, 10, i3s, i3s, MAX_EPISODE_REFRESHES, 999999, px),
+            StaticAction::Refresh
+        ));
+        // buffering encoders burst first, then the same schedule.
+        assert!(matches!(
+            static_action(false, 0, 10, i3s, i3s, 0, 0, px),
+            StaticAction::Burst
+        ));
+        assert!(matches!(
+            static_action(false, 10, 10, i3s, Duration::ZERO, 0, 0, px),
+            StaticAction::Refresh
+        ));
+        // interval 0 disables the whole mechanism.
+        assert!(matches!(
+            static_action(true, 0, 10, Duration::ZERO, Duration::from_secs(9999), 0, 0, px),
+            StaticAction::Nothing
+        ));
+    }
+
+    // ---- encode/decode loopback harness for the quality proof ----
+
+    const TW: usize = 640;
+    const TH: usize = 360;
+
+    // I420 "document": light background with solid dark text-like strokes,
+    // laid out as lines of period-8 "words" (3x5 px letters, 8px line pitch)
+    // with a random start/length per line. The periodicity keeps the pattern
+    // compressible enough for VP9's CBR drop-frame policy at test bitrates,
+    // while the 3px strokes still carry the high-frequency detail that
+    // quantization blurs. `variant` shifts lines horizontally (scrolling).
+    fn document_frame(variant: usize) -> Vec<u8> {
+        let (w, h) = (TW, TH);
+        let mut yuv = vec![235u8; w * h * 3 / 2];
+        let mut rng = 0x9e3779b97f4a7c15u64 ^ (variant as u64).wrapping_mul(2654435761);
+        let col_blocks = w / 4;
+        for row_block in 0..h / 8 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let words = rng >> 33;
+            let start = (words % (col_blocks as u64 / 4)) as usize;
+            let len = ((words >> 20) % (col_blocks as u64 / 2)) as usize;
+            let base_y = row_block * 8;
+            for i in 0..len {
+                let col_block = (start + i + variant) % col_blocks;
+                if col_block % 8 == 7 {
+                    continue; // word gap
+                }
+                for dy in 2..7 {
+                    for dx in 1..4 {
+                        let yy = base_y + dy;
+                        let xx = col_block * 4 + dx;
+                        yuv[yy * w + xx] = 16;
+                    }
+                }
+            }
+        }
+        for c in yuv[w * h..].iter_mut() {
+            *c = 128;
+        }
+        yuv
+    }
+
+    // Luma PSNR between a decoded ARGB frame and the source Y plane.
+    // libyuv's I420ToARGB expands BT.601 limited range (Y in [16,235]) to full
+    // range, so the source Y plane is mapped through the same expansion before
+    // comparing; with neutral chroma (U=V=128) R=G=B=1.164383*(Y-16).
+    fn psnr_luma(rgb: &ImageRgb, src_y: &[u8]) -> f64 {
+        let stride = (TW * 4 + 63) & !63; // ImageRgb built with align 64
+        let mut mse = 0f64;
+        for yy in 0..TH {
+            for xx in 0..TW {
+                let i = yy * stride + xx * 4;
+                let (b, g, r) = (
+                    rgb.raw[i] as f64,
+                    rgb.raw[i + 1] as f64,
+                    rgb.raw[i + 2] as f64,
+                );
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                let src = 1.164383 * (src_y[yy * TW + xx] as f64 - 16.0);
+                let d = y - src;
+                mse += d * d;
+            }
+        }
+        mse /= (TW * TH) as f64;
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    }
+
+    struct Loop {
+        encoder: Encoder,
+        decoder: Decoder,
+        rgb: ImageRgb,
+        quality: f32,
+        ms: i64,
+    }
+
+    impl Loop {
+        fn new(quality: f32) -> Self {
+            let encoder = Encoder::new(
+                EncoderCfg::VPX(VpxEncoderConfig {
+                    width: TW as _,
+                    height: TH as _,
+                    quality,
+                    codec: VpxVideoCodecId::VP9,
+                    keyframe_interval: None,
+                }),
+                false,
+            )
+            .unwrap();
+            let decoder = Decoder::new(CodecFormat::VP9, None);
+            assert!(decoder.valid(), "vp9 software decoder must be available");
+            Loop {
+                encoder,
+                decoder,
+                rgb: ImageRgb::new(ImageFormat::ARGB, 64),
+                quality,
+                ms: 0,
+            }
+        }
+
+        // Encode `yuv`, decode it back, and measure quality against its Y plane.
+        // Returns (encoded bytes, any keyframe, luma PSNR vs the pushed frame),
+        // or None when the CBR rate control dropped the frame (no packet out).
+        fn push(&mut self, yuv: &[u8], boosted: bool) -> Option<(usize, bool, f64)> {
+            // 100ms pts steps: the CBR window budgets bits per frame from the
+            // pts spacing, and 10fps-sized budgets keep the text pattern coded.
+            self.ms += 100;
+            let res = if boosted {
+                with_quality_boost(&mut self.encoder, self.quality, |enc| {
+                    enc.encode_to_message(EncodeInput::YUV(yuv), self.ms)
+                })
+            } else {
+                self.encoder
+                    .encode_to_message(EncodeInput::YUV(yuv), self.ms)
+            };
+            let vf = match res {
+                Ok(vf) => vf,
+                Err(_) => return None, // dropped by rate control
+            };
+            let mut bytes = 0;
+            let mut key = false;
+            if let Some(video_frame::Union::Vp9s(vp9s)) = vf.union.as_ref() {
+                for f in vp9s.frames.iter() {
+                    bytes += f.data.len();
+                    key |= f.key;
+                }
+            } else {
+                panic!("expected vp9s frames");
+            }
+            let mut texture = ImageTexture::default();
+            let mut pixelbuffer = false;
+            let mut chroma = None;
+            let got = self
+                .decoder
+                .handle_video_frame(
+                    vf.union.as_ref().unwrap(),
+                    &mut self.rgb,
+                    &mut texture,
+                    &mut pixelbuffer,
+                    &mut chroma,
+                )
+                .unwrap();
+            assert!(got, "decoder produced no frame");
+            let psnr = psnr_luma(&self.rgb, &yuv[..TW * TH]);
+            Some((bytes, key, psnr))
+        }
+    }
+
+    #[test]
+    fn quality_first_444_preserves_pixels_dimensions_and_every_frame() {
+        use scrap::{GoogleImage, VpxDecoder, VpxDecoderConfig};
+        for (width, height) in [(320usize, 180usize), (641, 359)] {
+            let mut encoder = Encoder::new(
+                EncoderCfg::VPX(VpxEncoderConfig {
+                    width: width as _,
+                    height: height as _,
+                    quality: scrap::performance::STATIC_QUALITY,
+                    codec: VpxVideoCodecId::VP9,
+                    keyframe_interval: None,
+                }),
+                true,
+            )
+            .unwrap();
+            let mut decoder = VpxDecoder::new(VpxDecoderConfig {
+                codec: VpxVideoCodecId::VP9,
+            })
+            .unwrap();
+            let fmt = encoder.yuvfmt();
+            let offsets = [0, fmt.u, fmt.v];
+            let mut source = vec![0u8; fmt.v + fmt.stride[2] * height];
+            let mut decoded = 0;
+            for frame in 0..12 {
+                for plane in 0..3 {
+                    for y in 0..height {
+                        for x in 0..width {
+                            // Single-pixel chroma detail is destroyed by 4:2:0.
+                            source[offsets[plane] + y * fmt.stride[plane] + x] =
+                                ((x * 41 + y * 17 + frame * 23 + plane * 67) % 220 + 16) as u8;
+                        }
+                    }
+                }
+                let vf = encoder
+                    .encode_to_message(EncodeInput::YUV(&source), (frame * 1000 / 360) as i64)
+                    .unwrap();
+                let Some(video_frame::Union::Vp9s(packets)) = vf.union else {
+                    panic!("expected VP9 packets");
+                };
+                for packet in packets.frames {
+                    for image in decoder.decode(&packet.data).unwrap() {
+                        assert_eq!((image.width(), image.height()), (width, height));
+                        assert_eq!(image.chroma(), Chroma::I444);
+                        let strides = image.stride();
+                        let planes = image.planes();
+                        for plane in 0..3 {
+                            for y in 0..height {
+                                let row = unsafe {
+                                    std::slice::from_raw_parts(
+                                        planes[plane].add(y * strides[plane] as usize),
+                                        width,
+                                    )
+                                };
+                                let begin = offsets[plane] + y * fmt.stride[plane];
+                                assert_eq!(
+                                    row,
+                                    &source[begin..begin + width],
+                                    "frame={frame}, plane={plane}, row={y}"
+                                );
+                            }
+                        }
+                        decoded += 1;
+                    }
+                }
+            }
+            assert_eq!(decoded, 12, "high-rate timestamps must not drop frames");
+        }
+    }
+
+    #[test]
+    fn av1_quality_first_444_preserves_pixels_after_quality_updates() {
+        use scrap::{aom::AomDecoder, GoogleImage};
+        for (width, height) in [(320usize, 180usize), (641, 359)] {
+            let mut encoder = Encoder::new(
+                EncoderCfg::AOM(AomEncoderConfig {
+                    width: width as _,
+                    height: height as _,
+                    quality: Quality::Best.ratio(),
+                    keyframe_interval: None,
+                }),
+                true,
+            )
+            .unwrap();
+            let mut decoder = AomDecoder::new().unwrap();
+            let fmt = encoder.yuvfmt();
+            let offsets = [0, fmt.u, fmt.v];
+            let mut source = vec![0u8; fmt.v + fmt.stride[2] * height];
+            let mut decoded = 0;
+            for frame in 0..12 {
+                for plane in 0..3 {
+                    for y in 0..height {
+                        for x in 0..width {
+                            // Single-pixel chroma detail is destroyed by 4:2:0.
+                            source[offsets[plane] + y * fmt.stride[plane] + x] =
+                                ((x * 41 + y * 17 + frame * 23 + plane * 67) % 220 + 16) as u8;
+                        }
+                    }
+                }
+                encoder
+                    .set_quality(scrap::performance::STATIC_QUALITY)
+                    .unwrap();
+                let vf = encoder
+                    .encode_to_message(EncodeInput::YUV(&source), (frame * 1000 / 360) as i64)
+                    .unwrap();
+                let Some(video_frame::Union::Av1s(packets)) = vf.union else {
+                    panic!("expected AV1 packets");
+                };
+                for packet in packets.frames {
+                    for image in decoder.decode(&packet.data).unwrap() {
+                        assert_eq!((image.width(), image.height()), (width, height));
+                        assert_eq!(image.chroma(), Chroma::I444);
+                        let strides = image.stride();
+                        let planes = image.planes();
+                        for plane in 0..3 {
+                            for y in 0..height {
+                                let row = unsafe {
+                                    std::slice::from_raw_parts(
+                                        planes[plane].add(y * strides[plane] as usize),
+                                        width,
+                                    )
+                                };
+                                let begin = offsets[plane] + y * fmt.stride[plane];
+                                assert_eq!(
+                                    row,
+                                    &source[begin..begin + width],
+                                    "frame={frame}, plane={plane}, row={y}"
+                                );
+                            }
+                        }
+                        decoded += 1;
+                    }
+                }
+                encoder.set_quality(Quality::Best.ratio()).unwrap();
+            }
+            assert_eq!(decoded, 12, "high-rate timestamps must not drop frames");
+        }
+    }
+
+    // 需求1核心证明：静止后带质量提升的重编码让画面渐进变清晰。
+    // 运动期以低画质编码（模拟带宽受限的动态阶段），随后画面静止：
+    // - 旧行为：不再编码，画质停留在运动期水平（~34dB 量级）；
+    // - 普通重发（无提升，同样 3s 节奏）：慢节奏让每帧 CBR 预算变大，部分修复；
+    // - 静止刷新（本次实现：质量提升 + 3s 节奏）：额外 ~2dB，总量 +10dB 以上，
+    //   且超过同等码率下全新关键帧的画质（P 帧残差修补比整帧 intra 更省）。
+    #[test]
+    fn test_static_refresh_progressively_restores_quality() {
+        let quality = Quality::Low.ratio();
+        let mut refreshed = Loop::new(quality);
+        let mut control = Loop::new(quality);
+
+        // Motion period: 12 different frames at low quality (100ms steps).
+        let mut psnr_motion = 0f64;
+        let mut motion_pushes = 0usize;
+        for i in 0..12usize {
+            let frame = document_frame(i);
+            if let Some((.., p)) = refreshed.push(&frame, false) {
+                psnr_motion = p;
+                motion_pushes += 1;
+            }
+            let _ = control.push(&frame, false);
+        }
+        assert!(motion_pushes >= 8, "motion frames must mostly get coded");
+        // Screen goes static on the last frame.
+        let still = document_frame(11);
+        let src = still.clone();
+
+        // Control: plain re-encodes at the same slow cadence, no quality boost.
+        let mut psnr_plain = psnr_motion;
+        let mut plain_bytes = 0usize;
+        let mut plain_pushes = 0usize;
+        for _ in 0..12 {
+            control.ms += 2900; // push() adds another 100 -> 3s cadence
+            if let Some((b, .., p)) = control.push(&src, false) {
+                psnr_plain = p;
+                plain_bytes = b;
+                plain_pushes += 1;
+            }
+        }
+        assert!(plain_pushes >= 8, "plain repeats must mostly get coded");
+
+        // New behavior: static refresh through the production boost helper,
+        // at the production cadence (one frame per ~3s).
+        let mut psnr_boosted = psnr_motion;
+        let mut refresh_bytes = 0usize;
+        let mut refresh_key = false;
+        let mut refresh_pushes = 0usize;
+        for _ in 0..12 {
+            refreshed.ms += 2900;
+            if let Some((b, k, p)) = refreshed.push(&src, true) {
+                psnr_boosted = p;
+                refresh_bytes = b;
+                refresh_key |= k;
+                refresh_pushes += 1;
+            }
+        }
+        assert!(refresh_pushes >= 8, "refresh frames must mostly get coded");
+
+        println!("quality ratio (motion period): {quality}");
+        println!("PSNR after motion (old behavior stays here): {psnr_motion:.2} dB");
+        println!("PSNR after 12 plain repeats @3s (no boost):   {psnr_plain:.2} dB");
+        println!("PSNR after 12 static refreshes @3s (new):     {psnr_boosted:.2} dB");
+        println!(
+            "frame bytes: plain repeat = {plain_bytes}, static refresh = {refresh_bytes}"
+        );
+
+        // The refresh must massively sharpen the static frame...
+        assert!(
+            psnr_boosted > psnr_motion + 5.0,
+            "static refresh must improve quality by >5 dB, got {psnr_motion:.2} -> {psnr_boosted:.2}"
+        );
+        // ...and the boost must beat plain re-sending at the same cadence.
+        assert!(
+            psnr_boosted > psnr_plain + 1.0,
+            "boosted refresh must beat plain repeats by >1 dB, got plain {psnr_plain:.2} vs boosted {psnr_boosted:.2}"
+        );
+        // Infinite GOP must hold: refresh frames are inter-frames.
+        assert!(!refresh_key, "static refresh must not emit keyframes");
+    }
+
+    // 基准对比：同一编码器管线上，原版（静止后静默）vs 本版（静止刷新），
+    // 输出画质/带宽/CPU 三组可核验数字。
+    #[test]
+    fn comparison_static_quality_bandwidth_cpu_vs_upstream() {
+        let quality = Quality::Low.ratio();
+        let mut l = Loop::new(quality);
+        // 运动期：12 帧低画质编码，模拟带宽受限的动态阶段（两版完全相同）。
+        let mut psnr_motion = 0f64;
+        for i in 0..12usize {
+            if let Some((.., p)) = l.push(&document_frame(i), false) {
+                psnr_motion = p;
+            }
+        }
+        let still = document_frame(11);
+
+        // 原版行为：静止后不再编码、不再发送（vpx 为 latency-free，走 WasBlock 静默路径）。
+        // 画质定格在 psnr_motion，带宽 0，CPU 0。
+
+        // 本版行为：每 3 秒一次带质量提升的静止刷新，持续 60 秒。
+        let mut total_bytes = 0usize;
+        let mut refresh_count = 0usize;
+        let mut encode_cpu = Duration::ZERO;
+        let mut psnr_trace: Vec<(u32, f64)> = vec![(0, psnr_motion)];
+        for s in 1..=20u32 {
+            l.ms += 2900; // push() adds 100 more -> 3s cadence
+            let t = std::time::Instant::now();
+            let vf = with_quality_boost(&mut l.encoder, l.quality, |enc| {
+                enc.encode_to_message(EncodeInput::YUV(&still), l.ms)
+            })
+            .expect("refresh frame");
+            encode_cpu += t.elapsed();
+            let mut bytes = 0usize;
+            if let Some(video_frame::Union::Vp9s(vp9s)) = vf.union.as_ref() {
+                for f in vp9s.frames.iter() {
+                    bytes += f.data.len();
+                }
+            }
+            total_bytes += bytes;
+            refresh_count += 1;
+            let mut texture = ImageTexture::default();
+            let mut pb = false;
+            let mut chroma = None;
+            assert!(l
+                .decoder
+                .handle_video_frame(
+                    vf.union.as_ref().unwrap(),
+                    &mut l.rgb,
+                    &mut texture,
+                    &mut pb,
+                    &mut chroma,
+                )
+                .unwrap());
+            psnr_trace.push((s * 3, psnr_luma(&l.rgb, &still[..TW * TH])));
+        }
+        let final_psnr = psnr_trace.last().unwrap().1;
+        let avg_refresh_bytes = total_bytes / refresh_count.max(1);
+        let kbps = total_bytes as f64 * 8.0 / 60.0 / 1000.0;
+        let avg_encode_ms = encode_cpu.as_secs_f64() * 1000.0 / refresh_count as f64;
+        let duty_pct = encode_cpu.as_secs_f64() / 60.0 * 100.0;
+        let trace_str = psnr_trace
+            .iter()
+            .map(|(s, p)| format!("{s}s={p:.1}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("=== 静止 60 秒对比（运动期质量定格在 {psnr_motion:.2} dB）===");
+        println!("原版: 发送 0 帧 / 0 字节 / PSNR {psnr_motion:.2} dB（定格）");
+        println!(
+            "本版: 发送 {refresh_count} 帧 / {total_bytes} 字节（平均 {kbps:.2} kbps）"
+        );
+        println!(
+            "      PSNR {psnr_motion:.2} -> {final_psnr:.2} dB（+{:.2} dB）",
+            final_psnr - psnr_motion
+        );
+        println!(
+            "      单帧平均 {avg_refresh_bytes} B；编码耗时 {avg_encode_ms:.2} ms/帧，占空比 {duty_pct:.3}%"
+        );
+        println!("轨迹: {trace_str}");
+
+        // 回归钉子：提升显著、带宽近零、CPU 近零。
+        assert!(final_psnr > psnr_motion + 10.0);
+        assert!(kbps < 20.0, "static overhead must stay near zero: {kbps}");
+        assert!(duty_pct < 1.0, "static CPU must stay near zero: {duty_pct}");
+    }
+
+    // A complete repair may be large; repeated settled frames must be cheap.
+    #[test]
+    fn test_static_refresh_restores_quality_then_converges_to_small_packets() {
+        let quality = Quality::Balanced.ratio();
+        let mut l = Loop::new(quality);
+        let still = document_frame(3);
+        // first encode of an encoder is a keyframe
+        let (key_bytes, key, initial_psnr) = l
+            .push(&still, false)
+            .expect("first frame must not be dropped");
+        assert!(key, "first encode must be a keyframe");
+        // motion to build a quantized reference
+        for i in 0..6 {
+            let _ = l.push(&document_frame(i + 10), false);
+        }
+        let (refresh_bytes, refresh_key, repaired_psnr) = l
+            .push(&still, true)
+            .expect("refresh frame must not be dropped");
+        println!("keyframe = {key_bytes} bytes, static refresh = {refresh_bytes} bytes");
+        assert!(!refresh_key);
+        assert!(
+            repaired_psnr > initial_psnr + 5.0,
+            "refinement must restore detail before optimizing byte count"
+        );
+        // Recovering all quantization residual may initially cost as much as a
+        // keyframe. Once repaired, repeated frames must become cheap again.
+        let (settled_bytes, settled_key, settled_psnr) =
+            l.push(&still, true).expect("settled frame must be encoded");
+        assert!(!settled_key);
+        assert!(settled_psnr >= repaired_psnr - 0.1);
+        assert!(settled_bytes * 10 < key_bytes,
+            "settled frame ({settled_bytes} B) must be much smaller than a keyframe ({key_bytes} B)");
     }
 }

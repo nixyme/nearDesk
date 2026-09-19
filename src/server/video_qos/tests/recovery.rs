@@ -6,11 +6,11 @@ fn ordinary_congestion_waits_between_bounded_cuts() {
         let mut qos = stable_qos();
         for _ in 0..2 {
             qos.user_network_delay(1, delay);
-            assert_eq!(qos.fps(), FPS);
+            assert_eq!(qos.fps(), FPS_TIER_HIGH);
         }
         qos.user_network_delay(1, delay);
         let first_cut = qos.fps();
-        assert!((24..FPS).contains(&first_cut), "delay={delay}: {first_cut}");
+        assert!((24..FPS_TIER_HIGH).contains(&first_cut), "delay={delay}: {first_cut}");
         for _ in 0..2 {
             qos.user_network_delay(1, delay);
             assert_eq!(qos.fps(), first_cut, "wait for new evidence after a cut");
@@ -76,16 +76,16 @@ fn automatic_floor_preserves_lower_custom_limits() {
 fn two_good_replies_restore_after_a_severe_stall() {
     let mut qos = stable_qos();
     qos.user_delay_response_elapsed(1, 5001);
-    assert_eq!(qos.fps(), 5);
+    assert_eq!(qos.fps(), 15);
     qos.user_network_delay(1, 5100);
-    assert_eq!(qos.fps(), 5, "the late reply must not brake twice");
+    assert_eq!(qos.fps(), 15, "the late reply must not brake twice");
     qos.user_network_delay(1, 10);
     assert!(
         (5..FPS).contains(&qos.fps()),
         "one good reply is not enough"
     );
     qos.user_network_delay(1, 10);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn jitter_during_recovery_does_not_discard_the_restore_target() {
     for delay in [10, 350, 10] {
         qos.user_network_delay(1, delay);
     }
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
 }
 
 #[test]
@@ -107,14 +107,14 @@ fn a_failed_fast_restore_rolls_back_before_the_queue_grows() {
     for _ in 0..2 {
         qos.user_network_delay(1, 10);
     }
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     qos.user_network_delay(1, 800);
-    assert_eq!(qos.fps(), FPS / 2);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH / 2);
     for _ in 0..2 {
         qos.user_network_delay(1, 10);
     }
     assert!(
-        qos.fps() < FPS,
+        qos.fps() < FPS_TIER_HIGH,
         "a failed restore must lower the next probe"
     );
 }

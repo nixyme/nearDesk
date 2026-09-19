@@ -22,6 +22,10 @@ var privacy_mode_enabled = true; // server side
 var scroll_body = $(body);
 var peer_platform = "";
 
+if (!is_file_transfer && !is_port_forward && handler.get_view_style() != "shrink") {
+    handler.save_view_style("shrink");
+}
+
 handler.setDisplay = function(x, y, w, h, cursor_embedded, scale) {
     display_width = w;
     display_height = h;

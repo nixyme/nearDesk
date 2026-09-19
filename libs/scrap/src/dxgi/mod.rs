@@ -1,5 +1,7 @@
 use std::{io, mem, ptr, slice};
 pub mod gdi;
+#[cfg(feature = "vram")]
+pub mod cached_texture;
 pub use gdi::CapturerGDI;
 pub mod mag;
 

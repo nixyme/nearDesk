@@ -3601,16 +3601,15 @@ class QualityMonitorModel with ChangeNotifier {
   bool get show => _show;
   QualityMonitorData get data => _data;
 
-  // Only a WebRTC session on the web names its transport here: web has no
-  // session tab to show it on (the desktop tab's tooltip already does), and
-  // WebRTC is the one path that can be direct or TURN.
-  String? get webrtcTransport {
-    if (!isWeb) return null;
+  String? get transport {
     final ffiModel = parent.target?.ffiModel;
-    if (ffiModel == null) return null;
+    if (ffiModel == null || ffiModel.direct == null) return null;
     final streamType = ffiModel.cachedPeerData.streamType;
-    if (!streamType.startsWith('WebRTC')) return null;
-    return ffiModel.direct == false ? '$streamType (TURN)' : streamType;
+    if (streamType.isEmpty) return null;
+    final route = ffiModel.direct == true
+        ? 'Direct'
+        : streamType.startsWith('WebRTC') ? 'TURN' : 'Relay';
+    return '$streamType ($route)';
   }
 
   checkShowQualityMonitor(SessionID sessionId) async {

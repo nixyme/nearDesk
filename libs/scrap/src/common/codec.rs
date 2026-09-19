@@ -79,6 +79,19 @@ pub trait EncoderApi {
 
     fn is_hardware(&self) -> bool;
 
+    /// Change the software encoder's realtime speed. No-op for hardware
+    /// encoders; returns whether the speed could apply.
+    fn set_speed(&mut self, _value: i32) -> bool {
+        false
+    }
+
+    // Throughput feedback for bitrate/VBV calibration; never a pacing request.
+    fn set_rate_hint(&mut self, _fps: u32) -> ResultType<()> {
+        Ok(())
+    }
+
+    fn set_static_frame(&mut self, _is_static: bool) {}
+
     fn disable(&self);
 }
 
@@ -130,6 +143,22 @@ pub enum EncodingUpdate {
     Check,
 }
 
+// Test-only hardware negotiation control: 0 = real devices, 1 = pretend
+// hardware encoders are present, 2 = pretend they are absent. Keeps the
+// negotiation order testable on machines with or without a GPU.
+#[cfg(test)]
+static TEST_HW_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn test_hw_mode() -> u8 {
+    TEST_HW_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn test_hw_mode() -> u8 {
+    0
+}
+
 impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
@@ -168,7 +197,7 @@ impl Encoder {
         }
     }
 
-    pub fn update(update: EncodingUpdate) {
+pub fn update(update: EncodingUpdate) {
         log::info!("update:{:?}", update);
         let mut decodings = PEER_DECODINGS.lock().unwrap();
         match update {
@@ -203,7 +232,7 @@ impl Encoder {
         #[allow(unused_mut)]
         let mut h265vram_encoding = false;
         #[cfg(feature = "vram")]
-        if enable_vram_option(true) {
+        if test_hw_mode() == 0 && enable_vram_option(true) {
             if _all_support_h264_decoding {
                 if VRamEncoder::available(CodecFormat::H264).len() > 0 {
                     h264vram_encoding = true;
@@ -215,19 +244,30 @@ impl Encoder {
                 }
             }
         }
+        #[cfg(all(test, feature = "vram"))]
+        if test_hw_mode() == 1 {
+            h264vram_encoding = _all_support_h264_decoding;
+            h265vram_encoding = _all_support_h265_decoding;
+        }
         #[allow(unused_mut)]
         let mut h264hw_encoding: Option<String> = None;
         #[allow(unused_mut)]
         let mut h265hw_encoding: Option<String> = None;
         #[cfg(feature = "hwcodec")]
-        if enable_hwcodec_option() {
-            if _all_support_h264_decoding {
-                h264hw_encoding =
-                    HwRamEncoder::try_get(CodecFormat::H264).map_or(None, |c| Some(c.name));
+        {
+            let mode = test_hw_mode();
+            if mode == 0 && enable_hwcodec_option() {
+                if _all_support_h264_decoding {
+                    h264hw_encoding = HwRamEncoder::try_get(CodecFormat::H264).map(|c| c.name);
+                }
+                if _all_support_h265_decoding {
+                    h265hw_encoding = HwRamEncoder::try_get(CodecFormat::H265).map(|c| c.name);
+                }
             }
-            if _all_support_h265_decoding {
-                h265hw_encoding =
-                    HwRamEncoder::try_get(CodecFormat::H265).map_or(None, |c| Some(c.name));
+            #[cfg(test)]
+            if mode == 1 {
+                h264hw_encoding = _all_support_h264_decoding.then(|| "test-h264".to_owned());
+                h265hw_encoding = _all_support_h265_decoding.then(|| "test-h265".to_owned());
             }
         }
         let h264_useable =
@@ -281,7 +321,26 @@ impl Encoder {
         if h265_useable {
             auto_codec = CodecFormat::H265;
         }
-        if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
+        let prefer_i444 = !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|d| d.prefer_chroma == Chroma::I444.into());
+        let vp9_i444 = prefer_i444 && decodings.values().all(|d| d.ability_vp9 > 0 && d.i444.vp9);
+        let av1_i444 = prefer_i444 && av1_useable && decodings.values().all(|d| d.i444.av1);
+        // 硬件优先（用户指令）：有可用的硬件编码（h264/h265）时绝不因色度
+        // 偏好退回软编——硬件带来 4K 高帧率、低 CPU 和输入实时性，优先级
+        // 高于 4:4:4 色度。4:4:4 只在硬件不可用时决定软编内部的选择。
+        if !h264_useable && !h265_useable {
+            if vp9_i444 {
+                auto_codec = CodecFormat::VP9;
+            } else if av1_i444 {
+                auto_codec = CodecFormat::AV1;
+            }
+        }
+        if !vp9_i444
+            && !av1_i444
+            && (auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1)
+        {
             let mut system = System::new();
             system.refresh_memory();
             if vp8_useable && system.total_memory() <= 4 * 1024 * 1024 * 1024 {
@@ -324,6 +383,7 @@ impl Encoder {
     }
 
     #[inline]
+
     pub fn negotiated_codec() -> CodecFormat {
         ENCODE_CODEC_FORMAT.lock().unwrap().clone()
     }
@@ -772,6 +832,11 @@ impl Decoder {
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
+            #[cfg(windows)]
+            {
+                ret |= decoder.decode_to_rgb(&h264.data, rgb, i420)?;
+            }
+            #[cfg(not(windows))]
             for image in decoder.decode(&h264.data)? {
                 // TODO: just process the last frame
                 if image.to_fmt(rgb, i420).is_ok() {
@@ -838,7 +903,7 @@ impl Decoder {
         } else {
             PreferCodec::Auto
         };
-        let chroma = if options.get("i444") == Some(&"Y".to_string()) {
+        let chroma = if options.get("i444").map(String::as_str) != Some("N") {
             Chroma::I444
         } else {
             Chroma::I420
@@ -927,36 +992,58 @@ impl Quality {
 }
 
 pub fn base_bitrate(width: u32, height: u32) -> u32 {
-    const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
-        (640, 480, 400),     // VGA, 307k pixels
-        (800, 600, 500),     // SVGA, 480k pixels
-        (1024, 768, 800),    // XGA, 786k pixels
-        (1280, 720, 1000),   // 720p, 921k pixels
-        (1366, 768, 1100),   // HD, 1049k pixels
-        (1440, 900, 1300),   // WXGA+, 1296k pixels
-        (1600, 900, 1500),   // HD+, 1440k pixels
-        (1920, 1080, 2073),  // 1080p, 2073k pixels
-        (2048, 1080, 2200),  // 2K DCI, 2211k pixels
-        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
-        (3440, 1440, 4000),  // UWQHD, 4953k pixels
-        (3840, 2160, 5000),  // 4K UHD, 8294k pixels
-        (7680, 4320, 12000), // 8K UHD, 33177k pixels
+    bitrate_for(width, height, false)
+}
+
+// Hardware encoders have headroom software codecs do not: chasing a 4K
+// high-frame-rate budget in software only burns CPU the encoder cannot
+// deliver bits with, starving everything else on the machine. Software
+// keeps the conservative presets; hardware gets the high-rate budget.
+pub fn base_bitrate_hw(width: u32, height: u32) -> u32 {
+    bitrate_for(width, height, true)
+}
+
+fn bitrate_for(width: u32, height: u32, high_budget: bool) -> u32 {
+    // (w, h, software_kbps, hardware_kbps)
+    const RESOLUTION_PRESETS: &[(u32, u32, u32, u32)] = &[
+        (640, 480, 400, 400),     // VGA, 307k pixels
+        (800, 600, 500, 500),     // SVGA, 480k pixels
+        (1024, 768, 800, 800),    // XGA, 786k pixels
+        (1280, 720, 1000, 1000),  // 720p, 921k pixels
+        (1366, 768, 1100, 1100),  // HD, 1049k pixels
+        (1440, 900, 1300, 1300),  // WXGA+, 1296k pixels
+        (1600, 900, 1500, 1500),  // HD+, 1440k pixels
+        (1920, 1080, 2073, 2073), // 1080p, 2073k pixels
+        (2048, 1080, 2200, 2200), // 2K DCI, 2211k pixels
+        (2560, 1440, 3000, 4000), // 2K QHD, 3686k pixels
+        (3440, 1440, 4000, 6000), // UWQHD, 4953k pixels
+        (3840, 2160, 5000, 10000), // 4K UHD, 8294k pixels
+        (7680, 4320, 12000, 24000), // 8K UHD, 33177k pixels
     ];
+    let pick = |bitrate: &(u32, u32, u32, u32)| {
+        if high_budget {
+            bitrate.3
+        } else {
+            bitrate.2
+        }
+    };
     let pixels = width * height;
 
     let (preset_pixels, preset_bitrate) = RESOLUTION_PRESETS
         .iter()
-        .map(|(w, h, bitrate)| (w * h, bitrate))
-        .min_by_key(|(preset_pixels, _)| {
+        .map(|(w, h, _, _)| (w * h, ()))
+        .zip(RESOLUTION_PRESETS.iter())
+        .min_by_key(|((preset_pixels, _), _)| {
             if *preset_pixels >= pixels {
-                preset_pixels - pixels
+                *preset_pixels - pixels
             } else {
-                pixels - preset_pixels
+                pixels - *preset_pixels
             }
         })
-        .unwrap_or(((1920 * 1080) as u32, &2073)); // default 1080p
+        .map(|((preset_pixels, _), preset)| (preset_pixels, pick(preset)))
+        .unwrap_or(((1920 * 1080) as u32, if high_budget { 10000 } else { 2073 })); // default 1080p
 
-    let bitrate = (*preset_bitrate as f32 * (pixels as f32 / preset_pixels as f32)).round() as u32;
+    let bitrate = (preset_bitrate as f32 * (pixels as f32 / preset_pixels as f32)).round() as u32;
 
     #[cfg(target_os = "android")]
     {
@@ -971,6 +1058,10 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
 }
 
 pub fn codec_thread_num(limit: usize) -> usize {
+    #[cfg(test)]
+    if let Some(threads) = super::codec_benchmark::thread_override() {
+        return threads.min(limit).max(1);
+    }
     let max: usize = num_cpus::get();
     let mut res;
     let info;
@@ -1154,4 +1245,84 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod negotiation_tests {
+    use super::*;
+    use base::message_proto::supported_decoding;
+
+    fn decoding(h264: i32, h265: i32, prefer: supported_decoding::PreferCodec) -> SupportedDecoding {
+        SupportedDecoding {
+            ability_vp9: 1,
+            ability_vp8: 1,
+            ability_av1: 0,
+            ability_h264: h264,
+            ability_h265: h265,
+            prefer: prefer.into(),
+            prefer_chroma: Chroma::I444.into(),
+            i444: Some(CodecAbility {
+                vp9: true,
+                av1: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// 硬件优先、软件兜底（分发版要求）：有硬件编码时绝不因 4:4:4 色度偏好
+    /// 退回软编；硬件缺失时软编 VP9（含 4:4:4 默认）兜底；观看者的显式
+    /// 编码器选择仍然优先于自动协商。单个测试串行覆盖三种场景，避免
+    /// 并行测试共享全局协商状态。
+    #[test]
+    fn hardware_first_with_software_fallback() {
+        if !cfg!(any(feature = "hwcodec", feature = "vram")) {
+            // hardware paths are not compiled in; nothing to order
+            return;
+        }
+        // --- 1. hardware present + everyone prefers i444: hardware wins ---
+        TEST_HW_MODE.store(1, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+
+        // h264-only devices
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 0, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H264);
+
+        // A software-only viewer must still be able to join a shared stream.
+        Encoder::update(EncodingUpdate::Update(
+            2,
+            decoding(0, 0, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+        Encoder::update(EncodingUpdate::Remove(2));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H264);
+
+        // --- 2. hardware absent: software VP9 fallback (i444 stays on it) ---
+        TEST_HW_MODE.store(2, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+
+        // --- 3. explicit viewer choice still beats auto ---
+        TEST_HW_MODE.store(1, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 1, supported_decoding::PreferCodec::VP9),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+
+        // restore real probing and clear the test peer
+        TEST_HW_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Remove(1));
+    }
 }

@@ -1,4 +1,7 @@
 use super::*;
+mod resources;
+mod latency_guard;
+mod resource_policy;
 use scrap::codec::{Quality, BR_BALANCED, BR_BEST, BR_SPEED};
 use std::{
     collections::VecDeque,
@@ -50,9 +53,33 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+// Limits for the legacy feedback controller. The running video service uses
+// quality_first(), whose frame interval is zero and bypasses this controller.
+//
+// —— quality_first 的延迟安全阀 ——
+// 操作响应与保底帧率优先于画质。“探测超额持续确认”或“探测长时间无应答”意味着
+// 发送队列在堆积：可靠传输下延迟会无界增长并拖垮音频/控制共线消息——延迟是
+// 有感伤害，优先级高于画质。安全阀只在上述证据下临时分两档下调有效码率
+// （Best → 0.75x → Low），严重延迟则由 latency_guard 继续降低码率。
+// 全部观看者连续 5 个干净回复后逐档回升。帧间隔始终为零。
+const VALVE_BAD_EXCESS_MS: u32 = 600;
+const VALVE_BAD_CONFIRM: usize = 3;
+const VALVE_STALL_ENGAGE_MS: u128 = 4000;
+const VALVE_GOOD_RECOVERY: usize = 5;
+const VALVE_MAX_STEPS: u8 = 2;
+const VALVE_FACTOR: f32 = 0.5;
+
+// —— 优先级栈的另两环 ——
+// 保底帧率（P1）：交付速率低于保底且采集循环整秒无空闲（编码饱和）时，用
+// 画质换帧率——阀门降码率 + cpu-used 升速，直到速率回到保底之上。
+pub const FLOOR_FPS: usize = 12;
+const CADENCE_CONFIRM: u8 = 3;
+// 输入实时性（P0）：交互期间编码让路——cpu-used 只升不降，保持编码轻量。
+const INPUT_ACTIVE_WINDOW: Duration = Duration::from_millis(300);
+pub const MAX_FPS: u32 = 240;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
+const FPS_TIER_HIGH: u32 = MAX_FPS;
 
 // Bitrate ratio constants for different quality levels
 const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
@@ -266,29 +293,23 @@ struct UserData {
     delay: UserDelay,
     record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
-}
-
-impl UserData {
-    // The frame rate this viewer asked for, from its custom or auto-adjust limit.
-    fn fps_cap(&self) -> u32 {
-        let mut fps = self.custom_fps.unwrap_or(FPS);
-        if let Some(auto_adjust_fps) = self.auto_adjust_fps {
-            if fps == 0 || auto_adjust_fps < fps {
-                fps = auto_adjust_fps;
-            }
-        }
-        fps.clamp(MIN_FPS, MAX_FPS)
-    }
+    resource_feedback: resources::Feedback,
+    latency_guard: latency_guard::Guard,
 }
 
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
     support_changing_quality: bool,
+    resource_budget: resources::Budget,
 }
 
 // Main QoS controller structure
 pub struct VideoQoS {
+    quality_first: bool,
+    valve_steps: u8,
+    last_input_at: Option<Instant>,
+    cadence_short: u8,
     fps: u32,
     ratio: f32,
     users: HashMap<i32, UserData>,
@@ -297,6 +318,7 @@ pub struct VideoQoS {
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
+    content_tier_fps: u32, // default ceiling for viewers without an explicit one
     #[cfg(test)]
     test_now: Option<Instant>,
 }
@@ -304,6 +326,10 @@ pub struct VideoQoS {
 impl Default for VideoQoS {
     fn default() -> Self {
         VideoQoS {
+            quality_first: false,
+            valve_steps: 0,
+            last_input_at: None,
+            cadence_short: 0,
             fps: FPS,
             ratio: BR_BALANCED,
             users: Default::default(),
@@ -312,6 +338,7 @@ impl Default for VideoQoS {
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
+            content_tier_fps: FPS_TIER_HIGH,
             #[cfg(test)]
             test_now: None,
         }
@@ -340,8 +367,22 @@ impl VideoQoS {
 
 // Basic functionality
 impl VideoQoS {
+    // An uncapped stream is paced by capture events and the existing bounded
+    // in-flight frame handoff. Network feedback must not turn it into a timer.
+    pub fn quality_first() -> Self {
+        Self {
+            quality_first: true,
+            ratio: BR_BEST,
+            abr_config: false,
+            ..Default::default()
+        }
+    }
+
     // Calculate seconds per frame based on current FPS
     pub fn spf(&self) -> Duration {
+        if self.quality_first {
+            return Duration::ZERO;
+        }
         Duration::from_secs_f32(1. / (self.fps() as f32))
     }
 
@@ -367,6 +408,12 @@ impl VideoQoS {
 
     // Get current bitrate ratio with bounds checking
     pub fn ratio(&mut self) -> f32 {
+        if self.quality_first {
+            let base = self.latest_quality().ratio().max(BR_BEST);
+            let valve = VALVE_FACTOR.powi(self.valve_steps as i32);
+            let ratio = (base * valve).max(BR_SPEED);
+            return self.qf_latency_cap().map_or(ratio, |cap| ratio.min(cap));
+        }
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
             self.ratio = BR_BALANCED;
         }
@@ -386,7 +433,9 @@ impl VideoQoS {
 
     // Check if variable bitrate encoding is supported and enabled
     pub fn in_vbr_state(&self) -> bool {
-        self.abr_config && self.displays.iter().all(|e| e.1.support_changing_quality)
+        !self.quality_first
+            && self.abr_config
+            && self.displays.iter().all(|e| e.1.support_changing_quality)
     }
 }
 
@@ -406,7 +455,11 @@ impl VideoQoS {
     pub fn on_connection_close(&mut self, id: i32) {
         self.users.remove(&id);
         if self.users.is_empty() {
-            *self = Default::default();
+            *self = if self.quality_first {
+                Self::quality_first()
+            } else {
+                Self::default()
+            };
             return;
         }
         // The stream follows the remaining viewers at once; a departed viewer's
@@ -415,6 +468,9 @@ impl VideoQoS {
     }
 
     pub fn user_custom_fps(&mut self, id: i32, fps: u32) {
+        if self.quality_first {
+            return;
+        }
         if fps < MIN_FPS || fps > MAX_FPS {
             return;
         }
@@ -424,6 +480,9 @@ impl VideoQoS {
     }
 
     pub fn user_auto_adjust_fps(&mut self, id: i32, fps: u32) {
+        if self.quality_first {
+            return;
+        }
         if fps < MIN_FPS || fps > MAX_FPS {
             return;
         }
@@ -460,7 +519,91 @@ impl VideoQoS {
         }
     }
 
+    fn valve_step_down(&mut self, why: &str) {
+        self.valve_steps = (self.valve_steps + 1).min(VALVE_MAX_STEPS);
+        log::info!("quality valve step {} ({why})", self.valve_steps);
+    }
+
+    /// 输入事件到达时由连接层调用（两种模式都记录；只有 quality_first 消费）。
+    pub fn qf_note_input_activity(&mut self) {
+        self.last_input_at = Some(Instant::now());
+    }
+
+    /// 是否处于交互窗口内（最近 300 ms 有输入）。
+    pub fn input_active(&self) -> bool {
+        self.last_input_at
+            .is_some_and(|t| t.elapsed() < INPUT_ACTIVE_WINDOW)
+    }
+
+    /// 每秒汇报交付节奏：sends 为当秒发送帧数，idle_ticks 为当秒采集空转
+    /// （WouldBlock）次数。sends 在 (0, FLOOR_FPS) 且 idle_ticks == 0 说明屏幕
+    /// 在变化、循环却整秒满负荷（编码/管线饱和），帧率正在跌穿保底——连续
+    /// CADENCE_CONFIRM 秒确认后降阀门。静止内容（idle_ticks > 0）不算违规。
+    pub fn qf_report_cadence(&mut self, sends: usize, idle_ticks: usize) {
+        if !self.quality_first {
+            return;
+        }
+        if sends > 0 && sends < FLOOR_FPS && idle_ticks == 0 {
+            self.cadence_short = self.cadence_short.saturating_add(1);
+            if self.cadence_short >= CADENCE_CONFIRM {
+                self.cadence_short = 0;
+                self.valve_step_down("delivery below the frame floor");
+            }
+        } else {
+            self.cadence_short = 0;
+        }
+    }
+
+    // quality_first 的延迟证据：超额（相对各自基线）连续确认才降档，孤立尖峰
+    // 不触发；秒级绝对延迟另由 latency_guard 保护，避免积压被学成健康基线。
+    // 恢复需要全部观看者连续干净，任何一人仍在超额就不回升。
+    fn qf_delay_evidence(&mut self, id: i32, delay: u32) {
+        let now = self.now();
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
+        user.delay.rtt_calculator.update(delay);
+        let excess =
+            delay.saturating_sub(user.delay.rtt_calculator.get_rtt().unwrap_or(delay));
+        user.resource_feedback.observe(
+            now, excess, user.delay.rtt_calculator.get_rtt().unwrap_or(delay),
+        );
+        user.guard_severe_delay(now, delay, excess);
+        if excess >= VALVE_BAD_EXCESS_MS {
+            user.delay.consecutive_bad_samples =
+                (user.delay.consecutive_bad_samples + 1).min(VALVE_BAD_CONFIRM);
+            user.delay.good_samples = 0;
+            if user.delay.consecutive_bad_samples >= VALVE_BAD_CONFIRM {
+                user.delay.consecutive_bad_samples = 0;
+                drop(user);
+                self.valve_step_down(&format!("excess {excess} ms"));
+            }
+            return;
+        }
+        user.delay.consecutive_bad_samples = 0;
+        if excess < DELAY_THRESHOLD_150MS {
+            user.delay.good_samples = (user.delay.good_samples + 1).min(VALVE_GOOD_RECOVERY);
+        }
+        drop(user);
+        if self.valve_steps > 0
+            && self
+                .users
+                .values()
+                .all(|u| u.delay.good_samples >= VALVE_GOOD_RECOVERY)
+        {
+            self.valve_steps -= 1;
+            for u in self.users.values_mut() {
+                u.delay.good_samples = 0;
+            }
+            log::info!("quality valve recovered to step {}", self.valve_steps);
+        }
+    }
+
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
+        if self.quality_first {
+            self.qf_delay_evidence(id, delay);
+            return;
+        }
         let target_ratio = self.latest_quality().ratio();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
@@ -480,6 +623,12 @@ impl VideoQoS {
 
         let mut adjust_ratio = false;
         let mut reduce_bitrate = false;
+        // The cap is read before the mutable borrow of the user entry.
+        let user_cap = self
+            .users
+            .get(&id)
+            .map(|u| self.user_fps_cap(u))
+            .unwrap_or(FPS);
         if let Some(user) = self.users.get_mut(&id) {
             let delay = delay.max(10);
             // The reply closes the outstanding probe, braked or not.
@@ -495,7 +644,6 @@ impl VideoQoS {
             // Each viewer adapts from its own target, starts at INIT_FPS and is capped
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
             // neither that minimum nor another viewer's limit feeds back into it.
-            let user_cap = user.fps_cap();
             let current_fps = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
             let mut fps = current_fps;
 
@@ -598,12 +746,36 @@ impl VideoQoS {
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
-        let Some(user) = self.users.get_mut(&id) else {
+        if self.quality_first {
+            self.qf_guard_stall(id, elapsed);
+            if let Some(user) = self.users.get_mut(&id) {
+                let baseline = user.delay.rtt_calculator.get_rtt().unwrap_or(150) as u128;
+                if elapsed > baseline + 40 {
+                    user.resource_feedback.stalled();
+                }
+            }
+            // A probe outstanding this long means the queue cannot drain at
+            // all: emergency step, straight to the valve floor.
+            if elapsed >= VALVE_STALL_ENGAGE_MS && self.valve_steps < VALVE_MAX_STEPS {
+                self.valve_steps = VALVE_MAX_STEPS;
+                log::info!(
+                    "quality valve emergency: probe outstanding {elapsed} ms, ratio floor"
+                );
+            }
             return;
-        };
+        }
         if elapsed <= 2000 {
             return;
         }
+        // The tier-aware cap is read before the mutable borrow of the user entry.
+        let user_cap = self
+            .users
+            .get(&id)
+            .map(|u| self.user_fps_cap(u))
+            .unwrap_or(FPS);
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
         user.delay.add_delay(elapsed as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
@@ -611,14 +783,13 @@ impl VideoQoS {
         let reference = match user.delay.stall_reference_fps {
             Some(reference) => reference,
             None => {
-                let reference = user.delay.fps.unwrap_or(INIT_FPS.min(user.fps_cap()));
+                let reference = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
                 user.delay.stall_reference_fps = Some(reference);
                 user.delay.on_reduction(reference);
                 reference
             }
         };
         let divisor = 1u32 << ((elapsed / 1000) as u32).saturating_sub(1).min(5);
-        let user_cap = user.fps_cap();
         // The floor is a floor, not a lift: a target already below it stays.
         let current = user.delay.fps.unwrap_or(reference);
         let fps = (reference / divisor)
@@ -667,10 +838,25 @@ impl VideoQoS {
     fn highest_fps(&self) -> u32 {
         self.users
             .values()
-            .map(|u| u.fps_cap())
+            .map(|u| self.user_fps_cap(u))
             .min()
             .unwrap_or(FPS)
             .clamp(MIN_FPS, MAX_FPS)
+    }
+
+    // The frame rate ceiling this viewer's target may grow to: their explicit
+    // custom / auto-adjust limit, or the content-driven tier when they set none.
+    // An explicit request always wins; the tier only replaces the built-in
+    // default, so it can neither cap a viewer that asked for more nor lift one
+    // that asked for less.
+    fn user_fps_cap(&self, user: &UserData) -> u32 {
+        let mut fps = user.custom_fps.unwrap_or(self.content_tier_fps);
+        if let Some(auto_adjust_fps) = user.auto_adjust_fps {
+            if fps == 0 || auto_adjust_fps < fps {
+                fps = auto_adjust_fps;
+            }
+        }
+        fps.clamp(MIN_FPS, MAX_FPS)
     }
 
     // Get latest quality settings from all users
@@ -681,7 +867,14 @@ impl VideoQoS {
             .filter(|q| *q != None)
             .max_by(|a, b| a.unwrap_or_default().0.cmp(&b.unwrap_or_default().0))
             .flatten()
-            .unwrap_or((0, Quality::Balanced))
+            .unwrap_or((
+                0,
+                if self.quality_first {
+                    Quality::Best
+                } else {
+                    Quality::Balanced
+                },
+            ))
             .1
     }
 
@@ -816,6 +1009,9 @@ impl VideoQoS {
 
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
+        if self.quality_first {
+            return;
+        }
         let highest_fps = self.highest_fps();
         // Get minimum fps from all users
         let mut fps = self
@@ -890,10 +1086,12 @@ mod tests {
         let mut qos = VideoQoS::default();
         qos.advance_ms(2000);
         qos.users.insert(1, UserData::default());
-        for _ in 0..12 {
+        // Pump the viewer to the default cap (the high tier): the steady state
+        // every scenario below starts from.
+        for _ in 0..40 {
             qos.user_network_delay(1, 10);
         }
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
         qos
     }
 
@@ -902,7 +1100,7 @@ mod tests {
         let mut qos = stable_qos();
         for delay in [800, 10, 10, 10] {
             qos.user_network_delay(1, delay);
-            assert_eq!(qos.fps(), FPS);
+            assert_eq!(qos.fps(), FPS_TIER_HIGH);
         }
     }
 
@@ -911,14 +1109,16 @@ mod tests {
         let mut qos = stable_qos();
         for delay in [800, 10, 10].repeat(20) {
             qos.user_network_delay(1, delay);
-            assert_eq!(qos.fps(), FPS);
+            assert_eq!(qos.fps(), FPS_TIER_HIGH);
         }
     }
 
     #[test]
     fn sustained_delay_reduces_fps_gradually() {
         let mut qos = stable_qos();
-        for expected_fps in [30, 30, 24, 24, 24, 20] {
+        // From the 60 cap: three bad replies confirm a cut, the reduction
+        // clears the counter, so every third reply cuts a fifth again.
+        for expected_fps in [240, 240, 192, 192, 192, 154] {
             qos.user_network_delay(1, 800);
             assert_eq!(qos.fps(), expected_fps);
         }
@@ -936,7 +1136,7 @@ mod tests {
     #[test]
     fn response_timeout_halves_fps_for_each_second_outstanding() {
         let mut qos = stable_qos();
-        for (elapsed, expected) in [(2001, 15), (3001, 7), (4001, 5), (5001, 5), (6001, 5)] {
+        for (elapsed, expected) in [(2001, 120), (3001, 60), (4001, 30), (5001, 15), (6001, 7)] {
             qos.user_delay_response_elapsed(1, elapsed);
             assert_eq!(qos.fps(), expected, "{elapsed} ms outstanding");
         }
@@ -946,35 +1146,35 @@ mod tests {
     fn severe_delay_does_not_wait_for_another_reply() {
         let mut qos = stable_qos();
         qos.user_network_delay(1, 1200);
-        assert_eq!(qos.fps(), 15);
+        assert_eq!(qos.fps(), 120);
     }
 
     #[test]
     fn response_timeout_recovers_in_two_good_replies() {
         let mut qos = stable_qos();
         qos.user_delay_response_elapsed(1, 3000);
-        assert_eq!(qos.fps(), 7);
+        assert_eq!(qos.fps(), 60);
         qos.user_network_delay(1, 3200);
         assert_eq!(
             qos.fps(),
-            7,
+            60,
             "the late reply belongs to the stall that was braked"
         );
         qos.user_delay_response_elapsed(1, 0);
         qos.user_network_delay(1, 10);
         assert_eq!(
             qos.fps(),
-            8,
+            66,
             "one good reply must not restore the full frame rate"
         );
         qos.user_network_delay(1, 10);
         assert_eq!(
             qos.fps(),
-            FPS,
+            FPS_TIER_HIGH,
             "the second good reply restores the frame rate"
         );
         qos.user_network_delay(1, 10);
-        assert_eq!(qos.fps(), FPS, "the third keeps the restored frame rate");
+        assert_eq!(qos.fps(), FPS_TIER_HIGH, "the third keeps the restored frame rate");
     }
 
     #[test]
@@ -983,24 +1183,24 @@ mod tests {
         for _ in 0..2 {
             qos.user_network_delay(1, 1200);
         }
-        assert_eq!(qos.fps(), 8);
+        assert_eq!(qos.fps(), 60);
         qos.user_network_delay(1, 10);
         qos.user_network_delay(1, 10);
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
         // The restored level congests at once, so the next restore aims lower.
         for _ in 0..3 {
             qos.user_network_delay(1, 400);
         }
-        assert!(qos.fps() < FPS);
+        assert!(qos.fps() < FPS_TIER_HIGH);
         qos.user_network_delay(1, 10);
         qos.user_network_delay(1, 10);
         assert!(
-            qos.fps() < FPS,
+            qos.fps() < FPS_TIER_HIGH,
             "no return to the level that failed: {}",
             qos.fps()
         );
         qos.user_network_delay(1, 10);
-        assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+        assert_eq!(qos.fps(), FPS_TIER_HIGH, "ordinary recovery can still reach the cap");
     }
 
     #[test]
@@ -1020,4 +1220,6 @@ mod tests {
     mod sim;
     mod smoke;
     mod startup;
+    mod tier;
+    mod quality_first;
 }

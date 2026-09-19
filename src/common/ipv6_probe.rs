@@ -1,0 +1,349 @@
+use hbb_common::{
+    bail,
+    futures::future::{select_ok, FutureExt},
+    log, rand,
+    tokio::{
+        self,
+        net::{lookup_host, UdpSocket},
+        sync::Notify,
+        task::JoinHandle,
+        time::{self, Duration, Instant},
+    },
+    webrtc::WebRTCStream,
+    ResultType,
+};
+use std::{
+    future::Future,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
+};
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const DNS_FALLBACK_DELAY: Duration = Duration::from_millis(25);
+const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const FAILED_RETRY: Duration = Duration::from_secs(60);
+const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+lazy_static::lazy_static! {
+    static ref CACHE: Arc<Mutex<ProbeCache>> = Default::default();
+}
+
+#[derive(Default)]
+struct ProbeCache {
+    verified: Option<(SocketAddr, Instant)>,
+    last_attempt: Option<Instant>,
+    in_flight: bool,
+    generation: u64,
+    changed: Arc<Notify>,
+}
+
+impl ProbeCache {
+    fn candidate(&mut self, now: Instant) -> Option<SocketAddr> {
+        if self
+            .verified
+            .is_some_and(|(_, when)| now.duration_since(when) >= CACHE_TTL)
+        {
+            self.verified = None;
+        }
+        self.verified.map(|(addr, _)| addr)
+    }
+
+    fn begin(&mut self, now: Instant) -> Option<u64> {
+        if self.in_flight
+            || self.candidate(now).is_some()
+            || self
+                .last_attempt
+                .is_some_and(|when| now.duration_since(when) < FAILED_RETRY)
+        {
+            return None;
+        }
+        self.verified = None;
+        self.last_attempt = Some(now);
+        self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    fn invalidate(&mut self) {
+        self.verified = None;
+        self.last_attempt = None;
+        self.in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.changed.notify_waiters();
+    }
+}
+
+struct ProbeLease {
+    cache: Arc<Mutex<ProbeCache>>,
+    generation: u64,
+}
+
+impl ProbeLease {
+    fn finish(&self, result: Option<SocketAddr>) {
+        let mut state = self.cache.lock().unwrap();
+        if state.generation != self.generation || !state.in_flight {
+            return;
+        }
+        let now = Instant::now();
+        state.verified = result.filter(|addr| usable_address(*addr)).map(|mut addr| {
+            addr.set_port(0);
+            (addr, now)
+        });
+        state.last_attempt = Some(now);
+        state.in_flight = false;
+        state.changed.notify_waiters();
+    }
+}
+
+impl Drop for ProbeLease {
+    fn drop(&mut self) {
+        let mut state = self.cache.lock().unwrap();
+        if state.generation == self.generation && state.in_flight {
+            // Runtime shutdown or cancellation must not suppress probes in the next runtime.
+            state.invalidate();
+        }
+    }
+}
+
+fn start_probe(
+    cache: Arc<Mutex<ProbeCache>>,
+    probe: impl Future<Output = ResultType<SocketAddr>> + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    let now = Instant::now();
+    let generation = cache.lock().unwrap().begin(now)?;
+    let lease = ProbeLease { cache, generation };
+    let deadline = now + PROBE_TIMEOUT;
+    Some(tokio::spawn(async move {
+        let result = match time::timeout_at(deadline, probe).await {
+            Ok(Ok(addr)) if Instant::now() <= deadline => Some(addr),
+            Ok(Err(error)) => {
+                log::debug!("IPv6 UDP probe unavailable: {error}");
+                None
+            }
+            _ => {
+                log::debug!("IPv6 UDP probe timed out");
+                None
+            }
+        };
+        lease.finish(result);
+    }))
+}
+
+pub(super) fn start() -> Option<JoinHandle<()>> {
+    start_probe(CACHE.clone(), discover())
+}
+
+pub(super) async fn wait() -> Option<SocketAddr> {
+    wait_for_candidate(CACHE.clone()).await
+}
+
+async fn wait_for_candidate(cache: Arc<Mutex<ProbeCache>>) -> Option<SocketAddr> {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let changed = cache.lock().unwrap().changed.clone();
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        // Register before reading state so completion cannot race the wait.
+        notification.as_mut().enable();
+        {
+            let mut state = cache.lock().unwrap();
+            if let Some(addr) = state.candidate(Instant::now()) {
+                return Some(addr);
+            }
+            if !state.in_flight {
+                return None;
+            }
+        }
+        if time::timeout_at(deadline, notification).await.is_err() {
+            return None;
+        }
+    }
+}
+
+pub(super) fn candidate() -> Option<SocketAddr> {
+    CACHE.lock().unwrap().candidate(Instant::now())
+}
+
+pub(super) async fn routed_candidate() -> Option<SocketAddr> {
+    // A STUN service may be blocked even when the peer is reachable. UDP connect
+    // only asks the OS for a route/source; the actual peer handshake still has to
+    // succeed before this candidate can displace an IPv4 connection.
+    for last in [0, 1] {
+        let target = Ipv6Addr::new(0x2606, 0x4700, 0x49, 0, 0, 0, 0, last);
+        let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await else {
+            return None;
+        };
+        if socket.connect((target, 3478)).await.is_err() {
+            continue;
+        }
+        if let Ok(mut addr) = socket.local_addr() {
+            if usable_address(addr) {
+                addr.set_port(0);
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn invalidate() {
+    CACHE.lock().unwrap().invalidate();
+}
+
+pub(super) fn invalidate_address(addr: SocketAddr) {
+    let mut state = CACHE.lock().unwrap();
+    if state.verified.is_some_and(|(current, _)| current == addr) {
+        state.invalidate();
+    }
+}
+
+fn usable_address(addr: SocketAddr) -> bool {
+    let IpAddr::V6(ip) = addr.ip() else {
+        return false;
+    };
+    let segments = ip.segments();
+    (segments[0] & 0xe000) == 0x2000
+        && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+        && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+}
+
+async fn discover() -> ResultType<SocketAddr> {
+    discover_with_fallback(discover_from_dns(), discover_without_dns()).await
+}
+
+async fn discover_with_fallback(
+    primary: impl Future<Output = ResultType<SocketAddr>> + Send,
+    fallback: impl Future<Output = ResultType<SocketAddr>> + Send,
+) -> ResultType<SocketAddr> {
+    let delayed = async move {
+        time::sleep(DNS_FALLBACK_DELAY).await;
+        fallback.await
+    };
+    select_ok(vec![primary.boxed(), delayed.boxed()]).await.map(|(addr, _)| addr)
+}
+
+async fn discover_without_dns() -> ResultType<SocketAddr> {
+    // IPv6 anycast endpoints for the already-used stun.cloudflare.com. Literal
+    // addresses survive fake-IP / AAAA filtering; only a real STUN reply is usable.
+    let probes = [0, 1].into_iter().map(|last| {
+        let ip = Ipv6Addr::new(0x2606, 0x4700, 0x49, 0, 0, 0, 0, last);
+        probe_address(SocketAddr::new(IpAddr::V6(ip), 3478)).boxed()
+    }).collect::<Vec<_>>();
+    let (addr, _) = select_ok(probes).await?;
+    log::info!("IPv6 UDP verified using DNS-independent fallback");
+    Ok(addr)
+}
+
+async fn discover_from_dns() -> ResultType<SocketAddr> {
+    let probes = WebRTCStream::default_stun_servers()
+        .into_iter()
+        .map(|server| probe_server(server).boxed())
+        .collect::<Vec<_>>();
+    if probes.is_empty() {
+        bail!("no IPv6 UDP probe endpoints");
+    }
+    select_ok(probes).await.map(|(addr, _)| addr)
+}
+
+async fn probe_server(server: String) -> ResultType<SocketAddr> {
+    let probes = lookup_host(&server)
+        .await?
+        .filter(SocketAddr::is_ipv6)
+        .map(|addr| probe_address(addr).boxed())
+        .collect::<Vec<_>>();
+    if probes.is_empty() {
+        bail!("probe endpoint has no IPv6 address");
+    }
+    select_ok(probes).await.map(|(addr, _)| addr)
+}
+
+async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
+    socket.connect(server).await?;
+    let local = socket.local_addr()?;
+    if !usable_address(local) {
+        bail!("no global IPv6 source address");
+    }
+    binding_probe(&socket, local).await?;
+    Ok(local)
+}
+
+// A connected socket verifies the reply's source. Verify the transaction and mapped address as
+// well: a delayed response or a translated address that cannot be bound locally is not a candidate.
+async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> ResultType<()> {
+    let transaction: [u8; 12] = rand::random();
+    let mut request = [0u8; 20];
+    request[1] = 1;
+    request[4..8].copy_from_slice(&STUN_COOKIE);
+    request[8..].copy_from_slice(&transaction);
+    let mut retry = time::interval(Duration::from_millis(75));
+    retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut buffer = [0u8; 2048];
+    loop {
+        tokio::select! {
+            _ = retry.tick() => { socket.send(&request).await?; }
+            result = socket.recv(&mut buffer) => {
+                let size = result?;
+                if binding_response_matches(&buffer[..size], &transaction, local) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn binding_response_matches(data: &[u8], transaction: &[u8; 12], local: SocketAddr) -> bool {
+    let IpAddr::V6(local_ip) = local.ip() else {
+        return false;
+    };
+    if data.len() < 20
+        || data[..2] != [0x01, 0x01]
+        || data[4..8] != STUN_COOKIE
+        || data[8..20] != transaction[..]
+    {
+        return false;
+    }
+    let payload_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+    if payload_len % 4 != 0 || data.len() != 20 + payload_len {
+        return false;
+    }
+    let mut offset = 20;
+    let mut matched = false;
+    while offset + 4 <= data.len() {
+        let kind = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let len = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        offset += 4;
+        if offset + len > data.len() {
+            return false;
+        }
+        if kind == 0x0020 || kind == 0x0001 {
+            if len != 20 || data[offset] != 0 || data[offset + 1] != 2 {
+                return false;
+            }
+            let mut port = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&data[offset + 4..offset + 20]);
+            if kind == 0x0020 {
+                port ^= u16::from_be_bytes([STUN_COOKIE[0], STUN_COOKIE[1]]);
+                for i in 0..16 {
+                    ip[i] ^= if i < 4 {
+                        STUN_COOKIE[i]
+                    } else {
+                        transaction[i - 4]
+                    };
+                }
+            }
+            // Legacy IPv6 punching advertises a new local socket, not a translated mapping.
+            if Ipv6Addr::from(ip) != local_ip || port != local.port() {
+                return false;
+            }
+            matched = true;
+        }
+        offset += (len + 3) & !3;
+    }
+    offset == data.len() && matched
+}
+
+#[cfg(test)]
+#[path = "ipv6_probe_tests.rs"]
+mod tests;

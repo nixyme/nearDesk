@@ -103,7 +103,11 @@ mod webrtc {
         // Overwrite default config with input encoder settings & RTC-relevant values.
         c.g_w = cfg.width;
         c.g_h = cfg.height;
-        c.g_threads = codec_thread_num(64) as _;
+        c.g_threads = if cfg.quality >= crate::codec::BR_BEST {
+            crate::performance::software_codec_threads(cfg.width, cfg.height, 64)
+        } else {
+            codec_thread_num(64)
+        } as _;
         c.g_timebase.num = 1;
         c.g_timebase.den = kTimeBaseDen as _;
         c.g_input_bit_depth = kBitDepth;
@@ -125,7 +129,11 @@ mod webrtc {
         c.g_usage = kUsageProfile;
         c.g_error_resilient = 0;
         // Low-latency settings.
-        c.rc_end_usage = aom_rc_mode::AOM_CBR; // Constant Bit Rate (CBR) mode
+        c.rc_end_usage = if cfg.quality >= crate::codec::BR_BEST {
+            aom_rc_mode::AOM_Q
+        } else {
+            aom_rc_mode::AOM_CBR
+        };
         c.g_pass = aom_enc_pass::AOM_RC_ONE_PASS; // One-pass rate control
         c.g_lag_in_frames = kLagInFrames; // No look ahead when lag equals 0.
 
@@ -239,6 +247,13 @@ impl EncoderApi for AomEncoder {
                     AOM_ENCODER_ABI_VERSION as _
                 ));
                 webrtc::set_controls(&mut ctx, &c)?;
+                if config.quality >= crate::codec::BR_BEST {
+                    call_aom!(aom_codec_control(
+                        &mut ctx,
+                        aome_enc_control_id::AOME_SET_CQ_LEVEL as _,
+                        crate::performance::refinement_quantizer(config.quality)
+                    ));
+                }
                 Ok(Self {
                     ctx,
                     width: config.width as _,
@@ -281,7 +296,19 @@ impl EncoderApi for AomEncoder {
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_end_usage = if ratio >= crate::codec::BR_BEST {
+            aom_rc_mode::AOM_Q
+        } else {
+            aom_rc_mode::AOM_CBR
+        };
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        if ratio >= crate::codec::BR_BEST {
+            call_aom!(aom_codec_control(
+                &mut self.ctx,
+                aome_enc_control_id::AOME_SET_CQ_LEVEL as _,
+                crate::performance::refinement_quantizer(ratio)
+            ));
+        }
         Ok(())
     }
 
@@ -370,6 +397,12 @@ impl AomEncoder {
 
     #[inline]
     fn calc_q_values(ratio: f32) -> (u32, u32) {
+        if ratio >= crate::performance::STATIC_QUALITY {
+            return (0, 0);
+        }
+        if ratio >= crate::codec::BR_BEST {
+            return (0, crate::performance::refinement_quantizer(ratio));
+        }
         let b = (ratio * 100.0) as u32;
         let b = std::cmp::min(b, 200);
         let q_min1 = 24;
@@ -465,7 +498,7 @@ impl AomDecoder {
         let i = call_aom_ptr!(aom_codec_av1_dx());
         let mut ctx = Default::default();
         let cfg = aom_codec_dec_cfg_t {
-            threads: codec_thread_num(64) as _,
+            threads: crate::performance::software_codec_threads(0, 0, 16) as _,
             w: 0,
             h: 0,
             allow_lowbitdepth: 1,

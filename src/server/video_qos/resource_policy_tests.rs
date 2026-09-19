@@ -1,0 +1,137 @@
+use super::*;
+
+fn session() -> VideoQoS {
+    let mut qos = VideoQoS::quality_first();
+    qos.test_now = Some(Instant::now());
+    qos.on_connection_open(1);
+    for name in ["fast", "slow"] {
+        qos.new_display(name.into());
+        qos.set_support_changing_quality(name, true);
+    }
+    qos
+}
+
+fn feed(qos: &mut VideoQoS, id: i32, delay: u32) {
+    for _ in 0..3 {
+        qos.user_network_delay(id, delay);
+    }
+    for _ in 0..8 {
+        qos.qf_report_encode(
+            "fast",
+            Duration::from_millis(2),
+            Some(Duration::from_millis(16)),
+        );
+        qos.qf_report_encode(
+            "slow",
+            Duration::from_millis(20),
+            Some(Duration::from_millis(100)),
+        );
+    }
+}
+
+#[test]
+fn displays_adapt_independently_on_lan_and_wan() {
+    for baseline in [1, 80, 250, 500] {
+        let mut qos = session();
+        feed(&mut qos, 1, baseline);
+        assert!(qos.qf_quality_for_display("fast") > BR_BEST);
+        assert_eq!(qos.qf_quality_for_display("slow"), BR_BEST);
+        assert_eq!(qos.spf(), Duration::ZERO);
+    }
+}
+
+#[test]
+fn unknown_or_congested_viewer_blocks_extra_quality_until_departure() {
+    let mut qos = session();
+    feed(&mut qos, 1, 10);
+    assert!(qos.qf_quality_for_display("fast") > BR_BEST);
+    qos.on_connection_open(2);
+    assert_eq!(qos.qf_quality_for_display("fast"), BR_BEST);
+    feed(&mut qos, 2, 20);
+    qos.user_network_delay(2, 100);
+    assert!(qos.qf_static_quality("fast", BR_BEST).is_none());
+    qos.on_connection_close(2);
+    qos.advance_ms(5001);
+    feed(&mut qos, 1, 10);
+    assert!(qos.qf_quality_for_display("fast") > BR_BEST);
+}
+
+#[test]
+fn pressure_withdraws_only_enhancement_before_emergency_valve() {
+    let mut qos = session();
+    feed(&mut qos, 1, 10);
+    assert!(qos.qf_quality_for_display("fast") > BR_BEST);
+    qos.user_network_delay(1, 70);
+    assert_eq!(qos.qf_quality_for_display("fast"), BR_BEST);
+    assert_eq!(qos.valve_steps, 0);
+    assert_eq!(qos.spf(), Duration::ZERO);
+}
+
+#[test]
+fn outstanding_probe_checks_use_each_viewers_baseline() {
+    let mut qos = session();
+    feed(&mut qos, 1, 200);
+    qos.user_delay_response_elapsed(1, 230);
+    assert!(qos.qf_quality_for_display("fast") > BR_BEST);
+    qos.user_delay_response_elapsed(1, 250);
+    assert_eq!(qos.qf_quality_for_display("fast"), BR_BEST);
+}
+
+#[test]
+fn compression_spends_spare_compute_only_with_current_pressure() {
+    let mut qos = session();
+    feed(&mut qos, 1, 10);
+    assert_eq!(qos.qf_compression_speed("fast", 6, 6, 0.1, 2.0), 6);
+    qos.user_network_delay(1, 70);
+    assert_eq!(qos.qf_compression_speed("fast", 7, 6, 0.1, 2.0), 6);
+    assert_eq!(qos.qf_compression_speed("fast", 7, 6, 0.1, 2.0), 6);
+    assert_eq!(qos.qf_compression_speed("slow", 6, 6, 0.1, 2.0), 6);
+    assert_eq!(qos.qf_compression_speed("fast", 5, 6, 0.9, 10.0), 7);
+    qos.qf_note_input_activity();
+    assert_eq!(qos.qf_compression_speed("fast", 5, 5, 0.1, 2.0), 7);
+}
+
+#[test]
+fn input_pauses_new_probes_and_static_work() {
+    let mut qos = session();
+    feed(&mut qos, 1, 10);
+    let quality = qos.qf_quality_for_display("fast");
+    qos.qf_note_input_activity();
+    qos.advance_ms(1000);
+    feed(&mut qos, 1, 10);
+    assert_eq!(qos.qf_quality_for_display("fast"), quality);
+    assert!(qos.qf_static_quality("fast", quality).is_none());
+}
+
+#[test]
+fn unsupported_manual_and_legacy_paths_keep_their_bounds() {
+    let mut qos = session();
+    feed(&mut qos, 1, 10);
+    qos.set_support_changing_quality("fast", false);
+    assert_eq!(qos.qf_quality_for_display("fast"), BR_BEST);
+    assert!(qos.qf_static_quality("fast", BR_BEST).is_none());
+    qos.set_support_changing_quality("fast", true);
+    qos.user_image_quality(1, 200 << 8);
+    assert_eq!(qos.qf_quality_for_display("fast"), 4.0);
+    assert_eq!(qos.qf_static_quality("fast", 4.0), Some(4.0));
+    let mut legacy = VideoQoS::default();
+    let before = legacy.ratio();
+    legacy.qf_report_encode("fast", Duration::from_secs(1), None);
+    assert_eq!(legacy.qf_quality_for_display("fast"), before);
+    assert_eq!(legacy.qf_compression_speed("fast", 6, 6, 1.0, 100.0), 6);
+    assert_eq!(legacy.qf_static_quality("fast", 0.5), Some(2.0));
+}
+
+#[test]
+fn every_viewer_must_answer_after_each_quality_probe() {
+    let mut qos = session();
+    qos.on_connection_open(2);
+    feed(&mut qos, 1, 10);
+    feed(&mut qos, 2, 100);
+    let initial = qos.qf_quality_for_display("fast");
+    qos.advance_ms(1000);
+    feed(&mut qos, 1, 10);
+    assert_eq!(qos.qf_quality_for_display("fast"), initial);
+    feed(&mut qos, 2, 100);
+    assert!(qos.qf_quality_for_display("fast") > initial);
+}

@@ -70,12 +70,26 @@ impl EncoderApi for VpxEncoder {
                 c.rc_undershoot_pct = 95;
                 // When the data buffer falls below this percentage of fullness, a dropped frame is indicated. Set the threshold to zero (0) to disable this feature.
                 // In dynamic scenes, low bitrate gets low fps while high bitrate gets high fps.
-                c.rc_dropframe_thresh = 25;
-                c.g_threads = codec_thread_num(64) as _;
+                c.rc_dropframe_thresh = if config.quality >= crate::codec::BR_BEST {
+                    0
+                } else {
+                    25
+                };
+                c.g_threads = if config.codec == VpxVideoCodecId::VP9
+                    && config.quality >= crate::codec::BR_BEST
+                {
+                    crate::performance::software_codec_threads(config.width, config.height, 64)
+                } else {
+                    codec_thread_num(64)
+                } as _;
                 c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
                 // https://developers.google.com/media/vp9/bitrate-modes/
                 // Constant Bitrate mode (CBR) is recommended for live streaming with VP9.
-                c.rc_end_usage = vpx_rc_mode::VPX_CBR;
+                c.rc_end_usage = if config.quality >= crate::codec::BR_BEST {
+                    vpx_rc_mode::VPX_Q
+                } else {
+                    vpx_rc_mode::VPX_CBR
+                };
                 if let Some(keyframe_interval) = config.keyframe_interval {
                     c.kf_min_dist = 0;
                     c.kf_max_dist = keyframe_interval as _;
@@ -113,6 +127,13 @@ impl EncoderApi for VpxEncoder {
                     VPX_ENCODER_ABI_VERSION as _
                 ));
 
+                if config.quality >= crate::codec::BR_BEST {
+                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_CQ_LEVEL as _,
+                        crate::performance::refinement_quantizer(config.quality)
+                    ));
+                }
                 if config.codec == VpxVideoCodecId::VP9 {
                     // set encoder internal speed settings
                     // in ffmpeg, it is --speed option
@@ -206,7 +227,24 @@ impl EncoderApi for VpxEncoder {
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_dropframe_thresh = if ratio >= crate::codec::BR_BEST {
+            0
+        } else {
+            25
+        };
+        c.rc_end_usage = if ratio >= crate::codec::BR_BEST {
+            vpx_rc_mode::VPX_Q
+        } else {
+            vpx_rc_mode::VPX_CBR
+        };
         call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        if ratio >= crate::codec::BR_BEST {
+            call_vpx!(vpx_codec_control_(
+                &mut self.ctx,
+                VP8E_SET_CQ_LEVEL as _,
+                crate::performance::refinement_quantizer(ratio)
+            ));
+        }
         Ok(())
     }
 
@@ -221,6 +259,10 @@ impl EncoderApi for VpxEncoder {
 
     fn latency_free(&self) -> bool {
         true
+    }
+
+    fn set_speed(&mut self, value: i32) -> bool {
+        self.set_cpu_used(value).is_ok()
     }
 
     fn is_hardware(&self) -> bool {
@@ -268,6 +310,17 @@ impl VpxEncoder {
     }
 
     /// Notify the encoder to return any pending packets
+    /// Change the realtime speed (cpu-used) on the fly. Lower is higher
+    /// quality per bit and more CPU; higher is faster. VP8/VP9 only.
+    pub fn set_cpu_used(&mut self, value: i32) -> Result<()> {
+        call_vpx!(vpx_codec_control_(
+            &mut self.ctx,
+            VP8E_SET_CPUUSED as _,
+            value as c_int
+        ));
+        Ok(())
+    }
+
     pub fn flush<'a>(&'a mut self) -> Result<EncodeFrames<'a>> {
         call_vpx!(vpx_codec_encode(
             &mut self.ctx,
@@ -318,6 +371,12 @@ impl VpxEncoder {
 
     #[inline]
     fn calc_q_values(ratio: f32) -> (u32, u32) {
+        if ratio >= crate::performance::STATIC_QUALITY {
+            return (0, 0);
+        }
+        if ratio >= crate::codec::BR_BEST {
+            return (0, crate::performance::refinement_quantizer(ratio));
+        }
         let b = (ratio * 100.0) as u32;
         let b = std::cmp::min(b, 200);
         let q_min1 = 36;
@@ -449,7 +508,11 @@ impl VpxDecoder {
         };
         let mut ctx = Default::default();
         let cfg = vpx_codec_dec_cfg_t {
-            threads: codec_thread_num(64) as _,
+            threads: if config.codec == VpxVideoCodecId::VP9 {
+                crate::performance::software_codec_threads(0, 0, 8)
+            } else {
+                codec_thread_num(64)
+            } as _,
             w: 0,
             h: 0,
         };
@@ -465,7 +528,15 @@ impl VpxDecoder {
             0,
             VPX_DECODER_ABI_VERSION as _,
         ));
-        Ok(Self { ctx })
+        let mut decoder = Self { ctx };
+        if cfg!(windows) && config.codec == VpxVideoCodecId::VP9 {
+            call_vpx!(vpx_codec_control_(
+                &mut decoder.ctx,
+                vp8_dec_control_id::VP9D_SET_ROW_MT as _,
+                1 as c_int
+            ));
+        }
+        Ok(decoder)
     }
 
     /// Feed some compressed data to the encoder

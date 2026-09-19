@@ -16,15 +16,15 @@ fn bitrate_reduction_precedes_ordinary_fps_reduction() {
     let mut qos = abr_session();
     let ratio = qos.ratio();
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     assert_eq!(qos.ratio(), ratio);
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     assert!(qos.ratio() < ratio);
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     qos.user_network_delay(1, 400);
-    assert!(qos.fps() < FPS);
+    assert!(qos.fps() < FPS_TIER_HIGH);
 }
 
 #[test]
@@ -34,17 +34,17 @@ fn bitrate_cooldown_defers_ordinary_fps_reduction() {
     let ratio = qos.ratio();
     for _ in 0..3 {
         qos.user_network_delay(1, 400);
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
         assert_eq!(qos.ratio(), ratio);
     }
     qos.advance_ms(4000);
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     assert!(qos.ratio() < ratio);
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     qos.user_network_delay(1, 400);
-    assert!(qos.fps() < FPS);
+    assert!(qos.fps() < FPS_TIER_HIGH);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn unavailable_abr_or_minimum_bitrate_does_not_prevent_fps_reduction() {
         for _ in 0..3 {
             qos.user_network_delay(1, 400);
         }
-        assert!(qos.fps() < FPS, "{mode}");
+        assert!(qos.fps() < FPS_TIER_HIGH, "{mode}");
     }
 }
 
@@ -69,9 +69,9 @@ fn severe_delay_and_timeout_bypass_bitrate_cooldown() {
     let mut qos = abr_session();
     qos.adjust_ratio_instant = qos.now();
     qos.user_network_delay(1, 1200);
-    assert_eq!(qos.fps(), 15);
+    assert_eq!(qos.fps(), 120);
     qos.user_delay_response_elapsed(1, 2500);
-    assert_eq!(qos.fps(), 7);
+    assert_eq!(qos.fps(), 60);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn minimum_bitrate_during_cooldown_does_not_block_fps_reduction() {
     for _ in 0..3 {
         qos.user_network_delay(1, 400);
     }
-    assert!(qos.fps() < FPS);
+    assert!(qos.fps() < FPS_TIER_HIGH);
 }
 
 fn abr_session_from_scratch() -> VideoQoS {
@@ -121,10 +121,13 @@ fn stable_high_rtt_restores_bitrate() {
     for rtt in [180, 300] {
         let mut qos = abr_session_from_scratch();
         let target = qos.latest_quality().ratio();
+        // 24 frames/s: busy but below the 30Hz saturation threshold, so the
+        // content tier keeps the default cap at 30 and this test keeps its
+        // original meaning (bitrate restoration at a stable high RTT).
         for _ in 0..120 {
-            second(&mut qos, rtt, 30);
+            second(&mut qos, rtt, 24);
         }
-        assert_eq!(qos.fps(), FPS, "rtt {rtt}");
+        assert_eq!(qos.fps(), FPS_TIER_HIGH, "rtt {rtt}");
         assert!(
             qos.ratio() >= target * 0.99,
             "rtt {rtt}: ratio {}",
@@ -196,7 +199,7 @@ fn stable_high_rtt_does_not_dip_at_start() {
             qos.user_network_delay(1, rtt);
             assert!(qos.fps() >= INIT_FPS, "rtt {rtt}: {}", qos.fps());
         }
-        assert_eq!(qos.fps(), FPS, "rtt {rtt}");
+        assert_eq!(qos.fps(), FPS, "rtt {rtt}: explicit cap 30 session");
     }
 }
 
@@ -227,7 +230,9 @@ fn fps_holds_its_floor_while_bitrate_can_still_drop() {
     let mut delay = 400;
     for _ in 0..60 {
         qos.advance_ms(3000);
-        second(&mut qos, delay, 30);
+        // 24 frames/s keeps the content below the tier saturation threshold;
+        // this test is about the bitrate-first policy, not the fps tier.
+        second(&mut qos, delay, 24);
         delay += 10;
         if qos.ratio() > 0.17 {
             assert!(
@@ -246,7 +251,9 @@ fn fps_holds_its_floor_while_bitrate_can_still_drop() {
         "bitrate must reach its floor: {}",
         qos.ratio()
     );
-    for _ in 0..24 {
+    // The descent starts from the 240 cap now; give the bounded cuts long
+    // enough to fall below the bitrate-first hold floor of 10.
+    for _ in 0..100 {
         qos.user_network_delay(1, delay);
         delay += 10;
     }
@@ -264,7 +271,7 @@ fn bitrate_timer_does_not_punish_unconfirmed_spikes_or_stale_averages() {
     for delay in [800, 10, 350, 10, 350, 10].repeat(10) {
         qos.user_network_delay(1, delay);
         qos.adjust_ratio(false);
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
         assert_eq!(qos.ratio(), ratio);
     }
 }
@@ -279,11 +286,11 @@ fn viewers_confirm_congestion_independently() {
     }
     for id in [1, 2, 1, 2] {
         qos.user_network_delay(id, 400);
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
     }
     qos.user_network_delay(2, 10);
     qos.user_network_delay(1, 400);
-    assert!(qos.fps() < FPS);
+    assert!(qos.fps() < FPS_TIER_HIGH);
     qos.user_custom_fps(2, 12);
     qos.user_network_delay(1, 10);
     assert_eq!(qos.fps(), 12);
@@ -297,20 +304,20 @@ fn a_congested_viewer_does_not_lower_another_viewers_target() {
         qos.user_network_delay(2, 10);
         qos.user_network_delay(1, 10);
     }
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     // Viewer 1 congests; the stream follows the slowest viewer.
     for _ in 0..2 {
         qos.user_network_delay(1, 1200);
     }
-    assert_eq!(qos.fps(), 8);
+    assert_eq!(qos.fps(), 60);
     // Viewer 2 is fine and keeps its own target rather than inheriting viewer 1's.
     qos.user_network_delay(2, 10);
-    assert_eq!(qos.users[&2].delay.fps, Some(FPS));
+    assert_eq!(qos.users[&2].delay.fps, Some(FPS_TIER_HIGH));
     // Once viewer 1 restores, the stream is back at once.
     for _ in 0..3 {
         qos.user_network_delay(1, 10);
     }
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
 }
 
 #[test]
@@ -319,14 +326,14 @@ fn pending_probe_checks_do_not_count_as_fresh_bad_replies() {
     qos.user_network_delay(1, 400);
     for elapsed in [1000, 1500, 1900] {
         qos.user_delay_response_elapsed(1, elapsed);
-        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.fps(), FPS_TIER_HIGH);
     }
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     qos.user_network_delay(1, 10);
     qos.user_network_delay(1, 400);
     qos.user_network_delay(1, 400);
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
 }
 
 #[test]
@@ -335,11 +342,11 @@ fn recovery_continues_with_intermittent_jitter() {
     for _ in 0..3 {
         qos.user_network_delay(1, 1200);
     }
-    assert_eq!(qos.fps(), 5);
+    assert_eq!(qos.fps(), 30);
     for delay in [10, 350].repeat(30) {
         qos.user_network_delay(1, delay);
     }
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
 }
 
 #[test]
@@ -355,13 +362,13 @@ fn custom_limit_of_one_viewer_does_not_lower_another_viewers_target() {
     assert_eq!(qos.fps(), 12, "the stream follows the lowest limit");
     assert_eq!(
         qos.users[&1].delay.fps,
-        Some(FPS),
+        Some(FPS_TIER_HIGH),
         "viewer 1's own target is not a function of viewer 2's limit"
     );
     qos.on_connection_close(2);
     assert_eq!(
         qos.fps(),
-        FPS,
+        FPS_TIER_HIGH,
         "the stream is back the moment the limit is gone"
     );
 }
@@ -390,7 +397,7 @@ fn new_viewer_does_not_inherit_another_viewers_congested_fps() {
     for _ in 0..2 {
         qos.user_network_delay(1, 1200);
     }
-    assert_eq!(qos.fps(), 8);
+    assert_eq!(qos.fps(), 60);
     qos.users.insert(2, UserData::default());
     qos.user_network_delay(2, 10);
     assert!(
@@ -444,17 +451,17 @@ fn newcomer(qos: &VideoQoS) -> UserData {
 #[test]
 fn closing_a_just_opened_viewer_does_not_throttle_existing_viewers() {
     let mut qos = stable_qos();
-    assert_eq!(qos.fps(), FPS);
+    assert_eq!(qos.fps(), FPS_TIER_HIGH);
     qos.users.insert(2, newcomer(&qos));
     assert_eq!(
         qos.fps(),
-        FPS,
+        FPS_TIER_HIGH,
         "nothing changes until the stream is re-aggregated"
     );
     qos.on_connection_close(2);
     assert_eq!(
         qos.fps(),
-        FPS,
+        FPS_TIER_HIGH,
         "the guard leaves with the viewer that brought it"
     );
 }

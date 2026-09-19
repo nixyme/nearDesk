@@ -1,5 +1,5 @@
 use crate::{
-    codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
+    codec::{base_bitrate_hw, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
@@ -26,12 +26,16 @@ use hwcodec::{
 };
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
-pub const DEFAULT_FPS: i32 = 30;
+// Nominal rate-control reference; capture is never paced by this value.
+pub const DEFAULT_FPS: i32 = crate::performance::REFERENCE_FPS as i32;
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
 
 crate::generate_call_macro!(call_yuv, false);
+
+#[cfg(windows)]
+mod nv12;
 
 #[cfg(not(target_os = "android"))]
 lazy_static::lazy_static! {
@@ -179,7 +183,9 @@ impl EncoderApi for HwRamEncoder {
         );
         if bitrate > 0 {
             bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder.set_bitrate(bitrate as _).ok();
+            self.encoder
+                .set_bitrate(bitrate as _)
+                .map_err(|_| anyhow!("hardware bitrate update failed"))?;
             self.bitrate = bitrate;
         }
         self.config.quality = ratio;
@@ -253,7 +259,7 @@ impl HwRamEncoder {
     }
 
     pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
-        let base = base_bitrate(width as _, height as _) as f32 * ratio;
+        let base = base_bitrate_hw(width as _, height as _) as f32 * ratio;
         let threshold = 2000.0;
         let decay_rate = 0.001; // 1000 * 0.001 = 1
         let factor: f32 = if cfg!(target_os = "android") {
@@ -307,6 +313,8 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    #[cfg(windows)]
+    nv12: nv12::Converter,
 }
 
 impl HwRamDecoder {
@@ -357,13 +365,36 @@ impl HwRamDecoder {
             thread_count: codec_thread_num(16) as _,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => Ok(HwRamDecoder {
+                decoder,
+                info,
+                #[cfg(windows)]
+                nv12: Default::default(),
+            }),
             Err(_) => {
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn decode_to_rgb(
+        &mut self,
+        data: &[u8],
+        rgb: &mut ImageRgb,
+        i420: &mut Vec<u8>,
+    ) -> ResultType<bool> {
+        let frames = self.decoder.decode(data).map_err(|error| anyhow!(error))?;
+        let mut converted = false;
+        for frame in frames.iter() {
+            match self.nv12.convert(&HwRamDecoderImage { frame }, rgb, i420) {
+                Ok(()) => converted = true,
+                Err(error) => log::debug!("Decoded image conversion failed: {error}"),
+            }
+        }
+        Ok(converted)
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         match self.decoder.decode(data) {
             Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
@@ -374,6 +405,22 @@ impl HwRamDecoder {
 
 pub struct HwRamDecoderImage<'a> {
     frame: &'a DecodeFrame,
+}
+
+// The dependency's planar offsets use height / 2; libyuv writes ceil(height / 2) chroma rows.
+fn i420_layout(strides: &[i32], height: i32) -> ResultType<([usize; 2], usize)> {
+    if height <= 0 || strides.len() < 3 || strides[..3].iter().any(|stride| *stride <= 0) {
+        bail!("Invalid I420 buffer layout");
+    }
+    let height = height as usize;
+    let chroma_height = height / 2 + height % 2;
+    let y = (strides[0] as usize).checked_mul(height).context("I420 Y size overflow")?;
+    let u = (strides[1] as usize).checked_mul(chroma_height).context("I420 U size overflow")?;
+    let v = (strides[2] as usize).checked_mul(chroma_height).context("I420 V size overflow")?;
+    let v_offset = y.checked_add(u).context("I420 V offset overflow")?;
+    let len = v_offset.checked_add(v).filter(|len| *len <= isize::MAX as usize)
+        .context("I420 buffer size overflow")?;
+    Ok(([y, v_offset], len))
 }
 
 impl HwRamDecoderImage<'_> {
@@ -389,9 +436,9 @@ impl HwRamDecoderImage<'_> {
         rgb.raw.resize(rgb.h * bytes_per_row, 0);
         match frame.pixfmt {
             AVPixelFormat::AV_PIX_FMT_NV12 => {
-                // I420ToARGB is much faster than NV12ToARGB in tests on Windows
+                // Retained for CPUs where the measured planar path is faster.
                 if cfg!(windows) {
-                    let Ok((linesize_i420, offset_i420, len_i420)) = ffmpeg_linesize_offset_length(
+                    let Ok((linesize_i420, _, _)) = ffmpeg_linesize_offset_length(
                         AVPixelFormat::AV_PIX_FMT_YUV420P,
                         width as _,
                         height as _,
@@ -399,6 +446,7 @@ impl HwRamDecoderImage<'_> {
                     ) else {
                         bail!("failed to get i420 linesize, offset, length");
                     };
+                    let (offset_i420, len_i420) = i420_layout(&linesize_i420, height)?;
                     i420.resize(len_i420 as _, 0);
                     let i420_offset_y = unsafe { i420.as_ptr().add(0) as _ };
                     let i420_offset_u = unsafe { i420.as_ptr().add(offset_i420[0] as _) as _ };

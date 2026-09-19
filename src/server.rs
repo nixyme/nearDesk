@@ -15,7 +15,7 @@ use hbb_common::{
     allow_err,
     anyhow::Context,
     bail,
-    config::{Config, CONNECT_TIMEOUT, RELAY_PORT},
+    config::{Config, CONNECT_TIMEOUT},
     log,
     protobuf::{Enum, Message as _},
     rendezvous_proto::*,
@@ -75,7 +75,9 @@ pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
+mod usage_limit;
 mod video_qos;
+mod video_sender;
 pub mod video_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]
@@ -370,11 +372,7 @@ async fn create_relay_connection_(
     ipv4: bool,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
-    let mut stream = socket_client::connect_tcp(
-        socket_client::ipv4_to_ipv6(crate::check_port(relay_server, RELAY_PORT), ipv4),
-        CONNECT_TIMEOUT,
-    )
-    .await?;
+    let mut stream = crate::connect_relay_server(relay_server, ipv4).await?;
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {
