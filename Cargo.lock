@@ -3710,6 +3710,8 @@ dependencies = [
  "log",
  "mac_address",
  "machine-uid",
+ "nearlink-engine",
+ "nearlink-protocol",
  "percent-encoding",
  "protobuf",
  "protobuf-codegen",
@@ -4951,6 +4953,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys",
+]
+
+[[package]]
+name = "nearlink-engine"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "curve25519-dalek",
+ "nearlink-plugin-abi",
+ "nearlink-protocol",
+ "rand 0.8.5",
+ "ring",
+]
+
+[[package]]
+name = "nearlink-plugin-abi"
+version = "0.1.0"
+dependencies = [
+ "nearlink-protocol",
+]
+
+[[package]]
+name = "nearlink-protocol"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.5",
 ]
 
 [[package]]
