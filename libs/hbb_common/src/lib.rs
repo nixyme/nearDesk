@@ -58,6 +58,7 @@ pub use flexi_logger;
 pub mod log_throttle;
 pub mod rx_probe;
 pub mod stream;
+pub mod nearlink_stream;
 pub mod websocket;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;

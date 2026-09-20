@@ -1,4 +1,4 @@
-use crate::{config, tcp, websocket, ResultType};
+use crate::{config, nearlink_stream::NearlinkStream, tcp, websocket, ResultType};
 #[cfg(feature = "webrtc")]
 use crate::webrtc;
 use sodiumoxide::crypto::secretbox::Key;
@@ -11,6 +11,12 @@ pub enum Stream {
     WebRTC(webrtc::WebRTCStream),
     WebSocket(websocket::WsFramedStream),
     Tcp(tcp::FramedStream),
+    /// A nearlink link: a punched UDP path with the engine's own authenticated encryption.
+    ///
+    /// Not `Box`ed: the value is an `Arc`, a channel receiver and a codec, and every `Stream` already
+    /// carries more than that. A box here would be one indirection on the hottest path in the
+    /// program for no measurable gain.
+    Nearlink(NearlinkStream),
 }
 
 impl Stream {
@@ -21,6 +27,10 @@ impl Stream {
             Stream::WebRTC(s) => s.set_send_timeout(ms),
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
+            // No send timeout to set: a link's send is one datagram into a socket buffer, which does
+            // not block on a peer the way a TCP write can. Accepted and ignored rather than refused,
+            // because the caller is setting a policy this transport already satisfies.
+            Stream::Nearlink(_) => {}
         }
     }
 
@@ -31,6 +41,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_raw(),
             Stream::WebSocket(s) => s.set_raw(),
             Stream::Tcp(s) => s.set_raw(),
+            Stream::Nearlink(s) => s.set_raw(),
         }
     }
 
@@ -41,6 +52,7 @@ impl Stream {
             Stream::WebRTC(s) => s.send_bytes(bytes).await,
             Stream::WebSocket(s) => s.send_bytes(bytes).await,
             Stream::Tcp(s) => s.send_bytes(bytes).await,
+            Stream::Nearlink(s) => s.send_bytes(bytes).await,
         }
     }
 
@@ -51,6 +63,7 @@ impl Stream {
             Stream::WebRTC(s) => s.send_raw(bytes).await,
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.send_raw(bytes).await,
+            Stream::Nearlink(s) => s.send_raw(bytes).await,
         }
     }
 
@@ -61,6 +74,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_key(key),
             Stream::WebSocket(s) => s.set_key(key),
             Stream::Tcp(s) => s.set_key(key),
+            Stream::Nearlink(s) => s.set_key(key),
         }
     }
 
@@ -79,6 +93,9 @@ impl Stream {
         match self {
             #[cfg(feature = "webrtc")]
             Stream::WebRTC(s) => Some(s.rx_progress()),
+            // Unlike TCP and WebSocket, this one can answer -- its receive side is discrete messages
+            // rather than a byte stream, so "has anything arrived" is a count and not a guess.
+            Stream::Nearlink(s) => s.rx_progress(),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -107,6 +124,7 @@ impl Stream {
             Stream::WebRTC(s) => s.is_secured(),
             Stream::WebSocket(s) => s.is_secured(),
             Stream::Tcp(s) => s.is_secured(),
+            Stream::Nearlink(s) => s.is_secured(),
         }
     }
 
@@ -201,6 +219,7 @@ impl Stream {
             Stream::WebRTC(s) => s.next_timeout(timeout).await,
             Stream::WebSocket(s) => s.next_timeout(timeout).await,
             Stream::Tcp(s) => s.next_timeout(timeout).await,
+            Stream::Nearlink(s) => s.next_timeout(timeout).await,
         }
     }
 
@@ -226,6 +245,7 @@ impl Stream {
             Self::WebRTC(s) => s.send(msg).await,
             Self::WebSocket(ws) => ws.send(msg).await,
             Self::Tcp(tcp) => tcp.send(msg).await,
+            Self::Nearlink(nl) => nl.send(msg).await,
         }
     }
 
@@ -237,6 +257,7 @@ impl Stream {
             Self::WebRTC(s) => s.next().await,
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
+            Self::Nearlink(nl) => nl.next().await,
         }
     }
 
@@ -247,6 +268,7 @@ impl Stream {
             Self::WebRTC(s) => s.local_addr(),
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
+            Self::Nearlink(nl) => nl.local_addr(),
         }
     }
 

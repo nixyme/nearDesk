@@ -88,6 +88,14 @@ impl VideoSender {
                     stream: webrtc.clone(),
                 });
             }
+            // The nearlink transport completes the send here, like WebSocket: there is no separate
+            // flush to wait for, because a link's send is one datagram per chunk into a socket.
+            // T2 is recorded the same way as for the other transports, so the pipeline accounting does
+            // not develop a hole on whichever transport happens to be in use.
+            Stream::Nearlink(_) => {
+                stream.send(message.as_ref()).await?;
+                self.tap_sent();
+            }
             Stream::WebSocket(_) => {
                 stream.send(message.as_ref()).await?;
                 // This arm completes the send inside `start` and never produces an `Event::Sent`, so

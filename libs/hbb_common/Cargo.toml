@@ -70,6 +70,13 @@ async-recursion = "1.1"
 # and work through the upgrade checklist at the top of src/webrtc.rs first.
 webrtc = { version = "0.13.0", optional = true }
 libloading = "0.8"
+# The connection layer, as a transport. A path dependency rather than a published version because
+# nearLink and nearDesk are developed together: the transport seam changes with both, and pinning a
+# tag here would mean every transport change waits on a release.
+nearlink-engine = { path = "../../../nearLink/crates/nearlink-engine" }
+# For `MAX_PAYLOAD`: the transport has to split frames itself, and sizing that split from a literal
+# would silently break when the protocol's allowance changes.
+nearlink-protocol = { path = "../../../nearLink/crates/nearlink-protocol" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 mac_address = "1.1"
