@@ -1066,6 +1066,7 @@ async fn handle_fs(
             file_num,
             mut files,
             overwrite_detection,
+            auto_dedup,
             total_size,
             conn_id,
         } => {
@@ -1096,6 +1097,7 @@ async fn handle_fs(
                 send_raw(fs::new_error(id, e, file_num), tx);
                 return;
             }
+            job.auto_dedup = auto_dedup;
             job.total_size = total_size;
             job.conn_id = conn_id;
             write_jobs.push(job);

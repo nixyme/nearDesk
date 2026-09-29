@@ -29,6 +29,10 @@ backtrace = "0.3"
 log = "0.4"
 lazy_static = "1.5"
 anyhow = "1.0"
+# Quick-transfer inbox and timestamp suffix: the same versions hbb_common already pins, named
+# here so base does not reach through another crate for path and clock facts.
+dirs-next = "2.0"
+chrono = "0.4"
 
 [build-dependencies]
 protobuf-codegen = { version = "3.7" }

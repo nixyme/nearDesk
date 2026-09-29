@@ -143,6 +143,47 @@ pub fn get_home_as_string() -> String {
     get_string(&Config::get_home())
 }
 
+/// The destination marker of a quick transfer: the sender names the *inbox* rather than any
+/// real directory, because it does not — and should not — know the receiving machine's layout.
+/// The receiver resolves this to [`inbox_dir`] and the two never confuse it with a path: `:`
+/// cannot appear in a portable path component's first byte.
+pub const QUICK_INBOX: &str = ":quick-inbox";
+
+/// Where quick transfers land on this machine: the OS download folder when it names one, the
+/// home directory otherwise. Decided receiver-side on purpose; a sender never sees the result.
+pub fn inbox_dir() -> PathBuf {
+    if let Some(d) = dirs_next::download_dir() {
+        return d;
+    }
+    Config::get_home()
+}
+
+/// `report.pdf` → `report-20260929-153001.pdf`, first free variant of that shape.
+///
+/// The timestamp is local time, minute resolution — its job is "humanly distinguishable, arrived
+/// just now", not uniqueness arbitration; two collisions of the same name within one minute get
+/// a numeric suffix.
+pub fn dedup_with_timestamp(path: &Path) -> PathBuf {
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M");
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 0.. {
+        let candidate = if n == 0 {
+            format!("{stem}-{ts}{ext}")
+        } else {
+            format!("{stem}-{ts}-{n}{ext}")
+        };
+        let candidate = path.with_file_name(candidate);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
 fn read_dir_recursive(
     path: &Path,
     prefix: &Path,
@@ -415,6 +456,15 @@ pub struct TransferJob {
     file_skipped: bool,
     file_is_waiting: bool,
     default_overwrite_strategy: Option<bool>,
+    /// Quick-transfer semantics: a name collision at completion neither overwrites nor asks —
+    /// the finished file takes a timestamp suffix ([`dedup_with_timestamp`]). Off for regular
+    /// transfers, whose collision policy belongs to the overwrite-detection flow.
+    pub auto_dedup: bool,
+    /// The final path decided for the file currently being written (quick transfers only), set
+    /// when its `.download` was created so the completing rename lands on exactly the name the
+    /// write decided. `None` when no dedup was needed or the job is not a quick one.
+    #[serde(skip_serializing)]
+    current_dedup: Option<PathBuf>,
     #[serde(skip_serializing)]
     digest: FileDigest,
 }
@@ -715,6 +765,7 @@ impl TransferJob {
                 let Some(path) = self.resolve_entry_path(p, &entry.name) else {
                     return;
                 };
+                let path = self.final_path_for_current_file(path);
                 let download_path = format!("{}.download", get_string(&path));
                 let digest_path = format!("{}.digest", get_string(&path));
                 std::fs::remove_file(digest_path).ok();
@@ -728,6 +779,12 @@ impl TransferJob {
         }
     }
 
+    /// The completing path for the file being finalized: the deduped name decided at write
+    /// start when there was one, the resolved name otherwise.
+    fn final_path_for_current_file(&self, resolved: PathBuf) -> PathBuf {
+        self.current_dedup.as_ref().unwrap_or(&resolved).clone()
+    }
+
     pub fn remove_download_file(&self) {
         if self.r#type == JobType::Printer {
             return;
@@ -739,6 +796,7 @@ impl TransferJob {
                 let Some(path) = self.resolve_entry_path(p, &entry.name) else {
                     return;
                 };
+                let path = self.final_path_for_current_file(path);
                 let download_path = format!("{}.download", get_string(&path));
                 let digest_path = format!("{}.digest", get_string(&path));
                 std::fs::remove_file(download_path).ok();
@@ -781,6 +839,19 @@ impl TransferJob {
                         (p.to_string_lossy().to_string(), None)
                     } else {
                         let path = join_validated_path(p, &entry.name)?;
+                        // A quick transfer decides its collision-free final name once, here,
+                        // where the destination first becomes real; `modify_time` renames onto
+                        // this exact name, so the two can never disagree.
+                        let path = if self.auto_dedup && path.exists() {
+                            let deduped = dedup_with_timestamp(&path);
+                            self.current_dedup = Some(deduped.clone());
+                            deduped
+                        } else {
+                            if self.auto_dedup {
+                                self.current_dedup = None;
+                            }
+                            path
+                        };
                         // NOTE: We intentionally keep path-based validation + regular file open here.
                         // This still has a known TOCTOU window for symlink races, but avoids a large
                         // cross-platform rewrite for now.
@@ -1535,6 +1606,7 @@ pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     struct TestTempDir {
         path: PathBuf,
@@ -1809,5 +1881,113 @@ mod tests {
             .set_files(vec![new_file_entry(r"\\?\C:\Windows\Temp\x.txt")])
             .expect_err("verbatim drive absolute path must be rejected");
         assert_err_contains(err, "absolute path");
+    }
+
+    #[test]
+    fn dedup_name_keeps_extension_and_differs() {
+        let dir = TestTempDir::new("dedup_name");
+        std::fs::create_dir_all(&dir.path).expect("create temp dir");
+        let original = dir.join("report.pdf");
+        std::fs::write(&original, b"old").expect("seed collision");
+        let deduped = dedup_with_timestamp(&original);
+        let name = deduped.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("report-"), "stem preserved: {name}");
+        assert!(name.ends_with(".pdf"), "extension preserved: {name}");
+        assert_ne!(deduped, original);
+        // A free variant is returned even when the first timestamp shape is taken.
+        std::fs::write(&deduped, b"first").expect("take the first variant");
+        let second = dedup_with_timestamp(&original);
+        assert_ne!(second, deduped);
+    }
+
+    #[tokio::test]
+    async fn quick_transfer_collision_lands_timestamped_not_overwritten() {
+        // The DragTo-semantic promise: dropping a file that already exists at the receiver
+        // never overwrites and never asks; a second, timestamped copy arrives instead.
+        let dir = TestTempDir::new("quick_dedup");
+        std::fs::create_dir_all(&dir.path).expect("create temp dir");
+        let existing = dir.join("notes.txt");
+        std::fs::write(&existing, b"original").expect("seed the collision");
+
+        let mut job = TransferJob::new_write(
+            7,
+            JobType::Generic,
+            "".to_string(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            false,
+            false, // no overwrite detection: the headless sender cannot answer it
+        );
+        job.auto_dedup = true;
+        job.set_files(vec![new_file_entry("notes.txt")])
+            .expect("valid file list");
+
+        let mut block = FileTransferBlock::new();
+        block.id = 7;
+        block.file_num = 0;
+        block.data = Bytes::from_static(b"new content");
+        job.write(block).await.expect("write the block");
+        job.modify_time();
+
+        assert_eq!(
+            std::fs::read(&existing).expect("original survives"),
+            b"original",
+            "the pre-existing file must not be touched"
+        );
+        // Exactly one timestamped arrival exists, carrying the new content.
+        let mut arrivals: Vec<_> = std::fs::read_dir(&dir.path)
+            .expect("read inbox")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("notes-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        arrivals.sort();
+        assert_eq!(arrivals.len(), 1, "one timestamped copy: {arrivals:?}");
+        assert_eq!(
+            std::fs::read(&arrivals[0]).expect("read arrival"),
+            b"new content"
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_transfer_fresh_name_lands_as_itself() {
+        let dir = TestTempDir::new("quick_plain");
+        let mut job = TransferJob::new_write(
+            8,
+            JobType::Generic,
+            "".to_string(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            false,
+            false,
+        );
+        job.auto_dedup = true;
+        job.set_files(vec![new_file_entry("fresh.txt")])
+            .expect("valid file list");
+        let mut block = FileTransferBlock::new();
+        block.id = 8;
+        block.file_num = 0;
+        block.data = Bytes::from_static(b"hello");
+        job.write(block).await.expect("write the block");
+        job.modify_time();
+        assert_eq!(
+            std::fs::read(dir.join("fresh.txt")).expect("read arrival"),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn inbox_marker_is_not_a_portable_path() {
+        // The marker's safety property: it cannot be mistaken for (or resolved as) a directory
+        // on any supported platform, so a receiver can always tell "named the inbox" from
+        // "named a path" before anything touches the filesystem.
+        assert!(QUICK_INBOX.starts_with(':'));
+        assert!(!QUICK_INBOX.contains('/') && !QUICK_INBOX.contains('\\'));
     }
 }

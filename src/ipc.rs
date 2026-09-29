@@ -168,6 +168,9 @@ pub enum FS {
         file_num: i32,
         files: Vec<(String, u64)>,
         overwrite_detection: bool,
+        /// Quick-transfer job: name collisions resolve to timestamped copies receiver-side
+        /// instead of the overwrite-detection round trip, which a headless sender cannot answer.
+        auto_dedup: bool,
         total_size: u64,
         conn_id: i32,
     },

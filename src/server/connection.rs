@@ -3830,6 +3830,10 @@ impl Connection {
                                         .map(|f| (f.name, f.modified_time))
                                         .collect(),
                                     overwrite_detection: od,
+                                    // Quick transfers are not wired at this seam yet (the
+                                    // QUICK_INBOX marker resolution lands with the drop-to-send
+                                    // feature); regular transfers never dedup.
+                                    auto_dedup: false,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
