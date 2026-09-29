@@ -374,7 +374,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
         ),
         (i32, String),
     )> {
@@ -419,7 +419,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
         ),
         (i32, String),
         bool,
@@ -436,7 +436,7 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    TransportKind::Tcp,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -450,7 +450,7 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    TransportKind::Tcp,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -817,7 +817,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
         ),
         (i32, String),
         bool,
@@ -918,16 +918,16 @@ impl Client {
         // it is what a round with nothing to punch with can still end as.
         let mut transports = Vec::new();
         if udp_nat_port > 0 {
-            transports.push("UDP");
+            transports.push(TransportKind::Udp.label());
         }
         if allow_tcp_punch {
-            transports.push("TCP");
+            transports.push(TransportKind::Tcp.label());
         }
         if ipv6.1.is_some() {
-            transports.push("IPv6");
+            transports.push(TransportKind::Ipv6.label());
         }
         if !webrtc_sdp_offer.is_empty() {
-            transports.push("WebRTC");
+            transports.push(TransportKind::WebRtc.label());
         }
         let punch_type = if transports.is_empty() {
             "Relay".to_owned()
@@ -1047,7 +1047,7 @@ impl Client {
                                     connect_futures.push(
                                         async move {
                                             let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
+                                                udp_nat_connect(s, TransportKind::Ipv6, CONNECT_TIMEOUT).await?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1123,7 +1123,7 @@ impl Client {
                                 Ok((
                                     conn,
                                     None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
+                                    if use_ws() { TransportKind::WebSocket } else { TransportKind::Relay },
                                     false,
                                 ))
                             }
@@ -1145,7 +1145,7 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
-                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                                Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
                             }
                             .boxed();
                             if has_ipv6 && !interface.is_policy_relay() {
@@ -1192,7 +1192,7 @@ impl Client {
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
                         let (mut conn, kcp, mut typ, mut direct) = race_result?;
                         feedback = rr.feedback;
-                        log::info!("{:?} used to establish {typ} connection", start.elapsed());
+                        log::info!("{:?} used to establish {} connection", start.elapsed(), typ.label());
                         let pk = match Self::secure_connection(
                             &peer,
                             signed_id_pk.clone(),
@@ -1202,7 +1202,7 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
+                            Err(e) if typ == TransportKind::WebRtc => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1239,7 +1239,7 @@ impl Client {
                                 )
                                 .await?;
                                 conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                typ = if use_ws() { TransportKind::WebSocket } else { TransportKind::Relay };
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
@@ -1251,7 +1251,7 @@ impl Client {
                         // `direct` came from the winning future, which resolved it while the pc was
                         // definitely alive — the race needed it to pick a winner at all.
                         // Secured and WebRTC won: disarm so the returned conn keeps the pc alive.
-                        if typ == "WebRTC" {
+                        if typ == TransportKind::WebRtc {
                             if let Some(guard) = webrtc_guard.take() {
                                 let _ = guard.into_inner();
                             }
@@ -1418,7 +1418,7 @@ impl Client {
         bool,
         Option<Vec<u8>>,
         Option<KcpStream>,
-        &'static str,
+        TransportKind,
     )> {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
@@ -1462,42 +1462,102 @@ impl Client {
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
-        if allow_tcp_punch {
+
+        // nearLink, when switched on, is an attempt on the same list rather than a branch beside it:
+        // the race below already knows how to prefer a direct path, to hold a relayed WebRTC for the
+        // preference window, and to hand the winner to `secure_connection`. Being an attempt also
+        // means the *legacy* attempts keep working, which is what makes a failed punch degrade to
+        // "connected the old way" instead of "cannot connect".
+        let nearlink = crate::nearlink_transport::mode();
+        let nearlink_only = nearlink == crate::nearlink_transport::Mode::Only;
+        if nearlink != crate::nearlink_transport::Mode::Off {
+            // A policy that exists to hide this machine's address outranks a transport preference:
+            // a direct path is precisely what it forbids. Checked here rather than in the transport
+            // module so the *reason* is in the connection log, where somebody debugging a refused
+            // direct connection will look.
+            match crate::nearlink_transport::blocked_by_policy(
+                interface.is_force_relay(),
+                Config::is_proxy(),
+            ) {
+                Some(reason) => log::warn!(
+                    "nearLink transport requested but not attempted: {reason}; \
+                     NEARDESK_TRANSPORT will have no effect on this connection"
+                ),
+                None => {
+                    let candidates = crate::nearlink_transport::candidates(
+                        Some(peer),
+                        udp_socket_v6.as_ref().and_then(|s| s.peer_addr().ok()),
+                    );
+                    let budget = crate::nearlink_transport::budget_for(connect_timeout);
+                    let expected_pk = signed_id_pk.clone();
+                    let fut = async move {
+                        // The engine is blocking, and its socket is a plain `UdpSocket`; the async
+                        // side of this crate must not be the thread that waits on it.
+                        let identity = crate::nearlink_transport::identity()?;
+                        let link = tokio::task::spawn_blocking(move || {
+                            crate::nearlink_transport::dial_blocking(
+                                &candidates,
+                                &identity,
+                                Some(&expected_pk),
+                                budget,
+                            )
+                        })
+                        .await??;
+                        let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
+                        Ok((Stream::Nearlink(stream), None, TransportKind::Nearlink, true))
+                    }
+                    .boxed();
+                    direct_futures.push(fut);
+                    log::info!(
+                        "nearLink transport is {} for this connection, budget {:?}",
+                        if nearlink_only { "the only transport" } else { "preferred" },
+                        budget
+                    );
+                }
+            }
+        }
+        // Under the strict switch the legacy direct attempts are not built at all, so no fallback
+        // can quietly satisfy "the session ran over nearlink".
+        if !nearlink_only && allow_tcp_punch {
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
                 async move {
                     let conn = fut.await?;
-                    Ok((conn, None, "TCP", true))
+                    Ok((conn, None, TransportKind::Tcp, true))
                 }
                 .boxed(),
             );
         }
-        if let Some(udp_socket_nat) = udp_socket_nat {
-            direct_futures.push(
-                async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
-                    Ok((conn, kcp, typ, true))
-                }
-                .boxed(),
-            );
+        if !nearlink_only {
+            if let Some(udp_socket_nat) = udp_socket_nat {
+                direct_futures.push(
+                    async move {
+                        let (conn, kcp, typ) =
+                            udp_nat_connect(udp_socket_nat, TransportKind::Udp, connect_timeout).await?;
+                        Ok((conn, kcp, typ, true))
+                    }
+                    .boxed(),
+                );
+            }
         }
-        let has_ipv6 = udp_socket_v6.is_some();
-        if let Some(udp_socket_v6) = udp_socket_v6 {
-            direct_futures.insert(0,
-                async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout.max(2000)).await?;
-                    Ok((conn, kcp, typ, true))
-                }
-                .boxed(),
-            );
+        let has_ipv6 = !nearlink_only && udp_socket_v6.is_some();
+        if !nearlink_only {
+            if let Some(udp_socket_v6) = udp_socket_v6 {
+                direct_futures.insert(0,
+                    async move {
+                        let (conn, kcp, typ) =
+                            udp_nat_connect(udp_socket_v6, TransportKind::Ipv6, connect_timeout.max(2000)).await?;
+                        Ok((conn, kcp, typ, true))
+                    }
+                    .boxed(),
+                );
+            }
         }
         // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race
         // still closes the pc (select_ok drops the future's clone without closing).
-        let webrtc_fut = webrtc_guard
-            .as_ref()
-            .and_then(|g| g.stream())
+        let webrtc_fut = (!nearlink_only)
+            .then(|| webrtc_guard.as_ref().and_then(|g| g.stream()))
+            .flatten()
             .map(|stream| {
                 let mut raced = stream.clone();
                 // The punch-tuned timeout can be as low as 1s — enough for a raw TCP SYN but not
@@ -1511,7 +1571,7 @@ impl Client {
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
                     // behind still-racing direct attempts rather than committed as P2P.
                     let relayed = raced.is_relayed().await.unwrap_or(true);
-                    Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                    Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
                 }
                 .boxed()
             });
@@ -1545,7 +1605,7 @@ impl Client {
         };
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
-            Err(e) => (Err(e), None, "", false),
+            Err(e) => (Err(e), None, TransportKind::Unknown, false),
         };
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
@@ -1557,7 +1617,17 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
-        if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+        //
+        // Under the strict nearLink switch there is no fallback to reach for: a relayed session
+        // would look like success while being the very transport the switch exists to replace, so
+        // the failure is reported as a failure.
+        if nearlink_only && conn.is_err() {
+            bail!(
+                "the nearLink transport did not establish a link and NEARDESK_TRANSPORT=nearlink-strict forbids any other: {}",
+                conn.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
+            );
+        }
+        if (interface.is_force_relay() && typ != TransportKind::WebRtc) || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
@@ -1576,7 +1646,7 @@ impl Client {
                     interface.update_direct(Some(false));
                     bail!("Failed to connect via relay server: {}", e);
                 }
-                typ = "Relay";
+                typ = TransportKind::Relay;
                 direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
@@ -1584,14 +1654,15 @@ impl Client {
         }
         let mut conn = conn?;
         log::info!(
-            "{:?} used to establish {typ} connection with {} punch",
+            "{:?} used to establish {} connection with {} punch",
             start.elapsed(),
+            typ.label(),
             punch_type
         );
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() => {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1615,7 +1686,7 @@ impl Client {
                         {
                             Ok(pk) => {
                                 conn = relay_conn;
-                                typ = "Relay";
+                                typ = TransportKind::Relay;
                                 direct = false;
                                 pk
                             }
@@ -1643,7 +1714,7 @@ impl Client {
                 bail!(e);
             }
         };
-        if typ == "WebRTC" {
+        if typ == TransportKind::WebRtc {
             // WebRTC through a TURN server (force_relay, or a TURN pair winning under All
             // policy) is relayed traffic; report the direct flag accordingly. An unknown answer
             // counts as relayed — claiming a P2P path needs evidence of one.
@@ -4003,6 +4074,55 @@ pub enum MediaData {
     RecordScreen(bool),
 }
 
+/// Which transport carried a session, as a type rather than a label.
+///
+/// The connection path used to carry a `&'static str` and compare it (`typ == "WebRTC"`) at six
+/// places. A string compared in six places is a string that is one typo away from silently changing
+/// behaviour — `"webrtc"` would simply never match, and the failure would look like a policy that
+/// stopped applying rather than a misspelling. As an enum, a wrong name does not compile.
+///
+/// The string still exists, at the **edges**: [`TransportKind::label`] is the single place it is
+/// produced, for the two boundaries that are genuinely text — the advertisement list that goes to
+/// the peer, and the label the UI shows. One producer, so the two cannot drift apart from the enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    /// UDP hole punching.
+    Udp,
+    /// TCP hole punching.
+    Tcp,
+    /// IPv6-first UDP.
+    Ipv6,
+    /// WebRTC.
+    WebRtc,
+    /// A nearlink link.
+    Nearlink,
+    /// The relay path.
+    Relay,
+    /// The signalling websocket path.
+    WebSocket,
+    /// Nothing ran (the failure case of a selection that produced no attempt).
+    Unknown,
+}
+
+impl TransportKind {
+    /// The label this transport is known by, as the peer and the UI see it.
+    ///
+    /// The exact strings are unchanged from when they were scattered through this file: they are on
+    /// the wire and in the UI, so they are part of the protocol's surface and not a naming choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+            Self::Ipv6 => "IPv6",
+            Self::WebRtc => "WebRTC",
+            Self::Nearlink => "Nearlink",
+            Self::Relay => "Relay",
+            Self::WebSocket => "WebSocket",
+            Self::Unknown => "",
+        }
+    }
+}
+
 pub type MediaSender = mpsc::Sender<MediaData>;
 
 /// Start video thread.
@@ -5583,9 +5703,9 @@ async fn test_udp_uat(
 #[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
-    typ: &'static str,
+    typ: TransportKind,
     ms_timeout: u64,
-) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
     crate::punch_udp(socket.clone(), false)
         .await
         .map_err(|err| {

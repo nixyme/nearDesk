@@ -54,6 +54,9 @@ async-trait = "0.1"
 scrap = { path = "libs/scrap", features = ["wayland"] }
 hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
 base = { path = "libs/base" }
+# The composition kernel: this crate composes its transports rather than compiling them in. Linked
+# from the sibling nearLink tree at the same path hbb_common already uses for the engine.
+nearlink-context = { path = "../nearLink/crates/nearlink-context" }
 serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"

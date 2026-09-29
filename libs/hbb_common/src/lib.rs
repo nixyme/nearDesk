@@ -59,6 +59,15 @@ pub mod log_throttle;
 pub mod rx_probe;
 pub mod stream;
 pub mod nearlink_stream;
+// Which transports exist here, as a composition rather than a compile-time fact.
+pub mod transport_host;
+// Re-exported like the other adapted dependencies above: this crate already links the engine to
+// wrap a link as a `Stream`, and a consumer that needs to *make* one (the transport switch) would
+// otherwise have to depend on the same library twice, at the same path, under two names.
+pub use nearlink_engine;
+// Same reason as the engine above: the transport has to bind a v6-only socket, `std` has no way to
+// ask for that (`set_only_v6` is unstable), and this dependency is already here.
+pub use socket2;
 pub mod websocket;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;

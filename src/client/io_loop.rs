@@ -197,7 +197,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
-                let stream_type = super::connection_status::label(&peer, stream_type).await;
+                // The boundary where the transport becomes text for the UI: `label()` is the single
+                // producer of the label, so the enum and the string cannot drift apart.
+                let stream_type = super::connection_status::label(&peer, stream_type.label()).await;
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 if !is_secured

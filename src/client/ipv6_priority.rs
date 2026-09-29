@@ -1,3 +1,4 @@
+use super::TransportKind;
 use hbb_common::{
     anyhow::anyhow,
     futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt},
@@ -22,7 +23,7 @@ enum Priority {
 pub(super) async fn race<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (&'static str, bool),
+    transport: impl Fn(&T) -> (TransportKind, bool),
 ) -> ResultType<T> {
     race_inner(attempts, relay_wait_ms, transport, false).await
 }
@@ -30,7 +31,7 @@ pub(super) async fn race<'a, T: 'a>(
 pub(super) async fn race_session<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (&'static str, bool),
+    transport: impl Fn(&T) -> (TransportKind, bool),
 ) -> ResultType<T> {
     race_inner(attempts, relay_wait_ms, transport, true).await
 }
@@ -38,7 +39,7 @@ pub(super) async fn race_session<'a, T: 'a>(
 async fn race_inner<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (&'static str, bool),
+    transport: impl Fn(&T) -> (TransportKind, bool),
     negotiating: bool,
 ) -> ResultType<T> {
     let mut pending = attempts
@@ -86,7 +87,7 @@ async fn race_inner<'a, T: 'a>(
                 match result {
                     Ok(result) => {
                         let (kind, direct) = transport(&result);
-                        let priority = if kind == "IPv6" && direct { Priority::Ipv6 }
+                        let priority = if kind == TransportKind::Ipv6 && direct { Priority::Ipv6 }
                             else if direct { Priority::Direct } else { Priority::Relay };
                         if priority == Priority::Ipv6 { return Ok(result); }
                         if negotiating && !preferred && session_deadline.is_none() {
@@ -130,8 +131,8 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
-    type Result = (&'static str, bool);
-    fn ok(ms: u64, kind: &'static str, direct: bool) -> BoxFuture<'static, ResultType<Result>> {
+    type Result = (TransportKind, bool);
+    fn ok(ms: u64, kind: TransportKind, direct: bool) -> BoxFuture<'static, ResultType<Result>> {
         async move {
             time::sleep(Duration::from_millis(ms)).await;
             Ok((kind, direct))
@@ -152,11 +153,11 @@ mod tests {
     async fn ipv6_beats_ipv4_even_when_its_handshake_is_much_slower() {
         for ms in [100, 400, 900, 1900] {
             assert_eq!(
-                choose(vec![ok(ms, "IPv6", true), ok(10, "TCP", true)])
+                choose(vec![ok(ms, TransportKind::Ipv6, true), ok(10, TransportKind::Tcp, true)])
                     .await
                     .unwrap()
                     .0,
-                "IPv6"
+                TransportKind::Ipv6
             );
         }
     }
@@ -164,11 +165,11 @@ mod tests {
     async fn unreachable_ipv6_has_a_bounded_verification_deadline() {
         let start = Instant::now();
         assert_eq!(
-            choose(vec![fail(10000), ok(10, "UDP", true)])
+            choose(vec![fail(10000), ok(10, TransportKind::Udp, true)])
                 .await
                 .unwrap()
                 .0,
-            "UDP"
+            TransportKind::Udp
         );
         assert!(start.elapsed() >= VERIFY_TIMEOUT);
         assert!(start.elapsed() <= VERIFY_TIMEOUT + Duration::from_millis(1));
@@ -177,11 +178,11 @@ mod tests {
     async fn ipv6_failure_releases_direct_fallback_without_waiting_for_other_attempts() {
         let start = Instant::now();
         assert_eq!(
-            choose(vec![fail(25), ok(10, "TCP", true), fail(10000)])
+            choose(vec![fail(25), ok(10, TransportKind::Tcp, true), fail(10000)])
                 .await
                 .unwrap()
                 .0,
-            "TCP"
+            TransportKind::Tcp
         );
         assert!(start.elapsed() < Duration::from_millis(30));
     }
@@ -190,42 +191,42 @@ mod tests {
         assert_eq!(
             choose(vec![
                 fail(10000),
-                ok(10, "Relay", false),
-                ok(80, "UDP", true)
+                ok(10, TransportKind::Relay, false),
+                ok(80, TransportKind::Udp, true)
             ])
             .await
             .unwrap()
             .0,
-            "UDP"
+            TransportKind::Udp
         );
     }
     #[tokio::test(start_paused = true)]
     async fn relay_cannot_preempt_a_working_ipv6_path() {
         assert_eq!(
-            choose(vec![ok(1900, "IPv6", true), ok(10, "Relay", false)])
+            choose(vec![ok(1900, TransportKind::Ipv6, true), ok(10, TransportKind::Relay, false)])
                 .await
                 .unwrap()
                 .0,
-            "IPv6"
+            TransportKind::Ipv6
         );
     }
     #[tokio::test(start_paused = true)]
     async fn relay_waits_for_other_direct_paths_after_ipv6_fails() {
         assert_eq!(
-            choose(vec![fail(5), ok(10, "Relay", false), ok(300, "TCP", true)])
+            choose(vec![fail(5), ok(10, TransportKind::Relay, false), ok(300, TransportKind::Tcp, true)])
                 .await
                 .unwrap()
                 .0,
-            "TCP"
+            TransportKind::Tcp
         );
     }
     #[tokio::test(start_paused = true)]
     async fn a_label_without_a_direct_path_is_not_ipv6_success() {
         assert_eq!(
-            choose(vec![ok(0, "IPv6", false), ok(20, "UDP", true)])
+            choose(vec![ok(0, TransportKind::Ipv6, false), ok(20, TransportKind::Udp, true)])
                 .await
                 .unwrap(),
-            ("UDP", true)
+            (TransportKind::Udp, true)
         );
     }
     #[tokio::test(start_paused = true)]
@@ -237,11 +238,11 @@ mod tests {
     async fn a_completed_primary_without_ipv6_releases_the_best_result() {
         let start = Instant::now();
         assert_eq!(
-            choose(vec![ok(15, "UDP", true), ok(10, "TCP", true)])
+            choose(vec![ok(15, TransportKind::Udp, true), ok(10, TransportKind::Tcp, true)])
                 .await
                 .unwrap()
                 .0,
-            "TCP"
+            TransportKind::Tcp
         );
         assert!(start.elapsed() < Duration::from_millis(20));
     }
@@ -260,7 +261,7 @@ mod tests {
             std::future::pending::<ResultType<Result>>().await
         }
         .boxed();
-        choose(vec![ok(5, "IPv6", true), loser]).await.unwrap();
+        choose(vec![ok(5, TransportKind::Ipv6, true), loser]).await.unwrap();
         assert!(dropped.load(Ordering::SeqCst));
     }
     #[tokio::test(start_paused = true)]
@@ -270,33 +271,33 @@ mod tests {
             time::sleep(Duration::from_millis(5)).await;
             42
         });
-        let result = choose(vec![std::future::pending().boxed(), ok(10, "TCP", true)])
+        let result = choose(vec![std::future::pending().boxed(), ok(10, TransportKind::Tcp, true)])
             .await
             .unwrap();
         assert_eq!(marker.await.unwrap(), 42);
-        assert_eq!(result.0, "TCP");
+        assert_eq!(result.0, TransportKind::Tcp);
         assert!(start.elapsed() <= VERIFY_TIMEOUT + Duration::from_millis(1));
     }
     #[tokio::test(start_paused = true)]
     async fn an_immediate_relay_policy_still_cannot_cancel_ipv6_verification() {
         let result = race(
-            vec![ok(900, "IPv6", true), ok(5, "Relay", false)],
+            vec![ok(900, TransportKind::Ipv6, true), ok(5, TransportKind::Relay, false)],
             0,
             |result| *result,
         )
         .await
         .unwrap();
-        assert_eq!(result.0, "IPv6");
+        assert_eq!(result.0, TransportKind::Ipv6);
     }
     #[tokio::test(start_paused = true)]
     async fn verification_does_not_restart_the_relay_wait_window() {
         let start = Instant::now();
         assert_eq!(
-            choose(vec![fail(10000), ok(10, "Relay", false), fail(10000)])
+            choose(vec![fail(10000), ok(10, TransportKind::Relay, false), fail(10000)])
                 .await
                 .unwrap()
                 .0,
-            "Relay"
+            TransportKind::Relay
         );
         assert!(start.elapsed() <= Duration::from_millis(2511));
     }
@@ -304,28 +305,28 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_signaling_does_not_cancel_the_only_working_connection() {
         let result = race_session(
-            vec![ok(4000, "IPv6", true), fail(20)], 2500, |result| *result,
+            vec![ok(4000, TransportKind::Ipv6, true), fail(20)], 2500, |result| *result,
         ).await.unwrap();
-        assert_eq!(result, ("IPv6", true));
+        assert_eq!(result, (TransportKind::Ipv6, true));
     }
 
     #[tokio::test(start_paused = true)]
     async fn session_grace_starts_when_fallback_is_ready_not_before_signaling() {
         let result = race_session(
-            vec![ok(3500, "IPv6", true), ok(2000, "Relay", false)],
+            vec![ok(3500, TransportKind::Ipv6, true), ok(2000, TransportKind::Relay, false)],
             2500, |result| *result,
         ).await.unwrap();
-        assert_eq!(result, ("IPv6", true));
+        assert_eq!(result, (TransportKind::Ipv6, true));
     }
 
     #[tokio::test(start_paused = true)]
     async fn unusable_session_candidate_releases_ready_ipv4_within_grace() {
         let start = Instant::now();
         let result = race_session(
-            vec![std::future::pending().boxed(), ok(20, "TCP", true)],
+            vec![std::future::pending().boxed(), ok(20, TransportKind::Tcp, true)],
             2500, |result| *result,
         ).await.unwrap();
-        assert_eq!(result, ("TCP", true));
+        assert_eq!(result, (TransportKind::Tcp, true));
         assert_eq!(start.elapsed(), Duration::from_millis(2520));
     }
 
@@ -333,9 +334,9 @@ mod tests {
     async fn primary_failure_releases_session_fallback_immediately() {
         let start = Instant::now();
         let result = race_session(
-            vec![fail(40), ok(10, "TCP", true)], 2500, |result| *result,
+            vec![fail(40), ok(10, TransportKind::Tcp, true)], 2500, |result| *result,
         ).await.unwrap();
-        assert_eq!(result, ("TCP", true));
+        assert_eq!(result, (TransportKind::Tcp, true));
         assert_eq!(start.elapsed(), Duration::from_millis(40));
     }
 }

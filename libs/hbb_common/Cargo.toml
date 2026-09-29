@@ -77,6 +77,10 @@ nearlink-engine = { path = "../../../nearLink/crates/nearlink-engine" }
 # For `MAX_PAYLOAD`: the transport has to split frames itself, and sizing that split from a literal
 # would silently break when the protocol's allowance changes.
 nearlink-protocol = { path = "../../../nearLink/crates/nearlink-protocol" }
+# The composition kernel. Which transports exist here is data rather than a compile-time fact, and
+# `transport_host` is where that data is held — see its module docs for what it deliberately cannot
+# reach (the session encryption, the identity handshake, the authorization path).
+nearlink-context = { path = "../../../nearLink/crates/nearlink-context" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 mac_address = "1.1"

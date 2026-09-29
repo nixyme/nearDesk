@@ -74,3 +74,15 @@ pub mod video_instrument;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+
+/// The switch that makes a session run over nearLink instead of RustDesk's own transports.
+///
+/// A module of its own rather than edits inside `client` and `rendezvous_mediator`, because the
+/// question it answers — *which transport, and is that allowed* — is one question, and splitting it
+/// across the two call sites is how the two ends end up disagreeing about it.
+mod nearlink_transport;
+// This machine's transport composition: the catalogue and the file that decides which of
+// them are mounted. Public because the diagnosis and the tests ask it questions.
+pub mod transport_composition;
+// Which encoder this machine uses, as a composed preference order (`encoder-composition.json`).
+pub mod encoder_composition;

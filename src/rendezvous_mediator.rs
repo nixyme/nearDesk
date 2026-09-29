@@ -910,6 +910,40 @@ impl RendezvousMediator {
             ph.control_permissions.clone().into_option(),
             ph.controlled_context.clone().into_option(),
         );
+        // ── nearLink, when switched on, is tried before every transport below ──────────────────
+        //
+        // Ahead of the WebRTC answerer and the v6 listener on purpose: those exist to serve the
+        // legacy direct attempts, and building an ICE responder for a connection that is about to
+        // arrive over nearlink is work whose only effect is a socket that has to be torn down. When
+        // the accept does not produce a link the whole function runs on unchanged, so the switch
+        // costs a delay on failure rather than a lost capability.
+        if crate::nearlink_transport::mode() != crate::nearlink_transport::Mode::Off {
+            if relay {
+                // `relay` is force_relay or a proxy, both of which exist to keep this machine's
+                // address off the wire; a direct transport is what they forbid. The peer asked for
+                // it, so the legacy relay path below is the answer.
+                log::warn!(
+                    "nearLink transport is enabled but this request must be relayed \
+                     (force_relay: {}, proxy: {}); using the legacy path",
+                    ph.force_relay,
+                    local_proxy
+                );
+            } else {
+                match crate::nearlink_transport::accept_for_session(
+                    peer_addr,
+                    peer_addr_v6,
+                    server.clone(),
+                    meta.clone(),
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) => log::warn!(
+                        "nearLink did not produce a link ({e}); falling back to the legacy transports"
+                    ),
+                }
+            }
+        }
         // The controller's force_relay alone does not say whether ICE must be Relay-only; its
         // offer envelope does. `ice_policy: "all"` means the relay was forced by the transport
         // (ws), so answer with full ICE and let a direct pair form.

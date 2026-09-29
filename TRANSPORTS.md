@@ -1,0 +1,42 @@
+# 可挂载传输（这台机器能被组成成什么）
+
+> nearDesk 侧的那一级组成。**产品由传输组成，一个传输由手段组成**——手段那一级的目录在
+> nearLink 的 `CATALOGUE.md`，两级的文件也不同（`transport-composition.json` vs `composition.json`）。
+> **防漂移**：`cargo test -p rustdesk --lib the_transport_doc_is_current` 核对本文与
+> `src/transport_composition.rs` 的 `CATALOGUE` 一致。
+
+| 名字 | 是什么 | 可用性读的设置 |
+|---|---|---|
+| `udp-punch` | UDP 打洞：两侧互探直到一方抵达 | `enable-udp-punch` |
+| `tcp-punch` | TCP 打洞：给过 TCP、丢 UDP 的网络 | `enable-tcp-punch` |
+| `ipv6-punch` | 优先走可用的公网 IPv6 路径 | `enable-ipv6-punch` |
+| `webrtc` | WebRTC：只剩 TURN/STUN 路径时 | `enable-webrtc` |
+| `nearlink` | nearlink 链路：打洞路径 + 引擎自身认证加密 | 复用 `enable-udp-punch`（它本质就是一条 UDP 打洞直连；无独立开关） |
+
+## 组成文件
+
+位置：产品配置目录下的 `transport-composition.json`（`Config::path(...)`）。
+
+```json
+{ "version": 1, "mount": ["nearlink", "udp-punch", "tcp-punch"] }
+```
+
+- `mount` **缺失** = 内置集（目录里全部）——默认行为与历史一致；
+- `mount: []` = 什么都不挂；
+- 未知名字**逐名拒绝并列出本构建有什么**；
+- 文件读不了 → **报告原因并回落内置集**（不因一个逗号拒绝连接，也不静默忽略）。
+
+## 与设置的关系（**交集**）
+
+闸门是 `设置 && 组成面`：
+
+- **组成面能拿走能力**：不挂 = 这台机器没有它，环境变量也开不出来；
+- **组成面不能打开用户关掉的开关**：用户关了 UDP 打洞，挂载它也不会生效。
+
+一句话：用户的选择是地板，组成面是进一步的限制。
+
+## nearlink 传输的开关
+
+`NEARDESK_TRANSPORT` 环境变量是**策略**（`nearlink` = 优先、`nearlink-strict` = 只用它），
+**结构**答案（这台机器有没有 nearlink）先问组成面。组成面没挂 nearlink 时，即使用户设了变量，
+`mode()` 也返回 `Off` **并打一条 warn**——一个什么都不做的开关比没有开关更糟。

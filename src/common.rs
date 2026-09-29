@@ -1218,28 +1218,64 @@ pub fn is_public(url: &str) -> bool {
     host == "rustdesk.com" || host.ends_with(".rustdesk.com")
 }
 
+/// Whether TCP punching may be used here: the user's setting **and** this machine's composition.
+///
+/// Two answers combined, and they are different kinds of answer. The setting is the user's, read
+/// through the same `get_local_option` it always was. The composition is the build's and this
+/// machine's: a transport that is not mounted does not exist for this machine, and no environment
+/// variable turns it on. A composition can therefore **take a transport away; it cannot grant one
+/// the user turned off** — the intersection, so the user's choice stays a floor.
+///
+/// Default behaviour is unchanged: with no composition file, every transport is mounted.
 pub fn get_tcp_punch_enabled() -> bool {
+    tcp_punch_setting() && crate::transport_composition::transport_available("tcp-punch")
+}
+
+/// The user's TCP-punch setting alone, without the composition.
+///
+/// Separate from the gate above so that the composition's own availability predicate (which reads
+/// this) cannot recurse into the gate that consults the composition.
+pub fn tcp_punch_setting() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_TCP_PUNCH,
         &get_local_option(keys::OPTION_ENABLE_TCP_PUNCH),
     )
 }
 
+/// Whether UDP punching may be used here: see [`get_tcp_punch_enabled`] for how the two answers
+/// combine.
 pub fn get_udp_punch_enabled() -> bool {
+    udp_punch_setting() && crate::transport_composition::transport_available("udp-punch")
+}
+
+/// The user's UDP-punch setting alone, without the composition.
+pub fn udp_punch_setting() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_UDP_PUNCH,
         &get_local_option(keys::OPTION_ENABLE_UDP_PUNCH),
     )
 }
 
+/// Whether IPv6 punching may be used here: see [`get_tcp_punch_enabled`].
 pub fn get_ipv6_punch_enabled() -> bool {
+    ipv6_punch_setting() && crate::transport_composition::transport_available("ipv6-punch")
+}
+
+/// The user's IPv6-punch setting alone, without the composition.
+pub fn ipv6_punch_setting() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_IPV6_PUNCH,
         &get_local_option(keys::OPTION_ENABLE_IPV6_PUNCH),
     )
 }
 
+/// Whether WebRTC may be used here: see [`get_tcp_punch_enabled`].
 pub fn get_webrtc_enabled() -> bool {
+    webrtc_setting() && crate::transport_composition::transport_available("webrtc")
+}
+
+/// The user's WebRTC setting alone, without the composition.
+pub fn webrtc_setting() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_WEBRTC,
         &get_local_option(keys::OPTION_ENABLE_WEBRTC),
