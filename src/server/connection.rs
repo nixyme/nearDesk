@@ -3597,6 +3597,25 @@ impl Connection {
                             }
                         }
                     }
+                    // A quick transfer (drop-to-send) names the inbox, not a directory. Resolved
+                    // here, before every later consumer, so path validation below judges the
+                    // real destination — and so the Receive branch and the Android check cannot
+                    // disagree about which string they are looking at.
+                    let quick_receive =
+                        matches!(&fa.union, Some(file_action::Union::Receive(r)) if r.path == fs::QUICK_INBOX);
+                    if quick_receive
+                        && crate::get_builtin_option(keys::OPTION_QUICK_TRANSFER) == "N"
+                    {
+                        if let Some(file_action::Union::Receive(r)) = fa.union.as_ref() {
+                            self.send(fs::new_error(r.id, "quick-transfer-disabled", 0)).await;
+                        }
+                        return true;
+                    }
+                    let quick_dest = if quick_receive {
+                        Some(fs::get_string(&fs::inbox_dir()))
+                    } else {
+                        None
+                    };
                     if handle_fa {
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
@@ -3655,7 +3674,9 @@ impl Connection {
                                     }
                                 }
                                 Some(file_action::Union::Receive(r)) => {
-                                    Some((r.path.as_str(), r.id, false))
+                                    // The inbox marker, when present, has already been
+                                    // resolved; the check must judge the real destination.
+                                    Some((quick_dest.as_deref().unwrap_or(r.path.as_str()), r.id, false))
                                 }
                                 Some(file_action::Union::RemoveDir(d)) => {
                                     Some((d.path.as_str(), d.id, false))
@@ -3820,7 +3841,7 @@ impl Connection {
                                     &self.lr.version,
                                 ));
                                 self.send_fs(ipc::FS::NewWrite {
-                                    path: r.path.clone(),
+                                    path: quick_dest.clone().unwrap_or_else(|| r.path.clone()),
                                     id: r.id,
                                     file_num: r.file_num,
                                     files: r
@@ -3830,10 +3851,9 @@ impl Connection {
                                         .map(|f| (f.name, f.modified_time))
                                         .collect(),
                                     overwrite_detection: od,
-                                    // Quick transfers are not wired at this seam yet (the
-                                    // QUICK_INBOX marker resolution lands with the drop-to-send
-                                    // feature); regular transfers never dedup.
-                                    auto_dedup: false,
+                                    // Quick transfers land collisions as timestamped copies
+                                    // receiver-side; the headless sender has no one to ask.
+                                    auto_dedup: quick_receive,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
