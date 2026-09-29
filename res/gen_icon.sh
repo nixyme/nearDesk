@@ -1,8 +1,6 @@
 #!/bin/bash
-for size in 16 32 64 128 256 512 1024; do
-    #inkscape -z -o $size.png -w $size -h $size icon.svg >/dev/null 2>/dev/null
-    convert icon.png -resize ${size}x${size} app_icon_$size.png
-done
-# from ImageMagick
-convert 16.png 32.png 48.png 128.png 256.png -colors 256 icon.ico
-#/bin/rm 16.png 32.png 48.png 128.png 256.png
+# 上游那份"用 ImageMagick 从一张 PNG 缩出所有尺寸"的做法已作废：那样小尺寸会失去
+# 逐档调过的光学缝（见 res/brand/README.md「小尺寸的光学缝」），而且本机没有 ImageMagick。
+#
+# 图标现在由 res/brand 的生成器产出（Python + Pillow，不需要矢量工具）：
+exec python "$(dirname "$0")/brand/gen.py" icons "$@"
