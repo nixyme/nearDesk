@@ -13,6 +13,7 @@ import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../models/peer_model.dart';
 import '../../models/quick_transfer_model.dart';
+import '../../utils/multi_window_manager.dart' show openConversationWindow;
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
@@ -607,6 +608,21 @@ abstract class BasePeerCard extends StatelessWidget {
   }
 
   @protected
+  MenuEntryBase<String> _conversationAction(BuildContext context) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text(
+        translate('Conversation'),
+        style: style,
+      ),
+      proc: () {
+        openConversationWindow(peer.id);
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
   MenuEntryBase<String> _viewCameraAction(BuildContext context) {
     return _connectCommonAction(
       context,
@@ -983,6 +999,7 @@ class RecentPeerCard extends BasePeerCard {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      _conversationAction(context),
       _viewCameraAction(context),
       _terminalAction(context),
     ];
@@ -1048,6 +1065,7 @@ class FavoritePeerCard extends BasePeerCard {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      _conversationAction(context),
       _viewCameraAction(context),
       _terminalAction(context),
     ];
@@ -1108,6 +1126,7 @@ class DiscoveredPeerCard extends BasePeerCard {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      _conversationAction(context),
       _viewCameraAction(context),
       _terminalAction(context),
     ];
@@ -1167,6 +1186,7 @@ class AddressBookPeerCard extends BasePeerCard {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      _conversationAction(context),
       _viewCameraAction(context),
       _terminalAction(context),
     ];
@@ -1324,6 +1344,7 @@ class MyGroupPeerCard extends BasePeerCard {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      _conversationAction(context),
       _viewCameraAction(context),
       _terminalAction(context),
     ];

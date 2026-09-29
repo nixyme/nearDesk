@@ -43,6 +43,14 @@ class QuickTransferManager {
     await session.enqueue(paths);
   }
 
+  /// Sends one line of text over the same hidden session (Misc.chat_message; the server
+  /// dispatches it generically and records the receiving side's history itself).
+  Future<void> sendText(String peer, String text) async {
+    if (peer.isEmpty || text.isEmpty) return;
+    final session = _sessions[peer] ?? _newSession(peer);
+    await session.sendText(text);
+  }
+
   _QuickSendSession _newSession(String peer) {
     final s = _QuickSendSession(peer);
     _sessions[peer] = s;
@@ -66,6 +74,7 @@ class _QuickSendSession {
   late final FFI _ffi;
   final Map<int, String> _jobToHistory = {};
   final List<_PendingDrop> _queue = [];
+  final List<(String, String)> _textQueue = []; // (text, history id)
   bool _started = false;
   bool _sent = false;
   Timer? _idleClose;
@@ -74,6 +83,35 @@ class _QuickSendSession {
   int _nextJobId = 1;
 
   _QuickSendSession(this.peer);
+
+  Future<void> sendText(String text) async {
+    _idleClose?.cancel();
+    _startIfNeeded();
+    final rec = bind.mainConversationAppend(
+        peer: peer,
+        entry: ConversationEntry(
+          id: '',
+          ts: 0,
+          dir: 'out',
+          kind: 'text',
+          text: text,
+          items: [],
+          size: 0,
+          status: kConvStatusSending,
+        ));
+    if (!_sent) {
+      _textQueue.add((text, rec.id));
+    } else {
+      await _doSendText(text, rec.id);
+    }
+    _armConnectDeadline();
+  }
+
+  Future<void> _doSendText(String text, String historyId) async {
+    await bind.sessionSendChat(sessionId: _ffi.sessionId, text: text);
+    bind.mainConversationSetStatus(
+        peer: peer, entryId: historyId, status: kConvStatusSent);
+  }
 
   Future<void> enqueue(List<String> paths) async {
     _idleClose?.cancel();
@@ -122,7 +160,13 @@ class _QuickSendSession {
   }
 
   void _flushIfReady() {
-    if (!_sent || _queue.isEmpty) return;
+    if (!_sent) return;
+    final texts = List<(String, String)>.from(_textQueue);
+    _textQueue.clear();
+    for (final (text, historyId) in texts) {
+      _doSendText(text, historyId);
+    }
+    if (_queue.isEmpty) return;
     final drops = List<_PendingDrop>.from(_queue);
     _queue.clear();
     for (final d in drops) {

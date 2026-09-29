@@ -18,6 +18,7 @@ enum WindowType {
   ViewCamera,
   PortForward,
   Terminal,
+  Conversation,
   Unknown
 }
 
@@ -36,6 +37,8 @@ extension Index on int {
         return WindowType.PortForward;
       case 5:
         return WindowType.Terminal;
+      case 6:
+        return WindowType.Conversation;
       default:
         return WindowType.Unknown;
     }
@@ -47,6 +50,21 @@ class MultiWindowCallResult {
   dynamic result;
 
   MultiWindowCallResult(this.windowId, this.result);
+}
+
+/// Opens the per-peer conversation window (drop-to-send history + composer). One window per
+/// call for v1 — the conversation is also reachable from every peer card's menu.
+Future<void> openConversationWindow(String peerId) async {
+  final msg = jsonEncode({'type': WindowType.Conversation.index, 'id': peerId});
+  final window = await DesktopMultiWindow.createWindow(msg);
+  if (isWindows) {
+    window.setInitBackgroundColor(Colors.white);
+  }
+  window
+    ..setFrame(const Offset(0, 0) & const Size(460, 580))
+    ..center()
+    ..setTitle(getWindowNameWithId(peerId, overrideType: WindowType.Conversation));
+  window.show();
 }
 
 /// Window Manager
@@ -415,6 +433,9 @@ class RustDeskMultiWindowManager {
         return _portForwardWindows;
       case WindowType.Terminal:
         return _terminalWindows;
+      // Conversation windows are not session-tracked (v1): each open is its own window.
+      case WindowType.Conversation:
+        return [];
       case WindowType.Unknown:
         break;
     }
@@ -439,6 +460,8 @@ class RustDeskMultiWindowManager {
         break;
       case WindowType.Terminal:
         _terminalWindows.clear();
+      case WindowType.Conversation:
+        break;
       case WindowType.Unknown:
         break;
     }

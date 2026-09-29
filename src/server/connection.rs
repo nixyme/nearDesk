@@ -3885,6 +3885,27 @@ impl Connection {
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
+                                // A quick transfer arriving here is conversation history on
+                                // the receiving side ('in', already landed — the write job
+                                // dedups collisions on its own). Names: the file list when it
+                                // carries them, else the name the marker path ends with.
+                                // Collected before the audit below, which moves the list.
+                                let quick_names: Option<Vec<String>> = quick_dest.as_ref().map(|dest| {
+                                    let names: Vec<String> = r
+                                        .files
+                                        .iter()
+                                        .map(|f| f.name.clone())
+                                        .filter(|n| !n.is_empty())
+                                        .collect();
+                                    if names.is_empty() {
+                                        std::path::Path::new(dest)
+                                            .file_name()
+                                            .map(|n| vec![n.to_string_lossy().to_string()])
+                                            .unwrap_or_default()
+                                    } else {
+                                        names
+                                    }
+                                });
                                 self.post_file_audit(
                                     FileAuditType::RemoteReceive,
                                     &r.path,
@@ -3892,6 +3913,29 @@ impl Connection {
                                     json!({}),
                                 );
                                 self.file_transferred = true;
+                                if let Some(items) = quick_names {
+                                    let kind = if items
+                                        .first()
+                                        .map(|n| n.contains('/') || n.contains('\\'))
+                                        .unwrap_or(false)
+                                    {
+                                        crate::conversation::KIND_FOLDER
+                                    } else {
+                                        crate::conversation::KIND_FILE
+                                    };
+                                    let _ = crate::conversation::append(
+                                        &self.lr.my_id,
+                                        crate::conversation::ConversationRecord {
+                                            dir: crate::conversation::DIR_IN.to_string(),
+                                            kind: kind.to_string(),
+                                            items,
+                                            size: r.total_size,
+                                            status: crate::conversation::STATUS_RECEIVED
+                                                .to_string(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
                             }
                             Some(file_action::Union::RemoveDir(d)) => {
                                 self.send_fs(ipc::FS::RemoveDir {
@@ -4031,7 +4075,21 @@ impl Connection {
                         }
                     }
                     Some(misc::Union::ChatMessage(c)) => {
-                        self.send_to_cm(ipc::Data::ChatMessage { text: c.text });
+                        self.send_to_cm(ipc::Data::ChatMessage { text: c.text.clone() });
+                        // The conversation's other half: text arriving over a quick-transfer
+                        // session is history the conversation window will show, so it is
+                        // recorded where the window reads from. Failures are noise, not
+                        // errors — the chat itself was already delivered to the CM.
+                        let _ = crate::conversation::append(
+                            &self.lr.my_id,
+                            crate::conversation::ConversationRecord {
+                                dir: crate::conversation::DIR_IN.to_string(),
+                                kind: crate::conversation::KIND_TEXT.to_string(),
+                                text: c.text,
+                                status: crate::conversation::STATUS_RECEIVED.to_string(),
+                                ..Default::default()
+                            },
+                        );
                         self.chat_unanswered = true;
                         self.update_auto_disconnect_timer();
                     }
