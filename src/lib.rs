@@ -85,4 +85,7 @@ mod nearlink_transport;
 // them are mounted. Public because the diagnosis and the tests ask it questions.
 pub mod transport_composition;
 // Which encoder this machine uses, as a composed preference order (`encoder-composition.json`).
+// Per-peer conversation history (quick transfer's log): JSONL under config/peers/, folded
+// last-wins. The UI reads it through the FFI wrappers in `flutter_ffi`.
+pub mod conversation;
 pub mod encoder_composition;

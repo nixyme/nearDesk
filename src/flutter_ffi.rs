@@ -1121,6 +1121,70 @@ pub fn main_get_lan_peers() -> String {
     serde_json::to_string(&get_lan_peers()).unwrap_or_default()
 }
 
+// ---- Conversation history (quick transfer, task 19 B4) ----
+//
+// The store lives in `crate::conversation` (JSONL under config/peers/, last-wins folding);
+// these wrappers are only the bridge surface. One Dart-facing struct mirrors the record so
+// neither side reaches into the other's types.
+
+#[derive(Default, Debug, Clone)]
+pub struct ConversationEntry {
+    pub id: String,
+    pub ts: i64,
+    pub dir: String,
+    pub kind: String,
+    pub text: String,
+    pub items: Vec<String>,
+    pub size: u64,
+    pub status: String,
+}
+
+impl From<crate::conversation::ConversationRecord> for ConversationEntry {
+    fn from(r: crate::conversation::ConversationRecord) -> Self {
+        Self {
+            id: r.id,
+            ts: r.ts,
+            dir: r.dir,
+            kind: r.kind,
+            text: r.text,
+            items: r.items,
+            size: r.size,
+            status: r.status,
+        }
+    }
+}
+
+impl From<ConversationEntry> for crate::conversation::ConversationRecord {
+    fn from(e: ConversationEntry) -> Self {
+        Self {
+            id: e.id,
+            ts: e.ts,
+            dir: e.dir,
+            kind: e.kind,
+            text: e.text,
+            items: e.items,
+            size: e.size,
+            status: e.status,
+        }
+    }
+}
+
+pub fn main_conversation_load(peer: String) -> SyncReturn<Vec<ConversationEntry>> {
+    SyncReturn(crate::conversation::load(&peer).into_iter().map(Into::into).collect())
+}
+
+pub fn main_conversation_append(peer: String, entry: ConversationEntry) -> SyncReturn<ConversationEntry> {
+    SyncReturn(crate::conversation::append(&peer, entry.into()).map(Into::into).unwrap_or_default())
+}
+
+pub fn main_conversation_set_status(peer: String, entry_id: String, status: String) -> SyncReturn<bool> {
+    SyncReturn(crate::conversation::set_status(&peer, &entry_id, &status).is_ok())
+}
+
+pub fn main_conversation_clear(peer: String) -> SyncReturn<bool> {
+    SyncReturn(crate::conversation::clear(&peer).is_ok())
+}
+
 pub fn main_get_connect_status() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

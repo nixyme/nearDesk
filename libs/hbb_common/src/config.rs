@@ -1696,7 +1696,7 @@ impl Config {
     }
 }
 
-const PEERS: &str = "peers";
+pub const PEERS: &str = "peers";
 
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
