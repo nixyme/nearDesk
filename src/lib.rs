@@ -88,4 +88,7 @@ pub mod transport_composition;
 // Per-peer conversation history (quick transfer's log): JSONL under config/peers/, folded
 // last-wins. The UI reads it through the FFI wrappers in `flutter_ffi`.
 pub mod conversation;
+// Folder synchronization engine (task 20): scan/index/diff/ignore/landing are the pure core;
+// transport (S2), watching (S3) and UI (S4) drive it from outside.
+pub mod sync;
 pub mod encoder_composition;
