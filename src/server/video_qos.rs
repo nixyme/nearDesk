@@ -297,6 +297,149 @@ struct UserData {
     latency_guard: latency_guard::Guard,
 }
 
+/// The QoS controller's policy numbers, as a deployment may set them.
+///
+/// ## What is here, and what is deliberately not
+///
+/// These are the numbers a machine or a network can legitimately disagree about: the frame-rate
+/// floor an idle screen is held to, the ceiling a recovered session may climb back to, the rate
+/// ratio called "balanced" and the one called "as cheap as it gets". Every default here equals the
+/// constant it replaced, so landing this struct changes no session's behaviour; what it adds is that
+/// a deployment can change them without a rebuild.
+///
+/// What is *not* here is the priority stack itself: input latency first, then a guaranteed frame
+/// rate, then picture quality (`需求/需求01-体验优先级与资源策略.md`). That is the product's soul
+/// rather than a preference, and there is no field for it — a file that tried to say "quality before
+/// latency" would be naming a key this struct does not have, and would be refused as unknown rather
+/// than quietly ignored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QosPolicy {
+    /// Lowest frame rate the controller will settle on.
+    pub min_fps: u32,
+    /// Highest frame rate it will accept.
+    pub max_fps: u32,
+    /// Below this many frames in a cadence window, a stalled-but-sending screen is suspected.
+    pub floor_fps: usize,
+    /// The frame-rate ceiling for viewers without an explicit one.
+    pub tier_high_fps: u32,
+    /// The rate ratio the controller treats as balanced.
+    pub br_balanced: f32,
+    /// The lowest rate ratio it will go to.
+    pub br_speed: f32,
+}
+
+impl Default for QosPolicy {
+    fn default() -> Self {
+        // Every one of these is the constant that was hard-coded before this struct existed.
+        Self {
+            min_fps: MIN_FPS,
+            max_fps: MAX_FPS,
+            floor_fps: FLOOR_FPS,
+            tier_high_fps: FPS_TIER_HIGH,
+            br_balanced: BR_BALANCED,
+            br_speed: BR_SPEED,
+        }
+    }
+}
+
+/// The composition file's name.
+pub const QOS_COMPOSITION_FILE: &str = "qos-composition.json";
+
+/// What a composition file may say.
+///
+/// Unknown keys are refused, which is what keeps the priority stack unreachable: there is no field
+/// for it, so naming it is an error rather than a setting that silently does nothing.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QosComposition {
+    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    floor_fps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier_high_fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    br_balanced: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    br_speed: Option<f32>,
+}
+
+/// The policy in force: the built-in numbers, plus whatever this machine's file overrides.
+///
+/// Read once per process. The controller consults it on every adjustment, which happens per report
+/// rather than per frame — but a file read per adjustment would still be a file read on the
+/// session's path, so it is cached, and the cache is what makes "read the file once" a fact rather
+/// than a hope.
+pub fn qos_policy() -> QosPolicy {
+    use std::sync::OnceLock;
+    static POLICY: OnceLock<QosPolicy> = OnceLock::new();
+    *POLICY.get_or_init(load_qos_policy)
+}
+
+/// The loader, exposed for tests that need to exercise the file path without the process-wide cache.
+pub(crate) fn load_qos_policy() -> QosPolicy {
+    policy_from(hbb_common::config::Config::path(QOS_COMPOSITION_FILE))
+}
+
+/// The file-reading half, so a test can point it at a scratch directory.
+pub(crate) fn policy_from(path: std::path::PathBuf) -> QosPolicy {
+    let mut policy = QosPolicy::default();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return policy; // No file is the normal state.
+    };
+    let composition: QosComposition = match serde_json::from_str(&raw) {
+        Ok(composition) => composition,
+        Err(e) => {
+            // Reported and ignored: an unreadable policy file must not stop a session from running.
+            // Refusing the session would trade a diagnostic for an outage — the same trade the
+            // transport and encoder compositions make.
+            eprintln!("qos composition: {path:?} is not readable ({e}); using the built-in policy");
+            return policy;
+        }
+    };
+    if composition.version != 1 {
+        eprintln!(
+            "qos composition: format version {} is not 1; using the built-in policy",
+            composition.version
+        );
+        return policy;
+    }
+    if let Some(v) = composition.min_fps {
+        policy.min_fps = v;
+    }
+    if let Some(v) = composition.max_fps {
+        policy.max_fps = v;
+    }
+    if let Some(v) = composition.floor_fps {
+        policy.floor_fps = v;
+    }
+    if let Some(v) = composition.tier_high_fps {
+        policy.tier_high_fps = v;
+    }
+    if let Some(v) = composition.br_balanced {
+        policy.br_balanced = v;
+    }
+    if let Some(v) = composition.br_speed {
+        policy.br_speed = v;
+    }
+    // A ceiling below the floor makes every clamp downstream nonsense; refusing the combination and
+    // keeping the defaults is the honest response to a file that contradicts itself.
+    if policy.max_fps < policy.min_fps {
+        eprintln!(
+            "qos composition: max_fps ({}) is below min_fps ({}); using the built-in policy",
+            policy.max_fps, policy.min_fps
+        );
+        return QosPolicy::default();
+    }
+    eprintln!("qos composition: policy overridden by {path:?}: {policy:?}");
+    policy
+}
+
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
@@ -306,6 +449,8 @@ struct DisplayData {
 
 // Main QoS controller structure
 pub struct VideoQoS {
+    /// The policy numbers in force: built-in defaults, or this machine's overrides.
+    policy: QosPolicy,
     quality_first: bool,
     valve_steps: u8,
     last_input_at: Option<Instant>,
@@ -325,20 +470,22 @@ pub struct VideoQoS {
 
 impl Default for VideoQoS {
     fn default() -> Self {
+        let policy = qos_policy();
         VideoQoS {
+            policy,
             quality_first: false,
             valve_steps: 0,
             last_input_at: None,
             cadence_short: 0,
             fps: FPS,
-            ratio: BR_BALANCED,
+            ratio: policy.br_balanced,
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
-            content_tier_fps: FPS_TIER_HIGH,
+            content_tier_fps: policy.tier_high_fps,
             #[cfg(test)]
             test_now: None,
         }
@@ -389,7 +536,7 @@ impl VideoQoS {
     // Get current FPS within valid range
     pub fn fps(&self) -> u32 {
         let fps = self.fps;
-        if fps >= MIN_FPS && fps <= MAX_FPS {
+        if fps >= self.policy.min_fps && fps <= self.policy.max_fps {
             fps
         } else {
             FPS
@@ -411,11 +558,11 @@ impl VideoQoS {
         if self.quality_first {
             let base = self.latest_quality().ratio().max(BR_BEST);
             let valve = VALVE_FACTOR.powi(self.valve_steps as i32);
-            let ratio = (base * valve).max(BR_SPEED);
+            let ratio = (base * valve).max(self.policy.br_speed);
             return self.qf_latency_cap().map_or(ratio, |cap| ratio.min(cap));
         }
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
-            self.ratio = BR_BALANCED;
+            self.ratio = self.policy.br_balanced;
         }
         self.ratio
     }
@@ -471,7 +618,7 @@ impl VideoQoS {
         if self.quality_first {
             return;
         }
-        if fps < MIN_FPS || fps > MAX_FPS {
+        if fps < self.policy.min_fps || fps > self.policy.max_fps {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
@@ -483,7 +630,7 @@ impl VideoQoS {
         if self.quality_first {
             return;
         }
-        if fps < MIN_FPS || fps > MAX_FPS {
+        if fps < self.policy.min_fps || fps > self.policy.max_fps {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
@@ -543,7 +690,7 @@ impl VideoQoS {
         if !self.quality_first {
             return;
         }
-        if sends > 0 && sends < FLOOR_FPS && idle_ticks == 0 {
+        if sends > 0 && sends < self.policy.floor_fps && idle_ticks == 0 {
             self.cadence_short = self.cadence_short.saturating_add(1);
             if self.cadence_short >= CADENCE_CONFIRM {
                 self.cadence_short = 0;
@@ -612,7 +759,7 @@ impl VideoQoS {
         // For bad network, small fps means quick reaction and high quality
         let (min_fps, normal_fps) = if target_ratio >= BR_BEST {
             (8, 16)
-        } else if target_ratio >= BR_BALANCED {
+        } else if target_ratio >= self.policy.br_balanced {
             (10, 20)
         } else {
             (12, 24)
@@ -714,7 +861,7 @@ impl VideoQoS {
             reduce_bitrate = bitrate_first
                 && user.delay.needs_bitrate_reduction()
                 && user.delay.replies_after_bitrate_reduction.is_none();
-            fps = fps.clamp(MIN_FPS, user_cap);
+            fps = fps.clamp(self.policy.min_fps, user_cap);
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
@@ -841,7 +988,7 @@ impl VideoQoS {
             .map(|u| self.user_fps_cap(u))
             .min()
             .unwrap_or(FPS)
-            .clamp(MIN_FPS, MAX_FPS)
+            .clamp(self.policy.min_fps, self.policy.max_fps)
     }
 
     // The frame rate ceiling this viewer's target may grow to: their explicit
@@ -856,7 +1003,7 @@ impl VideoQoS {
                 fps = auto_adjust_fps;
             }
         }
-        fps.clamp(MIN_FPS, MAX_FPS)
+        fps.clamp(self.policy.min_fps, self.policy.max_fps)
     }
 
     // Get latest quality settings from all users
@@ -897,7 +1044,7 @@ impl VideoQoS {
                 min.max(BR_MIN)
             }
             Quality::Balanced => {
-                let mut min = (BR_BALANCED / 2.0).min(0.4);
+                let mut min = (self.policy.br_balanced / 2.0).min(0.4);
                 if let Some(ratio_1mbps) = ratio_1mbps {
                     if min > ratio_1mbps {
                         min = ratio_1mbps;
@@ -981,7 +1128,7 @@ impl VideoQoS {
         if let Some(ratio_add_150kbps) = ratio_add_150kbps {
             if v > ratio_add_150kbps
                 && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
+                && current_ratio >= self.policy.br_speed
             {
                 v = ratio_add_150kbps;
             }
@@ -1031,7 +1178,7 @@ impl VideoQoS {
         }
 
         // Ensure fps stays within valid range
-        self.fps = fps.clamp(MIN_FPS, highest_fps);
+        self.fps = fps.clamp(self.policy.min_fps, highest_fps);
     }
 }
 
@@ -1222,4 +1369,78 @@ mod tests {
     mod startup;
     mod tier;
     mod quality_first;
+}
+
+#[cfg(test)]
+mod qos_policy_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("neardesk-qos-policy-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(QOS_COMPOSITION_FILE)
+    }
+
+    #[test]
+    fn the_defaults_are_the_constants_they_replaced() {
+        // Landing a policy struct must not change one number. If this fails, composition changed a
+        // session's behaviour, which is the one thing it must never do by default.
+        let policy = QosPolicy::default();
+        assert_eq!(policy.min_fps, MIN_FPS);
+        assert_eq!(policy.max_fps, MAX_FPS);
+        assert_eq!(policy.floor_fps, FLOOR_FPS);
+        assert_eq!(policy.tier_high_fps, FPS_TIER_HIGH);
+        assert_eq!(policy.br_balanced, BR_BALANCED);
+        assert_eq!(policy.br_speed, BR_SPEED);
+    }
+
+    #[test]
+    fn no_file_means_the_built_in_policy() {
+        let missing = std::env::temp_dir().join("neardesk-qos-policy-absent").join(QOS_COMPOSITION_FILE);
+        assert_eq!(policy_from(missing), QosPolicy::default());
+    }
+
+    #[test]
+    fn a_file_overrides_only_what_it_names() {
+        let path = scratch("partial");
+        std::fs::write(&path, r#"{"version":1,"floor_fps":6}"#).unwrap();
+        let policy = policy_from(path);
+        assert_eq!(policy.floor_fps, 6, "the named knob moved");
+        assert_eq!(policy.min_fps, MIN_FPS, "and nothing else did");
+        assert_eq!(policy.tier_high_fps, FPS_TIER_HIGH);
+    }
+
+    #[test]
+    fn the_priority_stack_is_not_expressible() {
+        // The thing a composition file must *not* be able to say. There is no field for the priority
+        // stack, so a file naming it is refused as unknown — visibly, in the parse — rather than
+        // accepted and quietly ignored.
+        let path = scratch("priority");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"quality_first":true,"floor_fps":6}"#,
+        )
+        .unwrap();
+        let policy = policy_from(path);
+        assert_eq!(
+            policy,
+            QosPolicy::default(),
+            "a file that tries to state the priority stack is refused whole, not partly applied"
+        );
+    }
+
+    #[test]
+    fn a_file_that_contradicts_itself_falls_back_whole() {
+        let path = scratch("contradiction");
+        std::fs::write(&path, r#"{"version":1,"min_fps":240,"max_fps":10}"#).unwrap();
+        assert_eq!(policy_from(path), QosPolicy::default());
+    }
+
+    #[test]
+    fn a_future_format_version_is_refused_rather_than_misread() {
+        let path = scratch("future");
+        std::fs::write(&path, r#"{"version":99,"floor_fps":6}"#).unwrap();
+        assert_eq!(policy_from(path), QosPolicy::default());
+    }
 }

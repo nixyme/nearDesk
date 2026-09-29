@@ -97,30 +97,80 @@ impl Stage {
 ///
 /// `None` means instrumentation is off — the ordinary case — and every tap becomes a load of an
 /// atomic and a branch.
-static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+/// The open sink, when instrumentation is registered. Replaced wholesale on register/unregister.
+static SINK: OnceLock<Mutex<Option<Mutex<std::fs::File>>>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-fn sink() -> &'static Option<Mutex<std::fs::File>> {
-    SINK.get_or_init(|| {
-        // The path is taken from the environment so that the orchestrator decides where the evidence
-        // lands, and two roles on one machine can be told apart by file name.
-        let path = std::env::var("RUSTDESK_VIDEO_INSTRUMENT").ok()?;
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(f) => {
-                ENABLED.store(true, Ordering::Relaxed);
-                Some(Mutex::new(f))
-            }
-            // A path that cannot be opened disables instrumentation rather than failing the session:
-            // measurement must never cost the user a connection.
-            Err(_) => None,
+fn sink_cell() -> &'static Mutex<Option<Mutex<std::fs::File>>> {
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers the sink and returns the handle that removes it again.
+///
+/// Registration rather than a one-shot environment read, because instrumentation is a *contribution*
+/// like any other: it can be turned on, and it must be possible to turn it off again — a collector
+/// that keeps writing after the thing that wanted it has gone is a file growing in the user's
+/// directory for a reason nobody can name. The returned handle is the inverse; dropping it without
+/// calling it is safe under the same rule as the rest of the kernel: the *owner* decides.
+///
+/// Returns `None` when the path cannot be opened: measurement must never cost the user a session, so
+/// a bad path disables instrumentation instead of failing the connection.
+pub fn register(path: &std::path::Path) -> Option<InstrumentationHandle> {
+    let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
+    *sink_cell().lock().unwrap() = Some(Mutex::new(file));
+    ENABLED.store(true, Ordering::Relaxed);
+    Some(InstrumentationHandle { registered: true })
+}
+
+/// Turns instrumentation off and closes the sink.
+pub fn unregister() {
+    *sink_cell().lock().unwrap() = None;
+    ENABLED.store(false, Ordering::Relaxed);
+}
+
+/// The handle whose disposal unregisters. `dispose` is explicit, as everywhere else in this code
+/// base: a handle dropped by accident must not silently stop a measurement somebody is relying on.
+pub struct InstrumentationHandle {
+    registered: bool,
+}
+
+impl InstrumentationHandle {
+    /// Removes the sink. Idempotent.
+    pub fn dispose(mut self) {
+        if self.registered {
+            self.registered = false;
+            unregister();
         }
-    })
+    }
+
+    /// Whether this handle still owns the registration.
+    pub fn is_registered(&self) -> bool {
+        self.registered && ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+/// Registers the sink from `RUSTDESK_VIDEO_INSTRUMENT`, if it is set.
+///
+/// The environment stays the trigger it always was for the orchestrating side — the tool that runs
+/// the two ends decides where the evidence lands, and two roles on one machine are told apart by
+/// file name. What changed is that the effect is now registrable and removable rather than latched
+/// on first use forever.
+pub fn register_from_env() -> Option<InstrumentationHandle> {
+    let path = std::env::var("RUSTDESK_VIDEO_INSTRUMENT").ok()?;
+    register(std::path::Path::new(&path))
+}
+
+/// Whether a sink is open.
+///
+/// No longer initialises anything: a tap on a path nobody registered stays a load of an atomic and
+/// a branch, which is what makes instrumentation free when it is off.
+fn sink_present() -> bool {
+    ENABLED.load(Ordering::Relaxed)
 }
 
 /// Whether instrumentation is active. Cheap enough to call per frame.
 pub fn enabled() -> bool {
-    let _ = sink();
-    ENABLED.load(Ordering::Relaxed)
+    sink_present()
 }
 
 /// Milliseconds since the Unix epoch, for pairing records across machines.
@@ -149,7 +199,8 @@ pub fn tap(stage: Stage, pts: i64, display: i32) {
     if !enabled() {
         return;
     }
-    let Some(file) = sink() else { return };
+    let Ok(cell) = sink_cell().lock() else { return };
+    let Some(file) = cell.as_ref() else { return };
     let Ok(mut f) = file.lock() else { return };
 
     // Hand-written JSON rather than serde: this runs on the video path, and a derive-heavy
@@ -210,6 +261,39 @@ pub fn message_frame_pts(msg: &base::message_proto::Message) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registering_then_disposing_leaves_instrumentation_off_and_writing_stops() {
+        // The property this API exists for: a collector that keeps writing after the thing that
+        // wanted it has gone is a file growing in the user's directory for a reason nobody can
+        // name. Register, tap, unregister, tap — the second tap must not reach the file.
+        let dir = std::env::temp_dir().join("neardesk-instrument-register-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taps.jsonl");
+
+        assert!(!enabled(), "off until someone registers");
+        let handle = register(&path).expect("a writable path registers");
+        assert!(enabled());
+        tap(Stage::Captured, 7, 0);
+
+        handle.dispose();
+        assert!(!enabled(), "the handle's disposal turned it off");
+        tap(Stage::Captured, 8, 0);
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"pts\":7"), "the registered tap was written: {written}");
+        assert!(!written.contains("\"pts\":8"), "the tap after disposal was not: {written}");
+        assert_eq!(written.lines().count(), 1, "exactly one record");
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_opened_is_off_rather_than_fatal() {
+        // Measurement must never cost the user a session.
+        let missing = std::path::Path::new("Z:/no/such/directory/taps.jsonl");
+        assert!(register(missing).is_none());
+        assert!(!enabled());
+    }
 
     #[test]
     fn stage_tags_match_the_task_vocabulary() {

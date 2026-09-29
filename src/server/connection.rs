@@ -64,6 +64,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc as std_mpsc,
+        Arc,
     },
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -234,6 +235,12 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    /// Bounds what this connection's video queue may hold, and remembers to ask for a refresh when a
+    /// frame had to be dropped. Lives here, on the object that is registered as the video service's
+    /// subscriber, so the producer (`send` below, called by the video service) and the consumer (the
+    /// connection loop, via `conn.inner.video_backlog`) are the *same* budget by construction -- a
+    /// drop can never be recorded where nothing will notice it. See `video_backlog.rs`.
+    video_backlog: Arc<super::video_backlog::VideoBacklog>,
 }
 
 struct InputMouse {
@@ -460,7 +467,12 @@ pub struct Connection {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            video_backlog: Arc::new(super::video_backlog::VideoBacklog::default()),
+        }
     }
 }
 
@@ -486,6 +498,19 @@ impl Subscriber for ConnInner {
         } else {
             self.tx.as_mut()
         };
+        // Bound the video queue. This runs on the video service thread for every subscriber, so it
+        // must never block: refusing the frame is the only option that keeps one unresponsive
+        // connection from costing every other connection its latency. `reserve` returns false when
+        // the frame does not fit, and has already armed the refresh flag that repairs the predictor
+        // chain the drop breaks -- the two halves are deliberately not separable, because a drop
+        // without the refresh is silent, permanent corruption.
+        if tx_by_video
+            && !self
+                .video_backlog
+                .reserve(super::video_backlog::encoded_video_bytes(&msg))
+        {
+            return;
+        }
         tx.map(|tx| {
             allow_err!(tx.send((Instant::now(), msg)));
         });
@@ -560,6 +585,12 @@ impl Connection {
                 id,
                 tx: Some(tx),
                 tx_video: Some(tx_video),
+                // The one budget for this connection: the video service records a drop here through
+                // `ConnInner::send`, and the loop below reads the same object through `conn.inner`
+                // to drain the backlog and request the refresh that repairs the drop. Built here
+                // rather than in `ConnInner::new` only because this is the connection that owns a
+                // real video queue.
+                video_backlog: Arc::new(super::video_backlog::VideoBacklog::default()),
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -727,9 +758,55 @@ impl Connection {
         }
 
         let mut video_sender = video_sender::VideoSender::default();
+        // A clone of the same budget `conn.inner` hands the video service, so a refusal recorded by
+        // the producer is always visible to the loop below. Cloned only to keep `select!`'s borrow of
+        // this future off `conn`.
+        let video_backlog = conn.inner.video_backlog.clone();
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+
+                // The video queue refused a frame: the encoded stream this connection will receive
+                // now has a hole in its predictor chain that the client cannot detect (the transport
+                // is ordered, so a gap looks like nothing) and cannot ask about. So the host repairs
+                // it: discard the backlog the client is hopelessly behind on, and request a fresh
+                // keyframe over the existing refresh path.
+                //
+                // The discarding itself happens where the messages are dequeued (the `rx_video`
+                // branch below), not here: a `SwitchDisplay` shares this channel to stay ordered
+                // against video, and a video backlog must not be able to throw it away -- so the
+                // decision has to be made per message, at the only point where the type is known.
+                _ = video_backlog.notified() => {
+                    if video_backlog.take_overflow() {
+                        video_backlog.begin_flush();
+                        // The drop is already a fact; whether the refresh is granted now or on the
+                        // next window only changes when the picture heals, not whether it is wrong.
+                        //
+                        // The render check comes first so that a connection which is not rendering
+                        // (a file-transfer-only session) does not consume the rate-limit window for
+                        // a refresh it cannot use.
+                        let is_render = conn.should_handle_render_broadcast_message();
+                        let granted = is_render && video_backlog.claim_refresh(Instant::now());
+                        log::warn!(
+                            "#{} video queue overflow ({}); refresh {}",
+                            conn.inner.id,
+                            video_backlog.summary(),
+                            if !is_render {
+                                "not applicable: this connection is not rendering"
+                            } else if granted {
+                                "requested"
+                            } else {
+                                "rate-limited; will retry on the next window"
+                            }
+                        );
+                        if granted {
+                            // Refresh every display rather than a specific one: which display's frames
+                            // were refused is not known without inspecting them, and a refresh for a
+                            // display that is not streaming costs nothing.
+                            conn.refresh_video_display(None);
+                        }
+                    }
+                }
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
                 // told to go to make room, or past the grace for its authorization. Neither
@@ -1071,14 +1148,34 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv(), if video_sender.is_idle() && rx.is_empty() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                    let bytes = super::video_backlog::encoded_video_bytes(&value);
+                    // A control message (`SwitchDisplay`) shares this channel to stay ordered against
+                    // video, so it is never discarded by a video backlog -- and it ends the flush,
+                    // because anything after it is newer than the backlog being discarded.
+                    let is_video = matches!(value.union, Some(message::Union::VideoFrame(_)));
+                    if is_video && video_backlog.should_discard_video() {
+                        // Stale predicted video: delivering it would only add latency, and without the
+                        // frame that was refused its predictor chain is broken anyway. The refresh
+                        // requested above is what makes the picture correct again.
+                        video_backlog.release(bytes);
+                    } else {
+                        if !is_video {
+                            video_backlog.end_flush();
                         }
-                    }
-                    if let Err(err) = video_sender.start(&mut conn.stream, value).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
+                        // This frame leaves the queue, so its bytes go back to the budget. Released
+                        // before the send because the send can fail and close the connection: the
+                        // bytes must not stay counted against a queue that will never be drained
+                        // again.
+                        video_backlog.release(bytes);
+                        if !conn.video_ack_required {
+                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            }
+                        }
+                        if let Err(err) = video_sender.start(&mut conn.stream, value).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv(), if video_sender.is_idle() => {

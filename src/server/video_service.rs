@@ -1212,79 +1212,49 @@ fn setup_encoder(
 
 fn get_encoder_config(
     c: &CapturerInfo,
-    _name: String,
+    name: String,
     quality: f32,
     record: bool,
-    _portable_service: bool,
-    _source: VideoSource,
+    portable_service: bool,
+    source: VideoSource,
 ) -> EncoderCfg {
     #[cfg(all(windows, feature = "vram"))]
-    if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
-        log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
+    if portable_service || c.is_gdi() || source == VideoSource::Camera {
+        log::info!("gdi:{}, portable:{}", c.is_gdi(), portable_service);
+        VRamEncoder::set_not_use(name.clone(), true);
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
-    let negotiated_codec = Encoder::negotiated_codec();
-    match negotiated_codec {
-        CodecFormat::H264 | CodecFormat::H265 => {
-            #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
-                return EncoderCfg::VRAM(VRamEncoderConfig {
-                    device: c.device(),
-                    width: c.width,
-                    height: c.height,
-                    quality,
-                    feature,
-                    keyframe_interval,
-                });
-            }
-            #[cfg(feature = "hwcodec")]
-            if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
-                return EncoderCfg::HWRAM(HwRamEncoderConfig {
-                    name: hw.name,
-                    mc_name: hw.mc_name,
-                    width: c.width,
-                    height: c.height,
-                    quality,
-                    keyframe_interval,
-                });
-            }
-            EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval,
-            })
-        }
-        format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            codec: if format == CodecFormat::VP8 {
-                VpxVideoCodecId::VP8
-            } else {
-                VpxVideoCodecId::VP9
-            },
-            keyframe_interval,
-        }),
-        CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            keyframe_interval,
-        }),
-        _ => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            codec: VpxVideoCodecId::VP9,
-            keyframe_interval,
-        }),
-    }
+
+    // The choice is a composed chain now, not a hand-written one: the same providers in the same
+    // order (so this changes no session's behaviour), each able to decline, and any of them —
+    // except the software floor — removable by this machine's `encoder-composition.json`. See
+    // `crate::encoder_composition` for why removal is the only thing a file may say.
+    // Two of the request's fields come from methods that only exist in some builds: the adapter
+    // (GPU feature) and the GDI flag (Windows). Read them behind their own gates so the request
+    // shape stays honest about what this build can actually observe.
+    #[cfg(feature = "vram")]
+    let device = Some(c.device());
+    #[cfg(not(feature = "vram"))]
+    let device = None;
+    #[cfg(windows)]
+    let is_gdi = c.is_gdi();
+    #[cfg(not(windows))]
+    let is_gdi = false;
+
+    crate::encoder_composition::select(&crate::encoder_composition::EncoderRequest {
+        device,
+        width: c.width,
+        height: c.height,
+        quality,
+        keyframe_interval,
+        negotiated: Encoder::negotiated_codec(),
+        is_gdi,
+        portable_service,
+        display_name: &name,
+    })
 }
 
 fn get_recorder(

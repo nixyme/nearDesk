@@ -76,6 +76,7 @@ pub mod display_service;
 pub mod portable_service;
 mod service;
 mod usage_limit;
+mod video_backlog;
 mod video_qos;
 mod video_sender;
 pub mod video_service;
@@ -114,7 +115,33 @@ lazy_static::lazy_static! {
 pub struct Server {
     connections: ConnMap,
     services: HashMap<String, Box<dyn Service>>,
+    /// Which registration currently owns each service name, so a disposed handle can tell whether
+    /// the entry it is looking at is still its own.
+    service_tokens: HashMap<String, u64>,
+    service_token_counter: u64,
     id_count: i32,
+}
+
+/// The inverse of registering a service.
+///
+/// Explicit disposal rather than drop-time removal: a handle dropped by accident must not silently
+/// withdraw a capability a session is using — the same rule the kernel's disposers follow, and the
+/// reason this one has a `dispose` method rather than a `Drop` impl.
+pub struct ServiceHandle {
+    name: String,
+    token: u64,
+}
+
+impl ServiceHandle {
+    /// Removes the service if this registration is still the registered one.
+    ///
+    /// Returns whether it removed anything: `false` means the name had been re-registered since,
+    /// and the caller's handle is stale rather than effective.
+    pub fn dispose(self) -> bool {
+        let weak = CLIENT_SERVER.clone();
+        let mut server = weak.write().unwrap();
+        server.remove_service(&self.name, self.token)
+    }
 }
 
 pub type ServerPtr = Arc<RwLock<Server>>;
@@ -125,6 +152,8 @@ pub fn new_for_test() -> ServerPtr {
     Arc::new(RwLock::new(Server {
         connections: HashMap::new(),
         services: HashMap::new(),
+        service_tokens: HashMap::new(),
+        service_token_counter: 0,
         id_count: 1000,
     }))
 }
@@ -133,32 +162,36 @@ pub fn new() -> ServerPtr {
     let mut server = Server {
         connections: HashMap::new(),
         services: HashMap::new(),
+        service_tokens: HashMap::new(),
+        service_token_counter: 0,
         id_count: hbb_common::rand::random::<i32>() % 1000 + 1000, // ensure positive
     };
-    server.add_service(Box::new(audio_service::new()));
+    // The handle is discarded deliberately: these registrations last the process's lifetime,
+    // and the inverse exists for callers that need it (see `ServiceHandle`).
+    let _ = server.add_service(Box::new(audio_service::new()));
     #[cfg(not(target_os = "ios"))]
     {
-        server.add_service(Box::new(display_service::new()));
-        server.add_service(Box::new(clipboard_service::new(
+        let _ = server.add_service(Box::new(display_service::new()));
+        let _ = server.add_service(Box::new(clipboard_service::new(
             clipboard_service::NAME.to_owned(),
         )));
         #[cfg(feature = "unix-file-copy-paste")]
-        server.add_service(Box::new(clipboard_service::new(
+        let _ = server.add_service(Box::new(clipboard_service::new(
             clipboard_service::FILE_NAME.to_owned(),
         )));
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !display_service::capture_cursor_embedded() {
-            server.add_service(Box::new(input_service::new_cursor()));
-            server.add_service(Box::new(input_service::new_pos()));
+            let _ = server.add_service(Box::new(input_service::new_cursor()));
+            let _ = server.add_service(Box::new(input_service::new_pos()));
             #[cfg(target_os = "linux")]
             if scrap::is_x11() {
                 // wayland does not support multiple displays currently
-                server.add_service(Box::new(input_service::new_window_focus()));
+                let _ = server.add_service(Box::new(input_service::new_window_focus()));
             }
             #[cfg(not(target_os = "linux"))]
-            server.add_service(Box::new(input_service::new_window_focus()));
+            let _ = server.add_service(Box::new(input_service::new_window_focus()));
         }
     }
     #[cfg(all(target_os = "windows", feature = "flutter"))]
@@ -166,7 +199,7 @@ pub fn new() -> ServerPtr {
         match printer_service::init(&crate::get_app_name()) {
             Ok(()) => {
                 log::info!("printer service initialized");
-                server.add_service(Box::new(printer_service::new(
+                let _ = server.add_service(Box::new(printer_service::new(
                     printer_service::NAME.to_owned(),
                 )));
             }
@@ -469,9 +502,41 @@ impl Server {
         }
     }
 
-    fn add_service(&mut self, service: Box<dyn Service>) {
-        let name = service.name();
-        self.services.insert(name, service);
+    /// Registers a service and hands back the handle that removes it.
+    ///
+    /// The handle is the point, not a nicety: this table is how a *session* gets its capabilities
+    /// (audio, clipboard, input, display), and a service that cannot be taken back out is a
+    /// capability that outlives whatever wanted it. Today every caller ignores the handle and the
+    /// table is filled once per process — which is exactly why the inverse should exist *before*
+    /// the first caller needs it, rather than being retrofitted into a table that has grown
+    /// callers who assume registration is permanent.
+    ///
+    /// Disposing it removes the service only if that service is still the registered one: a
+    /// re-registration after this handle was created is not this handle's to remove. The same
+    /// identity rule the composition kernel uses for provisions, for the same reason — removing
+    /// somebody else's registration is how one teardown breaks another's capability.
+    fn add_service(&mut self, service: Box<dyn Service>) -> ServiceHandle {
+        let name = service.name().to_string();
+        // A unique per-registration token, so a handle's removal can tell "still mine" from
+        // "somebody replaced it".
+        let token = self.next_service_token();
+        self.service_tokens.insert(name.clone(), token);
+        self.services.insert(name.clone(), service);
+        ServiceHandle { name, token }
+    }
+
+    /// Removes the service registered under `name`, if `token` is still the one that registered it.
+    fn remove_service(&mut self, name: &str, token: u64) -> bool {
+        if self.service_tokens.get(name) != Some(&token) {
+            return false;
+        }
+        self.service_tokens.remove(name);
+        self.services.remove(name).is_some()
+    }
+
+    fn next_service_token(&mut self) -> u64 {
+        self.service_token_counter += 1;
+        self.service_token_counter
     }
 
     pub fn contains(&self, name: &str) -> bool {
