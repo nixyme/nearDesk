@@ -6,11 +6,13 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../models/peer_model.dart';
+import '../../models/quick_transfer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
@@ -514,12 +516,24 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _PeerCard(
-      peer: peer,
-      tab: tab,
-      connect: (BuildContext context, String id) =>
-          connectInPeerTab(context, peer, tab),
-      popupMenuEntryBuilder: _buildPopupMenuEntry,
+    // Drop-to-send (the DragTo interaction): dropping files or folders on a buddy's card
+    // sends them to that peer's inbox, no window, no confirmation — the conversation history
+    // records the transfer. Wrapped here so every card variant (recent, favorites, LAN,
+    // address book) gets it in one place.
+    return DropTarget(
+      onDragDone: (detail) {
+        final paths = detail.files.map((f) => f.path).toList();
+        if (paths.isNotEmpty) {
+          QuickTransferManager.instance.sendPaths(peer.id, paths);
+        }
+      },
+      child: _PeerCard(
+        peer: peer,
+        tab: tab,
+        connect: (BuildContext context, String id) =>
+            connectInPeerTab(context, peer, tab),
+        popupMenuEntryBuilder: _buildPopupMenuEntry,
+      ),
     );
   }
 

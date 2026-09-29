@@ -3597,13 +3597,42 @@ impl Connection {
                             }
                         }
                     }
-                    // A quick transfer (drop-to-send) names the inbox, not a directory. Resolved
-                    // here, before every later consumer, so path validation below judges the
-                    // real destination — and so the Receive branch and the Android check cannot
-                    // disagree about which string they are looking at.
-                    let quick_receive =
-                        matches!(&fa.union, Some(file_action::Union::Receive(r)) if r.path == fs::QUICK_INBOX);
-                    if quick_receive
+                    // A quick transfer (drop-to-send) addresses the inbox, not a directory:
+                    // `:quick-inbox/<top-level name>` — the same shape a normal transfer's
+                    // destination has, with the marker standing in for the directory. The name
+                    // rides in the path because a single-file job carries an empty entry name
+                    // (see `get_recursive_files`), so the destination cannot be rebuilt from
+                    // the file list alone. Resolved here, before every later consumer, so path
+                    // validation below judges the real destination — and so the Receive branch
+                    // and the Android check cannot disagree about which string they see.
+                    //
+                    // The remainder after the marker must be exactly one path component: no
+                    // separators, no "..". A legitimate quick transfer only ever names the
+                    // file or folder it is dropping; anything else is a traversal attempt and
+                    // is refused rather than sanitized.
+                    let quick_receive = match &fa.union {
+                        Some(file_action::Union::Receive(r)) => {
+                            if let Some(rest) = r.path.strip_prefix(fs::QUICK_INBOX) {
+                                let rest = rest.trim_start_matches(['/', '\\']);
+                                if rest.is_empty() || rest.contains(['/', '\\']) || rest == ".." {
+                                    if let Some(file_action::Union::Receive(r)) = fa.union.as_ref() {
+                                        self.send(fs::new_error(r.id, "invalid-quick-inbox-destination", 0)).await;
+                                    }
+                                    return true;
+                                }
+                                Some(format!(
+                                    "{}{}{}",
+                                    fs::get_string(&fs::inbox_dir()),
+                                    std::path::MAIN_SEPARATOR,
+                                    rest
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if quick_receive.is_some()
                         && crate::get_builtin_option(keys::OPTION_QUICK_TRANSFER) == "N"
                     {
                         if let Some(file_action::Union::Receive(r)) = fa.union.as_ref() {
@@ -3611,11 +3640,7 @@ impl Connection {
                         }
                         return true;
                     }
-                    let quick_dest = if quick_receive {
-                        Some(fs::get_string(&fs::inbox_dir()))
-                    } else {
-                        None
-                    };
+                    let quick_dest = quick_receive;
                     if handle_fa {
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
@@ -3850,10 +3875,13 @@ impl Connection {
                                         .drain(..)
                                         .map(|f| (f.name, f.modified_time))
                                         .collect(),
-                                    overwrite_detection: od,
+                                    // A quick transfer never negotiates overwrites: the sender
+                                    // is headless (no one would answer the confirmation), and
+                                    // the job dedups collisions instead.
+                                    overwrite_detection: if quick_dest.is_some() { false } else { od },
                                     // Quick transfers land collisions as timestamped copies
                                     // receiver-side; the headless sender has no one to ask.
-                                    auto_dedup: quick_receive,
+                                    auto_dedup: quick_dest.is_some(),
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
