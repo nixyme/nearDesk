@@ -1,4 +1,9 @@
-# RustDesk Guide
+# NearDesk Guide
+
+> 本树是 **NearDesk**（比邻）产品源码——从 **RustDesk 上游 `0ac2e7f`** 起步的二开，不是 RustDesk 本体。
+> 全文凡说 `RustDesk` 者，指**上游**（其代码布局、协议、命名机制、上游服务器）；本树自己的改动一律标注
+> `nearDesk fork`。命名口径（哪些 `rustdesk` 字样该改、哪些必须留）见工作区 `README.md`「命名口径」。
+> 产品身份层（exe 名、`%APPDATA%` 目录、服务名、协议前缀）仍是上游的、尚未换装，原因同上。
 
 ## Project Layout
 
@@ -21,6 +26,12 @@
 - **Input Handling**: Cross-platform input simulation in `libs/enigo/`
 - **Audio/Video Services**: Real-time audio/video streaming in `src/server/`
 - **File Transfer**: Secure file transfer implementation in `libs/base/src/fs.rs`
+
+> **Local correction (nearDesk fork, 2026-09-20)**: `libs/hbb_common` is **no longer a git
+> submodule** — it is vendored into this repository as ordinary files (commit `36d8660`).
+> The round-trip cost described below no longer applies; editing it is an ordinary edit.
+> See `参考/nearDesk-上游差异与重新套用.md` in the workspace for what this fork changes
+> relative to upstream, and how to re-apply those changes on a new upstream snapshot.
 
 `hbb_common` is a git submodule shared with the server, so changing it costs a
 round-trip. Put client-only code in `libs/base` instead; it is a normal
@@ -164,3 +175,15 @@ Then translate that source into the file's target language (infer the language f
 * New English-text keys use sentence case, not Title Case: `Use ID whitelisting`, **not** `Use ID Whitelisting`. Acronyms (ID, IP, 2FA…) stay uppercase. Legacy Title-Case keys (e.g. `Use IP Whitelisting`) stay as-is — do not rename them.
 * Since the key itself is the English display text, a sentence-case key usually needs **no** `en.rs` entry; add one only when the display text must differ from the key (e.g. `*_tip` keys).
 * Append each new key to `template.rs` (with `""`) and to every `src/lang/*.rs` file (translated, or `""` if unsure; always `""` for `it.rs`), at the end of the list.
+
+## Local rules (nearDesk fork, 2026-09-20)
+
+**Dependencies: write it yourself unless the wheel is too hard to build (crypto, codecs, async
+runtime) or there is no reason to build it (small, pure-Rust, and an interface format). When a
+dependency is genuinely warranted, judge it by: net deletion of owned code+tests, health, fit at
+the boundary, and whether it reopens a settled decision.** See `../README.md` (开发信条) for the
+full rationale and its source.
+
+**Mountable transports** are listed in `TRANSPORTS.md`; adding one means updating that file
+(a test checks the two against each other). Gates are `setting && composition`: the composition can
+take a transport away, never grant one the user disabled. See `src/transport_composition.rs`.
