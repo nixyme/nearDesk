@@ -28,9 +28,32 @@ macro_rules! my_println{
 /// [Note]
 /// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
+/// 身份推导：可执行文件名（去扩展名）能构成一个合法 APP_NAME 时返回它。
+///
+/// 合法 = 首字符是字母，且只含字母数字（配置目录、管道名、日志文件名都会拼进这个值，
+/// 别的字符一律不值得冒险）。`rustdesk` 与空值返回 `None`——前者等于默认身份，无需改写；
+/// 后者让无名场景保持上游行为。用 `current_exe` 而非 argv[0]：`--run-as-system` 等派生
+/// 路径下 argv[0] 不可靠，而身份判定必须与启动方式无关。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn core_main() -> Option<Vec<String>> {
-    // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
+fn app_name_from_executable_name() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_string_lossy().to_string();
+    if stem.eq_ignore_ascii_case("rustdesk") || stem.is_empty() {
+        return None;
+    }
+    let mut chars = stem.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !stem.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(stem)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
     //
     // 为什么需要：Windows 上 `Config::path()` 走 `ProjectDirs`（即 `%APPDATA%\<APP_NAME>`），
     // `APP_DIR` 在 Windows 被忽略；而 APP_NAME 原先只能由**签名定制客户端配置**修改。
@@ -45,6 +68,14 @@ pub fn core_main() -> Option<Vec<String>> {
         if !app_name.is_empty() {
             *config::APP_NAME.write().unwrap() = app_name.to_owned();
         }
+    } else if let Some(app_name) = app_name_from_executable_name() {
+        // 身份从可执行文件名推导（任务09 产品身份层的地基）。实测教训（2026-09-30，
+        // pc9950 部署日）：环境变量只覆盖*显式设置它的*那条启动路径——服务、计划任务、
+        // 资源管理器双击、`--run-as-system` 派生各自继承与否不一，于是同一份安装能同时跑出
+        // 两个身份、两个主窗口、两个 ID，互相抢注。让"exe 叫什么名字，实例就是什么身份"
+        // 成为默认，环境变量降级为显式覆盖；`rustdesk.exe` 保持上游行为（推导结果与默认值
+        // 相同，无行为变化）。
+        *config::APP_NAME.write().unwrap() = app_name;
     }
     if !crate::common::global_init() {
         return None;
