@@ -43,7 +43,14 @@ lazy_static::lazy_static! {
     static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
+    static ref VP9_I444_PROBE: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 }
+static VP9_I444_PROBE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Test-only probe override: 0 = real measurement, 1 = force pass, 2 = force
+// fail, so the negotiation order stays testable without encoding 4K frames.
+#[cfg(test)]
+static TEST_VP9_I444_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
 
@@ -327,10 +334,20 @@ pub fn update(update: EncodingUpdate) {
                 .all(|d| d.prefer_chroma == Chroma::I444.into());
         let vp9_i444 = prefer_i444 && decodings.values().all(|d| d.ability_vp9 > 0 && d.i444.vp9);
         let av1_i444 = prefer_i444 && av1_useable && decodings.values().all(|d| d.i444.av1);
-        // 硬件优先（用户指令）：有可用的硬件编码（h264/h265）时绝不因色度
-        // 偏好退回软编——硬件带来 4K 高帧率、低 CPU 和输入实时性，优先级
-        // 高于 4:4:4 色度。4:4:4 只在硬件不可用时决定软编内部的选择。
-        if !h264_useable && !h265_useable {
+        // 探针按需启动：只有「观看端一致要 4:4:4、且硬件编码在场挡路」时
+        // 才值得测软编速度。
+        #[cfg(not(test))]
+        if vp9_i444 && (h264_useable || h265_useable) && vp9_i444_probe_result().is_none() {
+            warm_up_vp9_i444_probe();
+        }
+        // 画质门（需求05 优先级栈：输入>保底帧率>画质>高帧率）：观看端
+        // 一致偏好 4:4:4 时，文字清晰度（ClearType 彩边、彩色文字）由色度
+        // 抽样决定，4:2:0 硬编靠码率补不回来。本机 VP9 4:4:4 软编探针通过
+        // （4K 实时跟得上）就让软编胜过硬编；未测完或未通过则维持硬件优先，
+        // 保输入实时性。观看端显式指定编码器仍然优先于自动协商。
+        if vp9_i444 && vp9_i444_ready() {
+            auto_codec = CodecFormat::VP9;
+        } else if !h264_useable && !h265_useable {
             if vp9_i444 {
                 auto_codec = CodecFormat::VP9;
             } else if av1_i444 {
@@ -478,6 +495,136 @@ pub fn update(update: EncodingUpdate) {
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
+}
+
+/// VP9 4:4:4 软编实测结果（None = 尚未测量）。
+pub fn vp9_i444_probe_result() -> Option<bool> {
+    #[cfg(test)]
+    match TEST_VP9_I444_PROBE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return Some(true),
+        2 => return Some(false),
+        _ => {}
+    }
+    *VP9_I444_PROBE.lock().unwrap()
+}
+
+fn vp9_i444_ready() -> bool {
+    vp9_i444_probe_result() == Some(true)
+}
+
+/// 后台实测本机 VP9 4:4:4 软编在 4K 下能否实时跟上；幂等，只跑一次。
+/// 完成后触发一次重协商（Check），让探针通过时正在进行的会话能当场从
+/// 4:2:0 硬编切到 4:4:4 软编（video_service 已有 codec-changed SWITCH 路径）。
+pub fn warm_up_vp9_i444_probe() {
+    if VP9_I444_PROBE_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let started = Instant::now();
+        let (pass, key, non_key) = run_vp9_i444_probe();
+        log::info!(
+            "vp9 i444 probe done in {:?}: pass={} (key={:?}, non-key={:?})",
+            started.elapsed(),
+            pass,
+            key,
+            non_key
+        );
+        *VP9_I444_PROBE.lock().unwrap() = Some(pass);
+        Encoder::update(EncodingUpdate::Check);
+    });
+}
+
+// 4K 是会碰到的最重分辨率，4K 跟得上则更小分辨率必然跟得上。预算含义：
+// 关键帧一次性 250ms、后续帧均值 60ms（≈15fps 保底的编码预算，给采集/
+// 转换/发送留余量）。达不到就维持硬件 4:2:0——输入实时性高于画质。
+fn run_vp9_i444_probe() -> (bool, std::time::Duration, std::time::Duration) {
+    use hbb_common::rand::Rng;
+    use std::time::Duration;
+    const WIDTH: u32 = 3840;
+    const HEIGHT: u32 = 2160;
+    const FRAME_COUNT: u32 = 10;
+    const BLOCK_SIZE: u32 = 300;
+    const MOVE_STEP: u32 = 50;
+
+    let encoder = VpxEncoder::new(
+        EncoderCfg::VPX(VpxEncoderConfig {
+            width: WIDTH,
+            height: HEIGHT,
+            quality: BR_BEST,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        }),
+        true,
+    );
+    let Ok(mut encoder) = encoder else {
+        return (false, Duration::ZERO, Duration::ZERO);
+    };
+    let yuvfmt = encoder.yuvfmt();
+    let generate_fake_data = |frame_index: u32, dst_fmt: &EncodeYuvFormat| -> ResultType<Vec<u8>> {
+        let mut rng = hbb_common::rand::thread_rng();
+        let mut bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        let gradient = frame_index as f32 / FRAME_COUNT as f32;
+        let x0 = (frame_index * MOVE_STEP) % (WIDTH - BLOCK_SIZE);
+        let y0 = (frame_index * MOVE_STEP) % (HEIGHT - BLOCK_SIZE);
+        for y in 0..BLOCK_SIZE {
+            for x in 0..BLOCK_SIZE {
+                let index = (((y0 + y) * WIDTH + x0 + x) * 4) as usize;
+                if index + 3 < bgra.len() {
+                    let noise = rng.gen_range(0..255) as f32 / 255.0;
+                    let value = (255.0 * gradient + noise * 50.0) as u8;
+                    bgra[index] = value;
+                    bgra[index + 1] = value;
+                    bgra[index + 2] = value;
+                    bgra[index + 3] = 255;
+                }
+            }
+        }
+        let mut dst = vec![0u8; (dst_fmt.v + dst_fmt.stride[2] * dst_fmt.h) as usize];
+        let p = dst.as_mut_ptr();
+        let res = unsafe {
+            crate::ARGBToI444(
+                bgra.as_ptr(),
+                (WIDTH * 4) as _,
+                p,
+                dst_fmt.stride[0] as _,
+                p.add(dst_fmt.u),
+                dst_fmt.stride[1] as _,
+                p.add(dst_fmt.v),
+                dst_fmt.stride[2] as _,
+                WIDTH as _,
+                HEIGHT as _,
+            )
+        };
+        if res != 0 {
+            bail!("ARGBToI444 failed: {}", res);
+        }
+        Ok(dst)
+    };
+
+    let mut key_frame_time = Duration::ZERO;
+    let mut non_key_frame_time_sum = Duration::ZERO;
+    let pts = Instant::now();
+    for i in 0..FRAME_COUNT {
+        let Ok(yuv) = generate_fake_data(i, &yuvfmt) else {
+            return (false, key_frame_time, Duration::ZERO);
+        };
+        let start = Instant::now();
+        if encoder
+            .encode(pts.elapsed().as_millis() as _, &yuv, super::STRIDE_ALIGN)
+            .is_err()
+        {
+            return (false, key_frame_time, non_key_frame_time_sum);
+        }
+        if i == 0 {
+            key_frame_time = start.elapsed();
+        } else {
+            non_key_frame_time_sum += start.elapsed();
+        }
+    }
+    let non_key_frame_time = non_key_frame_time_sum / (FRAME_COUNT - 1);
+    let pass = key_frame_time <= Duration::from_millis(250)
+        && non_key_frame_time <= Duration::from_millis(60);
+    (pass, key_frame_time, non_key_frame_time)
 }
 
 impl Decoder {
@@ -999,6 +1146,8 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
 // high-frame-rate budget in software only burns CPU the encoder cannot
 // deliver bits with, starving everything else on the machine. Software
 // keeps the conservative presets; hardware gets the high-rate budget.
+// High-resolution budgets were raised 2026-09-30: chroma detail (4:4:4
+// text, ClearType fringes) needs materially more bits than 4:2:0 did.
 pub fn base_bitrate_hw(width: u32, height: u32) -> u32 {
     bitrate_for(width, height, true)
 }
@@ -1015,10 +1164,10 @@ fn bitrate_for(width: u32, height: u32, high_budget: bool) -> u32 {
         (1600, 900, 1500, 1500),  // HD+, 1440k pixels
         (1920, 1080, 2073, 2073), // 1080p, 2073k pixels
         (2048, 1080, 2200, 2200), // 2K DCI, 2211k pixels
-        (2560, 1440, 3000, 4000), // 2K QHD, 3686k pixels
-        (3440, 1440, 4000, 6000), // UWQHD, 4953k pixels
-        (3840, 2160, 5000, 10000), // 4K UHD, 8294k pixels
-        (7680, 4320, 12000, 24000), // 8K UHD, 33177k pixels
+        (2560, 1440, 4000, 5600), // 2K QHD, 3686k pixels
+        (3440, 1440, 5000, 8400), // UWQHD, 4953k pixels
+        (3840, 2160, 8000, 14000), // 4K UHD, 8294k pixels
+        (7680, 4320, 16000, 33600), // 8K UHD, 33177k pixels
     ];
     let pick = |bitrate: &(u32, u32, u32, u32)| {
         if high_budget {
@@ -1271,10 +1420,11 @@ mod negotiation_tests {
         }
     }
 
-    /// 硬件优先、软件兜底（分发版要求）：有硬件编码时绝不因 4:4:4 色度偏好
-    /// 退回软编；硬件缺失时软编 VP9（含 4:4:4 默认）兜底；观看者的显式
-    /// 编码器选择仍然优先于自动协商。单个测试串行覆盖三种场景，避免
-    /// 并行测试共享全局协商状态。
+    /// 硬件优先、软件兜底、画质门三者合成（分发版要求 + 需求05 优先级
+    /// 栈）：硬件在场时默认硬编（4:2:0）；观看者的显式编码器选择仍然
+    /// 优先于自动协商；软编 VP9 4:4:4 仅在「人人偏好 4:4:4 且本机探针
+    /// 通过」时胜过硬编；硬件缺失时软编 VP9（含 4:4:4）兜底。单个测试
+    /// 串行覆盖全部场景，避免并行测试共享全局协商状态。
     #[test]
     fn hardware_first_with_software_fallback() {
         if !cfg!(any(feature = "hwcodec", feature = "vram")) {
@@ -1320,6 +1470,19 @@ mod negotiation_tests {
             decoding(1, 1, supported_decoding::PreferCodec::VP9),
         ));
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+
+        // --- 4. quality gate: probe-passed VP9 i444 beats 4:2:0 hardware ---
+        TEST_VP9_I444_PROBE.store(1, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+        // re-negotiation alone (Check) re-evaluates the cached probe result
+        TEST_VP9_I444_PROBE.store(2, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Check);
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+        TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // restore real probing and clear the test peer
         TEST_HW_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
