@@ -9,7 +9,7 @@ default-run = "rustdesk"
 rust-version = "1.75"
 
 [lib]
-name = "librustdesk"
+name = "neardesk"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
@@ -218,6 +218,11 @@ exclude = ["vdi/host"]
 
 # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
 # This allows building and running on systems without libxdo installed (e.g., Wayland-only)
+# Vendored from https://github.com/rustdesk-org/hwcodec @ 778df1f9 (2026-09-30)
+# to carry NVENC HEVC YUV444 (task 07 A5); upstream has no chroma knob.
+[patch.'https://github.com/rustdesk-org/hwcodec']
+hwcodec = { path = 'libs/hwcodec' }
+
 [patch.crates-io]
 libxdo-sys = { path = "libs/libxdo-sys-stub" }
 # One branch off upstream v0.13.0, the tag whose crate versions match this stack.

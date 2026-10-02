@@ -13,7 +13,11 @@ fn build_c_impl() {
         if build.get_compiler().is_like_msvc() {
             build.define("WIN32", "");
             // build.define("_AMD64_", "");
-            build.flag("-Z7");
+            // No -Z7: embedding the compiler command line into the object (D8050,
+            // "cannot put command line into debug record") fails when cl.exe is
+            // spawned with its full quoted path — which is how cc-rs launches it —
+            // on a volume with 8.3 short names disabled. Release strips symbols
+            // anyway, so the embedded C7 debug info bought nothing.
             build.flag("-GR-");
             // build.flag("-std:c++11");
         } else {

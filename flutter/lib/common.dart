@@ -3734,6 +3734,18 @@ Widget loadPowered(BuildContext context) {
   if (bind.mainGetBuildinOption(key: "hide-powered-by-me") == 'Y') {
     return SizedBox.shrink();
   }
+  // The unchanged upstream build keeps its own attribution; a renamed build
+  // credits the engine that carries it instead, as plain text with no link.
+  if (bind.mainGetAppNameSync() != 'RustDesk') {
+    return Opacity(
+      opacity: 0.5,
+      child: Text(
+        'Powered by nearLink',
+        overflow: TextOverflow.clip,
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 9),
+      ),
+    ).marginOnly(top: 6);
+  }
   return MouseRegion(
     cursor: SystemMouseCursors.click,
     child: GestureDetector(
