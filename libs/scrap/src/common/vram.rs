@@ -246,6 +246,16 @@ impl VRamEncoder {
         Self::try_get_ex(device, format, false)
     }
 
+    /// Whether any adapter exposes a native-NV H265 encode feature — the only
+    /// backend carrying the yuv444 knob (task 07 A5). The negotiation gate
+    /// uses this to promise HEVC 4:4:4 only where it can actually be encoded;
+    /// otherwise VP9 4:4:4 takes over without codec oscillation.
+    pub fn has_nv_native_h265() -> bool {
+        Self::available(CodecFormat::H265)
+            .iter()
+            .any(|c| c.driver == Driver::NV)
+    }
+
     /// `i444` set means the session negotiated HEVC 4:4:4: only the native NV
     /// backend carries the yuv444 knob (task 07 A5), so prefer it and decline
     /// VRAM entirely when this adapter has no NV feature — the composition

@@ -142,6 +142,9 @@ pub trait TraitCapturer {
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
 
+    /// Leave a forced GDI fallback and return to DXGI capture.
+    fn cancel_gdi(&mut self) {}
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice;
 

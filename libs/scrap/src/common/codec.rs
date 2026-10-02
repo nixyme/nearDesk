@@ -156,6 +156,13 @@ pub enum EncodingUpdate {
 #[cfg(test)]
 static TEST_HW_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+// Test-only native-NV feature presence for the HEVC 4:4:4 gate (task 07 A5):
+// real probing enumerates nothing on the dev machines, so the hardware-444
+// negotiation branch needs a controllable stand-in.
+#[cfg(test)]
+static TEST_NV_NATIVE_H265: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 fn test_hw_mode() -> u8 {
     TEST_HW_MODE.load(std::sync::atomic::Ordering::SeqCst)
@@ -341,10 +348,19 @@ pub fn update(update: EncodingUpdate) {
             warm_up_vp9_i444_probe();
         }
         // 硬件 4:4:4（任务07 A5，NVENC HEVC YUV444）：观看端一致要 4:4:4、
-        // 全都报了 HEVC 4:4:4 解码能力、且 VRAM H265 编码器在场时，硬件
-        // 4:4:4 直接胜出——硬件优先与 4:4:4 从此不再互斥。
-        let h265vram_i444 =
-            prefer_i444 && h265vram_encoding && decodings.values().all(|d| d.i444.h265);
+        // 全都报了 HEVC 4:4:4 解码能力、且原生 NV H265 特征真实在场时，
+        // 硬件 4:4:4 直接胜出。NV 特征缺席（如 Blackwell 上 ffmpeg-only
+        // 枚举）就不承诺 H265-444，避免协商与组合层在 H265/VP9 间振荡。
+        #[cfg(all(feature = "vram", test))]
+        let nv_native_h265 = TEST_NV_NATIVE_H265.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(all(feature = "vram", not(test)))]
+        let nv_native_h265 = VRamEncoder::has_nv_native_h265();
+        #[cfg(not(feature = "vram"))]
+        let nv_native_h265 = false;
+        let h265vram_i444 = prefer_i444
+            && h265vram_encoding
+            && nv_native_h265
+            && decodings.values().all(|d| d.i444.h265);
         // 画质门（需求05 优先级栈：输入>保底帧率>画质>高帧率）：观看端
         // 一致偏好 4:4:4 时，文字清晰度（ClearType 彩边、彩色文字）由色度
         // 抽样决定，4:2:0 硬编靠码率补不回来。本机 VP9 4:4:4 软编探针通过
@@ -1542,6 +1558,7 @@ mod negotiation_tests {
         TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // --- 5. hardware HEVC 4:4:4 beats even probe-passed VP9 4:4:4 ---
+        TEST_NV_NATIVE_H265.store(true, std::sync::atomic::Ordering::SeqCst);
         TEST_VP9_I444_PROBE.store(1, std::sync::atomic::Ordering::SeqCst);
         Encoder::update(EncodingUpdate::Update(
             1,
@@ -1555,6 +1572,7 @@ mod negotiation_tests {
         ));
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
         TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_NV_NATIVE_H265.store(false, std::sync::atomic::Ordering::SeqCst);
 
         // restore real probing and clear the test peer
         TEST_HW_MODE.store(0, std::sync::atomic::Ordering::SeqCst);

@@ -692,6 +692,16 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
+    // WouldBlock from DXGI is the normal signal for "screen unchanged"
+    // (LastPresentTime == 0 mouse-only updates, idle timeouts). Falling to
+    // GDI on it degraded 4K sessions to ~15fps whenever the screen sat
+    // still for a moment. GDI may only be used before DXGI has proven
+    // itself in this run; afterwards idle means idle, and hard failures
+    // go through the dxgi recovery path instead.
+    #[cfg(windows)]
+    let mut dxgi_delivered = false;
+    #[cfg(windows)]
+    let mut gdi_recheck_at: Option<time::Instant> = None;
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -981,6 +991,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
+                    if !c.is_gdi() {
+                        dxgi_delivered = true;
+                        gdi_recheck_at = None;
+                    } else {
+                        // Stuck in GDI (connected onto a fully static screen
+                        // before DXGI ever delivered): retry DXGI every 10s
+                        // so motion gets the fast path back.
+                        let at = gdi_recheck_at.get_or_insert_with(time::Instant::now);
+                        if at.elapsed() >= Duration::from_secs(10) {
+                            gdi_recheck_at = None;
+                            log::info!("periodic dxgi retry after gdi fallback");
+                            c.cancel_gdi();
+                            bail!("SWITCH");
+                        }
+                    }
                     #[cfg(feature = "vram")]
                     if try_gdi == 1 && !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
@@ -1001,7 +1026,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
                     .unwrap_or(true)
                 {
-                    if try_gdi > 0 && !c.is_gdi() {
+                    if try_gdi > 0 && !c.is_gdi() && !dxgi_delivered {
                         if try_gdi > 3 {
                             c.set_gdi();
                             try_gdi = 0;
