@@ -340,12 +340,19 @@ pub fn update(update: EncodingUpdate) {
         if vp9_i444 && (h264_useable || h265_useable) && vp9_i444_probe_result().is_none() {
             warm_up_vp9_i444_probe();
         }
+        // 硬件 4:4:4（任务07 A5，NVENC HEVC YUV444）：观看端一致要 4:4:4、
+        // 全都报了 HEVC 4:4:4 解码能力、且 VRAM H265 编码器在场时，硬件
+        // 4:4:4 直接胜出——硬件优先与 4:4:4 从此不再互斥。
+        let h265vram_i444 =
+            prefer_i444 && h265vram_encoding && decodings.values().all(|d| d.i444.h265);
         // 画质门（需求05 优先级栈：输入>保底帧率>画质>高帧率）：观看端
         // 一致偏好 4:4:4 时，文字清晰度（ClearType 彩边、彩色文字）由色度
         // 抽样决定，4:2:0 硬编靠码率补不回来。本机 VP9 4:4:4 软编探针通过
-        // （4K 实时跟得上）就让软编胜过硬编；未测完或未通过则维持硬件优先，
-        // 保输入实时性。观看端显式指定编码器仍然优先于自动协商。
-        if vp9_i444 && vp9_i444_ready() {
+        // （4K 实时跟得上）就让软编胜过 4:2:0 硬编；未测完或未通过则维持
+        // 硬件优先，保输入实时性。观看端显式指定编码器仍然优先于自动协商。
+        if h265vram_i444 {
+            auto_codec = CodecFormat::H265;
+        } else if vp9_i444 && vp9_i444_ready() {
             auto_codec = CodecFormat::VP9;
         } else if !h264_useable && !h265_useable {
             if vp9_i444 {
@@ -403,6 +410,17 @@ pub fn update(update: EncodingUpdate) {
 
     pub fn negotiated_codec() -> CodecFormat {
         ENCODE_CODEC_FORMAT.lock().unwrap().clone()
+    }
+
+    /// 硬件 4:4:4 意图（任务07 A5）：已协商 H265 且所有观看端都能解
+    /// HEVC 4:4:4。编码组合层据此选择带 yuv444 旋钮的原生 NV 特征。
+    pub fn hw_hevc_i444_intent() -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap().clone();
+        !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|d| d.prefer_chroma == Chroma::I444.into() && d.i444.h265)
+            && *ENCODE_CODEC_FORMAT.lock().unwrap() == CodecFormat::H265
     }
 
     pub fn supported_encoding() -> SupportedEncoding {
@@ -491,7 +509,10 @@ pub fn update(update: EncodingUpdate) {
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => false,
+            EncoderCfg::VRAM(vram) => {
+                vram.feature.data_format == hwcodec::common::DataFormat::H265
+                    && decodings.iter().all(|d| d.1.i444.h265)
+            }
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
@@ -636,6 +657,22 @@ impl Decoder {
     ) -> SupportedDecoding {
         let (prefer, prefer_chroma) = Self::preference(id_for_perfer);
 
+        // HEVC 4:4:4 decode ability (task 07 A5): the RAM decode path
+        // (ffmpeg + d3d11va download, swscale YUV444->RGB) handles RExt
+        // streams on any NVDEC-generation GPU. The gate mirrors Decoder::new's
+        // actual selection: only when the NVDEC texture decoder will NOT be
+        // used (allow_d3d_render off or no luid) is the RAM path guaranteed;
+        // texture-decode viewers keep reporting "no" and get VP9 4:4:4.
+        #[cfg(feature = "vram")]
+        let vram_h265_decode_active =
+            enable_vram_option(false) && _luid.unwrap_or_default() != 0;
+        #[cfg(not(feature = "vram"))]
+        let vram_h265_decode_active = false;
+        #[cfg(feature = "hwcodec")]
+        let can_h265_i444 =
+            !vram_h265_decode_active && HwRamDecoder::try_get(CodecFormat::H265).is_some();
+        #[cfg(not(feature = "hwcodec"))]
+        let can_h265_i444 = false;
         #[allow(unused_mut)]
         let mut decoding = SupportedDecoding {
             ability_vp8: 1,
@@ -644,6 +681,7 @@ impl Decoder {
             i444: Some(CodecAbility {
                 vp9: true,
                 av1: true,
+                h265: can_h265_i444,
                 ..Default::default()
             })
             .into(),
@@ -1420,6 +1458,25 @@ mod negotiation_tests {
         }
     }
 
+    /// Same as [`decoding`] but the viewer can also decode HEVC 4:4:4
+    /// (task 07 A5 hardware-chroma path).
+    fn decoding_h265_i444(
+        h264: i32,
+        h265: i32,
+        prefer: supported_decoding::PreferCodec,
+    ) -> SupportedDecoding {
+        SupportedDecoding {
+            i444: Some(CodecAbility {
+                vp9: true,
+                av1: true,
+                h265: true,
+                ..Default::default()
+            })
+            .into(),
+            ..decoding(h264, h265, prefer)
+        }
+    }
+
     /// 硬件优先、软件兜底、画质门三者合成（分发版要求 + 需求05 优先级
     /// 栈）：硬件在场时默认硬编（4:2:0）；观看者的显式编码器选择仍然
     /// 优先于自动协商；软编 VP9 4:4:4 仅在「人人偏好 4:4:4 且本机探针
@@ -1482,6 +1539,21 @@ mod negotiation_tests {
         TEST_VP9_I444_PROBE.store(2, std::sync::atomic::Ordering::SeqCst);
         Encoder::update(EncodingUpdate::Check);
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+        TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // --- 5. hardware HEVC 4:4:4 beats even probe-passed VP9 4:4:4 ---
+        TEST_VP9_I444_PROBE.store(1, std::sync::atomic::Ordering::SeqCst);
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding_h265_i444(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+        // ...but not when the viewer cannot decode HEVC 4:4:4
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
         TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // restore real probing and clear the test peer

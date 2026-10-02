@@ -56,7 +56,7 @@ pub struct VRamEncoder {
 }
 
 impl EncoderApi for VRamEncoder {
-    fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
+    fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
         Self: Sized,
     {
@@ -69,6 +69,11 @@ impl EncoderApi for VRamEncoder {
                     config.quality,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+                // HEVC-only 4:4:4: NVENC converts the ARGB input texture to
+                // YUV444 in hardware when the encoder is created with
+                // yuv444=1 (chromaFormatIDC=3, RExt profile). H264 and other
+                // backends ignore the flag and stay 4:2:0.
+                let yuv444 = i444 && config.feature.data_format == DataFormat::H265;
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
                     d: DynamicContext {
@@ -78,6 +83,7 @@ impl EncoderApi for VRamEncoder {
                         kbitrate: bitrate as _,
                         framerate: crate::hwcodec::DEFAULT_FPS,
                         gop,
+                        yuv444,
                     },
                 };
                 match Encoder::new(ctx.clone()) {
@@ -237,10 +243,26 @@ impl EncoderApi for VRamEncoder {
 
 impl VRamEncoder {
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
+        Self::try_get_ex(device, format, false)
+    }
+
+    /// `i444` set means the session negotiated HEVC 4:4:4: only the native NV
+    /// backend carries the yuv444 knob (task 07 A5), so prefer it and decline
+    /// VRAM entirely when this adapter has no NV feature — the composition
+    /// then falls through to VP9 4:4:4 instead of silently encoding 4:2:0
+    /// under an "i444" log line.
+    pub fn try_get_ex(
+        device: &AdapterDevice,
+        format: CodecFormat,
+        i444: bool,
+    ) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)
             .filter(|e| e.luid == device.luid)
             .collect();
+        if i444 && format == CodecFormat::H265 {
+            return v.iter().find(|c| c.driver == Driver::NV).cloned();
+        }
         if v.len() > 0 {
             // prefer ffmpeg
             if let Some(ctx) = v.iter().find(|c| c.driver == Driver::FFMPEG) {
@@ -418,6 +440,7 @@ pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>
         kbitrate: 5000,
         framerate: 60,
         gop: MAX_GOP as _,
+        yuv444: false,
     };
     let encoders = encode::available(d);
     let decoders = decode::available();

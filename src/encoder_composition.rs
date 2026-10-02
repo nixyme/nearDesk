@@ -105,7 +105,9 @@ impl EncoderProvider for VramProvider {
                 return None;
             }
             let device = request.device.as_ref()?;
-            if let Some(feature) = VRamEncoder::try_get(device, request.negotiated) {
+            let i444 =
+                scrap::codec::Encoder::hw_hevc_i444_intent() && request.negotiated == CodecFormat::H265;
+            if let Some(feature) = VRamEncoder::try_get_ex(device, request.negotiated, i444) {
                 return Some(EncoderCfg::VRAM(VRamEncoderConfig {
                     device: device.clone(),
                     width: request.width,
@@ -139,6 +141,14 @@ impl EncoderProvider for HwRamProvider {
         #[cfg(feature = "hwcodec")]
         {
             if !matches!(request.negotiated, CodecFormat::H264 | CodecFormat::H265) {
+                return None;
+            }
+            // RAM hardware encoders are 4:2:0 only: under an HEVC 4:4:4
+            // intent (A5) decline so the VP9 4:4:4 floor takes over instead
+            // of silently downgrading chroma.
+            if request.negotiated == CodecFormat::H265
+                && scrap::codec::Encoder::hw_hevc_i444_intent()
+            {
                 return None;
             }
             if let Some(hw) = HwRamEncoder::try_get(request.negotiated) {
