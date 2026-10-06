@@ -81,6 +81,11 @@ const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // throttles enumeration harder; shorter limits collateral on whitelisted neighbours.
 const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 
+// 开发期（2026-10-02 起）被控端免批准：入站登录一律按已授权处理，跳过密码与
+// 点击确认弹窗，免去开发/验收时每次手动批准。IP/ID 白名单与用量限制仍然生效。
+// 对外出包或部署到非开发机前必须改回 false。
+pub const DEV_AUTO_ACCEPT_INCOMING: bool = true;
+
 /// A connection not authorized within this long of starting is closed, however alive it
 /// keeps itself: a wrong password, a pending 2FA, an accept prompt or an admin-terminal
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
@@ -3126,6 +3131,26 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
+            // 开发期免批准：走与「密码校验通过」完全相同的放行路径（用量/审计照常），
+            // 仅跳过密码与确认弹窗这两个门槛。
+            if DEV_AUTO_ACCEPT_INCOMING {
+                log::warn!(
+                    "DEV_AUTO_ACCEPT_INCOMING: auto-accepting login from {} (peer {} [{}], {})",
+                    self.ip,
+                    lr.my_id,
+                    lr.my_platform,
+                    if self.file_transfer.is_some() || self.is_port_forward() || self.view_camera || self.terminal {
+                        "non-control session"
+                    } else {
+                        "remote control"
+                    }
+                );
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), true);
+                return true;
+            }
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
@@ -3968,6 +3993,38 @@ impl Connection {
                                     })
                                     .unwrap_or_default(),
                                 )));
+                            }
+                            Some(file_action::Union::SyncIndexRequest(r)) => {
+                                // Task 20 S2: the peer asks for this folder's sync index.
+                                // Scan off the async loop (big folders walk slowly); the
+                                // S1 fingerprint cache inside the folder keeps it cheap
+                                // after the first exchange. Same trust model as every
+                                // other FS message: the session is authenticated.
+                                let mut resp = FileResponse::new();
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::sync::wire::scan_wire_index(&r.path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(index)) => {
+                                        resp.set_sync_index(crate::sync::wire::to_wire(
+                                            r.id, &index,
+                                        ));
+                                    }
+                                    Ok(Err(e)) => {
+                                        let mut wire = crate::sync::wire::to_wire(r.id, &Default::default());
+                                        wire.error = e.to_string();
+                                        resp.set_sync_index(wire);
+                                    }
+                                    Err(e) => {
+                                        let mut wire = crate::sync::wire::to_wire(r.id, &Default::default());
+                                        wire.error = format!("scan task failed: {e}");
+                                        resp.set_sync_index(wire);
+                                    }
+                                }
+                                let mut msg_out = Message::new();
+                                msg_out.set_file_response(resp);
+                                self.inner.send(msg_out.into());
                             }
                             Some(file_action::Union::Cancel(c)) => {
                                 self.send_fs(ipc::FS::CancelWrite { id: c.id });

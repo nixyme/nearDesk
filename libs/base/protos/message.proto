@@ -412,10 +412,30 @@ message FileAction {
     FileTransferSendConfirmRequest send_confirm = 9;
     FileRename rename = 10;
     ReadEmptyDirs read_empty_dirs = 11;
+    SyncIndexRequest sync_index_request = 20;
   }
 }
 
 message FileTransferCancel { int32 id = 1; }
+
+// ---- Task 20 folder sync (S2): index exchange rides the file-action channel. ----
+// Block payloads themselves stream through the regular file-transfer jobs; these two
+// messages only carry the "what does your folder look like" half of the protocol.
+message SyncIndexRequest {
+  int32 id = 1;
+  string path = 2; // folder on the receiving machine to scan
+}
+message SyncIndexEntry {
+  string path = 1;
+  uint64 size = 2;
+  uint64 mtime = 3;
+  repeated string blocks = 4; // 128-bit hex digests over 128 KiB blocks (task 20 S1)
+}
+message SyncIndex {
+  int32 id = 1;
+  string error = 2; // empty = scan succeeded
+  repeated SyncIndexEntry entries = 3;
+}
 
 message FileResponse {
   oneof union {
@@ -425,6 +445,7 @@ message FileResponse {
     FileTransferDone done = 4;
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
+    SyncIndex sync_index = 20;
   }
 }
 

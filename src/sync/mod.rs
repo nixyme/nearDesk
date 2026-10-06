@@ -33,6 +33,8 @@ pub mod apply;
 pub mod diff;
 pub mod ignore;
 pub mod scan;
+pub mod session;
+pub mod wire;
 
 pub use apply::{apply_delete, complete, keep_conflict_copy, land, write_block};
 pub use diff::{diff, Conflict, Pull, SyncPlan};
