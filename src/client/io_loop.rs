@@ -1718,8 +1718,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
+                        Some(file_response::Union::SyncIndex(x)) => {
+                            // Task 20: sync traffic owns a dedicated id range, so this
+                            // arm is the whole dispatch — no job-table interaction.
+                            crate::sync::wire_client::route_index(x);
+                        }
                         Some(file_response::Union::Block(block)) => {
-                            if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
+                            if crate::sync::wire_client::is_sync_id(block.id) {
+                                // Block streaming lands here in the next S2 increment.
+                                log::debug!("sync block for id {} (streaming not wired)", block.id);
+                            } else if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
                                 if let Err(_err) = job.write(block).await {
                                     // to-do: add "skip" for writing job
                                 }
