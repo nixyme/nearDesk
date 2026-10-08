@@ -83,8 +83,13 @@ const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 
 // 开发期（2026-10-02 起）被控端免批准：入站登录一律按已授权处理，跳过密码与
 // 点击确认弹窗，免去开发/验收时每次手动批准。IP/ID 白名单与用量限制仍然生效。
-// 对外出包或部署到非开发机前必须改回 false。
-pub const DEV_AUTO_ACCEPT_INCOMING: bool = true;
+// 2026-10-06 起改为环境变量开关、默认关（原为编译期常量 true，出包前要手工改回，
+// 忘了就是安全事故）：出厂构建天然安全；开发/测试机通过服务 Environment 或启动
+// 环境显式设 DEV_AUTO_ACCEPT_INCOMING=1 开启（工具/test-deploy/install-test-build.ps1
+// 已为测试服务钉上该变量）。日志里的 WARN 行保持不变，是它开着的唯一取证。
+pub fn dev_auto_accept_incoming() -> bool {
+    std::env::var("DEV_AUTO_ACCEPT_INCOMING").map_or(false, |v| v == "1")
+}
 
 /// A connection not authorized within this long of starting is closed, however alive it
 /// keeps itself: a wrong password, a pending 2FA, an accept prompt or an admin-terminal
@@ -3133,7 +3138,7 @@ impl Connection {
 
             // 开发期免批准：走与「密码校验通过」完全相同的放行路径（用量/审计照常），
             // 仅跳过密码与确认弹窗这两个门槛。
-            if DEV_AUTO_ACCEPT_INCOMING {
+            if dev_auto_accept_incoming() {
                 log::warn!(
                     "DEV_AUTO_ACCEPT_INCOMING: auto-accepting login from {} (peer {} [{}], {})",
                     self.ip,
