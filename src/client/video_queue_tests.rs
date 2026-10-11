@@ -98,10 +98,10 @@ fn overload_discards_the_broken_chain_and_requests_one_refresh() {
         assert!(!queue.push_at(frame(i as _, i == 0), now));
     }
     assert!(!queue.is_backpressured());
-    assert!(queue.push_at(frame(8, false), now));
+    assert!(queue.push_at(frame(MAX_PENDING_FRAMES as _, false), now));
     assert_eq!(queue.len(), 0);
-    for i in 9..200 {
-        assert!(!queue.push_at(frame(i, false), now));
+    for i in (MAX_PENDING_FRAMES + 1)..200 {
+        assert!(!queue.push_at(frame(i as _, false), now));
     }
     assert_eq!(queue.len(), 0);
     assert!(!queue.push_at(frame(200, true), now));
@@ -117,8 +117,8 @@ fn an_arriving_keyframe_replaces_an_overloaded_chain_without_another_request() {
     for i in 0..MAX_PENDING_FRAMES {
         queue.push_at(frame(i as _, i == 0), now);
     }
-    assert!(!queue.push_at(frame(8, true), now));
-    assert_eq!(pts(&take(&queue)), [8]);
+    assert!(!queue.push_at(frame(MAX_PENDING_FRAMES as _, true), now));
+    assert_eq!(pts(&take(&queue)), [MAX_PENDING_FRAMES as i64]);
     assert!(!queue.refresh_due());
 }
 
@@ -382,4 +382,94 @@ fn actual_vp9_batch_decodes_the_latest_picture_identically_to_sequential_decode(
         expected,
         decode(&[frames[0].clone(), frames[1].clone(), recovered])
     );
+}
+
+#[test]
+fn intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh() {
+    let queue = VideoQueue::default();
+    let now = Instant::now();
+    // Replays the observed arrival burst, independently of the capacity constant.
+    for pts in 0..11 {
+        assert!(!queue.push_at(frame(pts, pts == 0), now));
+    }
+    assert!(!queue.is_backpressured());
+    let mut decoded = Vec::new();
+    while queue.len() > 0 {
+        decoded.extend(pts(&take(&queue)));
+    }
+    assert_eq!(decoded, (0..11).collect::<Vec<_>>());
+    assert!(!queue.refresh_due());
+}
+
+#[test]
+fn decoder_reset_and_reference_loss_clear_a_held_idle_estimate() {
+    let active = Some(crate::video_capacity::CaptureState { generation: 1, idle: false });
+    let idle = Some(crate::video_capacity::CaptureState { generation: 1, idle: true });
+    for reset in [false, true] {
+        let queue = VideoQueue::default();
+        for _ in 0..6 { queue.record_capacity(Duration::from_millis(5), false); }
+        assert_eq!(queue.estimated_capacity(Some(60), 60, active).fps, Some(60));
+        assert_eq!(queue.estimated_capacity(None, 0, idle).fps, Some(60));
+        if reset { queue.send(MediaData::Reset).unwrap(); } else { queue.discard(); }
+        assert_eq!(queue.estimated_capacity(None, 0, idle).fps, None);
+    }
+}
+
+#[test]
+fn congested_transit_cannot_keep_a_high_idle_estimate() {
+    let queue = VideoQueue::default();
+    for _ in 0..6 { queue.record_capacity(Duration::from_millis(5), false); }
+    let active = Some(crate::video_capacity::CaptureState { generation: 1, idle: false });
+    let idle = Some(crate::video_capacity::CaptureState { generation: 1, idle: true });
+    assert_eq!(queue.estimated_capacity(Some(60), 60, active).fps, Some(60));
+    let now = Instant::now();
+    queue.transit.lock().unwrap().observe(now - Duration::from_millis(200), 0);
+    queue.transit.lock().unwrap().observe(now, 100);
+    let reading = queue.estimated_capacity(Some(60), 12, idle);
+    assert_eq!(reading.fps, Some(12));
+    assert_eq!(reading.idle_age_seconds, None);
+}
+
+#[cfg(all(windows, feature = "hwcodec"))]
+#[test]
+fn hevc_backlog_preserves_reference_order_without_presenting_every_old_frame() {
+    let queue = VideoQueue::default();
+    let now = Instant::now();
+    for i in 0..6 {
+        let mut vf = frame(i, i == 0);
+        vf.set_h265s(packets(&vf).unwrap().clone());
+        assert!(!queue.push_at(vf, now));
+    }
+    assert_eq!(pts(&take(&queue)), [0, 1, 2, 3]);
+    assert_eq!(pts(&take(&queue)), [4, 5]);
+    assert_eq!(queue.len(), 0);
+    assert_eq!(queue.state.lock().unwrap().bytes, 0);
+}
+
+#[cfg(all(windows, feature = "hwcodec"))]
+#[test]
+fn hevc_recording_and_reset_boundaries_do_not_merge_frames() {
+    let queue = VideoQueue::default();
+    let hevc = |i| {
+        let mut vf = frame(i, i == 0);
+        vf.set_h265s(packets(&vf).unwrap().clone());
+        vf
+    };
+    queue.push_frame(hevc(0));
+    queue.send(MediaData::Reset).unwrap();
+    queue.push_frame(hevc(1));
+    queue.send(MediaData::RecordScreen(true)).unwrap();
+    queue.push_frame(hevc(2));
+    queue.push_frame(hevc(3));
+    queue.send(MediaData::RecordScreen(false)).unwrap();
+    queue.push_frame(hevc(4));
+    queue.push_frame(hevc(5));
+    assert_eq!(pts(&take(&queue)), [0]);
+    assert!(matches!(queue.recv().unwrap(), MediaData::Reset));
+    assert_eq!(pts(&take(&queue)), [1]);
+    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(true)));
+    assert_eq!(pts(&take(&queue)), [2]);
+    assert_eq!(pts(&take(&queue)), [3]);
+    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
+    assert_eq!(pts(&take(&queue)), [4, 5]);
 }

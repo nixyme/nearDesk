@@ -37,11 +37,14 @@
 //! indefinitely with every health counter green, which is the one failure mode this project's
 //! discipline forbids most explicitly (`需求/需求04-体验验收标准.md` 红线).
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
-use std::time::Duration;
 
 // `hbb_common::tokio`, not the `tokio` crate: this workspace reaches tokio through `hbb_common`, and
 // whose `Instant` is in play matters -- tokio's is a distinct type from `std::time::Instant`, so
@@ -66,30 +69,25 @@ pub const DEFAULT_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 /// first twenty refreshes -- i.e. the value this project already decided was the safe cadence.
 pub const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// After an overflow, video is discarded for the consumer until the backlog falls to
-/// `max_bytes / this`. A low-water mark rather than "discard exactly until empty" so that a link
-/// sitting right at the cap cannot oscillate between flushing and delivering every frame.
-const FLUSH_LOW_WATER_DIVISOR: usize = 4;
+#[derive(Default)]
+struct ReferenceRecovery {
+    lost_at: Option<Instant>,
+    recovered_displays: HashSet<i32>,
+    refresh_pending: bool,
+}
 
 /// The shared byte budget for one connection's video queue.
 ///
 /// One instance is shared by the producer (`ConnInner`, which is called from the video service
-/// thread) and the consumer (the connection's own loop). Kept lock-free on the producer side because
-/// that side runs in the capture path for every subscriber: a lock there would let one connection's
-/// backlog slow down everyone else's video, which is the problem rather than the fix.
+/// thread) and the consumer (the connection's own loop). Admission stays lock-free
+/// until overflow; only recovery synchronizes the loss boundary and repaired displays.
 pub struct VideoBacklog {
     max_bytes: usize,
     pending_bytes: AtomicUsize,
     /// Set when a frame was refused; cleared by the consumer when it has discarded the backlog.
     overflowed: AtomicBool,
-    /// While set, the consumer discards video frames instead of delivering them.
-    ///
-    /// This is the second half of the overflow response, and it deliberately lives at the *dequeue*
-    /// point rather than as an eager sweep of the channel: a `SwitchDisplay` shares this channel so
-    /// that it stays ordered against video, and a video backlog must not be able to throw it away.
-    /// Deciding per message is what makes that possible -- and it is also the only place where the
-    /// message's type is known before the decision.
-    flushing: AtomicBool,
+    reference_lost: AtomicBool,
+    reference: Mutex<ReferenceRecovery>,
     flushed_frames: AtomicU64,
     /// Wakes the consumer when a frame is refused. Without this the producer's refusal would be
     /// silent -- it sends nothing, so nothing would wake the consumer's `select!` to notice.
@@ -107,7 +105,8 @@ impl Default for VideoBacklog {
             max_bytes: DEFAULT_MAX_PENDING_BYTES,
             pending_bytes: AtomicUsize::new(0),
             overflowed: AtomicBool::new(false),
-            flushing: AtomicBool::new(false),
+            reference_lost: AtomicBool::new(false),
+            reference: Mutex::new(ReferenceRecovery::default()),
             flushed_frames: AtomicU64::new(0),
             notifier: Notify::new(),
             dropped_frames: AtomicU64::new(0),
@@ -130,8 +129,8 @@ impl VideoBacklog {
     /// Producer side: may this message be enqueued?
     ///
     /// `false` means the caller must **not** send it, and the budget has already recorded the drop
-    /// and armed the refresh flag. Never blocks: the capture loop serves every connection, so
-    /// blocking here would trade one connection's backlog for every connection's latency.
+    /// and armed the refresh flag. Overflow briefly locks recovery metadata; it
+    /// never waits for network I/O or queue space.
     ///
     /// A zero-byte message (`SwitchDisplay`, which shares this channel to preserve ordering against
     /// video) is always admitted: accounting it against a video budget would let a full video queue
@@ -144,8 +143,16 @@ impl VideoBacklog {
         loop {
             if current + bytes > self.max_bytes {
                 self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                self.dropped_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                self.dropped_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
                 self.overflow_episodes.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut reference = self.reference.lock().unwrap();
+                    reference.lost_at = Some(Instant::now());
+                    reference.recovered_displays.clear();
+                    reference.refresh_pending = true;
+                }
+                self.reference_lost.store(true, Ordering::Release);
                 self.overflowed.store(true, Ordering::Release);
                 // `notify_one` stores a permit when nobody is waiting, so a refusal that happens
                 // while the consumer is busy is still observed on its next pass.
@@ -194,37 +201,68 @@ impl VideoBacklog {
         self.overflowed.swap(false, Ordering::AcqRel)
     }
 
-    /// Consumer side: an overflow was seen -- start discarding video until the backlog drains.
-    pub fn begin_flush(&self) {
-        self.flushing.store(true, Ordering::Release);
-    }
-
-    /// Consumer side: should this **video** frame be discarded rather than delivered?
-    ///
-    /// Callers must not ask this about a control message: `SwitchDisplay` shares this channel to keep
-    /// its ordering against video, and must reach the client no matter how far behind the video is.
-    /// Returns false once the backlog has fallen to the low-water mark, so a link hovering at the cap
-    /// flushes to a quarter and then resumes rather than toggling frame by frame.
-    pub fn should_discard_video(&self) -> bool {
-        if !self.flushing.load(Ordering::Acquire) {
+    /// Queue depth does not repair a missing prediction reference. Each display
+    /// must restart from a keyframe queued after the latest producer-side loss.
+    pub fn should_discard_video(
+        &self,
+        queued_at: Instant,
+        msg: &mut Arc<base::message_proto::Message>,
+    ) -> bool {
+        use base::message_proto::{message, video_frame};
+        if !self.reference_lost.load(Ordering::Acquire) {
             return false;
         }
-        if self.pending_bytes() <= self.max_bytes / FLUSH_LOW_WATER_DIVISOR {
-            self.flushing.store(false, Ordering::Release);
+        let Some(message::Union::VideoFrame(vf)) = msg.union.as_ref() else {
+            return false;
+        };
+        let mut reference = self.reference.lock().unwrap();
+        let fresh = reference.lost_at.is_some_and(|lost| queued_at > lost);
+        if fresh && reference.recovered_displays.contains(&vf.display) {
             return false;
         }
-        self.flushed_frames.fetch_add(1, Ordering::Relaxed);
-        true
+        let first_key = if fresh {
+            match vf.union.as_ref() {
+                Some(
+                    video_frame::Union::Vp8s(f)
+                    | video_frame::Union::Vp9s(f)
+                    | video_frame::Union::Av1s(f)
+                    | video_frame::Union::H264s(f)
+                    | video_frame::Union::H265s(f),
+                ) => f.frames.iter().position(|p| p.key),
+                Some(video_frame::Union::Rgb(_) | video_frame::Union::Yuv(_)) => Some(0),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(first_key) = first_key {
+            reference.recovered_displays.insert(vf.display);
+            if first_key > 0 {
+                if let Some(message::Union::VideoFrame(vf)) = Arc::make_mut(msg).union.as_mut() {
+                    match vf.union.as_mut() {
+                        Some(
+                            video_frame::Union::Vp8s(f)
+                            | video_frame::Union::Vp9s(f)
+                            | video_frame::Union::Av1s(f)
+                            | video_frame::Union::H264s(f)
+                            | video_frame::Union::H265s(f),
+                        ) => {
+                            f.frames.drain(..first_key);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        } else {
+            self.flushed_frames.fetch_add(1, Ordering::Relaxed);
+            true
+        }
     }
 
-    /// Consumer side: the flush is over -- either the low-water mark was reached or something newer
-    /// than the discarded backlog has arrived.
-    pub fn end_flush(&self) {
-        self.flushing.store(false, Ordering::Release);
-    }
-
-    pub fn flushing(&self) -> bool {
-        self.flushing.load(Ordering::Acquire)
+    pub fn refresh_pending(&self) -> bool {
+        self.reference_lost.load(Ordering::Acquire)
+            && self.reference.lock().unwrap().refresh_pending
     }
 
     pub fn pending_bytes(&self) -> usize {
@@ -244,7 +282,8 @@ impl VideoBacklog {
     ///
     /// Returns `false` when a refresh was requested too recently, in which case the caller must not
     /// send one. The frame drop has already happened and is not undone by this: the picture is
-    /// corrupt either way, and the next allowed window will heal it.
+    /// held at its last valid frame until a keyframe arrives. The timer retries
+    /// while refresh_pending is set, even if no further overflows occur.
     pub fn claim_refresh(&self, now: Instant) -> bool {
         let mut last = self.last_refresh.lock().unwrap();
         if let Some(prev) = *last {
@@ -253,6 +292,7 @@ impl VideoBacklog {
             }
         }
         *last = Some(now);
+        self.reference.lock().unwrap().refresh_pending = false;
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -327,7 +367,10 @@ mod tests {
         assert!(!b.reserve(10));
         b.release(100);
         assert_eq!(b.pending_bytes(), 0);
-        assert!(b.reserve(100), "the budget is a high-water mark, not a total");
+        assert!(
+            b.reserve(100),
+            "the budget is a high-water mark, not a total"
+        );
     }
 
     #[test]
@@ -338,7 +381,10 @@ mod tests {
         // On an empty budget a control message passes and, being free, changes nothing -- including
         // the overflow flag, which is what this half of the test is actually about.
         assert!(b.reserve(0));
-        assert!(!b.overflowed(), "a passing control message must not arm the flag");
+        assert!(
+            !b.overflowed(),
+            "a passing control message must not arm the flag"
+        );
         assert_eq!(b.pending_bytes(), 0);
         // With the budget full, video is refused and control traffic still passes. The flag is set by
         // the refused video frame alone.
@@ -361,56 +407,87 @@ mod tests {
         assert!(b.take_overflow());
     }
 
-    #[test]
-    fn flush_runs_to_a_low_water_mark_then_stops() {
-        let cap = 400;
-        let b = VideoBacklog::new(cap);
-        assert!(!b.should_discard_video(), "nothing is discarded before an overflow");
-        assert!(b.reserve(400));
-        b.begin_flush();
-        // Above the low-water mark (cap/4) video keeps being discarded.
-        assert!(b.should_discard_video());
-        assert!(b.flushing());
-        // At the mark the flush ends on its own, so a link hovering at the cap cannot oscillate
-        // between flushing and delivering frame by frame.
-        b.release(400 - cap / 4);
-        assert!(!b.should_discard_video());
-        assert!(!b.flushing(), "the flush clears itself at the low-water mark");
-        // Below the mark it stays ended.
-        b.release(10);
-        assert!(!b.should_discard_video());
+    fn video(display: i32, keys: &[bool]) -> Arc<base::message_proto::Message> {
+        use base::message_proto::*;
+        let mut vf = VideoFrame::new();
+        vf.display = display;
+        vf.set_vp9s(EncodedVideoFrames {
+            frames: keys
+                .iter()
+                .map(|&key| EncodedVideoFrame {
+                    key,
+                    data: vec![1].into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let mut message = Message::new();
+        message.set_video_frame(vf);
+        Arc::new(message)
     }
 
     #[test]
-    fn end_flush_stops_discarding_immediately() {
-        // A control message arriving mid-flush ends it: everything after it is newer than the
-        // backlog being discarded, so continuing to flush would throw away fresh video.
-        let b = VideoBacklog::new(400);
-        assert!(b.reserve(400));
-        b.begin_flush();
-        assert!(b.should_discard_video());
-        b.end_flush();
-        assert!(!b.should_discard_video());
+    fn keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss() {
+        let b = VideoBacklog::new(1);
+        assert!(!b.reserve(2));
+        let loss = b.reference.lock().unwrap().lost_at.unwrap();
+        assert!(b.should_discard_video(loss, &mut video(0, &[true])));
+        assert!(!b.should_discard_video(loss + Duration::from_nanos(1), &mut video(0, &[true])));
     }
 
     #[test]
-    fn flushed_frames_are_counted_separately_from_producer_drops() {
-        // Two different losses, two different numbers: a producer drop is a frame that never entered
-        // the queue, a flushed frame is one that did and was then discarded. Collapsing them would
-        // hide which end of the pipe is behind.
-        let b = VideoBacklog::new(20);
-        assert!(b.reserve(20));
-        assert!(!b.reserve(5), "a producer drop");
-        b.begin_flush();
-        assert!(b.should_discard_video(), "a flush discard");
-        assert!(b.should_discard_video(), "and another");
-        let s = b.summary();
-        assert!(s.contains("dropped_frames=1"), "{s}");
-        assert!(s.contains("flushed_frames=2"), "{s}");
+    fn drained_queue_and_control_do_not_repair_missing_references() {
+        let b = VideoBacklog::new(100);
+        let old = Instant::now() - Duration::from_millis(1);
+        assert!(b.reserve(100));
+        assert!(!b.reserve(1));
+        b.release(100);
+        let now = b.reference.lock().unwrap().lost_at.unwrap() + Duration::from_nanos(1);
+        assert!(b.should_discard_video(old, &mut video(0, &[true])));
+        assert!(b.should_discard_video(now, &mut video(0, &[false])));
+        let mut control = Arc::new(base::message_proto::Message::new());
+        assert!(!b.should_discard_video(now, &mut control));
+        assert!(b.should_discard_video(now, &mut video(0, &[false])));
+        assert!(!b.should_discard_video(now, &mut video(0, &[true])));
+        assert!(!b.should_discard_video(now, &mut video(0, &[false])));
+        assert!(b.should_discard_video(now, &mut video(1, &[false])));
+        assert!(!b.should_discard_video(now, &mut video(1, &[true])));
     }
 
     #[test]
-    fn release_saturates_instead_of_wrapping() {        // A miscount must not wrap the counter to ~2^64, which would disable the budget for the rest
+    fn repair_trims_predictions_before_key_without_changing_other_subscribers() {
+        let b = VideoBacklog::new(1);
+        assert!(!b.reserve(2));
+        let original = video(0, &[false, true, false]);
+        let mut recovering = original.clone();
+        let after_loss = b.reference.lock().unwrap().lost_at.unwrap() + Duration::from_nanos(1);
+        assert!(!b.should_discard_video(after_loss, &mut recovering));
+        assert_eq!(encoded_video_bytes(&original), 3);
+        assert_eq!(encoded_video_bytes(&recovering), 2);
+    }
+
+    #[test]
+    fn second_loss_stays_pending_until_timer_can_request_refresh() {
+        let b = VideoBacklog::new(1);
+        let now = Instant::now();
+        assert!(!b.reserve(2));
+        assert!(b.refresh_pending());
+        assert!(b.claim_refresh(now));
+        assert!(!b.refresh_pending());
+        let after_loss = b.reference.lock().unwrap().lost_at.unwrap() + Duration::from_nanos(1);
+        assert!(!b.should_discard_video(after_loss, &mut video(0, &[true])));
+        assert!(!b.reserve(2));
+        assert!(b.should_discard_video(Instant::now(), &mut video(0, &[false])));
+        assert!(!b.claim_refresh(now));
+        assert!(b.refresh_pending());
+        assert!(b.claim_refresh(now + REFRESH_MIN_INTERVAL));
+        assert!(!b.refresh_pending());
+    }
+
+    #[test]
+    fn release_saturates_instead_of_wrapping() {
+        // A miscount must not wrap the counter to ~2^64, which would disable the budget for the rest
         // of the session -- the failure would be silent and permanent.
         let b = VideoBacklog::new(100);
         b.release(50);

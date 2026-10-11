@@ -1,0 +1,19 @@
+{
+  "service": "Running",
+  "host_trace_length": 1736834,
+  "environment": [
+    "RUSTDESK_APP_NAME=NearDeskTest",
+    "NEARDESK_TRANSPORT=nearlink",
+    "DEV_AUTO_ACCEPT_INCOMING=1"
+  ],
+  "dll_sha256": "EE097B908297ED69C5F1E45719451886F31B8206ABCE870EAF8079551D70E807",
+  "tcp": [
+    {
+      "LocalPort": 21118,
+      "RemoteAddress": "192.168.0.96",
+      "RemotePort": 6653,
+      "OwningProcess": 4688
+    }
+  ],
+  "utc": "2026-10-09T14:52:17.5014163Z"
+}

@@ -1,0 +1,239 @@
+{
+  "version": "1.5.10",
+  "status": "published; peer committed; local automatically rolled back to 1.5.9; deployment failure under investigation",
+  "existing_files": [
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+      "why": "Allow a synchronous per-call callback to consume decoded native planes before the decoder releases them. Existing default callback and reference-only decode remain available."
+    },
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h",
+      "why": "Declare the additive Windows native callback entry with an explicit borrow lifetime contract."
+    },
+    {
+      "path": "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "why": "Export the Windows borrowed I444 view and decode operation from an isolated module."
+    },
+    {
+      "path": "libs/scrap/src/common/hwcodec.rs",
+      "why": "Route Windows HEVC RAM image output through direct borrowed conversion; leave other codec paths unchanged."
+    }
+  ],
+  "new_files": [
+    {
+      "path": "libs/hwcodec/src/ffmpeg_ram/decode/i444.rs",
+      "why": "Encapsulate unsafe native-plane validation and higher-ranked synchronous callback lifetime. Preserve native format order and existing owned fallback."
+    },
+    {
+      "path": "libs/scrap/src/common/hwcodec/i444.rs",
+      "why": "Convert borrowed I444 planes with existing libyuv, validating dimensions, padding and arithmetic. Preserve original conversion-error handling and fallback."
+    }
+  ],
+  "unchanged_behaviors": [
+    "Capture backend and DXGI ownership",
+    "Encoder codec, resolution, rate control and chroma",
+    "Capacity FPS display",
+    "Ordered HEVC reference decoding, four-message batch bound, recording and reset boundaries",
+    "H264 conversion and non-Windows call sites"
+  ],
+  "known_limits": [
+    "Does not eliminate GPU-to-host readback or RGBA upload to Flutter.",
+    "Only current Windows hardware and recorded stream are covered by hardware benchmarks.",
+    "Non-Windows source remains on its original path but was not built.",
+    "UI submission is not physical display presentation. No input-to-photon measurement."
+  ],
+  "candidate": {
+    "version": "1.5.10",
+    "sequence": 12,
+    "digest": "e9bd1adac871d50a7a8387c7ec6bf45b15d320be618d217b6d2d71566da11d38",
+    "manifest_sha256": "f479130947ef138945a52401fa1f0adf6ce4e4481824c988ba8aff1c4f6b6754",
+    "dll_sha256": "4db5bf2359226dce1e8d42fd9f3c97b11f21d484ff124ddf7ec54025dd78a74c",
+    "source_sha256": "b77148cc2980f2e6671c07507f05b2e5f673a219fbe70ae00b9cf82a480ac884",
+    "zip_sha256": "0d2494de7e2913f8ab895a8e39dcdc2d23b9c3f103ff76458c0ab62598d60d3c",
+    "zip_bytes": 36032106
+  },
+  "source": {
+    "before": "target/performance-1510-20261011/source-before.json",
+    "after": "target/performance-1510-20261011/source-after.json",
+    "files": 1384,
+    "identical": true,
+    "git_head_is_not_binary_identity": true
+  },
+  "tests": {
+    "scrap_hwcodec": {
+      "passed": 16,
+      "ignored": 1,
+      "failed": 0
+    },
+    "callback_source_harness": {
+      "passed": 6,
+      "failed": 0
+    },
+    "production_pixel_and_latency_probe": {
+      "all_pixels_equal": true,
+      "baseline_owned": {
+        "n": 340,
+        "p50_us": 11707,
+        "p90_us": 14417
+      },
+      "candidate_borrowed": {
+        "n": 340,
+        "p50_us": 10067,
+        "p90_us": 12905
+      },
+      "matched_frames": 360,
+      "notes": "Production Windows HEVC I444 decoder, 3840x2160 ABGR. Alternate order per frame. First five frames per round excluded. Timing excludes pixel comparison and UI presentation. No end-to-end latency claim.",
+      "rounds": 4,
+      "source_packets": 90
+    },
+    "batch_reference_probe": {
+      "notes": "Recorded HEVC I444 stream through production Windows RAM decoder. Timing excludes byte comparison and UI presentation. No live drag latency claim.",
+      "output_size": [
+        3840,
+        2160
+      ],
+      "runs": [
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 40468,
+            "p90_us": 48667
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 18299,
+            "p90_us": 21479
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 18636,
+            "p90_us": 22520
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 42471,
+            "p90_us": 45488
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 42187,
+            "p90_us": 49674
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 21434,
+            "p90_us": 24074
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 20255,
+            "p90_us": 22243
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 3
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 46150,
+            "p90_us": 52162
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 3
+        }
+      ],
+      "source_packets": 90
+    }
+  },
+  "package_verification": {
+    "files": 95,
+    "same_file_paths": true,
+    "changed_files": [
+      "neardesk.dll"
+    ],
+    "dll_sha256": "4db5bf2359226dce1e8d42fd9f3c97b11f21d484ff124ddf7ec54025dd78a74c",
+    "source_sha256": "b77148cc2980f2e6671c07507f05b2e5f673a219fbe70ae00b9cf82a480ac884"
+  },
+  "build": {
+    "command": "cargo build --locked --offline --release --lib --features hwcodec,vram,flutter",
+    "elapsed": "4m48s",
+    "warnings": 29,
+    "log": "target/performance-1510-20261011/rust-build-final.log"
+  },
+  "test_repairs": [
+    "Corrected fixture include path and classified both existing HEVC fixtures as subsampled; their purpose is fallback equivalence. Original failed test logs retained.",
+    "Standalone callback harness initially linked the incompatible cargo-test dependency variant. Re-linked the final application crate successfully: six tests passed. No product code changed for this harness link repair."
+  ],
+  "publication": {
+    "sequence": 12,
+    "uploaded_objects": 1,
+    "manifest_sha256": "f479130947ef138945a52401fa1f0adf6ce4e4481824c988ba8aff1c4f6b6754",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installation": {
+    "peer": "committed 1.5.10; native 95-file verification and loaded DLL match",
+    "local": "1.5.10 initially installed and health receipt exists; subsequent Windows access denied triggered automatic rollback. Runtime DLL is verified 1.5.9. Failed sequence 12 remains quarantined.",
+    "local_normal_viewer_pid": 28188,
+    "trace_enabled": false
+  },
+  "successor": {
+    "version": "1.5.11",
+    "sequence": 13,
+    "status": "both test installations committed and live sample completed",
+    "evidence": "validation-performance-1.5.11-20261011.json",
+    "note": "Preserves the failed 1.5.10 local installation and quarantine as historical facts; no retry of the failed release."
+  }
+}

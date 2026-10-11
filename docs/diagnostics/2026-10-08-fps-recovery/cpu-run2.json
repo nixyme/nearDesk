@@ -1,0 +1,2277 @@
+﻿[
+    {
+        "wall":  "2026-10-08T14:03:11.7399649+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  5.640625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  1.28125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  36028,
+                        "cpu_s":  0.984375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.25
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.15625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:12.8320473+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  5
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  1.515625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.546875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:13.8692568+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  4.515625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.9375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  28560,
+                        "cpu_s":  0.921875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.765625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  36028,
+                        "cpu_s":  0.390625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  43284,
+                        "cpu_s":  0.265625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:14.9169350+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  3.953125
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.609375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  28560,
+                        "cpu_s":  0.515625
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.203125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:15.9472453+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  1.671875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.796875
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.28125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  28560,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.1875
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:16.9768315+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.65625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.140625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:18.0059661+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.53125
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.359375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:19.0385593+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.96875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3420,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  4316,
+                        "cpu_s":  0.125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:20.0735635+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.671875
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:21.0985989+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.59375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  28560,
+                        "cpu_s":  0.484375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  36028,
+                        "cpu_s":  0.125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:22.1269705+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.3125
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.765625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.421875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:23.1559702+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.21875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:24.1885226+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.40625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "WindowsTerminal",
+                        "id":  27824,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:25.2183141+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.4375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  4316,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:26.2493669+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.46875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:27.2785371+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.328125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3420,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:28.3140629+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.609375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.25
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.140625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:29.3449935+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.71875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:30.3798242+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.4375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:31.4000404+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.734375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:32.4298840+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.4375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.328125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.28125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:33.4611605+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.703125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "Clash Party",
+                        "id":  28168,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:34.4954069+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.34375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.296875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:35.5264828+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.484375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.484375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.0625
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:36.5563294+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.796875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.515625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:37.5918646+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.75
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.40625
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:38.6207333+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.40625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:39.6560848+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.53125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.25
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:40.7075676+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.15625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:41.7398283+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:42.7703003+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.6875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:43.8037044+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.828125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  28560,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:44.8378085+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.859375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.453125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:45.8688782+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.65625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.46875
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:46.9002892+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.640625
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3876,
+                        "cpu_s":  0.46875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.390625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.265625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  4308,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:47.9315069+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.65625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.453125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:48.9592664+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.4375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "WindowsTerminal",
+                        "id":  27824,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:49.9922951+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.28125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.328125
+                    },
+                    {
+                        "name":  "Clash Party",
+                        "id":  29252,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:51.0226401+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.71875
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedgewebview2",
+                        "id":  21372,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:52.0513633+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.828125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "ToDesk",
+                        "id":  20400,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:53.0821175+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:54.1120471+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.71875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:55.1444760+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.734375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:56.1737241+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.8125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:57.2004852+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.59375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:58.2351735+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.234375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.21875
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "svchost",
+                        "id":  3412,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:03:59.2682947+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.53125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:00.3014824+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.46875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "ToDesk",
+                        "id":  6472,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:01.3357396+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.34375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.359375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:02.3650760+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.3125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.4375
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:03.3981410+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.359375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.40625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.0625
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:04.4195510+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.265625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.265625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.234375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:05.4475581+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.484375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:06.4770393+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.21875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.296875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:07.5064216+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.578125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.46875
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:08.5382715+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.75
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.421875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:09.5700551+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.578125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.484375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:10.5881749+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.46875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.09375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:11.6210472+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.078125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.171875
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:12.6493781+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.859375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "mihomo",
+                        "id":  31076,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:13.6757194+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.46875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.34375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.140625
+                    },
+                    {
+                        "name":  "Clash Party",
+                        "id":  28168,
+                        "cpu_s":  0.125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:14.7065629+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.65625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.1875
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.15625
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.109375
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:15.7377448+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.640625
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.109375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:16.7668826+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.40625
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.203125
+                    },
+                    {
+                        "name":  "AsusFanControlService",
+                        "id":  6084,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "MsMpEng",
+                        "id":  6260,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "System",
+                        "id":  4,
+                        "cpu_s":  0.078125
+                    }
+                ]
+    },
+    {
+        "wall":  "2026-10-08T14:04:17.8134894+08:00",
+        "top":  [
+                    {
+                        "name":  "NearDeskTest",
+                        "id":  30604,
+                        "cpu_s":  2.765625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  42988,
+                        "cpu_s":  0.09375
+                    },
+                    {
+                        "name":  "vmmemWSL",
+                        "id":  18396,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "ASUS InfoHub",
+                        "id":  7932,
+                        "cpu_s":  0.078125
+                    },
+                    {
+                        "name":  "dwm",
+                        "id":  2696,
+                        "cpu_s":  0.0625
+                    },
+                    {
+                        "name":  "msedge",
+                        "id":  23720,
+                        "cpu_s":  0.046875
+                    }
+                ]
+    }
+]

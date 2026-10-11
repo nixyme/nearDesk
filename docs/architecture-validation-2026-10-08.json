@@ -1,0 +1,241 @@
+{
+  "date": "2026-10-08",
+  "status": "verified_checkpoint_with_later_concurrent_changes",
+  "workspace": "D:/projects/neardesk/nearDesk",
+  "git": {
+    "nearDesk_head": "035475e44536c9691201a119a295eb858c764b56",
+    "nearLink_head": "213e2fe668c76feca975a6a33a142c3bf96548f1",
+    "both_worktrees_dirty": true
+  },
+  "scope_note": "Source hashes cover the changed boundaries and root manifests, not a complete reproducible-build manifest. Other sessions changed the same working tree. No commit-to-delivery binary assertion.",
+  "source_sha256_before_final_integration": {
+    "Cargo.toml": "1f3d487ccebffa6d6e8f8f1a60924d6693e4f03d97f0b59e4337c94e01e57861",
+    "Cargo.lock": "6881e34b8e41d070adba80b0123986db817a06e6478f32aa5258ad46ad55e3a6",
+    "src/sync/apply.rs": "5c1ef7ade4a8ce75bf3f8719fe53b58f4cba08db3a8672a54d6be3fcab11e434",
+    "src/sync/blocks.rs": "ea1921df0fa98b78e52a8978de4a41da83a32d6132bdbd02150a2302af94e87b",
+    "src/sync/diff.rs": "dd0e4deb5b14f8c4481c9b74ff19eacb31769da58cc8b1ea144d92bfebaba184",
+    "src/sync/ignore.rs": "9922a5f61624aaa84f11dd1b4cdd39e4a23310a33c2ffe9860b7f627bb1fe5ea",
+    "src/sync/mod.rs": "1d5e551b6b1312c6f9d6c74a7fb7cc01ff35ac57638b9ebd247e8bf2ccae2c06",
+    "src/sync/paths.rs": "eb0fa93b4bb0a07d21cbaea0ce94d8b6b2ab591c7fff48c0e0d652d507b5a65e",
+    "src/sync/scan.rs": "54d6bc16f8a93acdaa51da49f0fa4b1ada857310aecff4d7bd4624e109f1a69b",
+    "src/sync/session.rs": "b489910007f51b620ca9a237c46534585b0694769a14852b82b502be1387f12e",
+    "src/sync/wire.rs": "a5d869e2adcc15dcee1c45788bfc9f22664554f68d16df240ddeaf0e0b8f03fb",
+    "src/sync/wire_client.rs": "5e2977355913c3516cb9076d4c0f9114af1e1da6e59845d37a812a60bf9b193c",
+    "src/encoder_composition.rs": "36b33c2e2a898a31e7b53360af34eb6b4a9564b35d4b24ae4c7c299ee40a9e18",
+    "src/transport_composition.rs": "24d31bfcdbaef29ba1e3585bfa40c5a6030ddd78fbb88833da6d78698f2c6911",
+    "src/transport_composition/config.rs": "f8b0ed5c3b55dbb53babc627f91ecee506cceb3d794c67728646f057c798cb2b",
+    "libs/hbb_common/src/nearlink_stream.rs": "9059d26e0c51fa29c61222008f0660ac523d6a56ab9128a3171bf846dec8dd25",
+    "libs/hbb_common/src/nearlink_stream/lifecycle.rs": "adbef24b81fb0697e383d952c1f263021cc68c5224b26b6cef1b9b2e2cb73d81",
+    "libs/hbb_common/src/nearlink_stream/tests.rs": "ffe96c82c84deaea7ec448b42f37a1b6263db969399d931441f95c0366e759bb",
+    "libs/hbb_common/src/stream.rs": "762ffee1a4d39017934edd64e698d4a2ae192af59d78cdda95e7d8c4e940b906"
+  },
+  "checkpoints": [
+    {
+      "name": "transport_composition",
+      "runner": "cargo test --release --locked --offline --features hwcodec,vram,flutter --lib transport_composition::",
+      "passed": 18,
+      "failed": 0,
+      "log": "target/architecture-config-test.log"
+    },
+    {
+      "name": "nearlink_stream",
+      "runner": "cargo test --release --locked --offline -p hbb_common --features webrtc --lib nearlink_stream::",
+      "passed": 13,
+      "failed": 0,
+      "ignored": 1,
+      "ignored_reason": "Existing 100 MiB benchmark",
+      "log": "target/architecture-stream-test.log"
+    },
+    {
+      "name": "sync_and_encoder_isolated",
+      "runner": "rustc --test; real source modules; Cargo checkpoint dependencies; Windows MSVC; thin LTO",
+      "passed": 45,
+      "failed": 0,
+      "sync_tests": 37,
+      "encoder_tests": 8,
+      "source_sha256": {
+        "src/sync/apply.rs": "5c1ef7ade4a8ce75bf3f8719fe53b58f4cba08db3a8672a54d6be3fcab11e434",
+        "src/sync/blocks.rs": "ea1921df0fa98b78e52a8978de4a41da83a32d6132bdbd02150a2302af94e87b",
+        "src/sync/diff.rs": "dd0e4deb5b14f8c4481c9b74ff19eacb31769da58cc8b1ea144d92bfebaba184",
+        "src/sync/ignore.rs": "9922a5f61624aaa84f11dd1b4cdd39e4a23310a33c2ffe9860b7f627bb1fe5ea",
+        "src/sync/mod.rs": "1d5e551b6b1312c6f9d6c74a7fb7cc01ff35ac57638b9ebd247e8bf2ccae2c06",
+        "src/sync/paths.rs": "eb0fa93b4bb0a07d21cbaea0ce94d8b6b2ab591c7fff48c0e0d652d507b5a65e",
+        "src/sync/scan.rs": "54d6bc16f8a93acdaa51da49f0fa4b1ada857310aecff4d7bd4624e109f1a69b",
+        "src/sync/session.rs": "b489910007f51b620ca9a237c46534585b0694769a14852b82b502be1387f12e",
+        "src/sync/wire.rs": "a5d869e2adcc15dcee1c45788bfc9f22664554f68d16df240ddeaf0e0b8f03fb",
+        "src/sync/wire_client.rs": "5e2977355913c3516cb9076d4c0f9114af1e1da6e59845d37a812a60bf9b193c",
+        "src/encoder_composition.rs": "86a95c177e06a1488e61e5f74e4facc693b5dbe9dd1a4b7304288945128b1e16"
+      },
+      "log": "target/architecture-boundaries-test.log",
+      "limitation": "Encoder select was changed by another session after this checkpoint; final integration must supersede it."
+    }
+  ],
+  "environment_repairs": [
+    "Debug C compilation failed with the known MSVC -Z7 issue; Release profile succeeded.",
+    "Concurrent neardesk-update dependency addition temporarily prevented locked offline resolution; the other session subsequently updated Cargo.lock.",
+    "Windows default temporary directory denied test file creation, including an escalated retry; process-local TEMP and TMP set to target/architecture-test-tmp. No machine-wide environment or ACL change."
+  ],
+  "checks": {
+    "git_diff_check_changed_paths": "passed",
+    "rustfmt_sync_and_new_stream_modules": "passed"
+  },
+  "not_verified": [
+    "Race-free handle-relative filesystem operations",
+    "Concurrent same-size same-second file change detection",
+    "Global sync index memory quota",
+    "Real remote sync block streaming",
+    "GPU/peer media integration",
+    "Population networking success or throughput improvement"
+  ],
+  "deployment_performed": false,
+  "committed_or_pushed": false,
+  "final_root_tests": [
+    {
+      "filter": "sync::",
+      "passed": 39,
+      "failed": 0,
+      "runner": "Cargo-built Windows test executable; process-local TEMP/TMP",
+      "log": "target/architecture-final-sync-test.log"
+    },
+    {
+      "filter": "encoder_composition::",
+      "passed": 8,
+      "failed": 0,
+      "runner": "Cargo-built Windows test executable; process-local TEMP/TMP",
+      "log": "target/architecture-final-encoder_composition-test.log"
+    },
+    {
+      "filter": "transport_composition::",
+      "passed": 18,
+      "failed": 0,
+      "runner": "Cargo-built Windows test executable; process-local TEMP/TMP",
+      "log": "target/architecture-final-transport_composition-test.log"
+    }
+  ],
+  "product_build": {
+    "command": "cargo build --release --locked --offline --features hwcodec,vram,flutter --lib",
+    "exit_code": 0,
+    "log": "target/architecture-product-build.log",
+    "delivery_package": false,
+    "artifact": {
+      "path": "target/release/neardesk.dll",
+      "size_bytes": 41342464,
+      "sha256": "ae95f6041143826dd1a85e6c478c7eff8fbb7bf9109752b76f332b6c7fc6c5f1",
+      "attribution": "working tree with concurrent WIP; not bound to a single commit"
+    }
+  },
+  "changed_inputs_sha256_before_product_build": {
+    "libs/hbb_common/src/nearlink_stream/lifecycle.rs": "adbef24b81fb0697e383d952c1f263021cc68c5224b26b6cef1b9b2e2cb73d81",
+    "libs/hbb_common/src/nearlink_stream/tests.rs": "ffe96c82c84deaea7ec448b42f37a1b6263db969399d931441f95c0366e759bb",
+    "libs/neardesk-update/Cargo.lock": "a38f8f5e28ca519c55115e16ba9dfeab3447337b9e786e6afb95023133c1bd5c",
+    "libs/neardesk-update/Cargo.toml": "c80bad48d2cedb8493c3feaecc5ab4a9b8ce560395fb64cd9a427f9f45256ab4",
+    "libs/neardesk-update/examples/compile_policy.rs": "b35426f572bf0a18919669811eee6531a1d78dc80d73d542dd40277ee2f67ba1",
+    "libs/neardesk-update/src/disk.rs": "28d02df52283d37b79e96cc7d742a8365014e0467f43d707efce8128618eb49e",
+    "libs/neardesk-update/src/lib.rs": "e55f08a3c895a228c0f7912eaba3d09fb21edea772459849ada9c9ca7e5eb24b",
+    "libs/neardesk-update/src/manifest.rs": "3579814e19168fc6879d3297ff880b6e37a3fff838c3ee12d13c0fa2ea049fd2",
+    "libs/neardesk-update/src/plugin.rs": "aaf9f1f6e2c1798acd1c7a53be44df53b2ac28e43c8fa04666ec9bf3d9ecd034",
+    "libs/neardesk-update/src/store.rs": "b4fede077291a8e8f01beaed528fcb90e42295aee102e8515ee3537207367deb",
+    "libs/neardesk-update/src/tests.rs": "e53cd4cec9fbdd92eeb8cea7e82176c90d69aabacbd66c3500e5331cf01c5f8f",
+    "src/auto_update.rs": "f5acb7bdd3b10330b82f333bba01790a8326f9791aebf26b2e5a0992d8fa02c0",
+    "src/server/video_service/capture_fallback.rs": "66372d340be7d4256194b6f04f812a6a0b685edeb77ecece9ed52157ce12be50",
+    "src/sync/blocks.rs": "ea1921df0fa98b78e52a8978de4a41da83a32d6132bdbd02150a2302af94e87b",
+    "src/sync/paths.rs": "eb0fa93b4bb0a07d21cbaea0ce94d8b6b2ab591c7fff48c0e0d652d507b5a65e",
+    "src/transport_composition/config.rs": "f8b0ed5c3b55dbb53babc627f91ecee506cceb3d794c67728646f057c798cb2b",
+    "Cargo.lock": "6881e34b8e41d070adba80b0123986db817a06e6478f32aa5258ad46ad55e3a6",
+    "Cargo.toml": "e19881bb6e804f6ed2222000e0b0911816d0b15ec47a5ce626f16fe736db2839",
+    "libs/hbb_common/src/nearlink_stream.rs": "9059d26e0c51fa29c61222008f0660ac523d6a56ab9128a3171bf846dec8dd25",
+    "libs/hbb_common/src/stream.rs": "762ffee1a4d39017934edd64e698d4a2ae192af59d78cdda95e7d8c4e940b906",
+    "libs/scrap/src/common/dxgi.rs": "67db923bff9156fe8b2f7130870c48b4b629d3652a114fcd03223a6c37aa7b9b",
+    "libs/scrap/src/dxgi/mod.rs": "cd9786282cd1ca2838a8d6da06334827992206c3ec4b9d94d133785d25c05855",
+    "src/common.rs": "9074fc70b7195a027b2a4c8f5a3f19e4f73c8e65c9dcdadd7eae801d5bf5aa03",
+    "src/core_main.rs": "bbcc67028f35b1477fa62857b4125d714f2130388f989b6e596e65ce605d18b9",
+    "src/encoder_composition.rs": "36b33c2e2a898a31e7b53360af34eb6b4a9564b35d4b24ae4c7c299ee40a9e18",
+    "src/flutter_ffi.rs": "1c33b88a4af25142f6e1b111f1974474bd5bf64c66daf72e19a87144b7b55c47",
+    "src/lib.rs": "220eac0039122f29d55e9e007f2f46743eb3e0202e9c7667e4d79575697c596b",
+    "src/nearlink_transport.rs": "17409eea475702fa6d6c7edfec06507f939d6824c2c645a0b80dec528d7f61e1",
+    "src/rendezvous_mediator.rs": "34a16afb90c9f17f099070324192af3b2c27cca571824ef6e8448d1586b2498b",
+    "src/server/usage_limit.rs": "d67c740b5c6c286fba7e8ea006be623df3cfc251678ba5c638b0efd4bff7ec10",
+    "src/server/video_service.rs": "eb79a1ce816e33551e8379a50f788099e71fe96def0dcd43447291abf917f049",
+    "src/sync/apply.rs": "5c1ef7ade4a8ce75bf3f8719fe53b58f4cba08db3a8672a54d6be3fcab11e434",
+    "src/sync/ignore.rs": "9922a5f61624aaa84f11dd1b4cdd39e4a23310a33c2ffe9860b7f627bb1fe5ea",
+    "src/sync/mod.rs": "1d5e551b6b1312c6f9d6c74a7fb7cc01ff35ac57638b9ebd247e8bf2ccae2c06",
+    "src/sync/scan.rs": "54d6bc16f8a93acdaa51da49f0fa4b1ada857310aecff4d7bd4624e109f1a69b",
+    "src/sync/session.rs": "b489910007f51b620ca9a237c46534585b0694769a14852b82b502be1387f12e",
+    "src/sync/wire.rs": "a5d869e2adcc15dcee1c45788bfc9f22664554f68d16df240ddeaf0e0b8f03fb",
+    "src/transport_composition.rs": "24d31bfcdbaef29ba1e3585bfa40c5a6030ddd78fbb88833da6d78698f2c6911",
+    "src/ui_interface.rs": "52101d79d52611d26e45762b3d1c512bd2ebc702f77a85d6f01d6db4b1c711d2",
+    "../nearLink/Cargo.toml": "e7e1d675d23eb4ce46bc7a76e2fb3f9a1a4d8277e300d24acb6ddfbc78597efe",
+    "../nearLink/crates/nearlink-context/src/events.rs": "9e3002c6912b2bdcbd49dd49ce9cbc4dd7fb607c903c239df6fb952911dd606d",
+    "../nearLink/crates/nearlink-context/src/lib.rs": "a2471066f08161867e3f5e3a646f67da45609ccb4958e456d3e48cf380fc7d98",
+    "../nearLink/crates/nearlink-context/tests/events.rs": "5055a014b6e5c5ea58c1b67146153c03a9074b7d88c9e522ff2a34fb22f8ac8a",
+    "../nearLink/crates/nearlink-engine/Cargo.toml": "b308b13af163e0949c08d89f3a3e36874ba33593705f8d619ff3526dc69be84a",
+    "../nearLink/crates/nearlink-engine/src/builtin.rs": "b42f5c34b17180add809b2265a8f98956c423356c946e4271b799083642004b1",
+    "../nearLink/crates/nearlink-engine/src/crypto.rs": "7112bbb252ce8377a1ca12d1b233c39f842f4e1d3912685d4d1ebacc6c7cf750",
+    "../nearLink/crates/nearlink-engine/src/lib.rs": "eba561b5405da6f680a0b66f0050a7cf71d576b8f8d97fc1090f1f04aa10996c",
+    "../nearLink/crates/nearlink-engine/src/plugins.rs": "f53eace93adca53cabffc733fd723b906a3fa2022d8c9d4dc6510a2615e17587",
+    "../nearLink/crates/nearlink-engine/src/punch.rs": "c28a1b822be4115b284af662e9681705398c8f633dd39367733d8ba7cad1f6f9",
+    "../nearLink/crates/nearlink-engine/src/registry.rs": "4b374e94d1a40c82cb7c316cabba2a0a7e5bfb6189444ae53e19b6fe6d1c9a96",
+    "../nearLink/crates/nearlink-engine/src/stun.rs": "896172a302a458084566f894e14e95b01dd343cec7cdd64815248639f1375fa7",
+    "../nearLink/crates/nearlink-mcp/Cargo.toml": "68c00ad8c2e10e4045337c481dcf84efbf147862ccd9f55c4534661a082fe4c9",
+    "../nearLink/crates/nearlink-mcp/src/diagnosis.rs": "1e5738ac0ea0f08f62e42a9a5d34bf56b553bc38ba7db4fe75c1f647b0561e47",
+    "../nearLink/crates/nearlink-mcp/src/http.rs": "fb0a7faefdb8844cacab0ee6496132fd4822b6d097c1f498825867100ce6a9dc",
+    "../nearLink/crates/nearlink-mcp/src/manifest.rs": "6c18d5894df4f8f3bed9684606bb1325b9b52393dfe4c46ca3b2c66a6fe67e72",
+    "../nearLink/crates/nearlink-plugin-abi/src/lib.rs": "c6e10c8a716a16451f8ce2b2c0228919de6a150f79303b46ef30a8652591ec6c",
+    "../nearLink/crates/nearlink-sdk/Cargo.toml": "26db10d1fd5d5665a8d27d3b12893908405a0ea15bbb315ca5a4786c6a1384bd",
+    "../nearLink/crates/nearlink-sdk/examples/connect_by_id.rs": "341ee5d524977d9ab9034f31e00f0fd2e5cf0082f657d5b53592f75eef3e9c97",
+    "../nearLink/crates/nearlink-sdk/examples/duo_punch.rs": "2df9ca9cfb1caf808f967500241d5f2d3b92a6d07d8506c1a454a04113fee75a",
+    "../nearLink/crates/nearlink-sdk/examples/engine_punch.rs": "701182aa2cd88fcc55bb62d0e60b2fa751b83891eed54c35d253654845bbe3c5",
+    "../nearLink/crates/nearlink-sdk/examples/engine_session.rs": "6a6139cf77dc74947717ec5ab8ad523d6d34431097c7c6eacba41df53a969f38",
+    "../nearLink/crates/nearlink-sdk/examples/persistent_punch.rs": "b0499c601f229ed067cd9a0a88da8d3cd3e9a479c2a8f767736a798d141c799a",
+    "../nearLink/crates/nearlink-sdk/examples/pp_v4.rs": "1c14069b60767952e1d2d3101db905ee7417da02e1ea4503373c26264577fde4",
+    "../nearLink/crates/nearlink-sdk/examples/punch_demo.rs": "ead511fb6befd9504870a4c914104025b73147deaf328a71592717f975e3f27a",
+    "../nearLink/crates/nearlink-sdk/examples/signaling_session.rs": "b01f975ee106aa5f730122028dfc60cbc8bea07df42402062273babb1662e4f1",
+    "../nearLink/crates/nearlink-sdk/examples/stun_punch.rs": "31605eeaebaac44b9011271cc66d36fa4d9fd1dca9a82486b26a6d34995646e5",
+    "../nearLink/crates/nearlink-sdk/src/bundle.rs": "aebaa87e024217e1342a5bdb7d876e4125c7ade5982b870898c51522926a676e",
+    "../nearLink/crates/nearlink-sdk/src/lib.rs": "1aee17beaef5985a9e402a729bfea4200b43ec50f71150ecb6027b364481772d",
+    "../nearLink/crates/nearlink-sdk/src/plugin_loader.rs": "f7533144075b5eebf45806abe42ca3ddc42be2126f8562246f03031ea7b4ad90",
+    "../nearLink/crates/nearlink-sdk/src/signalling_service.rs": "5ad9d07e0719405799cd5365f8dfba6dc8420d91ba7d699ecb67119643ea14ff",
+    "../nearLink/crates/nearlink-sdk/tests/composition_reload.rs": "782cbad6f23945f2ef668a8e3720d3e7cc740fbdce64ace29f94f36fc0d8f49d",
+    "../nearLink/crates/nearlink-sdk/tests/reconnect_integration.rs": "f976f46a7054cd45f7f296820300616395428f68fe6600ca87a1d1f28e96607d",
+    "../nearLink/crates/nearlink-sdk/tests/signaling_integration.rs": "6ccf6b5e684441075b3f8646a28be58a364617d9cff953c2e839c4af4cb8ec31",
+    "../nearLink/crates/nearlink-signaling/src/lib.rs": "435a0d2b1485f489bd90134b0391cdf26683758e7fcd937eae0c6dc5ad5e69bf",
+    "../nearLink/crates/nearlink-strategy/src/adapt.rs": "a5c687055fc08993052e20b59359550290ed046618d02e03afe280cc4337a8c0",
+    "../nearLink/crates/nearlink-strategy/src/environment.rs": "e4a5fbc50c2369b1a80c104179b8c96169610827af14e2bb46a5a146f56e7806",
+    "../nearLink/crates/nearlink-strategy/src/lib.rs": "d6eb3fb09091ba11e8f564a4dbd15a0794df35db0bb87a3dd881b0fd416ebd19",
+    "../nearLink/crates/nearlink-strategy/src/params.rs": "1d73e8867bbf02c15851d920609804edf179e2911d245bf85c34e09a3ede9bcc",
+    "../nearLink/crates/nearlink-strategy/src/paths.rs": "9d434ba24a2f749eea7926afc7905a8338fcd6f06d2b1c5d92fc9d81b5b728bf",
+    "../nearLink/crates/nearlink-strategy/src/record.rs": "042bf327fc43fcb9a6c10873fd7288e02f0d9c6c9b120ac122b7bfb91270beae",
+    "../nearLink/crates/nearlink-strategy/src/write.rs": "e31fed03d906a6e28fd3a392baf4f044fc2ce1302eb5a44ece23fecf2ed1ed8d"
+  },
+  "manifest_change_since_initial_test": "Concurrent updater dependency moved from all targets to cfg(windows); Windows dependency remains enabled. Product build used the final manifest.",
+  "recorded_at_utc": "2026-10-08T06:20:39.830656+00:00",
+  "latest_working_tree_fully_verified": false,
+  "later_concurrent_source_changes": {
+    "libs/neardesk-update/src/lib.rs": {
+      "tested_checkpoint_sha256": "e55f08a3c895a228c0f7912eaba3d09fb21edea772459849ada9c9ca7e5eb24b",
+      "current_sha256": "e8fdfd834bbec45cab1987b348a225bf70aeed98080a3183387e742d135f4f69"
+    },
+    "src/auto_update.rs": {
+      "tested_checkpoint_sha256": "f5acb7bdd3b10330b82f333bba01790a8326f9791aebf26b2e5a0992d8fa02c0",
+      "current_sha256": "f50eaf5082fd18da9e49ee90b8a4e55e46269b5fc79ffbfb491b583d7492fc77"
+    },
+    "src/encoder_composition.rs": {
+      "tested_checkpoint_sha256": "36b33c2e2a898a31e7b53360af34eb6b4a9564b35d4b24ae4c7c299ee40a9e18",
+      "current_sha256": "e389cc1d6317ec294b947bfe4466b03ab7d567a6d95012b7493b547023ddc9e0"
+    },
+    "src/flutter_ffi.rs": {
+      "tested_checkpoint_sha256": "1c33b88a4af25142f6e1b111f1974474bd5bf64c66daf72e19a87144b7b55c47",
+      "current_sha256": "11bd87e1eab667621291a83c841fb5659dc9b9ff1fe726f52cf97a968077f818"
+    }
+  },
+  "final_stream_tests": {
+    "command": "cargo test --release --locked --offline -p hbb_common --features webrtc --lib nearlink_stream::",
+    "passed": 13,
+    "failed": 0,
+    "ignored": 1,
+    "exit_code": 0,
+    "log": "target/architecture-final-stream-test.log"
+  },
+  "checkpoint_distinct_passed_tests": 78,
+  "final_root_tests_note": "These logs test the Cargo-built executable. Later concurrent changes listed separately are not covered; do not infer that the entire latest working tree passes."
+}

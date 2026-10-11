@@ -1,0 +1,21 @@
+{
+  "pid": 51368,
+  "title": "192.168.0.130@pc9950 - Remote Desktop - NearDeskTest",
+  "module": [
+    {
+      "path": "D:\\projects\\neardesk\\nearDesk\\target\\fps-client\\neardesk.dll",
+      "sha256": "EE097B908297ED69C5F1E45719451886F31B8206ABCE870EAF8079551D70E807"
+    }
+  ],
+  "tcp": [
+    {
+      "LocalAddress": "192.168.0.96",
+      "LocalPort": 6653,
+      "RemoteAddress": "192.168.0.130",
+      "RemotePort": 21118,
+      "State": 5
+    }
+  ],
+  "client_trace_length": 904483,
+  "utc": "2026-10-09T14:50:45.8377929Z"
+}

@@ -55,9 +55,15 @@ impl std::fmt::Display for DecodeFrame {
     }
 }
 
+struct DecodeCallback<'a> {
+    frames: &'a mut Vec<DecodeFrame>,
+    reusable_i444: &'a mut Option<DecodeFrame>,
+}
+
 pub struct Decoder {
     codec: *mut c_void,
     frames: *mut Vec<DecodeFrame>,
+    reusable_i444: Option<DecodeFrame>,
     pub ctx: DecodeContext,
 }
 
@@ -82,6 +88,7 @@ impl Decoder {
             Ok(Decoder {
                 codec,
                 frames: Box::into_raw(Box::new(Vec::<DecodeFrame>::new())),
+                reusable_i444: None,
                 ctx,
             })
         }
@@ -89,12 +96,19 @@ impl Decoder {
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
         unsafe {
-            (&mut *self.frames).clear();
+            let frames = &mut *self.frames;
+            // Keep one full-chroma image allocated: freeing three 4K planes on
+            // every packet makes the next copy fault fresh pages back into RAM.
+            if frames.last().is_some_and(|f| f.pixfmt == AVPixelFormat::AV_PIX_FMT_YUV444P) {
+                self.reusable_i444 = frames.pop();
+            }
+            frames.clear();
+            let mut output = DecodeCallback { frames, reusable_i444: &mut self.reusable_i444 };
             let ret = ffmpeg_ram_decode(
                 self.codec,
                 packet.as_ptr(),
                 packet.len() as c_int,
-                self.frames as *const _ as *const c_void,
+                &mut output as *mut _ as *const c_void,
             );
 
             if ret < 0 {
@@ -103,6 +117,18 @@ impl Decoder {
                 Ok(&mut *self.frames)
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub fn decode_no_output(&mut self, packet: &[u8]) -> Result<(), i32> {
+        let ret = unsafe {
+            crate::ffmpeg_ram::ffmpeg_ram_decode_no_output(
+                self.codec,
+                packet.as_ptr(),
+                packet.len() as c_int,
+            )
+        };
+        if ret < 0 { Err(ret) } else { Ok(()) }
     }
 
     unsafe extern "C" fn callback(
@@ -114,12 +140,22 @@ impl Decoder {
         datas: *mut *mut u8,
         key: c_int,
     ) {
-        let frames = &mut *(obj as *mut Vec<DecodeFrame>);
+        let format = match pixfmt {
+            0 => AVPixelFormat::AV_PIX_FMT_YUV420P,
+            5 => AVPixelFormat::AV_PIX_FMT_YUV444P,
+            23 => AVPixelFormat::AV_PIX_FMT_NV12,
+            _ => {
+                error!("unsupported pixfmt {pixfmt}");
+                return;
+            }
+        };
+        let output = &mut *(obj as *mut DecodeCallback<'_>);
+        let frames = &mut output.frames;
         let datas = from_raw_parts(datas, AV_NUM_DATA_POINTERS as _);
         let linesizes = from_raw_parts(linesizes, AV_NUM_DATA_POINTERS as _);
 
         let mut frame = DecodeFrame {
-            pixfmt: std::mem::transmute(pixfmt),
+            pixfmt: format,
             width,
             height,
             data: vec![],
@@ -140,6 +176,32 @@ impl Decoder {
             frame.linesize.push(linesizes[1]);
             frame.linesize.push(linesizes[2]);
 
+            frames.push(frame);
+        } else if format == AVPixelFormat::AV_PIX_FMT_YUV444P {
+            let mut frame = output.reusable_i444.take().unwrap_or(frame);
+            frame.width = width;
+            frame.height = height;
+            frame.key = key != 0;
+            frame.linesize.clear();
+            frame.data.resize_with(3, Vec::new);
+            for plane in 0..3 {
+                let length = (linesizes[plane].max(0) as usize)
+                    .checked_mul(height.max(0) as usize)
+                    .filter(|length| *length <= isize::MAX as usize);
+                if width <= 0 || height <= 0 || linesizes[plane] < width
+                    || datas[plane].is_null()
+                {
+                    error!("invalid YUV444P plane layout");
+                    return;
+                }
+                let Some(length) = length else {
+                    error!("YUV444P plane size overflow");
+                    return;
+                };
+                frame.data[plane].resize(length, 0);
+                frame.data[plane].copy_from_slice(from_raw_parts(datas[plane], length));
+                frame.linesize.push(linesizes[plane]);
+            }
             frames.push(frame);
         } else if pixfmt == AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
             let y = from_raw_parts(datas[0], (linesizes[0] * height) as usize).to_vec();
@@ -336,3 +398,91 @@ impl Drop for Decoder {
         }
     }
 }
+
+#[cfg(test)]
+mod full_chroma_tests {
+    use super::*;
+
+    #[test]
+    fn callback_copies_all_chroma_rows_including_odd_height_and_padding() {
+        let mut planes = [vec![17u8; 15], vec![43; 15], vec![211; 15]];
+        let mut data = [std::ptr::null_mut(); AV_NUM_DATA_POINTERS as usize];
+        let mut strides = [0; AV_NUM_DATA_POINTERS as usize];
+        for i in 0..3 { data[i] = planes[i].as_mut_ptr(); strides[i] = 5; }
+        let mut frames = Vec::<DecodeFrame>::new();
+        let mut reusable = None;
+        let mut output = DecodeCallback { frames: &mut frames, reusable_i444: &mut reusable };
+        unsafe { Decoder::callback(&mut output as *mut _ as _, 3, 3, 5,
+            strides.as_mut_ptr(), data.as_mut_ptr(), 1); }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, planes);
+        assert_eq!(frames[0].pixfmt, AVPixelFormat::AV_PIX_FMT_YUV444P);
+        let pointers: Vec<_> = frames[0].data.iter().map(|plane| plane.as_ptr()).collect();
+        let mut reusable = frames.pop();
+        planes[2].fill(7);
+        let mut output = DecodeCallback { frames: &mut frames, reusable_i444: &mut reusable };
+        unsafe { Decoder::callback(&mut output as *mut _ as _, 3, 3, 5,
+            strides.as_mut_ptr(), data.as_mut_ptr(), 0); }
+        assert_eq!(frames[0].data, planes);
+        assert!(!frames[0].key);
+        assert_eq!(frames[0].data.iter().map(|plane| plane.as_ptr()).collect::<Vec<_>>(), pointers);
+    }
+
+    #[test]
+    fn unknown_pixel_format_is_rejected_without_constructing_an_invalid_enum() {
+        let mut frames = Vec::<DecodeFrame>::new();
+        let mut reusable = None;
+        let mut output = DecodeCallback { frames: &mut frames, reusable_i444: &mut reusable };
+        unsafe { Decoder::callback(&mut output as *mut _ as _, 3, 3, 999,
+            std::ptr::null_mut(), std::ptr::null_mut(), 1); }
+        assert!(frames.is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod reference_decode_tests {
+    use super::*;
+    use crate::ffmpeg_ram::ffmpeg_ram_decode_no_output;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OUTPUTS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn count_output(
+        _: *const c_void, _: c_int, _: c_int, _: c_int,
+        _: *mut c_int, _: *mut *mut u8, _: c_int,
+    ) {
+        OUTPUTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn no_output_drains_frames_and_normal_output_resumes() {
+        let data = crate::common::DATA_H265_720P;
+        unsafe {
+            let decoder = ffmpeg_ram_new_decoder(
+                b"hevc\0".as_ptr() as _,
+                AVHWDeviceType::AV_HWDEVICE_TYPE_NONE as _,
+                1,
+                Some(count_output),
+            );
+            assert!(!decoder.is_null());
+            assert_eq!(ffmpeg_ram_decode(decoder, data.as_ptr(), data.len() as _, std::ptr::null()), 0);
+            let first = OUTPUTS.load(Ordering::Relaxed);
+            assert!(first > 0);
+            for _ in 0..4 {
+                assert_eq!(ffmpeg_ram_decode_no_output(decoder, data.as_ptr(), data.len() as _), 0);
+            }
+            assert_eq!(OUTPUTS.load(Ordering::Relaxed), first);
+            assert!(ffmpeg_ram_decode_no_output(decoder, std::ptr::null(), 0) < 0);
+            assert_eq!(OUTPUTS.load(Ordering::Relaxed), first);
+            assert_eq!(ffmpeg_ram_decode(decoder, data.as_ptr(), data.len() as _, std::ptr::null()), 0);
+            assert_eq!(OUTPUTS.load(Ordering::Relaxed), 2 * first);
+            ffmpeg_ram_free_decoder(decoder);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[path = "decode/i444.rs"]
+mod i444;
+#[cfg(windows)]
+pub use i444::{DecodedFrameRef, I444Frame};

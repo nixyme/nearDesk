@@ -50,6 +50,74 @@ enum FrameState {
     Mapped,
 }
 
+/// What AcquireNextFrame has actually returned, so a starved DXGI path can be
+/// diagnosed from the log: a dead duplication times out forever, while a healthy
+/// one on a quiet desktop keeps returning frames whose LastPresentTime is zero.
+/// Both look like WouldBlock to the caller; only the counters tell them apart.
+#[derive(Default)]
+struct AcquireDiag {
+    delivered: u32,
+    no_present: u32,
+    timeouts: u32,
+    errors: u32,
+    last_error: String,
+    warned: Option<std::time::Instant>,
+}
+
+impl AcquireDiag {
+    fn record_delivered(&mut self) {
+        if self.delivered == 0 {
+            hbb_common::log::info!(
+                "dxgi: first presented frame (after {} no-present, {} timeouts, {} errors)",
+                self.no_present,
+                self.timeouts,
+                self.errors
+            );
+        }
+        self.delivered += 1;
+    }
+
+    fn record_no_present(&mut self) {
+        self.no_present += 1;
+        self.starved();
+    }
+
+    fn record_error(&mut self, e: &io::Error) {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            self.timeouts += 1;
+        } else {
+            self.errors += 1;
+            self.last_error = e.to_string();
+        }
+        self.starved();
+    }
+
+    fn starved(&mut self) {
+        if self.delivered > 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = self
+            .warned
+            .map_or(true, |at| now.duration_since(at).as_secs() >= 10);
+        if due {
+            self.warned = Some(now);
+            hbb_common::log::warn!(
+                "dxgi: no presented frame yet: timeouts={}, no_present={}, errors={}, last_error={:?}",
+                self.timeouts,
+                self.no_present,
+                self.errors,
+                self.last_error
+            );
+        }
+    }
+}
+
+fn wide_to_string(w: &[u16]) -> String {
+    let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..len])
+}
+
 pub struct Capturer {
     device: ComPtr<ID3D11Device>,
     display: Display,
@@ -68,6 +136,9 @@ pub struct Capturer {
     adapter_desc1: DXGI_ADAPTER_DESC1,
     rotate: Rotate,
     frame_state: FrameState,
+    diag: AcquireDiag,
+    capture_wait: Option<std::time::Duration>,
+    refresh_hz: u32,
 }
 
 impl Capturer {
@@ -75,10 +146,10 @@ impl Capturer {
         let mut device = ptr::null_mut();
         let mut context = ptr::null_mut();
         let mut duplication = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };
-        #[allow(invalid_value)]
-        let mut adapter_desc1 = unsafe { mem::MaybeUninit::uninit().assume_init() };
+        // These Win32 output structs contain only scalars, arrays and raw pointers.
+        // Zero is valid even on the GDI path, where DXGI never writes them.
+        let mut desc = unsafe { mem::zeroed() };
+        let mut adapter_desc1 = unsafe { mem::zeroed() };
         let mut gdi_capturer = None;
 
         let mut res = if display.gdi {
@@ -108,8 +179,8 @@ impl Capturer {
         let context = ComPtr(context);
 
         if res.is_err() {
+            hbb_common::log::warn!("dxgi: device creation failed ({res:?}), falling back to GDI at birth");
             gdi_capturer = display.create_gdi();
-            println!("Fallback to GDI");
             if gdi_capturer.is_some() {
                 res = Ok(());
             }
@@ -117,8 +188,11 @@ impl Capturer {
             res = wrap_hresult(unsafe {
                 let hres = (*display.inner.0).DuplicateOutput(device.0 as *mut _, &mut duplication);
                 if hres != S_OK {
+                    hbb_common::log::warn!(
+                        "dxgi: DuplicateOutput failed ({:#X}), falling back to GDI at birth",
+                        hres
+                    );
                     gdi_capturer = display.create_gdi();
-                    println!("Fallback to GDI");
                     if gdi_capturer.is_some() {
                         S_OK
                     } else {
@@ -167,6 +241,31 @@ impl Capturer {
         }
         let rotate = Self::create_rotations(device.0, context.0, &display);
 
+        // The one place the mapping is visible: which display, on which adapter,
+        // this duplication actually duplicates. Everything here used to be
+        // println!s, which a service never sees.
+        hbb_common::log::info!(
+            "dxgi capturer created: display {:?} origin {:?} {}x{} rot={} adapter {:?} fastlane={} gdi_at_birth={}",
+            wide_to_string(display.name()),
+            display.origin(),
+            display.width(),
+            display.height(),
+            display.rotation(),
+            if duplication.is_null() {
+                String::new()
+            } else {
+                wide_to_string(&adapter_desc1.Description)
+            },
+            desc.DesktopImageInSystemMemory == TRUE,
+            gdi_capturer.is_some()
+        );
+
+        let refresh_hz = unsafe {
+            let mut mode: DEVMODEW = mem::zeroed();
+            mode.dmSize = mem::size_of::<DEVMODEW>() as _;
+            if EnumDisplaySettingsW(display.desc.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+                && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
+        };
         Ok(Capturer {
             device,
             context,
@@ -185,6 +284,9 @@ impl Capturer {
             adapter_desc1,
             rotate,
             frame_state: FrameState::Idle,
+            diag: AcquireDiag::default(),
+            capture_wait: None,
+            refresh_hz,
         })
     }
 
@@ -321,6 +423,10 @@ impl Capturer {
         }
     }
 
+    pub fn capacity_capture_timing(&self) -> Option<(std::time::Duration, u32)> {
+        (self.refresh_hz > 0).then_some((self.capture_wait?, self.refresh_hz))
+    }
+
     pub fn is_gdi(&self) -> bool {
         self.gdi_capturer.is_some()
     }
@@ -331,6 +437,12 @@ impl Capturer {
     }
 
     pub fn cancel_gdi(&mut self) {
+        // Device/DuplicateOutput creation can fail before there is a duplicator.
+        // Keep the working GDI capturer in that case; resuming a null COM pointer
+        // would crash the next frame request.
+        if self.duplication.is_null() {
+            return;
+        }
         self.gdi_buffer = Vec::new();
         self.gdi_capturer.take();
     }
@@ -342,19 +454,27 @@ impl Capturer {
 
     unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
         let mut frame = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut info = mem::MaybeUninit::uninit().assume_init();
+        let mut info = mem::zeroed();
 
-        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+        let wait_start = std::time::Instant::now();
+        if let Err(e) =
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))
+        {
+            self.diag.record_error(&e);
+            return Err(e);
+        }
+        self.capture_wait = Some(wait_start.elapsed());
         self.frame_state = FrameState::Acquired;
         let frame = ComPtr(frame);
 
         if *info.LastPresentTime.QuadPart() == 0 {
+            self.diag.record_no_present();
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
+        self.diag.record_delivered();
 
-        #[allow(invalid_value)]
-        let mut rect = mem::MaybeUninit::uninit().assume_init();
+        // Creating an uninitialized Rust value before Map writes it is UB.
+        let mut rect = mem::zeroed();
         if self.fastlane {
             wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
             self.frame_state = FrameState::Mapped;
@@ -375,8 +495,7 @@ impl Capturer {
         );
         let texture = ComPtr(texture);
 
-        #[allow(invalid_value)]
-        let mut texture_desc = mem::MaybeUninit::uninit().assume_init();
+        let mut texture_desc = mem::zeroed();
         (*texture.0).GetDesc(&mut texture_desc);
 
         texture_desc.Usage = D3D11_USAGE_STAGING;
@@ -405,6 +524,7 @@ impl Capturer {
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
+        self.capture_wait = self.is_gdi().then_some(std::time::Duration::ZERO);
         if self.output_texture {
             Ok(Frame::Texture(self.get_texture(timeout)?))
         } else {
@@ -488,16 +608,24 @@ impl Capturer {
             }
             self.release_frame()?;
             let mut frame = ptr::null_mut();
-            #[allow(invalid_value)]
-            let mut info = mem::MaybeUninit::uninit().assume_init();
+            let mut info = mem::zeroed();
 
-            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            let wait_start = std::time::Instant::now();
+            if let Err(e) =
+                wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))
+            {
+                self.diag.record_error(&e);
+                return Err(e);
+            }
+            self.capture_wait = Some(wait_start.elapsed());
             self.frame_state = FrameState::Acquired;
             let frame = ComPtr(frame);
 
             if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
+                self.diag.record_no_present();
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
+            self.diag.record_delivered();
 
             let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
             (*frame.0).QueryInterface(
@@ -679,8 +807,7 @@ impl Displays {
         let mut all = Vec::new();
         let mut i: DWORD = 0;
         loop {
-            #[allow(invalid_value)]
-            let mut d: DISPLAY_DEVICEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut d: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
             d.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
             let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d as _, 0) };
             if ok == FALSE {
@@ -700,8 +827,7 @@ impl Displays {
                 gdi: true,
             };
             disp.desc.DeviceName = d.DeviceName;
-            #[allow(invalid_value)]
-            let mut m: DEVMODEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut m: DEVMODEW = unsafe { std::mem::zeroed() };
             m.dmSize = std::mem::size_of::<DEVMODEW>() as _;
             m.dmDriverExtra = 0;
             let ok = unsafe {
@@ -760,8 +886,7 @@ impl Displays {
         // We get the display's details.
 
         let desc = unsafe {
-            #[allow(invalid_value)]
-            let mut desc = mem::MaybeUninit::uninit().assume_init();
+            let mut desc = mem::zeroed();
             (*output.0).GetDesc(&mut desc);
             desc
         };
@@ -883,8 +1008,7 @@ impl Display {
     pub fn adapter_luid(&self) -> Option<i64> {
         unsafe {
             if !self.adapter.is_null() {
-                #[allow(invalid_value)]
-                let mut adapter_desc1 = mem::MaybeUninit::uninit().assume_init();
+                let mut adapter_desc1 = mem::zeroed();
                 if wrap_hresult((*self.adapter.0).GetDesc1(&mut adapter_desc1)).is_ok() {
                     let luid = ((adapter_desc1.AdapterLuid.HighPart as i64) << 32)
                         | adapter_desc1.AdapterLuid.LowPart as i64;

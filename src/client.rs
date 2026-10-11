@@ -350,7 +350,7 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// with every direct transport switched off there would be nothing left to punch with, so it
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
-/// relay fallback already covers a round that ends up with no usable direct transport.
+/// enabled-but-unavailable transports must not silently enable a disabled TCP transport.
 fn tcp_punch_allowed() -> bool {
     crate::get_tcp_punch_enabled()
         || !(crate::get_udp_punch_enabled()
@@ -427,6 +427,7 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        crate::connection_policy::require_direct(Config::is_proxy(), interface.is_policy_relay())?;
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -510,10 +511,8 @@ impl Client {
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
-            // latter is set for the classic paths, but ICE opens its own sockets and may
-            // still go direct - that is the only P2P path ws deployments have.
-            match WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await {
+            // WebSocket transports signaling; the session still requires direct ICE.
+            match WebRTCStream::new_direct("", CONNECT_TIMEOUT).await {
                 Ok(stream) => Some(stream),
                 Err(err) => {
                     log::warn!("webrtc offerer setup failed: {}", err);
@@ -610,9 +609,8 @@ impl Client {
     /// Whether to build a WebRTC offerer for this connection.
     ///
     /// A SOCKS proxy rules it out: ICE binds its own UDP sockets and speaks STUN directly, past
-    /// the proxy and with the real IP. Relay-by-policy without TURN rules it out too, since
-    /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
-    /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
+    /// the proxy and with the real IP. Explicit relay intent also rules it out. WebSocket
+    /// signaling is compatible with direct ICE and does not require a session relay.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
         if !crate::get_webrtc_enabled() {
             return false;
@@ -620,7 +618,7 @@ impl Client {
         if Config::is_proxy() {
             return false;
         }
-        if interface.is_policy_relay() && !WebRTCStream::has_turn_server() {
+        if interface.is_policy_relay() {
             return false;
         }
         true
@@ -1105,30 +1103,8 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
-                        // Keep relay_server for a WebRTC secure-failure fallback: request_relay
-                        // coordinates a FRESH uuid via the rendezvous server, so it works even if
-                        // the raced create_relay already consumed the original uuid pairing.
-                        let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
-                        connect_futures.push(
-                            async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { TransportKind::WebSocket } else { TransportKind::Relay },
-                                    false,
-                                ))
-                            }
-                            .boxed(),
-                        );
+                        // RelayResponse is a legacy signaling envelope. Only its direct
+                        // candidates are eligible; its relay address and UUID are never dialed.
                         // Keep the adopted offerer in a guard that stays armed across the race AND
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
@@ -1145,28 +1121,21 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
+                                if relayed {
+                                    bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
+                                }
                                 Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
                             }
                             .boxed();
-                            if has_ipv6 && !interface.is_policy_relay() {
+                            if has_ipv6 {
                                 connect_futures.push(webrtc_fut);
                                 ipv6_priority::race(
                                     connect_futures, Self::relay_fallback_delay_ms(),
                                     |result| (result.2, result.3),
                                 )
                                 .await
-                            } else if interface.is_policy_relay() {
-                                // Relay-only WebRTC can use only TURN, so it has no P2P advantage
-                                // over the RustDesk relay. Take the first successful relay instead
-                                // of delaying an already-ready result for the preference window.
-                                // Policy, not force_relay: under ws the offer is full ICE and a
-                                // direct path is exactly what the preference window exists for.
-                                connect_futures.push(webrtc_fut);
-                                select_ok(connect_futures).await.map(|r| r.0)
                             } else {
-                                // The peer answered WebRTC: prefer P2P. The relay result is held
-                                // for the preference window so WebRTC can win even though a relay
-                                // TCP connect completes much faster than ICE + DTLS setup.
+                                // Only direct candidates are admitted into this race.
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
@@ -1181,8 +1150,9 @@ impl Client {
                                 |result| (result.2, result.3),
                             )
                             .await
+                        } else if connect_futures.is_empty() {
+                            Err(anyhow!(crate::connection_policy::DIRECT_UNAVAILABLE))
                         } else {
-                            // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
                         };
                         if let Some(stop) = webrtc_bridge_stop {
@@ -1190,7 +1160,10 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, kcp, typ, direct) = race_result?;
+                        if !direct {
+                            bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
+                        }
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {} connection", start.elapsed(), typ.label());
                         let pk = match Self::secure_connection(
@@ -1202,50 +1175,6 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == TransportKind::WebRtc => {
-                                // WebRTC won the race but identity/DTLS binding failed. Fall back
-                                // to a freshly-coordinated relay (request_relay negotiates a new
-                                // uuid, immune to the raced create_relay having consumed the
-                                // original pairing) so a bad WebRTC handshake does not kill the
-                                // whole session when relay is available.
-                                log::warn!(
-                                    "WebRTC secure handshake failed ({}), falling back to relay",
-                                    e
-                                );
-                                drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
-                                    &peer,
-                                    relay_server_rr,
-                                    &rendezvous_server,
-                                    !signed_id_pk.is_empty(),
-                                    &key,
-                                    &token,
-                                    conn_type,
-                                    &interface.get_switch_code(),
-                                )
-                                .await
-                                .map_err(|relay_e| {
-                                    anyhow!(
-                                        "WebRTC secure failed ({}); relay fallback also failed: {}",
-                                        e,
-                                        relay_e
-                                    )
-                                })?;
-                                let pk = Self::secure_connection(
-                                    &peer,
-                                    signed_id_pk,
-                                    &key,
-                                    &mut relay_conn,
-                                )
-                                .await?;
-                                conn = relay_conn;
-                                typ = if use_ws() { TransportKind::WebSocket } else { TransportKind::Relay };
-                                // The transport is now a relay: the WebRTC win it replaced must
-                                // not carry its direct flag into the return, or the relay is
-                                // reported P2P and the outer race treats it as one.
-                                direct = false;
-                                pk
-                            }
                             Err(e) => return Err(e),
                         };
                         // `direct` came from the winning future, which resolved it while the pc was
@@ -1369,14 +1298,11 @@ impl Client {
                 &peer,
                 signed_id_pk,
                 &relay_server,
-                &rendezvous_server,
                 time_used,
                 peer_nat_type,
                 my_nat_type,
                 is_local,
                 &key,
-                &token,
-                conn_type,
                 interface,
                 udp.0,
                 ipv6.0,
@@ -1398,14 +1324,11 @@ impl Client {
         peer_id: &str,
         signed_id_pk: Vec<u8>,
         relay_server: &str,
-        rendezvous_server: &str,
         punch_time_used: u64,
         peer_nat_type: NatType,
         my_nat_type: i32,
         is_local: bool,
         key: &str,
-        token: &str,
-        conn_type: ConnType,
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
         udp_socket_v6: Option<Arc<UdpSocket>>,
@@ -1564,13 +1487,15 @@ impl Client {
                 // for candidate trickle + ICE checks + DTLS. Give WebRTC its own floor (prefer-P2P)
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
-                // relay fallback only waits the extra time when direct attempts all failed.
+                // connection fails once all allowed direct attempts have failed.
                 let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
-                    // Resolve the pair here: a TURN win is relayed, not direct, and must be held
-                    // behind still-racing direct attempts rather than committed as P2P.
+                    // Check the nominated pair before authentication or other session payloads.
                     let relayed = raced.is_relayed().await.unwrap_or(true);
+                    if relayed {
+                        bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
+                    }
                     Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
                 }
                 .boxed()
@@ -1603,21 +1528,16 @@ impl Client {
                 (None, true) => Err(anyhow!("No direct transport available")),
             }
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        let (conn, kcp, typ, direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, TransportKind::Unknown, false),
         };
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
         }
-        // webrtc_guard stays armed across the relay override and secure_connection below; it is
+        // webrtc_guard stays armed across secure_connection below; it is
         // disarmed only at the successful return when WebRTC is the kept transport.
 
-        // Keep a WebRTC win instead of replacing it with the RustDesk relay: under relay-by-
-        // policy the pc was built with Relay-only ICE (TURN configured), which already honors
-        // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
-        // preferred outcome, not a violation.
-        //
         // Under the strict nearLink switch there is no fallback to reach for: a relayed session
         // would look like success while being the very transport the switch exists to replace, so
         // the failure is reported as a failure.
@@ -1627,31 +1547,10 @@ impl Client {
                 conn.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
             );
         }
-        if (interface.is_force_relay() && typ != TransportKind::WebRtc) || conn.is_err() {
-            if !relay_server.is_empty() {
-                let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
-                    peer_id,
-                    relay_server.to_owned(),
-                    rendezvous_server,
-                    !signed_id_pk.is_empty(),
-                    key,
-                    token,
-                    conn_type,
-                    &switch_code,
-                )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
-                }
-                typ = TransportKind::Relay;
-                direct = false;
-            } else {
-                bail!("Failed to make direct connection to remote desktop");
-            }
+        if !direct && conn.is_ok() {
+            bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
         }
+        let conn = conn.map_err(|e| anyhow!("{}: {}", crate::connection_policy::DIRECT_UNAVAILABLE, e));
         let mut conn = conn?;
         log::info!(
             "{:?} used to establish {} connection with {} punch",
@@ -1662,50 +1561,6 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
-                drop(webrtc_guard.take());
-                match Self::request_relay(
-                    peer_id,
-                    relay_server.to_owned(),
-                    rendezvous_server,
-                    !signed_id_pk.is_empty(),
-                    key,
-                    token,
-                    conn_type,
-                    &interface.get_switch_code(),
-                )
-                .await
-                {
-                    Ok(mut relay_conn) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
-                        {
-                            Ok(pk) => {
-                                conn = relay_conn;
-                                typ = TransportKind::Relay;
-                                direct = false;
-                                pk
-                            }
-                            Err(e) => {
-                                interface.update_direct(Some(false));
-                                bail!(e);
-                            }
-                        }
-                    }
-                    Err(relay_e) => {
-                        interface.update_direct(Some(direct));
-                        bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
-                            e,
-                            relay_e
-                        );
-                    }
-                }
-            }
             Err(e) => {
                 // this direct is mainly used by on_establish_connection_error, so we update it here before bail
                 interface.update_direct(Some(direct));
@@ -1715,11 +1570,9 @@ impl Client {
             }
         };
         if typ == TransportKind::WebRtc {
-            // WebRTC through a TURN server (force_relay, or a TURN pair winning under All
-            // policy) is relayed traffic; report the direct flag accordingly. An unknown answer
-            // counts as relayed — claiming a P2P path needs evidence of one.
+            // Fail closed if the nominated pair cannot be confirmed as direct.
             if conn.webrtc_relayed().await.unwrap_or(true) {
-                direct = false;
+                bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
             }
             // Secured: disarm so the returned conn keeps the pc alive.
             if let Some(guard) = webrtc_guard.take() {
@@ -1847,94 +1700,6 @@ impl Client {
     }
 
     /// Request a relay connection to the server.
-    async fn request_relay(
-        peer: &str,
-        relay_server: String,
-        rendezvous_server: &str,
-        secure: bool,
-        key: &str,
-        token: &str,
-        conn_type: ConnType,
-        switch_code: &str,
-    ) -> ResultType<Stream> {
-        let mut succeed = false;
-        let mut uuid = "".to_owned();
-        let mut ipv4 = true;
-
-        for i in 1..=3 {
-            // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
-                .await
-                .with_context(|| "Failed to connect to rendezvous server")?;
-
-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
-                secure_tcp(&mut socket, key).await?;
-            }
-
-            ipv4 = socket.local_addr().is_ipv4();
-            let mut msg_out = RendezvousMessage::new();
-            uuid = Uuid::new_v4().to_string();
-            log::info!(
-                "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}",
-                i,
-                peer,
-                uuid,
-                relay_server,
-                secure,
-            );
-            msg_out.set_request_relay(RequestRelay {
-                id: peer.to_owned(),
-                token: token.to_owned(),
-                uuid: uuid.clone(),
-                relay_server: relay_server.clone(),
-                secure,
-                switch_code: switch_code.to_owned(),
-                ..Default::default()
-            });
-            socket.send(&msg_out).await?;
-
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
-            {
-                if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
-                    if !rs.refuse_reason.is_empty() {
-                        bail!(rs.refuse_reason);
-                    }
-                    succeed = true;
-                    break;
-                }
-            }
-        }
-        if !succeed {
-            bail!("Timeout");
-        }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
-    }
-
-    /// Create a relay connection to the server.
-    async fn create_relay(
-        peer: &str,
-        uuid: String,
-        relay_server: String,
-        key: &str,
-        conn_type: ConnType,
-        ipv4: bool,
-    ) -> ResultType<Stream> {
-        let mut conn = crate::connect_relay_server(relay_server, ipv4)
-            .await
-            .with_context(|| "Failed to connect to relay server")?;
-        let mut msg_out = RendezvousMessage::new();
-        msg_out.set_request_relay(RequestRelay {
-            licence_key: key.to_owned(),
-            id: peer.to_owned(),
-            uuid,
-            conn_type: conn_type.into(),
-            ..Default::default()
-        });
-        conn.send(&msg_out).await?;
-        Ok(conn)
-    }
-
     #[inline]
     #[cfg(feature = "flutter")]
     #[cfg(not(target_os = "ios"))]
@@ -4233,19 +3998,18 @@ pub(crate) fn start_video_thread<F, T>(
                                     // frame internally (see the deferred-frame path in `flutter.rs`),
                                     // so T5 is a lower bound on when the user sees the frame, never an
                                     // exact present time.
-                                    for pts in &decoded_ids {
-                                        crate::video_instrument::tap(
-                                            crate::video_instrument::Stage::Submitted,
-                                            *pts,
-                                            display as i32,
-                                        );
-                                    }
+                                    crate::video_instrument::tap_submission(
+                                        &decoded_ids,
+                                        display as i32,
+                                    );
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
                                         last_chroma = tmp_chroma;
                                         *chroma.write().unwrap() = tmp_chroma;
                                     }
+
+                                    video_receiver.record_capacity(start.elapsed(), format_changed);
 
                                     // fps calculation
                                     fps_calculate(

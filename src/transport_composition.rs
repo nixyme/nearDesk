@@ -33,12 +33,13 @@
 //! reason is visible in the diagnosis) and the built-in set is used — see the note in
 //! `nearlink_strategy::compose` about why silently ignoring it would be worse.
 
-use base::config::keys;
-use hbb_common::config::{option2bool, Config};
-use hbb_common::transport_host::{
-    mount_transports, TransportPlugin, TransportRegistryPlugin, TRANSPORTS,
+mod config;
+
+use hbb_common::{
+    config::Config,
+    log,
+    transport_host::{mount_transports, TransportPlugin, TransportRegistryPlugin, TRANSPORTS},
 };
-use hbb_common::log;
 use nearlink_context::{Context, Diagnostic, Plugin, PluginState};
 use std::sync::{Arc, OnceLock};
 
@@ -137,7 +138,7 @@ pub struct Report {
     pub mounted: Vec<String>,
     /// The names that were not, with the reason.
     pub refusals: Vec<(String, String)>,
-    /// Whatever the context cannot explain about the mount: waiting, failed, deactivated.
+    /// Partially ignored configuration entries and context events: waiting, failed, deactivated.
     pub diagnostics: Vec<String>,
     /// Set when a composition file exists but could not be used.
     pub problem: Option<String>,
@@ -148,7 +149,9 @@ impl Report {
     pub fn explain(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(problem) = &self.problem {
-            lines.push(format!("the composition file was not used: {problem}"));
+            lines.push(format!(
+                "the composition file was not used: {problem}; using the built-in composition"
+            ));
         }
         for (name, reason) in &self.refusals {
             lines.push(format!("refused `{name}`: {reason}"));
@@ -201,11 +204,16 @@ impl Host {
 /// startup has chosen an application name. Read-only after that: it exists to be asked questions.
 pub fn host() -> &'static Host {
     static HOST: OnceLock<Host> = OnceLock::new();
-    HOST.get_or_init(|| compose(load_requested()))
+    HOST.get_or_init(|| compose(config::load(&composition_path())))
 }
 
 /// Composes a host from the requested names, or the built-in set when nothing was requested.
-fn compose(requested: Option<Vec<String>>) -> Host {
+fn compose(requested: config::RequestedComposition) -> Host {
+    let config::RequestedComposition {
+        names: requested,
+        problem,
+        warnings,
+    } = requested;
     let context = Context::new();
     // Read before the names are moved: "was anything requested" is what tells the report whether
     // this machine runs the built-in composition or something somebody wrote down.
@@ -249,9 +257,9 @@ fn compose(requested: Option<Vec<String>>) -> Host {
                 (name, refusal.to_string())
             })
             .collect(),
-        diagnostics: diagnostics
-            .iter()
-            .map(|diagnostic| match diagnostic {
+        diagnostics: warnings
+            .into_iter()
+            .chain(diagnostics.iter().map(|diagnostic| match diagnostic {
                 Diagnostic::Pending { plugin, missing } => {
                     format!("`{plugin}` is waiting for: {}", missing.join(", "))
                 }
@@ -260,15 +268,13 @@ fn compose(requested: Option<Vec<String>>) -> Host {
                     format!("`{plugin}` stopped; missing: {}", missing.join(", "))
                 }
                 other => format!("{other:?}"),
-            })
+            }))
             .collect(),
-        problem: None,
+        problem,
     };
 
-    if !report.explain().is_empty() {
-        for line in report.explain() {
-            log::warn!("transport composition: {line}");
-        }
+    for line in report.explain() {
+        log::warn!("transport composition: {line}");
     }
     log::info!(
         "transport composition: mounted {} ({}), available {}",
@@ -289,51 +295,6 @@ fn build(entry: &'static Catalogued) -> Box<dyn Plugin> {
         entry.description,
         Arc::new(entry.allowed),
     ))
-}
-
-/// Reads the composition file, if there is one.
-///
-/// A file that cannot be read is reported through the host's report rather than being fatal: an
-/// unreadable JSON file must not stop a remote session from being established. It is *not* silently
-/// ignored — the report carries the reason, and [`host`] logs it once.
-fn load_requested() -> Option<Vec<String>> {
-    let path = Config::path(COMPOSITION_FILE);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            log::warn!("transport composition: {path:?} could not be read: {e}");
-            return None;
-        }
-    };
-    match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(value) => match value.get("mount") {
-            // Absent `mount` means "the built-in set", the same as no file at all.
-            None => None,
-            Some(serde_json::Value::Array(items)) => {
-                let mut names = Vec::new();
-                for item in items {
-                    match item.as_str() {
-                        Some(name) => names.push(name.to_string()),
-                        None => {
-                            log::warn!("transport composition: a name that is not a string was ignored");
-                        }
-                    }
-                }
-                Some(names)
-            }
-            Some(other) => {
-                log::warn!(
-                    "transport composition: `mount` must be an array of names, found {other}; using the built-in set"
-                );
-                None
-            }
-        },
-        Err(e) => {
-            log::warn!("transport composition: {path:?} is not readable as JSON ({e}); using the built-in set");
-            None
-        }
-    }
 }
 
 // The settings, each read the way it always was. Kept as separate functions from the public gates in
@@ -366,7 +327,7 @@ fn webrtc_setting() -> bool {
 ///
 /// There is no nearlink-specific switch, and inventing one would be a second answer to a question
 /// the product already asks: a nearlink link *is* a UDP-punched direct path, so a user who has
-/// turned UDP punching off has turned this off too. Reading [`OPTION_ENABLE_UDP_PUNCH`] is the
+/// turned UDP punching off has turned this off too. Reading `OPTION_ENABLE_UDP_PUNCH` is the
 /// honest interpretation of the settings that exist; a dedicated row can come later, and until it
 /// does, one switch governs rather than two that can contradict each other.
 ///
@@ -415,7 +376,7 @@ pub fn composition_path() -> std::path::PathBuf {
 /// Public because the composition is the thing under test: a test that could only exercise the
 /// process-wide host would have to write to the product's configuration directory to say anything.
 pub fn compose_for_test(requested: Option<Vec<String>>) -> Host {
-    compose(requested)
+    compose(config::RequestedComposition::from_names(requested))
 }
 
 /// Whether every mounted transport is active, for tests and diagnostics.
@@ -426,6 +387,32 @@ pub fn states() -> Vec<(String, PluginState)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fallback_keeps_its_cause_in_the_host_report() {
+        let host = compose(config::RequestedComposition {
+            names: None,
+            problem: Some("transport-composition.json: permission denied".to_owned()),
+            warnings: Vec::new(),
+        });
+        assert!(host.report().builtin);
+        assert_eq!(host.mounted().len(), CATALOGUE.len());
+        assert!(host.report().problem.as_deref().unwrap().contains("permission denied"));
+        assert!(host.report().explain().iter().any(|line| line.contains("permission denied")));
+    }
+
+    #[test]
+    fn a_partial_configuration_warning_survives_composition() {
+        let host = compose(config::RequestedComposition {
+            names: Some(vec!["nearlink".to_owned()]),
+            problem: None,
+            warnings: vec!["mount[1] is not a string and was ignored".to_owned()],
+        });
+        assert!(!host.report().builtin);
+        assert_eq!(host.mounted(), vec!["nearlink".to_owned()]);
+        assert!(host.report().problem.is_none());
+        assert!(host.report().explain().iter().any(|line| line.contains("mount[1]")));
+    }
 
     #[test]
     fn the_built_in_composition_mounts_every_transport_including_the_ones_that_always_existed() {

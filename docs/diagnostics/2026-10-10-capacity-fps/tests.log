@@ -1,0 +1,57 @@
+
+running 52 tests
+test video_backlog::tests::concurrent_producers_do_not_exceed_the_budget ... ok
+test video_backlog::tests::drained_queue_and_control_do_not_repair_missing_references ... ok
+test video_backlog::tests::overflow_is_consumed_exactly_once_per_episode ... ok
+test video_backlog::tests::refresh_is_rate_limited_but_always_eventually_allowed ... ok
+test video_backlog::tests::refuses_over_budget_and_arms_refresh ... ok
+test video_backlog::tests::release_saturates_instead_of_wrapping ... ok
+test video_backlog::tests::released_bytes_are_reusable ... ok
+test video_backlog::tests::repair_trims_predictions_before_key_without_changing_other_subscribers ... ok
+test video_backlog::tests::second_loss_stays_pending_until_timer_can_request_refresh ... ok
+test video_backlog::tests::zero_byte_messages_are_never_refused ... ok
+test video_capacity::tests::capacity_is_bounded_by_each_stage_and_unknown_is_not_sixty ... ok
+test video_capacity::tests::idle_wait_does_not_reduce_processing_capacity ... ok
+test video_capacity::tests::needs_recent_samples_and_ignores_a_single_fast_outlier ... ok
+test video_capacity::tests::replacement_capture_owns_samples_and_old_drop_cannot_clear_it ... ok
+test video_capacity::tests::slow_work_replaces_old_capacity_and_silence_expires_it ... ok
+test video_capacity::tests::transit_detects_queue_growth_not_static_intervals_or_clock_offsets ... ok
+test video_instrument::tests::a_path_that_cannot_be_opened_is_off_rather_than_fatal ... ok
+test video_instrument::tests::instrumentation_is_off_unless_the_environment_asks_for_it ... ok
+test video_instrument::tests::message_helper_finds_video_frames_and_ignores_other_messages ... ok
+test video_instrument::tests::registering_then_disposing_leaves_instrumentation_off_and_writing_stops ... ok
+test video_instrument::tests::stage_tags_match_the_task_vocabulary ... ok
+test video_instrument::tests::wall_and_monotonic_clocks_are_plausible ... ok
+test video_queue::tests::a_display_added_during_recording_preserves_its_first_frames_and_drains_on_close ... ok
+test video_queue::tests::actual_vp9_batch_decodes_the_latest_picture_identically_to_sequential_decode ... ok
+test video_queue::tests::age_limit_recovers_even_when_frame_count_is_small ... ok
+test video_queue::tests::an_arriving_keyframe_replaces_an_overloaded_chain_without_another_request ... ok
+test video_queue::tests::an_overloaded_display_does_not_discard_another_displays_reference_chain ... ok
+test video_queue::tests::batch_never_crosses_a_codec_or_display_boundary ... ok
+test video_queue::tests::byte_limit_bounds_backlog_but_allows_one_large_native_frame ... ok
+test video_queue::tests::discard_preserves_decoder_commands_and_close_wakes_the_worker ... ok
+test video_queue::tests::idle_queue_delivers_immediately_without_waiting_for_a_batch ... ok
+test video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh ... ok
+test video_queue::tests::overload_discards_the_broken_chain_and_requests_one_refresh ... ok
+test video_queue::tests::recording_keeps_frames_and_original_backpressure_until_stop_is_drained ... ok
+test video_queue::tests::recovery_removes_predictions_before_the_first_key_in_a_message ... ok
+test video_queue::tests::refresh_retry_remains_available_when_the_peer_becomes_static ... ok
+test video_queue::tests::reset_and_record_commands_keep_their_position_between_frames ... ok
+test video_queue::tests::software_batch_preserves_every_reference_packet_and_is_bounded ... ok
+test video_queue::tests::stalled_decoder_does_not_hide_control_messages_in_an_encrypted_stream ... ok
+test video_sender::tests::abandoning_webrtc_send_closes_the_session ... ok
+test video_sender::tests::bad_ciphertext_is_rejected_during_a_pending_video_send ... ok
+test video_sender::tests::cancelled_receive_preserves_partial_video_and_cipher_sequence ... ok
+test video_sender::tests::continuous_other_queue_does_not_starve_video_or_reorder_each_queue ... ok
+test video_sender::tests::disconnected_peer_does_not_leave_the_writer_waiting ... ok
+test video_sender::tests::encrypted_video_backpressure_does_not_block_key_down_or_key_up ... ok
+test video_sender::tests::idle_path_preserves_plain_and_encrypted_messages ... ok
+test video_sender::tests::ordinary_send_after_pending_video_keeps_wire_order ... ok
+test video_sender::tests::queued_clipboard_backpressure_does_not_block_key_up_after_video ... ok
+test video_sender::tests::second_video_cannot_add_backlog_or_consume_a_cipher_nonce ... ok
+test video_sender::tests::unlimited_send_timeout_is_preserved ... ok
+test video_sender::tests::video_timeout_remains_bounded_while_input_is_readable ... ok
+test video_sender::tests::webrtc_video_and_input_keep_complete_message_boundaries ... ok
+
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+

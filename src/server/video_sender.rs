@@ -1,4 +1,4 @@
-use base::message_proto::Message;
+use base::message_proto::{message, Message};
 use bytes::BytesMut;
 use hbb_common::{
     anyhow::bail,
@@ -30,11 +30,16 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct VideoSender {
     pending: Option<Pending>,
+    // The other queue carries audio and clipboard as well as control. Waiting for it
+    // to become empty can starve video indefinitely; alternate when both have work.
+    prefer_video: bool,
     /// Frame identities of the message currently in flight, for the T2 tap.
     ///
     /// Remembered rather than re-derived at completion because the completion point (`Event::Sent`)
     /// carries no message: by the time the flush resolves, the only remaining reference is here.
     pending_frames: Vec<i64>,
+    capacity_pending: Option<(usize, std::time::Instant)>,
+    capacity: std::collections::HashMap<usize, crate::video_capacity::WorkWindow>,
 }
 
 impl VideoSender {
@@ -42,8 +47,26 @@ impl VideoSender {
         self.pending.is_none()
     }
 
-    /// Records T2 for the message that just left the sender.
+    pub fn can_start_video(&self, other_pending: bool) -> bool {
+        self.is_idle() && (!other_pending || self.prefer_video)
+    }
+
+    pub fn can_start_other(&self, video_pending: bool) -> bool {
+        self.is_idle() && (!video_pending || !self.prefer_video)
+    }
+
+    /// Estimates recent capacity from capture work and completed transport flushes.
+    pub fn capacity_fps(&mut self) -> std::collections::HashMap<i32, u32> {
+        let now = std::time::Instant::now();
+        self.capacity.iter_mut().filter_map(|(&display, work)| {
+            Some((display as i32, work.fps(now)?.min(crate::video_capacity::host::fps(display, now)?)))
+        }).collect()
+    }
+
     fn tap_sent(&mut self) {
+        if let Some((display, start)) = self.capacity_pending.take() {
+            self.capacity.entry(display).or_default().observe(std::time::Instant::now(), start.elapsed());
+        }
         if self.pending_frames.is_empty() {
             return;
         }
@@ -56,11 +79,16 @@ impl VideoSender {
         if !self.is_idle() {
             bail!("a video send is already pending");
         }
+        self.capacity_pending = match &message.union {
+            Some(message::Union::VideoFrame(vf)) => Some((vf.display as usize, std::time::Instant::now())),
+            _ => None,
+        };
         self.pending_frames = if crate::video_instrument::enabled() {
             crate::video_instrument::message_frame_pts(&message)
         } else {
             Vec::new()
         };
+        let is_video = matches!(&message.union, Some(message::Union::VideoFrame(_)));
         match stream {
             Stream::Tcp(tcp) => {
                 let mut bytes = message.write_to_bytes()?;
@@ -105,6 +133,7 @@ impl VideoSender {
                 self.tap_sent();
             }
         }
+        self.prefer_video = !is_video;
         Ok(())
     }
 

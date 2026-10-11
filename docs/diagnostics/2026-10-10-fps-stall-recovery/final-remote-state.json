@@ -1,0 +1,44 @@
+{
+    "processes":  [
+                      {
+                          "ProcessId":  53944,
+                          "CommandLine":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+                      },
+                      {
+                          "ProcessId":  4288,
+                          "CommandLine":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+                      },
+                      {
+                          "ProcessId":  54340,
+                          "CommandLine":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+                      },
+                      {
+                          "ProcessId":  2644,
+                          "CommandLine":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --cm"
+                      }
+                  ],
+    "service":  "Running",
+    "traceBytes":  1954873,
+    "modules":  [
+                    {
+                        "pid":  53944,
+                        "FileName":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                    },
+                    {
+                        "pid":  4288,
+                        "FileName":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                    },
+                    {
+                        "pid":  54340,
+                        "FileName":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                    },
+                    {
+                        "pid":  2644,
+                        "FileName":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                    }
+                ],
+    "utc":  "2026-10-10T00:57:32.1256249Z",
+    "taskExists":  false,
+    "samplerStopped":  true,
+    "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65"
+}

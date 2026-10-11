@@ -1,0 +1,36 @@
+{
+  "base_commit": "035475e44536c9691201a119a295eb858c764b56",
+  "build": "cargo build --locked --offline --release --features hwcodec,vram,flutter --lib",
+  "source_manifest_sha256": "503e8a16936e64d52ee7da3ba63d38016248d56d659872076a00b8b53bdcf5d7",
+  "candidate_sha256": "ee097b908297ed69c5f1e45719451886f31b8206abce870eaf8079551d70e807",
+  "candidate_size": 39982592,
+  "source_overlays": {
+    "src/server/video_service.rs": "eb79a1ce816e33551e8379a50f788099e71fe96def0dcd43447291abf917f049",
+    "src/server/video_service/capture_fallback.rs": "66372d340be7d4256194b6f04f812a6a0b685edeb77ecece9ed52157ce12be50",
+    "libs/scrap/src/dxgi/mod.rs": "cd9786282cd1ca2838a8d6da06334827992206c3ec4b9d94d133785d25c05855",
+    "libs/scrap/src/common/dxgi.rs": "67db923bff9156fe8b2f7130870c48b4b629d3652a114fcd03223a6c37aa7b9b",
+    "src/common.rs": "9074fc70b7195a027b2a4c8f5a3f19e4f73c8e65c9dcdadd7eae801d5bf5aa03"
+  },
+  "fallback_unit_tests": {
+    "passed": 4,
+    "failed": 0
+  },
+  "local_client": {
+    "pid": 18352,
+    "exe": "D:\\projects\\neardesk\\nearDesk\\flutter\\build\\windows\\x64\\runner\\Release\\NearDesk.exe",
+    "dll": "neardesk.dll",
+    "instrumentation": false
+  },
+  "remote": {
+    "host": "192.168.0.130",
+    "service": "NearDeskTest",
+    "server_pid": 41408,
+    "dll": "C:\\Program Files\\NearDeskTest\\librustdesk.dll",
+    "instrumentation": false
+  },
+  "notes": [
+    "Frozen source snapshot excludes unrelated unfinished shared-tree edits.",
+    "DXGI AcquireDiag and display enumeration logging were pre-existing changes retained for measurement.",
+    "FPS is count of Rust-to-UI submitted frames; physical GPU presentation was not measured."
+  ]
+}

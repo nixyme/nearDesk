@@ -58,6 +58,9 @@ mod whiteboard;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod updater;
 
+#[cfg(windows)]
+mod auto_update;
+
 mod ui_cm_interface;
 mod ui_interface;
 mod ui_session_interface;
@@ -69,6 +72,7 @@ pub mod clipboard_file;
 
 pub mod privacy_mode;
 pub mod video_instrument;
+mod video_capacity;
 
 #[cfg(windows)]
 pub mod virtual_display_manager;
@@ -81,6 +85,7 @@ mod kcp_stream;
 /// question it answers — *which transport, and is that allowed* — is one question, and splitting it
 /// across the two call sites is how the two ends end up disagreeing about it.
 mod nearlink_transport;
+mod connection_policy;
 // This machine's transport composition: the catalogue and the file that decides which of
 // them are mounted. Public because the diagnosis and the tests ask it questions.
 pub mod transport_composition;

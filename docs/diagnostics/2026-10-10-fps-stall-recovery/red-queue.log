@@ -1,0 +1,18 @@
+
+running 1 test
+test video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh ... FAILED
+
+failures:
+
+---- video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh stdout ----
+
+thread 'video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh' (33964) panicked at target/fps-20261010\red-queue\video_queue_tests.rs:393:9:
+assertion failed: !queue.push_at(frame(pts, pts == 0), now)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+

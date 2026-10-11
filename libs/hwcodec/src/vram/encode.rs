@@ -188,7 +188,16 @@ pub fn available(d: DynamicContext) -> Vec<FeatureContext> {
         let mut vendors: Vec<i32> = vec![0; crate::vram::MAX_ADATERS];
         let mut desc_count: i32 = 0;
 
-        let (excluded_luids, exclude_formats): (Vec<i64>, Vec<i32>) = exclude_luid_formats
+        // FFmpeg's HEVC path is 4:2:0; native NVENC also supplies the
+        // HEVC 4:4:4 path. A successful FFmpeg probe must not hide it.
+        let exclusions = if input.f.driver == NV
+            && input.f.data_format == crate::common::DataFormat::H265
+        {
+            &[][..]
+        } else {
+            exclude_luid_formats.as_slice()
+        };
+        let (excluded_luids, exclude_formats): (Vec<i64>, Vec<i32>) = exclusions
             .iter()
             .map(|(luid, format)| (*luid, *format))
             .unzip();
@@ -207,7 +216,7 @@ pub fn available(d: DynamicContext) -> Vec<FeatureContext> {
                 input.d.gop,
                 excluded_luids.as_ptr(),
                 exclude_formats.as_ptr(),
-                exclude_luid_formats.len() as i32,
+                excluded_luids.len() as i32,
             )
         };
 

@@ -349,6 +349,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        parent.target?.qualityMonitorModel.clearCapacity();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -3585,6 +3586,8 @@ class CursorModel with ChangeNotifier {
 class QualityMonitorData {
   String? speed;
   String? fps;
+  Map<String, int> capacityFps = {};
+  Map<String, int> capacityIdle = {};
   String? delay;
   String? targetBitrate;
   String? codecFormat;
@@ -3597,9 +3600,63 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  Timer? _capacityExpiry;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  void clearCapacity() {
+    _capacityExpiry?.cancel();
+    _capacityExpiry = null;
+    _data.capacityFps = {};
+    _data.capacityIdle = {};
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _capacityExpiry?.cancel();
+    super.dispose();
+  }
+
+  bool get capacityIsIdle {
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null) return false;
+    final displays = pi.currentDisplay == kAllDisplayValue
+        ? List.generate(pi.displays.length, (i) => i)
+        : [pi.currentDisplay];
+    return displays.isNotEmpty && displays.every((d) => _data.capacityIdle.containsKey('$d'));
+  }
+
+  String get capacityLabel => translate(capacityIsIdle
+      ? 'Last capacity estimate (idle)'
+      : 'Capacity FPS (estimated)');
+
+  String get capacityAgeText {
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null) return '';
+    return _data.capacityIdle.entries.where((entry) =>
+        _data.capacityFps.containsKey(entry.key) &&
+        (pi.currentDisplay == kAllDisplayValue || entry.key == '${pi.currentDisplay}'))
+        .map((entry) => entry.value).join(' / ');
+  }
+
+  String capacityText(int ceiling) {
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null) return translate('Measuring');
+    final displays = pi.currentDisplay == kAllDisplayValue
+        ? List.generate(pi.displays.length, (i) => i)
+        : [pi.currentDisplay];
+    return displays.map((display) {
+      final value = _data.capacityFps[display.toString()];
+      if (value == null) {
+        return translate(_data.capacityIdle.containsKey('$display') ? 'Screen idle' : 'Measuring');
+      }
+      final idle = !capacityIsIdle && _data.capacityIdle.containsKey('$display')
+          ? ' (${translate('Screen idle')})' : '';
+      return '${ceiling > 0 ? min(value, ceiling) : value} FPS$idle';
+    }).join(' / ');
+  }
 
   String? get transport {
     final ffiModel = parent.target?.ffiModel;
@@ -3626,6 +3683,16 @@ class QualityMonitorModel with ChangeNotifier {
     try {
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
+      }
+      if (evt['capacity_fps'] is String && (evt['capacity_fps'] as String).isNotEmpty) {
+        final values = jsonDecode(evt['capacity_fps']) as Map<String, dynamic>;
+        _data.capacityFps = values.map((key, value) => MapEntry(key, (value as num).toInt()));
+        final idle = evt['capacity_idle'];
+        _data.capacityIdle = idle is String && idle.isNotEmpty
+            ? (jsonDecode(idle) as Map<String, dynamic>).map((key, value) => MapEntry(key, (value as num).toInt()))
+            : {};
+        _capacityExpiry?.cancel();
+        _capacityExpiry = Timer(const Duration(seconds: 3), clearCapacity);
       }
       if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
         final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
@@ -4081,6 +4148,7 @@ class FFI {
     }
     imageModel.callbacksOnFirstImage.clear();
     await imageModel.update(null);
+    qualityMonitorModel.clearCapacity();
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();

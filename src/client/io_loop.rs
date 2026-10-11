@@ -92,6 +92,7 @@ pub struct Remote<T: InvokeUiSession> {
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
     video_threads: HashMap<usize, VideoThread>,
+    host_capacity: Option<(std::time::Instant, HashMap<i32, u32>, HashMap<i32, VideoCapacityState>)>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
@@ -141,6 +142,7 @@ impl<T: InvokeUiSession> Remote<T> {
             elevation_requested: false,
             peer_info: Default::default(),
             video_threads: Default::default(),
+            host_capacity: None,
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
@@ -388,9 +390,24 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let mut capacity_fps = HashMap::new();
+                            let mut capacity_idle = HashMap::new();
+                            for (&display, thread) in &self.video_threads {
+                                let report = self.host_capacity.as_ref()
+                                    .filter(|(at, _, _)| at.elapsed() < crate::video_capacity::WINDOW);
+                                let host = report.and_then(|(_, rates, _)| rates.get(&(display as i32))).copied();
+                                let capture = report.and_then(|(_, _, states)| states.get(&(display as i32)))
+                                    .map(|state| crate::video_capacity::CaptureState { generation: state.generation, idle: state.idle });
+                                let reading = thread.video_queue.estimated_capacity(host,
+                                    fps.get(&display).copied().unwrap_or(0).max(0) as u32, capture);
+                                if let Some(rate) = reading.fps { capacity_fps.insert(display, rate); }
+                                if let Some(age) = reading.idle_age_seconds { capacity_idle.insert(display, age); }
+                            }
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
+                                capacity_fps: Some(capacity_fps),
+                                capacity_idle: Some(capacity_idle),
                                 chroma,
                                 codec_format,
                                 ..Default::default()
@@ -2018,6 +2035,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    if !t.from_client {
+                        self.host_capacity = Some((std::time::Instant::now(), t.video_capacity_fps.clone(), t.video_capacity_state.clone()));
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {

@@ -1,0 +1,285 @@
+{
+  "version": "1.5.6",
+  "sequence": 7,
+  "digest": "ce25361e0d93cdd206d2e95a75644fbeabff43047a41d8b7ceb5e42579278c5d",
+  "manifest_sha256": "f39889fe775288b343aca87b1e0a271a661d2062dac84481e83f8f468759d792",
+  "dll_sha256": "e630f60a69965c34c36d5096d6acc8e38e75797f1ad7fddfc45a5bec6f49ead5",
+  "source_sha256": "815f28938b87ef693b24a8ac4192790e51ec0616867d848f78ed83ac70b2020b",
+  "status": "Published, HTTP verified, installed and committed on both machines; ordinary connection restored. No sustained 1.5.6 drag sample or user confirmation received; stable 60 FPS acceptance remains unpassed.",
+  "production_change": "Reuse at most one previously decoded I444 frame with its three owned plane buffers; copy every new frame into retained capacity. Public decoder API, NV12/I420 copying, capture and FPS estimator unchanged.",
+  "regression_surface": [
+    {
+      "file": "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "path": "FFmpeg RAM decoder callback and per-decoder I444 buffer lifetime",
+      "necessity": "Avoid allocating/freeing three full 4K planes on every decoded packet. Synchronous callback borrows output and optional buffer only for the native decode call. Other formats keep their previous copying algorithm; at most one image is retained."
+    },
+    {
+      "file": "libs/scrap/src/common/hwcodec.rs",
+      "path": "New I444 conversion test diagnostic only",
+      "necessity": "Use an explicit format argument for the prior candidate test assertion; no additional product behavior change."
+    }
+  ],
+  "minimization": "Reviewed each changed existing path. Rejected borrowed-plane public API and texture reuse; no new dependencies or unrelated refactoring. Prior 1.5.4/1.5.5 changes have separate regression records.",
+  "tests": {
+    "callback": "2 passed, exact production decode module; full I444 planes, padding/odd height, pointer reuse with new pixels/key, unsupported raw format rejection",
+    "scrap": "13 passed, 1 explicitly ignored conversion benchmark, 15 unrelated tests filtered",
+    "full_decode_probe": {
+      "frames": 360,
+      "decode_us": {
+        "p50": 7940,
+        "p90": 10272
+      },
+      "rgb_us": {
+        "p50": 3213,
+        "p90": 5266
+      },
+      "format": "3840x2160 HEVC I444, production decoder/RGB path; CUDA selected from default D3D11 entry",
+      "limitations": "Recorded-codec benchmark, not live end-to-end FPS. Probe uses isolated in-memory codec configuration; optional disk config write failed and did not modify NearDeskTest settings."
+    },
+    "copy_experiment": "ABBA repeated native callback benchmark: reused buffers vs borrowed planes produce identical final RGB bytes; reused buffers chosen as smaller implementation change."
+  },
+  "build": {
+    "source_files": 1382,
+    "source_before_final_identical": true,
+    "rust_features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ],
+    "flutter": "unchanged verified 1.5.3 payload; no UI edits",
+    "native_bundle_files": 95,
+    "full_build": "passed; 29 existing warnings",
+    "source_post_deploy_identical": true
+  },
+  "publication": {
+    "sequence": 7,
+    "uploaded_objects": 1,
+    "manifest_sha256": "f39889fe775288b343aca87b1e0a271a661d2062dac84481e83f8f468759d792",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installed": {
+    "local": {
+      "previous_version": "1.5.5",
+      "viewers": [],
+      "verified": {
+        "digest": "ce25361e0d93cdd206d2e95a75644fbeabff43047a41d8b7ceb5e42579278c5d",
+        "enrolled": false,
+        "sequence": 7,
+        "version": "1.5.6"
+      },
+      "utc": "2026-10-11T00:26:52.2078263Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "DESKTOP-TAO"
+    },
+    "peer": {
+      "previous_version": "1.5.4",
+      "viewers": [],
+      "verified": {
+        "digest": "ce25361e0d93cdd206d2e95a75644fbeabff43047a41d8b7ceb5e42579278c5d",
+        "enrolled": false,
+        "sequence": 7,
+        "version": "1.5.6"
+      },
+      "utc": "2026-10-11T00:28:20.5119107Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "PC9950"
+    },
+    "method": "Administrator cache staging under exclusive leases; unchanged installed SYSTEM helper validated and installed the signed release. UI update and full automatic download are not covered.",
+    "peer_initial_deferral": "Initial seq7 request retained with old seq6 rolled-back journal; no new install had begun. Stopped idle test service to release background download, retriggered existing recovery task; seq7 committed without altering quarantine or journals."
+  },
+  "live": {
+    "status": "bounded collection complete; sustained drag acceptance pending",
+    "codec": "Both 1.5.6, DXGI 3840x2160 native NV HEVC I444, quality1.5, established TCP LAN connection",
+    "startup_only": {
+      "matched_episodes": 2,
+      "packets_per_episode": [
+        10,
+        175
+      ],
+      "active_seconds": 4,
+      "active_frames": 128,
+      "active_average_fps": 32.0,
+      "changed_per_second": [
+        33,
+        22,
+        22,
+        51
+      ],
+      "received": 128,
+      "decoded": 119,
+      "submitted": 119,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 128,
+          "p50": 5,
+          "p90": 8,
+          "p95": 8,
+          "max": 10,
+          "mean": 5.77
+        },
+        "send": {
+          "n": 128,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 0.22
+        },
+        "receive_queue_and_decode": {
+          "n": 119,
+          "p50": 15,
+          "p90": 56,
+          "p95": 64,
+          "max": 191,
+          "mean": 24.92
+        },
+        "ui_handoff": {
+          "n": 119,
+          "p50": 2,
+          "p90": 4,
+          "p95": 5,
+          "max": 7,
+          "mean": 2.67
+        },
+        "receive_to_ui": {
+          "n": 119,
+          "p50": 18,
+          "p90": 58,
+          "p95": 67,
+          "max": 195,
+          "mean": 27.6
+        }
+      },
+      "notes": [
+        "Episode boundaries are resets of encoded PTS; exact sent/received PTS sequences match within all paired episodes.",
+        "Active interval is longest consecutive whole host-monotonic seconds with >=20 changed captures, including any refresh boundary.",
+        "T0 starts after capture; T3->T4 includes receive queue; T5 is UI submission, not presentation.",
+        "No cross-machine absolute timing comparison. Synchronous trace writes add overhead."
+      ],
+      "host_stage_totals": {
+        "T0": 150,
+        "T1": 185,
+        "T2": 185
+      },
+      "host_duration_seconds": 141.923,
+      "client_stage_totals": {
+        "T3": 185,
+        "T4": 176,
+        "T5": 176
+      },
+      "client_duration_seconds": 141.911,
+      "classification": "Connection-startup activity only, followed by sparse idle refreshes. No sustained user drag sample received; do not use the four startup seconds as achievable FPS or as a comparable improvement over 1.5.5 motion."
+    },
+    "versions": {
+      "viewer": "1.5.6",
+      "host": "1.5.6"
+    }
+  },
+  "limitations": [
+    "No stable 60 FPS acceptance yet.",
+    "User has not yet confirmed 1.5.6 idle caption or artifacts.",
+    "Earlier white/black rectangles root cause remains unproven.",
+    "Earlier seq6 peer Windows access-denied failure is recorded separately; no updater-code fix was made.",
+    "1.5.6 live trace contains only connection-startup activity and idle; its 4-second mean32FPS is NOT a continuous-motion capacity measurement, and startup9 frames lack decode/UI taps."
+  ],
+  "evidence_root": "target/fps-156-live-20261011",
+  "cleanup": {
+    "local": {
+      "trace_size": 41563,
+      "service": "Running",
+      "dll_sha": "e630f60a69965c34c36d5096d6acc8e38e75797f1ad7fddfc45a5bec6f49ead5",
+      "instrumentation_configured": false,
+      "computer": "DESKTOP-TAO",
+      "utc": "2026-10-11T00:31:20.5228598Z",
+      "trace_not_growing": true
+    },
+    "peer": {
+      "trace_size": 40119,
+      "service": "Running",
+      "dll_sha": "e630f60a69965c34c36d5096d6acc8e38e75797f1ad7fddfc45a5bec6f49ead5",
+      "instrumentation_configured": false,
+      "computer": "PC9950",
+      "utc": "2026-10-11T00:31:17.1383055Z",
+      "trace_not_growing": true
+    }
+  },
+  "final_runtime": {
+    "local": {
+      "version": "1.5.6",
+      "phase": "committed",
+      "service_state": "Running",
+      "loaded_libraries": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 41412,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 46248,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 51652,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 39316,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        }
+      ],
+      "utc": "2026-10-11T00:31:50.7166754Z"
+    },
+    "peer": {
+      "version": "1.5.6",
+      "phase": "committed",
+      "service_state": "Running",
+      "loaded_libraries": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 130460,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 126464,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 132012,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 124152,
+          "sha256": "E630F60A69965C34C36D5096D6ACC8E38E75797F1AD7FDDFC45A5BEC6F49EAD5"
+        }
+      ],
+      "utc": "2026-10-11T00:31:47.4538479Z"
+    },
+    "ordinary_connection": {
+      "connected": true,
+      "pid": 39316,
+      "trace_size": 41563,
+      "utc": "2026-10-11T00:32:21.8067339Z"
+    }
+  },
+  "user_feedback_20261011": {
+    "text": "没有色块。停止5秒后显示45FPS，然后显示Screen idle.",
+    "artifact_observation": "No rectangles observed in this user trial; not proof of root cause or indefinite stability.",
+    "idle_reading": "45FPS after5s then Screen idle; held estimate disappeared. Fix investigation continued in1.5.7.",
+    "motion_fps": "not supplied"
+  }
+}

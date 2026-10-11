@@ -1,0 +1,153 @@
+{
+  "phase": "final",
+  "motion": {
+    "start": "2026-10-10T08:53:40.6475401+08:00",
+    "end": "2026-10-10T08:55:19.6018337+08:00",
+    "pid": 48180
+  },
+  "host_window_ms": [
+    1791593625647.54,
+    1791593714601.833
+  ],
+  "host_window_s": 88.95429296875,
+  "stages": {
+    "T1": {
+      "count": 5266,
+      "span_s": 88.935,
+      "fps_between_first_last": 59.20053972002024,
+      "count_per_host_window_s": 59.1989416615336,
+      "gap_ms": {
+        "n": 5265,
+        "p50": 17,
+        "p95": 18,
+        "p99": 21,
+        "max": 51
+      }
+    },
+    "T2": {
+      "count": 5266,
+      "span_s": 88.935,
+      "fps_between_first_last": 59.20053972002024,
+      "count_per_host_window_s": 59.1989416615336,
+      "gap_ms": {
+        "n": 5265,
+        "p50": 17,
+        "p95": 18,
+        "p99": 22,
+        "max": 54
+      }
+    },
+    "T3": {
+      "count": 5266,
+      "span_s": 88.935,
+      "fps_between_first_last": 59.20053972002024,
+      "count_per_host_window_s": 59.1989416615336,
+      "gap_ms": {
+        "n": 5265,
+        "p50": 17,
+        "p95": 19,
+        "p99": 45,
+        "max": 203
+      }
+    },
+    "T4": {
+      "count": 5266,
+      "span_s": 88.935,
+      "fps_between_first_last": 59.20053972002024,
+      "count_per_host_window_s": 59.1989416615336,
+      "gap_ms": {
+        "n": 5265,
+        "p50": 17,
+        "p95": 19,
+        "p99": 37,
+        "max": 212
+      }
+    },
+    "T5": {
+      "count": 5130,
+      "span_s": 88.934,
+      "fps_between_first_last": 57.67198146940428,
+      "count_per_host_window_s": 57.67006660153198,
+      "gap_ms": {
+        "n": 5129,
+        "p50": 17,
+        "p95": 20,
+        "p99": 44,
+        "max": 212
+      },
+      "largest_gaps": [
+        {
+          "gap_ms": 212,
+          "after_pts": 105298,
+          "before_pts": 105365,
+          "wall_ms": 1791593703020
+        },
+        {
+          "gap_ms": 156,
+          "after_pts": 86331,
+          "before_pts": 86347,
+          "wall_ms": 1791593684036
+        },
+        {
+          "gap_ms": 155,
+          "after_pts": 114615,
+          "before_pts": 114631,
+          "wall_ms": 1791593712281
+        },
+        {
+          "gap_ms": 153,
+          "after_pts": 86182,
+          "before_pts": 86198,
+          "wall_ms": 1791593683845
+        },
+        {
+          "gap_ms": 141,
+          "after_pts": 105882,
+          "before_pts": 105898,
+          "wall_ms": 1791593703532
+        }
+      ]
+    }
+  },
+  "local_delays": {
+    "T1_T2_ms": {
+      "n": 5266,
+      "p50": 0,
+      "p95": 1,
+      "p99": 1,
+      "max": 5
+    },
+    "T3_T4_ms": {
+      "n": 5266,
+      "p50": 5,
+      "p95": 13,
+      "p99": 43,
+      "max": 76
+    },
+    "T3_T5_ms": {
+      "n": 5130,
+      "p50": 7,
+      "p95": 9,
+      "p99": 31,
+      "max": 60
+    }
+  },
+  "sent_without_decode": 0,
+  "missing_decode_first20": [],
+  "host_epochs": 1,
+  "client_epochs": 1,
+  "old_t5_collapsed_by_decoder_batches": false,
+  "limits": [
+    "T5 is UI handoff, not GPU present",
+    "Times have millisecond resolution",
+    "No cross-machine delay computed without clock calibration",
+    "Five seconds excluded at each end of motion"
+  ],
+  "largest_arrival_burst": {
+    "frames_within_1ms": 10,
+    "first_pts": 105315,
+    "last_pts": 105465,
+    "all_decoded": true,
+    "first_wall_ms": 1791593703004
+  }
+}

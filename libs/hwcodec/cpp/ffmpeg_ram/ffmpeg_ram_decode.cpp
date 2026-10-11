@@ -38,6 +38,9 @@ public:
   AVFrame *frame_ = NULL;
   AVPacket *pkt_ = NULL;
   bool hwaccel_ = true;
+#ifdef _WIN32
+  bool tried_cuda_i444_ = false;
+#endif
 
   std::string name_;
   AVHWDeviceType device_type_ = AV_HWDEVICE_TYPE_NONE;
@@ -100,6 +103,14 @@ public:
       return -1;
     }
 
+#ifdef _WIN32
+    tried_cuda_i444_ = false;
+    if (data_format_ == DataFormat::H265 &&
+        device_type_ == AV_HWDEVICE_TYPE_D3D11VA) {
+      c_->opaque = this;
+      c_->get_format = select_hevc_format;
+    }
+#endif
     c_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     c_->thread_count =
         device_type_ != AV_HWDEVICE_TYPE_NONE ? 1 : thread_count_;
@@ -155,7 +166,8 @@ public:
     return 0;
   }
 
-  int decode(const uint8_t *data, int length, const void *obj) {
+  int decode(const uint8_t *data, int length, const void *obj, bool output = true,
+             RamDecodeCallback callback = nullptr) {
     int ret = -1;
 #ifdef CFG_PKG_TRACE
     in_++;
@@ -168,12 +180,48 @@ public:
     }
     pkt_->data = (uint8_t *)data;
     pkt_->size = length;
-    ret = do_decode(obj);
+    ret = do_decode(obj, output, callback ? callback : callback_);
     return ret;
   }
 
 private:
-  int do_decode(const void *obj) {
+#ifdef _WIN32
+  static AVPixelFormat select_hevc_format(AVCodecContext *context,
+                                          const AVPixelFormat *formats) {
+    auto *decoder = static_cast<FFmpegRamDecoder *>(context->opaque);
+    bool full_chroma = false;
+    bool cuda_offered = false;
+    for (const AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+      full_chroma |= *format == AV_PIX_FMT_YUV444P;
+      cuda_offered |= *format == AV_PIX_FMT_CUDA;
+    }
+    // D3D11 cannot download this 8-bit planar 4:4:4 surface. Try CUDA only
+    // for this HEVC profile; ordinary H264/HEVC keeps the existing D3D11 path.
+    if (full_chroma && cuda_offered && !decoder->tried_cuda_i444_) {
+      decoder->tried_cuda_i444_ = true;
+      AVBufferRef *cuda = NULL;
+      if (av_hwdevice_ctx_create(&cuda, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0) >= 0) {
+        AVBufferRef *reference = av_buffer_ref(cuda);
+        if (reference) {
+          av_buffer_unref(&context->hw_device_ctx);
+          context->hw_device_ctx = reference;
+          av_buffer_unref(&decoder->hw_device_ctx_);
+          decoder->hw_device_ctx_ = cuda;
+          LOG_INFO(std::string("HEVC 4:4:4: trying CUDA decode with RAM output"));
+        } else {
+          av_buffer_unref(&cuda);
+        }
+      } else {
+        av_buffer_unref(&cuda);
+      }
+    }
+    // FFmpeg retries without an unsupported hardware format, preserving its
+    // software fallback on GPUs that cannot decode this profile.
+    return avcodec_default_get_format(context, formats);
+  }
+#endif
+
+  int do_decode(const void *obj, bool output, RamDecodeCallback callback) {
     int ret;
     AVFrame *tmp_frame = NULL;
     bool decoded = false;
@@ -192,7 +240,26 @@ private:
         goto _exit;
       }
 
-      if (hwaccel_) {
+      if (!output) {
+        // Update decoder references without downloading a picture that the
+        // viewer has already superseded. Drain every output before returning.
+        decoded = true;
+#ifdef CFG_PKG_TRACE
+        out_++;
+#endif
+        av_frame_unref(frame_);
+        continue;
+      }
+
+      // FFmpeg can return a software picture when this stream's profile is
+      // unsupported by the requested hardware decoder (for example HEVC RExt).
+      const AVPixFmtDescriptor *pixel_format =
+          av_pix_fmt_desc_get((AVPixelFormat)frame_->format);
+      if (!pixel_format) {
+        LOG_ERROR(std::string("unknown decoded pixel format"));
+        goto _exit;
+      }
+      if (hwaccel_ && (pixel_format->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
         if (!frame_->hw_frames_ctx) {
           LOG_ERROR(std::string("hw_frames_ctx is NULL"));
           goto _exit;
@@ -218,7 +285,7 @@ private:
       int key_frame = frame_->key_frame;
 #endif
 
-      callback_(obj, tmp_frame->width, tmp_frame->height,
+      callback(obj, tmp_frame->width, tmp_frame->height,
                 (AVPixelFormat)tmp_frame->format, tmp_frame->linesize,
                 tmp_frame->data, key_frame);
     }
@@ -324,3 +391,36 @@ extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
   }
   return HWCODEC_ERR_COMMON;
 }
+
+#ifdef _WIN32
+extern "C" int ffmpeg_ram_decode_no_output(FFmpegRamDecoder *decoder,
+                                          const uint8_t *data, int length) {
+  try {
+    int ret = decoder->decode(data, length, nullptr, false);
+    if (DataFormat::H265 == decoder->data_format_ && util_decode::has_flag_could_not_find_ref_with_poc()) {
+      return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
+    }
+    return ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("ffmpeg_ram_decode_no_output exception:") + e.what());
+  }
+  return HWCODEC_ERR_COMMON;
+}
+#endif
+
+#ifdef _WIN32
+extern "C" int ffmpeg_ram_decode_with_callback(FFmpegRamDecoder *decoder,
+    const uint8_t *data, int length, const void *obj, RamDecodeCallback callback) {
+  if (!callback)
+    return HWCODEC_ERR_COMMON;
+  try {
+    int ret = decoder->decode(data, length, obj, true, callback);
+    if (DataFormat::H265 == decoder->data_format_ && util_decode::has_flag_could_not_find_ref_with_poc())
+      return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
+    return ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("ffmpeg_ram_decode_with_callback exception:") + e.what());
+  }
+  return HWCODEC_ERR_COMMON;
+}
+#endif

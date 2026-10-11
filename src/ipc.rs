@@ -324,6 +324,10 @@ pub enum SwitchSidesUuidAction {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
+    #[cfg(windows)]
+    UpdateCommand(crate::auto_update::coordinator::Command),
+    #[cfg(windows)]
+    UpdateResponse(Result<String, String>),
     Login {
         id: i32,
         is_file_transfer: bool,
@@ -564,6 +568,8 @@ pub enum Data {
 #[tokio::main(flavor = "current_thread")]
 pub async fn start(postfix: &str) -> ResultType<()> {
     let mut incoming = new_listener(postfix).await?;
+    #[cfg(windows)]
+    crate::auto_update::health::ipc_ready(postfix);
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -797,6 +803,12 @@ impl Drop for CheckIfRestart {
 
 async fn handle(data: Data, stream: &mut Connection) {
     match data {
+        #[cfg(windows)]
+        Data::UpdateCommand(command) => {
+            allow_err!(stream.send(&Data::UpdateResponse(crate::auto_update::coordinator::accept(command))).await);
+        }
+        #[cfg(windows)]
+        Data::UpdateResponse(_) => (),
         Data::SystemInfo(_) => {
             let info = format!(
                 "log_path: {}, config: {}, username: {}",

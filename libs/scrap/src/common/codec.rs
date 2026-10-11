@@ -674,8 +674,8 @@ impl Decoder {
         let (prefer, prefer_chroma) = Self::preference(id_for_perfer);
 
         // HEVC 4:4:4 decode ability (task 07 A5): the RAM decode path
-        // (ffmpeg + d3d11va download, swscale YUV444->RGB) handles RExt
-        // streams on any NVDEC-generation GPU. The gate mirrors Decoder::new's
+        // preserves FFmpeg's software YUV444P fallback when hardware cannot
+        // decode RExt, then converts full chroma planes to RGB. The gate mirrors Decoder::new's
         // actual selection: only when the NVDEC texture decoder will NOT be
         // used (allow_d3d_render off or no luid) is the RAM path guaranteed;
         // texture-decode viewers keep reporting "no" and get VP9 4:4:4.
@@ -929,7 +929,7 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420, chroma);
                 }
                 Err(anyhow!("don't support h264!"))
             }
@@ -943,7 +943,11 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
+                    #[cfg(windows)]
+                    if h265s.frames.len() > 1 {
+                        return decoder.decode_batch_to_rgb(h265s, rgb, &mut self.i420, chroma);
+                    }
+                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420, chroma);
                 }
                 Err(anyhow!("don't support h265!"))
             }
@@ -1030,17 +1034,19 @@ impl Decoder {
         frames: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
+        chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
             #[cfg(windows)]
             {
-                ret |= decoder.decode_to_rgb(&h264.data, rgb, i420)?;
+                ret |= decoder.decode_to_rgb(&h264.data, rgb, i420, chroma)?;
             }
             #[cfg(not(windows))]
             for image in decoder.decode(&h264.data)? {
                 // TODO: just process the last frame
                 if image.to_fmt(rgb, i420).is_ok() {
+                    *chroma = Some(image.chroma());
                     ret = true;
                 }
             }

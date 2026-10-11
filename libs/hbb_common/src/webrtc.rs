@@ -16,6 +16,9 @@
 //! - `RTCIceCandidatePair`'s `Display` layout — `is_relayed()` parses it because 0.13 keeps the
 //!   candidates private. 0.17+ exposes them; switch and delete the parse.
 
+mod ice_policy;
+use ice_policy::IcePolicy;
+
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -71,8 +74,8 @@ pub struct WebRTCStream {
     local_ice_rx: Arc<StdMutex<Option<mpsc::UnboundedReceiver<String>>>>,
     session_key: String,
     send_timeout: u64,
-    // Built with Relay-only ICE policy (force_relay): every selected pair goes through TURN.
-    relay_only: bool,
+    // Part of cache compatibility: Direct must never reuse a pc built with TURN enabled.
+    ice_policy: IcePolicy,
     // Detached data channel, cached after the first `detach()` so send/recv do not re-lock and
     // re-fetch it per message. Shared across clones; `detach()` is idempotent.
     detached: Arc<Mutex<Option<Arc<DetachedDataChannel>>>>,
@@ -240,7 +243,7 @@ impl Clone for WebRTCStream {
             local_ice_rx: self.local_ice_rx.clone(),
             session_key: self.session_key.clone(),
             send_timeout: self.send_timeout,
-            relay_only: self.relay_only,
+            ice_policy: self.ice_policy,
             detached: self.detached.clone(),
             send_gate: self.send_gate.clone(),
             recv_state: self.recv_state.clone(),
@@ -344,8 +347,8 @@ impl WebRTCStream {
     /// Whether a cached `SESSIONS` entry may be handed to a caller asking for `force_relay`: it
     /// was built for the first caller, so its ICE policy may not match, and the state handler
     /// evicts late enough that dead entries linger. Both the lookup and the insert must use it.
-    fn is_reusable_for(&self, force_relay: bool) -> bool {
-        self.relay_only == force_relay
+    fn is_reusable_for(&self, policy: IcePolicy) -> bool {
+        self.ice_policy == policy
             && !self.handoff.closing.load(Ordering::Acquire)
             // ICE has stopped hearing from the peer on this one. Not terminal, so nothing else
             // rejects it, but handing it to a caller that is about to judge liveness starts them
@@ -569,11 +572,25 @@ impl WebRTCStream {
         force_relay: bool,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        Self::new_with_policy(remote_endpoint, IcePolicy::from_relay_flag(force_relay), ms_timeout).await
+    }
+
+    /// Gather no TURN candidates and ignore peer relay candidates in both SDP and trickle ICE.
+    /// Existing generic callers of `new` keep their All/Relay semantics.
+    pub async fn new_direct(remote_endpoint: &str, ms_timeout: u64) -> ResultType<Self> {
+        Self::new_with_policy(remote_endpoint, IcePolicy::Direct, ms_timeout).await
+    }
+
+    async fn new_with_policy(
+        remote_endpoint: &str,
+        policy: IcePolicy,
+        ms_timeout: u64,
+    ) -> ResultType<Self> {
         let Some(rt) = WEBRTC_RT.as_ref() else {
             return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
         };
         let remote_endpoint = remote_endpoint.to_owned();
-        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout))
+        rt.spawn(Self::new_inner(remote_endpoint, policy, ms_timeout))
             .await
             .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
             .into_inner()
@@ -582,7 +599,7 @@ impl WebRTCStream {
 
     async fn new_inner(
         remote_endpoint: String,
-        force_relay: bool,
+        policy: IcePolicy,
         ms_timeout: u64,
     ) -> ResultType<NewStreamHandoff> {
         // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
@@ -605,14 +622,14 @@ impl WebRTCStream {
             let cached = {
                 let sessions_lock = SESSIONS.lock().await;
                 match sessions_lock.get(&Self::cache_key(&key, start_local_offer)) {
-                    Some(session) if session.is_reusable_for(force_relay) => {
+                    Some(session) if session.is_reusable_for(policy) => {
                         Some(NewStreamHandoff::claim(session.clone()))
                     }
                     Some(session) => {
                         log::debug!(
-                            "Ignoring cached webrtc peer (relay_only {}, wanted {})",
-                            session.relay_only,
-                            force_relay
+                            "Ignoring cached webrtc peer (policy {:?}, wanted {:?})",
+                            session.ice_policy,
+                            policy
                         );
                         None
                     }
@@ -652,8 +669,8 @@ impl WebRTCStream {
 
         // Prepare the configuration, get ICE servers from config
         let config = RTCConfiguration {
-            ice_servers: Self::get_ice_servers(),
-            ice_transport_policy: if force_relay {
+            ice_servers: policy.servers(Self::get_ice_servers()),
+            ice_transport_policy: if policy == IcePolicy::Relay {
                 RTCIceTransportPolicy::Relay
             } else {
                 RTCIceTransportPolicy::All
@@ -836,7 +853,7 @@ impl WebRTCStream {
         let offer_answer: ResultType<(String, String)> = async {
             if start_local_offer {
                 let sdp = pc.create_offer(None).await?;
-                let endpoint = Self::trickle_endpoint(&sdp, force_relay)?;
+                let endpoint = Self::trickle_endpoint(&sdp, policy == IcePolicy::Relay)?;
                 pc.set_local_description(sdp.clone()).await?;
                 // SDP carries host/srflx IPs and ICE ufrag/pwd; log only its size, not the body.
                 log::debug!(
@@ -848,10 +865,10 @@ impl WebRTCStream {
                 log::debug!("Start webrtc with local key: {}", k);
                 Ok((k, endpoint))
             } else {
-                let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
+                let sdp = policy.description(&remote_offer)?;
                 pc.set_remote_description(sdp.clone()).await?;
                 let answer = pc.create_answer(None).await?;
-                let endpoint = Self::trickle_endpoint(&answer, force_relay)?;
+                let endpoint = Self::trickle_endpoint(&answer, policy == IcePolicy::Relay)?;
                 pc.set_local_description(answer).await?;
                 log::debug!(
                     "remote offer SDP received ({} bytes), local answer endpoint {} bytes",
@@ -891,7 +908,7 @@ impl WebRTCStream {
             local_ice_rx: Arc::new(StdMutex::new(Some(ice_rx))),
             session_key: key.clone(),
             send_timeout: ms_timeout,
-            relay_only: force_relay,
+            ice_policy: policy,
             detached: Arc::new(Mutex::new(None)),
             send_gate: Arc::new(Semaphore::new(1)),
             recv_state: Arc::new(Mutex::new(RecvState::default())),
@@ -914,7 +931,7 @@ impl WebRTCStream {
             // rejected there is still in the map when we get here, so returning it unconditionally
             // would discard the pc we just built precisely because the cached one was unusable.
             match final_lock.get(&cache_key) {
-                Some(session) if session.is_reusable_for(force_relay) => {
+                Some(session) if session.is_reusable_for(policy) => {
                     duplicate = Some(webrtc_stream.clone());
                     NewStreamHandoff::claim(session.clone())
                 }
@@ -948,7 +965,7 @@ impl WebRTCStream {
         let Some(local_desc) = self.pc.local_description().await else {
             return Err(anyhow::anyhow!("Local desc is not set"));
         };
-        Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.relay_only)
+        Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.ice_policy == IcePolicy::Relay)
     }
 
     /// The offer/answer exactly as it was created, for callers that signal candidates via
@@ -1039,7 +1056,7 @@ impl WebRTCStream {
     pub async fn set_remote_endpoint(&self, endpoint: &str) -> ResultType<()> {
         let offer = Self::get_remote_offer(endpoint)?;
         log::debug!("WebRTC set remote sdp ({} bytes)", offer.len());
-        let sdp = serde_json::from_str::<RTCSessionDescription>(&offer)?;
+        let sdp = self.ice_policy.description(&offer)?;
         self.pc.set_remote_description(sdp).await?;
         Ok(())
     }
@@ -1064,7 +1081,7 @@ impl WebRTCStream {
     /// arm returns then. Both callers ask post-connection, where the arms agree; making the relay
     /// arm await a pair would only add a stats round trip.
     pub async fn is_relayed(&self) -> Option<bool> {
-        if self.relay_only {
+        if self.ice_policy == IcePolicy::Relay {
             return Some(true);
         }
         let dtls = self.pc.sctp().transport();
@@ -1107,7 +1124,9 @@ impl WebRTCStream {
             return Ok(());
         }
         let candidate = serde_json::from_str::<RTCIceCandidateInit>(candidate_json)?;
-        self.pc.add_ice_candidate(candidate).await?;
+        if self.ice_policy.candidate_allowed(&candidate.candidate)? {
+            self.pc.add_ice_candidate(candidate).await?;
+        }
         Ok(())
     }
 
@@ -1526,7 +1545,7 @@ pub fn is_webrtc_endpoint(endpoint: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::webrtc::WebRTCStream;
+    use crate::webrtc::{IcePolicy, WebRTCStream};
     use crate::webrtc::{NewStreamHandoff, DEFAULT_ICE_SERVERS, FRAG_MORE, SESSIONS, WEBRTC_RT};
     use bytes::{BufMut, Bytes, BytesMut};
     use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -2132,14 +2151,21 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let offer = offerer.local_endpoint().to_owned();
 
         let all_ice = WebRTCStream::new(&offer, false, 20000).await.unwrap();
-        assert!(!all_ice.relay_only);
+        assert_eq!(all_ice.ice_policy, IcePolicy::All);
 
         let relay_only = WebRTCStream::new(&offer, true, 20000).await.unwrap();
         assert!(
-            relay_only.relay_only,
+            relay_only.ice_policy == IcePolicy::Relay,
             "a Relay-only request was answered with the cached All-policy peer connection"
         );
 
+        let direct = WebRTCStream::new_direct(&offer, 20000).await.unwrap();
+        assert_eq!(direct.ice_policy, IcePolicy::Direct);
+        assert!(!Arc::ptr_eq(&direct.pc, &all_ice.pc));
+        assert!(!Arc::ptr_eq(&direct.pc, &relay_only.pc));
+        let reused = WebRTCStream::new_direct(&offer, 20000).await.unwrap();
+        assert!(Arc::ptr_eq(&direct.pc, &reused.pc));
+        direct.close().await;
         relay_only.close().await;
         all_ice.close().await;
         offerer.close().await;
@@ -2463,7 +2489,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let builder = WEBRTC_RT
             .as_ref()
             .expect("WebRTC I/O runtime")
-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+            .spawn(WebRTCStream::new_inner(String::new(), IcePolicy::All, 20000))
             .await
             .expect("setup task")
             .expect("offerer builds");
@@ -2503,7 +2529,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let builder = WEBRTC_RT
             .as_ref()
             .expect("WebRTC I/O runtime")
-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+            .spawn(WebRTCStream::new_inner(String::new(), IcePolicy::All, 20000))
             .await
             .expect("setup task")
             .expect("offerer builds");

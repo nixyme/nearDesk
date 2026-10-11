@@ -563,13 +563,9 @@ pub fn set_share_rdp(_enable: bool) {
 
 #[inline]
 pub fn is_installed_lower_version() -> bool {
-    #[cfg(not(windows))]
-    return false;
-    #[cfg(windows)]
-    {
-        let b = crate::platform::windows::get_reg("BuildDate");
-        return crate::BUILD_DATE.cmp(&b).is_gt();
-    }
+    // nearDesk 尚无版本/更新机制，注册表 BuildDate 与二进制构建日期的比较
+    // 只会在覆盖部署时误报"installation is lower version"，禁用至版本机制落地。
+    false
 }
 
 #[inline]

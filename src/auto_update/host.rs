@@ -1,0 +1,144 @@
+use neardesk_update::{
+    atomic_write, checked_path, ComponentKind, HostInstallation, HostRequest, Lease, ManagedHost,
+    Result, VerifiedRelease,
+};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+pub struct InstalledHost {
+    pub sequence: u64,
+    pub digest: String,
+    pub version: String,
+    pub previous_version: Option<String>,
+    pub can_rollback: bool,
+}
+
+fn installation() -> Result<Option<(HostInstallation, ManagedHost, PathBuf)>> {
+    let Some(state) = super::activity::managed_directory().map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let root = state
+        .parent()
+        .ok_or("missing managed install root")?
+        .to_owned();
+    let config = ManagedHost::read(&state)?;
+    let host = HostInstallation::open(&root, &super::platform())?;
+    Ok(Some((host, config, root)))
+}
+
+pub fn installed() -> Result<Option<InstalledHost>> {
+    let Some((host, _, _)) = installation()? else {
+        return Ok(None);
+    };
+    let Some(release) = host.installed_release()? else {
+        return Ok(None);
+    };
+    let can_rollback = host.can_rollback()?;
+    Ok(Some(InstalledHost {
+        sequence: release.manifest().sequence,
+        digest: release.digest().to_owned(),
+        version: release.manifest().components[0].version.clone(),
+        previous_version: if can_rollback {
+            host.previous_version()?
+        } else {
+            None
+        },
+        can_rollback,
+    }))
+}
+
+pub fn supports(release: &VerifiedRelease) -> Result<bool> {
+    let components = &release.manifest().components;
+    if components.len() != 1
+        || components[0].id != "host"
+        || components[0].kind != ComponentKind::Host
+    {
+        return Ok(false);
+    }
+    let Some((host, config, _)) = installation()? else {
+        return Ok(false);
+    };
+    Ok(host.phase()?.is_some()
+        && checked_path(host.activity_directory(), "host-helper.exe")?.is_file()
+        && components[0]
+            .files
+            .iter()
+            .any(|file| file.path == config.executable)
+        && components[0]
+            .files
+            .iter()
+            .any(|file| file.path == config.library))
+}
+
+pub fn requested() -> Result<bool> {
+    Ok(installation()?
+        .is_some_and(|(host, _, _)| host.activity_directory().join("request.json").exists()))
+}
+
+pub fn action_error() -> Result<Option<String>> {
+    use std::io::Read;
+    let Some((host, _, _)) = installation()? else {
+        return Ok(None);
+    };
+    let path = checked_path(host.activity_directory(), "result.json")?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err("host result exceeds size limit".into());
+    }
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(receipt
+        .get("error")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned))
+}
+
+pub fn queue(request: HostRequest) -> Result<()> {
+    if !crate::is_server() {
+        return Err("only the managed service can request host replacement".into());
+    }
+    let (host, _, root) = installation()?.ok_or("host update support is not installed")?;
+    let state = host.activity_directory();
+    let helper = checked_path(state, "host-helper.exe")?;
+    if !helper.is_file() {
+        return Err("independent host recovery program is missing".into());
+    }
+    let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
+    if checked_path(state, "request.json")?.exists() {
+        return Err(
+            "a host update request is already waiting for the installation to become idle".into(),
+        );
+    }
+    atomic_write(
+        &checked_path(state, "result.json")?,
+        b"{\"state\":\"queued\",\"error\":null}",
+    )?;
+    atomic_write(
+        &checked_path(state, "request.json")?,
+        &serde_json::to_vec(&request)?,
+    )?;
+    let output = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(checked_path(state, "helper.log")?)?;
+    // The registered recovery task also retries an interrupted accepted request. Launching
+    // this protected helper immediately avoids waiting for that periodic recovery tick.
+    drop(owner);
+    Command::new(helper)
+        .arg("--run")
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::from(output))
+        .spawn()?;
+    Ok(())
+}

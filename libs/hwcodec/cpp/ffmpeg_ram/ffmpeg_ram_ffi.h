@@ -24,6 +24,13 @@ int ffmpeg_ram_encode(void *encoder, const uint8_t *data, int length,
                       const void *obj, int64_t ms);
 int ffmpeg_ram_decode(void *decoder, const uint8_t *data, int length,
                       const void *obj);
+#ifdef _WIN32
+// Decode reference dependencies without GPU readback or image callbacks.
+int ffmpeg_ram_decode_no_output(void *decoder, const uint8_t *data, int length);
+// The callback may only borrow its image planes until it returns.
+int ffmpeg_ram_decode_with_callback(void *decoder, const uint8_t *data, int length,
+                                   const void *obj, RamDecodeCallback callback);
+#endif
 void ffmpeg_ram_free_encoder(void *encoder);
 void ffmpeg_ram_free_decoder(void *decoder);
 int ffmpeg_ram_get_linesize_offset_length(int pix_fmt, int width, int height,

@@ -82,6 +82,8 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
         hbb_common::init_log(false, "flutter_ffi");
     }
+    #[cfg(windows)]
+    crate::auto_update::start_scheduler();
 }
 
 #[inline]
@@ -955,6 +957,39 @@ pub fn main_get_async_status() -> String {
     get_async_job_status()
 }
 
+pub fn main_update_status() -> SyncReturn<String> {
+    #[cfg(windows)]
+    return SyncReturn(crate::auto_update::status_json());
+    #[cfg(not(windows))]
+    SyncReturn("{\"state\":\"unsupported\",\"enabled\":false}".into())
+}
+
+pub fn main_update_check_now() {
+    #[cfg(windows)]
+    crate::auto_update::check_now();
+}
+
+pub fn main_update_apply(digest: String) {
+    #[cfg(windows)]
+    crate::auto_update::apply_now(digest);
+    #[cfg(not(windows))]
+    let _ = digest;
+}
+
+pub fn main_update_rollback(digest: String) {
+    #[cfg(windows)]
+    crate::auto_update::rollback_now(digest);
+    #[cfg(not(windows))]
+    let _ = digest;
+}
+
+pub fn main_update_set_enabled(enabled: bool) {
+    #[cfg(windows)]
+    crate::auto_update::set_enabled(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
 pub fn main_get_http_status(url: String) -> Option<String> {
     get_async_http_status(url)
 }
@@ -1101,6 +1136,10 @@ pub fn main_get_license() -> String {
 }
 
 pub fn main_get_version() -> String {
+    #[cfg(windows)]
+    if crate::auto_update::owns_product() {
+        return crate::auto_update::host_version().to_owned();
+    }
     get_version()
 }
 
@@ -1818,6 +1857,11 @@ pub fn main_get_last_remote_id() -> String {
 }
 
 pub fn main_get_software_update_url() {
+    #[cfg(windows)]
+    if crate::auto_update::owns_product() {
+        crate::auto_update::start_scheduler();
+        return;
+    }
     crate::common::check_software_update();
 }
 

@@ -61,6 +61,8 @@ use std::{
 };
 
 mod restart;
+#[cfg(windows)]
+mod capture_fallback;
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
@@ -68,14 +70,11 @@ pub const OPTION_REFRESH: &'static str = "refresh";
 const DXGI_RECOVERY_LIMIT: usize = 3;
 #[cfg(windows)]
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-#[cfg(windows)]
-const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 struct DxgiRecoveryState {
     attempts: usize,
     window_started: Option<Instant>,
-    restart_pending: bool,
     fallback_pending: bool,
 }
 
@@ -85,7 +84,6 @@ impl DxgiRecoveryState {
         Self {
             attempts: 0,
             window_started: None,
-            restart_pending: false,
             fallback_pending: false,
         }
     }
@@ -104,12 +102,7 @@ impl DxgiRecoveryState {
             return None;
         }
         self.attempts += 1;
-        self.restart_pending = true;
         Some(self.attempts)
-    }
-
-    fn take_restart_pending(&mut self) -> bool {
-        std::mem::take(&mut self.restart_pending)
     }
 
     fn take_fallback_pending(&mut self) -> bool {
@@ -607,15 +600,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
     #[cfg(windows)]
-    // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
-    // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
-    // replacement DXGI capturer time to produce its first frame. Normal startup is unaffected.
-    let dxgi_recovery_started = dxgi_recovery_state
-        .lock()
-        .unwrap()
-        .take_restart_pending()
-        .then(Instant::now);
-    #[cfg(windows)]
     if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
         c.set_gdi();
         log::info!("dxgi recovery exhausted, fall back to gdi");
@@ -691,17 +675,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
-    let mut try_gdi = 1;
-    // WouldBlock from DXGI is the normal signal for "screen unchanged"
-    // (LastPresentTime == 0 mouse-only updates, idle timeouts). Falling to
-    // GDI on it degraded 4K sessions to ~15fps whenever the screen sat
-    // still for a moment. GDI may only be used before DXGI has proven
-    // itself in this run; afterwards idle means idle, and hard failures
-    // go through the dxgi recovery path instead.
-    #[cfg(windows)]
-    let mut dxgi_delivered = false;
-    #[cfg(windows)]
-    let mut gdi_recheck_at: Option<time::Instant> = None;
+    let mut capture_fallback = capture_fallback::CaptureFallback::new(start, c.is_gdi());
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -717,6 +691,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
+    let capacity = vs.source.is_monitor().then(|| crate::video_capacity::host::Capture::new(display_idx));
     let capture_width = c.width;
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
@@ -804,6 +779,39 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         frame_controller.reset();
 
+        #[cfg(windows)]
+        if vs.source.is_monitor()
+            && c.is_gdi()
+            && capture_fallback.retry_due(now)
+            && scrap::codec::enable_directx_capture()
+        {
+            // Resume the retained duplicator without resetting the encoder, timestamps,
+            // or rate control. This also runs when the GDI screen is completely static.
+            c.cancel_gdi();
+            if c.is_gdi() {
+                // GDI at birth has no duplicator to resume. Recreate only capture;
+                // keep a working GDI capturer if device creation still fails.
+                match get_capturer(vs.source, display_idx, last_portable_service_running) {
+                    Ok(mut next) if !next.is_gdi() => {
+                        if (next.width, next.height) != (c.width, c.height) {
+                            bail!("SWITCH");
+                        }
+                        #[cfg(feature = "vram")]
+                        next.set_output_texture(encoder.input_texture());
+                        c = next;
+                    }
+                    Ok(_) => {}
+                    Err(err) => log::warn!("DXGI capture retry failed: {err}"),
+                }
+            }
+            if c.is_gdi() {
+                capture_fallback.on_gdi(Instant::now());
+            } else {
+                capture_fallback.begin_dxgi_attempt(Instant::now());
+                log::info!("retry dxgi capture, retaining encoder");
+            }
+        }
+
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         // A capture timeout bounds idle waiting; a new DXGI frame wakes it
@@ -816,6 +824,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             spf
         };
         let mut capture_idle = false;
+        let capacity_start = Instant::now();
         let res = match c.frame(capture_timeout) {
             Ok(frame) => {
                 if frame.valid() {
@@ -992,25 +1001,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                 #[cfg(windows)]
                 {
                     if !c.is_gdi() {
-                        dxgi_delivered = true;
-                        gdi_recheck_at = None;
-                    } else {
-                        // Stuck in GDI (connected onto a fully static screen
-                        // before DXGI ever delivered): retry DXGI every 10s
-                        // so motion gets the fast path back.
-                        let at = gdi_recheck_at.get_or_insert_with(time::Instant::now);
-                        if at.elapsed() >= Duration::from_secs(10) {
-                            gdi_recheck_at = None;
-                            log::info!("periodic dxgi retry after gdi fallback");
-                            c.cancel_gdi();
-                            bail!("SWITCH");
+                        if capture_fallback.on_dxgi_frame() {
+                            log::info!("dxgi capture delivered its first frame");
+                            #[cfg(feature = "vram")]
+                            VRamEncoder::set_fallback_gdi(sp.name(), false);
                         }
                     }
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
-                        VRamEncoder::set_fallback_gdi(sp.name(), false);
-                    }
-                    try_gdi = 0;
                 }
                 Ok(())
             }
@@ -1022,18 +1018,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                 capture_idle = true;
                 idle_ticks += 1;
                 #[cfg(windows)]
-                if dxgi_recovery_started
-                    .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
-                    .unwrap_or(true)
-                {
-                    if try_gdi > 0 && !c.is_gdi() && !dxgi_delivered {
-                        if try_gdi > 3 {
-                            c.set_gdi();
-                            try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
-                        }
-                        try_gdi += 1;
+                if !c.is_gdi() && capture_fallback.first_frame_expired(Instant::now()) {
+                    if !c.set_gdi() {
+                        bail!("DXGI first frame timed out and GDI capture could not be created");
                     }
+                    capture_fallback.on_gdi(Instant::now());
+                    log::warn!("dxgi first frame grace expired, temporarily using gdi");
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -1128,6 +1118,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
                     c.set_gdi();
+                    capture_fallback.on_gdi(Instant::now());
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
                 }
@@ -1152,6 +1143,16 @@ fn run(vs: VideoService) -> ResultType<()> {
             // break if all connections have received current frame
             if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
                 break;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(capacity) = &capacity {
+            capacity.poll(capture_idle, (quality.to_bits(), c.is_gdi(), spf));
+        }
+        if !capture_idle && !frame_controller.send_conn_ids.is_empty() {
+            if let (Some(capacity), Some((idle, refresh_hz))) = (&capacity, c.capacity_capture_timing()) {
+                let ceiling = if spf.is_zero() { refresh_hz } else { refresh_hz.min((1.0 / spf.as_secs_f64()) as u32) };
+                capacity.observe(capacity_start.elapsed().saturating_sub(idle), ceiling);
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);

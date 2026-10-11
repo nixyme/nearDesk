@@ -1,3 +1,9 @@
+> **nearDesk 维护入口**：[架构与边界](ARCHITECTURE.md) ·
+> [2026-10-08 架构审查](docs/architecture-review-2026-10-08.md) ·
+> [工作区约束与构建](../AGENTS.md) · [任务队列](../任务/任务00-索引.md)。
+> 下文保留上游 RustDesk README；其中的产品、下载及中继服务说明属于上游，
+> nearDesk 的产品约束和当前实现缺口以上述入口为准。
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •

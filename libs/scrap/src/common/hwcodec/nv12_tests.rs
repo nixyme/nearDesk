@@ -294,9 +294,11 @@ fn h264_and_hevc_software_fallback_keep_their_decoded_pixels() {
             image.to_fmt(&mut expected, &mut Vec::new()).unwrap();
         }
         assert!(!expected.raw.is_empty());
+        let mut chroma = None;
         assert!(updated
-            .decode_to_rgb(data, &mut actual, &mut Vec::new())
+            .decode_to_rgb(data, &mut actual, &mut Vec::new(), &mut chroma)
             .unwrap());
+        assert_eq!(chroma, Some(base::message_proto::Chroma::I420));
         assert_eq!((actual.w, actual.h), (expected.w, expected.h));
         assert!(
             actual.raw == expected.raw,

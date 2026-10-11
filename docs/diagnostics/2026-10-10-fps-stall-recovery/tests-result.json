@@ -1,0 +1,19 @@
+{
+  "passed": 36,
+  "failed": 0,
+  "elapsed_s": 0.65,
+  "source": "Canonical src/server/video_sender.rs, src/client/video_queue.rs, src/video_instrument.rs via tests.rs. Not full application test suite.",
+  "build_log": "tests-build.log",
+  "negative_controls": {
+    "original_8_frame_cap": {
+      "exit_code": 101,
+      "failed": "intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh"
+    },
+    "original_sender_guards": {
+      "exit_code": 101,
+      "failed": "continuous_other_queue_does_not_starve_video_or_reorder_each_queue"
+    }
+  },
+  "exe_sha256": "e12f04c70a5cb462289232e63d7577c9538cfc71ceabcae1a4ba16de31e0c224",
+  "results_recorded_from_tool_stdout": true
+}

@@ -1,0 +1,384 @@
+{
+  "version": "1.5.9",
+  "sequence": 11,
+  "status": "published_both_installed_user_drag_check_passed",
+  "problem": "User reported noticeable improvement in 1.5.8 but remaining drag latency. User requires stale pictures to be skipped in favor of the latest picture.",
+  "implementation": "Decode all predictive dependencies in order. For superseded packets in an existing Windows HEVC RAM batch, drain decoded frames without downloading GPU pixels or invoking the CPU image callback. Materialize only the final packet through the existing output path.",
+  "regression_surface": [
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+      "runtime": "FFmpeg RAM decoder receive loop and an additive Windows no-output entry",
+      "necessity": "Skip GPU download and CPU image output for superseded dependencies; keep error reporting and drain every decoded frame."
+    },
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h",
+      "runtime": "Windows generated FFI declaration",
+      "necessity": "Expose the additive native operation without changing the existing ABI."
+    },
+    {
+      "path": "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "runtime": "Windows Decoder::decode_no_output and a native callback regression test",
+      "necessity": "Provide an explicit no-image-output operation and verify suppressed output, invalid input and later normal output."
+    },
+    {
+      "path": "libs/scrap/src/common/hwcodec.rs",
+      "runtime": "HwRamDecoder::decode_batch_to_rgb, already selected for Windows HEVC multi-packet batches",
+      "necessity": "Route only superseded reference packets through the no-output operation."
+    }
+  ],
+  "existing_boundaries": "Batch limit four, recording/reset boundaries, ordinary one-packet output, VRAM path, capture, encoding settings and FPS semantics are unchanged from 1.5.8. The common C++ decoder gets a default-true output parameter; only the additive Windows entry invokes false.",
+  "benchmarked_source_sha256": "9008c8984fda490eec58c24377cc5b547efcfc81c9a5bffed6fc2df3cc479dc3",
+  "final_source_sha256": "5653b266c7e5373604596840eddd17ff60f79f38341653d2360d54974a70b0e7",
+  "changes_after_benchmark": "Only correction of the batch comment and integration of the native regression test; production behavior unchanged.",
+  "native_benchmark": {
+    "notes": "Recorded HEVC I444 stream through production Windows RAM decoder. Timing excludes byte comparison and UI presentation. No live drag latency claim.",
+    "output_size": [
+      3840,
+      2160
+    ],
+    "runs": [
+      {
+        "all_final_pixels_equal": true,
+        "batch": false,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 63216,
+          "p90_us": 74010
+        },
+        "decoded_packets": 90,
+        "displayed": 90,
+        "round": 0
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": true,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 24675,
+          "p90_us": 27824
+        },
+        "decoded_packets": 90,
+        "displayed": 23,
+        "round": 0
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": true,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 25115,
+          "p90_us": 30231
+        },
+        "decoded_packets": 90,
+        "displayed": 23,
+        "round": 1
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": false,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 59346,
+          "p90_us": 69865
+        },
+        "decoded_packets": 90,
+        "displayed": 90,
+        "round": 1
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": false,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 59625,
+          "p90_us": 74029
+        },
+        "decoded_packets": 90,
+        "displayed": 90,
+        "round": 2
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": true,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 26927,
+          "p90_us": 33640
+        },
+        "decoded_packets": 90,
+        "displayed": 23,
+        "round": 2
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": true,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 29052,
+          "p90_us": 33831
+        },
+        "decoded_packets": 90,
+        "displayed": 23,
+        "round": 3
+      },
+      {
+        "all_final_pixels_equal": true,
+        "batch": false,
+        "cost_per_group": {
+          "n": 21,
+          "p50_us": 61540,
+          "p90_us": 74512
+        },
+        "decoded_packets": 90,
+        "displayed": 90,
+        "round": 3
+      }
+    ],
+    "source_packets": 90
+  },
+  "benchmark_158_batch_p50_ms": [
+    43.172,
+    45.959,
+    45.333,
+    46.838
+  ],
+  "benchmark_limits": "Same recorded 4K HEVC I444 stream and production decoder, four alternating rounds. This measures decode plus image conversion for groups of four; excludes comparison, UI submission and physical display. The 1.5.8 comparison was an earlier run, not interleaved binary A/B.",
+  "live_sample_158": {
+    "artifact": "target/drag-latency-158-live-20261011/analysis-motion.json",
+    "selection": "Longest consecutive host whole seconds with at least 45 captures per second",
+    "seconds": 24,
+    "received_and_decoded": 1395,
+    "ui_submitted": 1241,
+    "references_not_presented": 154,
+    "reference_losses": 0,
+    "receive_to_ui_ms": {
+      "p50": 26,
+      "p90": 35,
+      "max": 47
+    },
+    "user_confirmation": "Completed requested dragging; no explicit answer about mouse-release catch-up."
+  },
+  "not_verified": [
+    "Input-to-physical-display latency",
+    "Absence of graphical artifacts over extended use",
+    "Non-Windows compilation of the default-true C++ signature change",
+    "Automatic download completion and updater UI-button workflow",
+    "1.5.9 sustained live FPS has not been quantitatively sampled"
+  ],
+  "evidence_directory": "target/drag-latency-159-20261011",
+  "no_commit_or_push": true,
+  "tests": {
+    "callback_source_module": {
+      "passed": 3,
+      "log": "target/drag-latency-159-20261011/callback-tests.log"
+    },
+    "scrap_hwcodec": {
+      "passed": 13,
+      "ignored_benchmark": 1,
+      "log": "target/drag-latency-159-20261011/cargo-regressions.log"
+    },
+    "test_repair": "Production test module initially omitted the new native-function import. Compiler rejected it; corrected import and reran all three source-module tests. Old logs retained with before-test-import-fix prefix."
+  },
+  "final_build": {
+    "passed": true,
+    "duration": "5m05s",
+    "root_existing_warnings": 29,
+    "source_inputs": 1382,
+    "source_before_after_equal": true,
+    "source_sha256": "5653b266c7e5373604596840eddd17ff60f79f38341653d2360d54974a70b0e7",
+    "features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ]
+  },
+  "package_files": {
+    "files": 95,
+    "only_changed": [
+      "neardesk.dll"
+    ],
+    "dll_sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3"
+  },
+  "source_delta": {
+    "baseline": "1.5.8",
+    "changed": [
+      "nearDesk/libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+      "nearDesk/libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h",
+      "nearDesk/libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "nearDesk/libs/scrap/src/common/hwcodec.rs"
+    ]
+  },
+  "candidate": {
+    "version": "1.5.9",
+    "sequence": 11,
+    "digest": "598f541ef4a76ba47d40c133f44e53692a7ba9132d6b29e983d963eccd0538d8",
+    "manifest_sha256": "46857410875a4b97de36e188d9f8573974d4dec945039596d894660c02098bda",
+    "dll_sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+    "source_sha256": "5653b266c7e5373604596840eddd17ff60f79f38341653d2360d54974a70b0e7",
+    "zip_sha256": "ccbf8031936e78016b9148c6a0084611ea7e5fe47ad03ecc7f9ec0ebc75381c0",
+    "zip_bytes": 36031181
+  },
+  "native_candidate_verification": true,
+  "publication": {
+    "sequence": 11,
+    "uploaded_objects": 1,
+    "manifest_sha256": "46857410875a4b97de36e188d9f8573974d4dec945039596d894660c02098bda",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "deployment_method": "Administrator stages the same signed bundle under the existing activity and store locks. Installed native helper verifies source and staged bundles, then original SYSTEM recovery task applies and performs health/rollback checks.",
+  "installed": {
+    "local": {
+      "previous_version": "1.5.8",
+      "viewers": [],
+      "verified": {
+        "digest": "598f541ef4a76ba47d40c133f44e53692a7ba9132d6b29e983d963eccd0538d8",
+        "enrolled": false,
+        "sequence": 11,
+        "version": "1.5.9"
+      },
+      "utc": "2026-10-11T02:37:53.0301435Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "DESKTOP-TAO"
+    },
+    "peer": {
+      "previous_version": "1.5.8",
+      "viewers": [],
+      "verified": {
+        "digest": "598f541ef4a76ba47d40c133f44e53692a7ba9132d6b29e983d963eccd0538d8",
+        "enrolled": false,
+        "sequence": 11,
+        "version": "1.5.9"
+      },
+      "utc": "2026-10-11T02:37:42.2501033Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "PC9950"
+    }
+  },
+  "runtime": {
+    "local": {
+      "loaded": [
+        {
+          "created": "2026-10-11T02:37:29.8509150Z",
+          "pid": 26948,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "created": "2026-10-11T02:37:29.9036160Z",
+          "pid": 22260,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "created": "2026-10-11T02:37:35.1822360Z",
+          "pid": 51792,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        },
+        {
+          "created": "2026-10-11T02:37:53.7558980Z",
+          "pid": 31532,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --connect 192.168.0.130 --no-server "
+        }
+      ],
+      "utc": "2026-10-11T02:41:19.5959142Z",
+      "connections": [
+        {
+          "RemoteAddress": "192.168.0.130",
+          "RemotePort": 21118,
+          "OwningProcess": 31532
+        }
+      ],
+      "computer": "DESKTOP-TAO",
+      "service": "Running"
+    },
+    "peer": {
+      "loaded": [
+        {
+          "created": "2026-10-11T02:36:46.7319130Z",
+          "pid": 84952,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "created": "2026-10-11T02:36:46.8136210Z",
+          "pid": 112280,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "created": "2026-10-11T02:36:52.1549610Z",
+          "pid": 130276,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        },
+        {
+          "created": "2026-10-11T02:37:50.1296420Z",
+          "pid": 130000,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --cm"
+        }
+      ],
+      "utc": "2026-10-11T02:38:40.0766057Z",
+      "connections": [],
+      "computer": "PC9950",
+      "service": "Running"
+    }
+  },
+  "sampling_cleanup": {
+    "local": {
+      "trace_size": 699482,
+      "service": "Running",
+      "dll_sha": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+      "instrumentation_configured": false,
+      "computer": "DESKTOP-TAO",
+      "utc": "2026-10-11T02:38:25.4449359Z",
+      "trace_not_growing": true
+    },
+    "peer": {
+      "trace_size": 719934,
+      "service": "Running",
+      "dll_sha": "9137872428c4530da5aa9371b0c82ad6b0d47a30c64b86326f6e8cc3fa5926e3",
+      "instrumentation_configured": false,
+      "computer": "PC9950",
+      "utc": "2026-10-11T02:38:21.2833151Z",
+      "trace_not_growing": true
+    }
+  },
+  "local_install_deferral": "Initial request remained before transaction with committed 1.5.8; no helper still running. Guarded retry stopped the idle test service to release background download, then original SYSTEM task committed 1.5.9. No quarantine or transaction journal edits.",
+  "user_feedback": {
+    "version": "1.5.9",
+    "text": "明显更跟手，松手后没有追赶",
+    "interpretation": "User confirms improved responsiveness and no visible catch-up after releasing the dragged window in this check. No distinct long-duration artifact result or numerical end-to-end latency was provided."
+  },
+  "actual_video_path": {
+    "capture": "DXGI",
+    "resolution": [
+      3840,
+      2160
+    ],
+    "codec": "HEVC",
+    "chroma": "I444",
+    "quality": 1.5,
+    "evidence": "target/publish-159-20261011/video-log-peer.json"
+  },
+  "viewer_launch_note": "The PowerShell launcher wrapper exceeded its 180-second output wait. The viewer had already started and was verified connected before the user check; after wrapper termination, PID and loaded DLL plus the established peer TCP connection were verified again. No duplicate viewer was launched."
+}

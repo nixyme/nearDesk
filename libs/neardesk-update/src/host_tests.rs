@@ -1,0 +1,484 @@
+use super::*;
+use crate::{sha256, ActivityGate, Component, Manifest, Store};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use std::{
+    io::Cursor,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+struct Fixture {
+    root: PathBuf,
+    key: Ed25519KeyPair,
+    host: HostInstallation,
+}
+
+#[test]
+fn bootstrap_preflight_rejects_recovery_paths_and_pending_health_blocks_admission() {
+    let fixture = Fixture::new();
+    for (index, path) in [
+        ".neardesk-update/host-helper.exe",
+        "data/.NEARDESK-UPDATE/config",
+        ".neardesk-copy-part",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (release, _) = fixture.release(index as u64 + 1, &[(path, b"payload")]);
+        assert!(HostInstallation::validate_payload(&release).is_err());
+    }
+    let pending = fixture.host.activity_directory().join("bootstrap-pending");
+    fs::write(&pending, b"pending startup").unwrap();
+    assert!(fixture.host.enter_operation().is_err());
+    fs::remove_file(pending).unwrap();
+    assert!(fixture.host.enter_operation().is_ok());
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::var_os("NEARDESK_UPDATE_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "host-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        fs::create_dir_all(root.join("installed")).unwrap();
+        fs::write(root.join("installed/NearDesk.exe"), b"baseline").unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[57; 32]).unwrap();
+        let mut host = HostInstallation::open(&root.join("installed"), "windows-x86_64").unwrap();
+        host.public_key = key.public_key().as_ref().try_into().unwrap();
+        Self { root, key, host }
+    }
+
+    fn release(&self, sequence: u64, files: &[(&str, &[u8])]) -> (VerifiedRelease, PathBuf) {
+        self.release_with_floor(sequence, files, None)
+    }
+
+    fn release_with_floor(
+        &self,
+        sequence: u64,
+        files: &[(&str, &[u8])],
+        floor: Option<&str>,
+    ) -> (VerifiedRelease, PathBuf) {
+        self.release_version(sequence, &format!("1.5.{sequence}"), files, floor)
+    }
+
+    fn release_version(
+        &self,
+        sequence: u64,
+        version: &str,
+        files: &[(&str, &[u8])],
+        floor: Option<&str>,
+    ) -> (VerifiedRelease, PathBuf) {
+        let manifest = Manifest {
+            schema: 1,
+            sequence: sequence + 1,
+            version: version.into(),
+            platform: "windows-x86_64".into(),
+            expires_unix: 4_000_000_000,
+            minimum_host_version: floor.map(str::to_owned),
+            components: vec![Component {
+                id: "host".into(),
+                version: version.into(),
+                kind: ComponentKind::Host,
+                host_api: 1,
+                host_version: ">=1.5.0, <2.0.0".into(),
+                requires: BTreeMap::new(),
+                files: files
+                    .iter()
+                    .map(|(path, bytes)| FileEntry {
+                        path: (*path).into(),
+                        sha256: sha256(bytes),
+                        size: bytes.len() as u64,
+                    })
+                    .collect(),
+            }],
+        };
+        let payload = serde_json::to_string(&manifest).unwrap();
+        let envelope = serde_json::to_vec(&serde_json::json!({"signature": crate::manifest::encode_hex(self.key.sign(payload.as_bytes()).as_ref()), "payload": payload})).unwrap();
+        let release =
+            VerifiedRelease::verify_with_key(&envelope, &self.host.public_key, "windows-x86_64", 1)
+                .unwrap();
+        let store = Store::open(&self.root.join(if sequence == 0 {
+            "bootstrap"
+        } else {
+            "downloads"
+        }))
+        .unwrap();
+        let stage = store
+            .stage(&release, |entry| {
+                let (_, bytes) = files.iter().find(|(path, _)| *path == entry.path).unwrap();
+                Ok(Box::new(Cursor::new(bytes.to_vec())))
+            })
+            .unwrap();
+        (release, stage)
+    }
+
+    fn guard(&self) -> QuiescenceGuard {
+        let guard = ActivityGate::open(self.host.activity_directory())
+            .unwrap()
+            .quiesce()
+            .unwrap();
+        if self.host.phase().unwrap().is_none() {
+            let inventory: Vec<_> = fs::read_dir(&self.host.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .map(|path| {
+                    (
+                        path.file_name().unwrap().to_str().unwrap().to_owned(),
+                        fs::read(path).unwrap(),
+                    )
+                })
+                .collect();
+            let files: Vec<_> = inventory
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            let (baseline, _) = self.release_version(0, "1.5.0", &files, None);
+            self.host.adopt_installed(&guard, &baseline, 1).unwrap();
+        }
+        guard
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn only_matching_health_confirmation_commits_and_obsolete_managed_files_are_removed() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    fs::write(fixture.host.root.join("user-data.txt"), b"keep").unwrap();
+    let (first, stage) = fixture.release(1, &[("NearDesk.exe", b"one"), ("old.dll", b"old")]);
+    fixture
+        .host
+        .prepare(&guard, &first, &stage, "1.5.0", 1)
+        .unwrap();
+    assert_eq!(fixture.host.phase().unwrap(), Some(HostPhase::Prepared));
+    fixture.host.apply(&guard).unwrap();
+    assert_eq!(
+        fixture.host.phase().unwrap(),
+        Some(HostPhase::AwaitingHealth)
+    );
+    assert!(fixture
+        .host
+        .confirm_started(&guard, "wrong startup")
+        .is_err());
+    fixture
+        .host
+        .confirm_started(&guard, first.digest())
+        .unwrap();
+    assert!(!fixture.host.recover(&guard).unwrap());
+    let (second, stage) = fixture.release(2, &[("NearDesk.exe", b"two"), ("new.dll", b"new")]);
+    fixture
+        .host
+        .prepare(&guard, &second, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    assert!(!fixture.host.root.join("old.dll").exists());
+    assert_eq!(
+        fs::read(fixture.host.root.join("user-data.txt")).unwrap(),
+        b"keep"
+    );
+    fixture
+        .host
+        .confirm_started(&guard, second.digest())
+        .unwrap();
+    assert!(fixture
+        .host
+        .prepare(&guard, &first, &stage, "1.5.0", 1)
+        .is_err());
+}
+
+#[test]
+fn interrupted_partial_replacement_and_failed_startup_restore_the_complete_previous_version() {
+    let fixture = Fixture::new();
+    fs::write(fixture.host.root.join("NearDesk.exe"), b"original exe").unwrap();
+    fs::write(fixture.host.root.join("engine.dll"), b"original dll").unwrap();
+    let (release, stage) = fixture.release(
+        1,
+        &[
+            ("NearDesk.exe", b"new exe"),
+            ("engine.dll", b"new dll"),
+            ("extra.dll", b"new"),
+        ],
+    );
+    {
+        let guard = fixture.guard();
+        fixture
+            .host
+            .prepare(&guard, &release, &stage, "1.5.0", 1)
+            .unwrap();
+        let mut journal = fixture.host.journal().unwrap().unwrap();
+        journal.phase = HostPhase::Applying;
+        fixture.host.save(&journal).unwrap();
+        fixture
+            .host
+            .install_file(
+                &release,
+                "NearDesk.exe",
+                &host_files(&release).unwrap()["NearDesk.exe"],
+            )
+            .unwrap();
+        // Simulate process death after the first replacement, before the remaining files.
+    }
+    let guard = fixture.guard();
+    assert!(fixture.host.recover(&guard).unwrap());
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"original exe"
+    );
+    assert_eq!(
+        fs::read(fixture.host.root.join("engine.dll")).unwrap(),
+        b"original dll"
+    );
+    assert!(!fixture.host.root.join("extra.dll").exists());
+    assert!(!fixture.host.recover(&guard).unwrap());
+    let (second, stage) =
+        fixture.release(2, &[("NearDesk.exe", b"second"), ("extra.dll", b"added")]);
+    fixture
+        .host
+        .prepare(&guard, &second, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    assert!(fixture.host.recover(&guard).unwrap());
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"original exe"
+    );
+    assert!(!fixture.host.root.join("extra.dll").exists());
+}
+
+#[test]
+fn corrupted_candidate_or_foreign_guard_cannot_change_the_installation() {
+    let fixture = Fixture::new();
+    fs::write(fixture.host.root.join("NearDesk.exe"), b"original").unwrap();
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"next")]);
+    let other = ActivityGate::open(&fixture.root.join("different installation"))
+        .unwrap()
+        .quiesce()
+        .unwrap();
+    assert!(fixture
+        .host
+        .prepare(&other, &release, &stage, "1.5.0", 1)
+        .is_err());
+    let guard = fixture.guard();
+    fixture
+        .host
+        .prepare(&guard, &release, &stage, "1.5.0", 1)
+        .unwrap();
+    fs::write(
+        fixture
+            .host
+            .transaction_path(&release, "candidate", "NearDesk.exe")
+            .unwrap(),
+        b"bad",
+    )
+    .unwrap();
+    assert!(fixture.host.apply(&guard).is_err());
+    assert_eq!(fixture.host.phase().unwrap(), Some(HostPhase::Prepared));
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn corrupt_backup_keeps_recovery_pending_without_partly_restoring_files() {
+    let fixture = Fixture::new();
+    fs::write(fixture.host.root.join("NearDesk.exe"), b"old exe").unwrap();
+    fs::write(fixture.host.root.join("engine.dll"), b"old dll").unwrap();
+    let (release, stage) = fixture.release(
+        1,
+        &[("NearDesk.exe", b"new exe"), ("engine.dll", b"new dll")],
+    );
+    let guard = fixture.guard();
+    fixture
+        .host
+        .prepare(&guard, &release, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    let backup = fixture
+        .host
+        .transaction_path(&release, "backup", "engine.dll")
+        .unwrap();
+    fs::write(&backup, b"corrupt").unwrap();
+    assert!(fixture.host.recover(&guard).is_err());
+    assert_eq!(
+        fixture.host.phase().unwrap(),
+        Some(HostPhase::AwaitingHealth)
+    );
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"new exe"
+    );
+    fs::write(backup, b"old dll").unwrap();
+    assert!(fixture.host.recover(&guard).unwrap());
+}
+
+#[test]
+fn supervisor_death_does_not_reopen_admission_into_an_unconfirmed_installation() {
+    let fixture = Fixture::new();
+    assert!(fixture.host.enter_operation().is_ok());
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"new exe")]);
+    {
+        let guard = fixture.guard();
+        assert!(fixture.host.enter_operation().is_err());
+        fixture
+            .host
+            .prepare(&guard, &release, &stage, "1.5.0", 1)
+            .unwrap();
+        fixture.host.apply(&guard).unwrap();
+    }
+    assert!(fixture.host.enter_operation().is_err());
+    {
+        let guard = fixture.guard();
+        fixture.host.recover(&guard).unwrap();
+    }
+    assert!(fixture.host.enter_operation().is_ok());
+}
+
+#[test]
+fn security_floor_advances_only_after_health_and_cannot_be_lowered_by_later_releases() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    let (first, stage) = fixture.release_with_floor(1, &[("NearDesk.exe", b"one")], Some("1.5.1"));
+    fixture
+        .host
+        .prepare(&guard, &first, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, first.digest())
+        .unwrap();
+    let (failed, stage) = fixture.release_with_floor(2, &[("NearDesk.exe", b"two")], Some("1.5.2"));
+    fixture
+        .host
+        .prepare(&guard, &failed, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    assert!(fixture.host.recover(&guard).unwrap());
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"one"
+    );
+    let (lower, stage) = fixture.release_version(3, "1.5.0", &[("NearDesk.exe", b"unsafe")], None);
+    assert!(fixture
+        .host
+        .prepare(&guard, &lower, &stage, "1.5.0", 1)
+        .is_err());
+    let (next, stage) = fixture.release_with_floor(4, &[("NearDesk.exe", b"four")], Some("1.5.0"));
+    fixture
+        .host
+        .prepare(&guard, &next, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture.host.confirm_started(&guard, next.digest()).unwrap();
+    let reopened = HostInstallation {
+        root: fixture.host.root.clone(),
+        state: fixture.host.state.clone(),
+        platform: fixture.host.platform.clone(),
+        public_key: fixture.host.public_key,
+    };
+    assert_eq!(
+        reopened
+            .security_floor(&reopened.journal().unwrap().unwrap())
+            .unwrap(),
+        Some(Version::new(1, 5, 1))
+    );
+    let (lower, stage) = fixture.release_version(5, "1.5.0", &[("NearDesk.exe", b"unsafe")], None);
+    assert!(reopened
+        .prepare(&guard, &lower, &stage, "1.5.0", 1)
+        .is_err());
+}
+
+#[test]
+fn drifted_installed_files_cannot_become_a_verified_rollback_target() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    let (first, stage) = fixture.release(1, &[("NearDesk.exe", b"one")]);
+    fixture
+        .host
+        .prepare(&guard, &first, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, first.digest())
+        .unwrap();
+    fs::write(
+        fixture.host.root.join("NearDesk.exe"),
+        b"unexpected modification",
+    )
+    .unwrap();
+    let (second, stage) = fixture.release(2, &[("NearDesk.exe", b"two")]);
+    assert!(fixture
+        .host
+        .prepare(&guard, &second, &stage, "1.5.0", 1)
+        .is_err());
+    assert_eq!(fixture.host.phase().unwrap(), Some(HostPhase::Committed));
+}
+
+#[test]
+fn explicit_host_rollback_can_update_again_but_must_respect_the_security_floor() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"one")]);
+    fixture
+        .host
+        .prepare(&guard, &release, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, release.digest())
+        .unwrap();
+    assert!(fixture.host.can_rollback().unwrap());
+    assert!(fixture.host.rollback_committed(&guard, "stale").is_err());
+    fixture
+        .host
+        .rollback_committed(&guard, release.digest())
+        .unwrap();
+    assert_eq!(fixture.host.installed_version().unwrap(), "1.5.0");
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"baseline"
+    );
+    assert!(!fixture.host.can_rollback().unwrap());
+    fixture
+        .host
+        .prepare(&guard, &release, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, release.digest())
+        .unwrap();
+    let (secured, stage) =
+        fixture.release_with_floor(2, &[("NearDesk.exe", b"two")], Some("1.5.2"));
+    fixture
+        .host
+        .prepare(&guard, &secured, &stage, "1.5.1", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, secured.digest())
+        .unwrap();
+    assert!(!fixture.host.can_rollback().unwrap());
+    assert!(fixture
+        .host
+        .rollback_committed(&guard, secured.digest())
+        .is_err());
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"two"
+    );
+}

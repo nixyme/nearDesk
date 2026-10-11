@@ -12,11 +12,12 @@ pub struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    pub fn from_folder(root: &std::path::Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(root.join(crate::sync::IGNORE_FILE)) else {
-            return Self::default();
-        };
-        Self::from_text(&text)
+    pub fn from_folder(root: &std::path::Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(root.join(crate::sync::IGNORE_FILE)) {
+            Ok(text) => Ok(Self::from_text(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn from_text(text: &str) -> Self {
@@ -32,9 +33,9 @@ impl IgnoreRules {
     /// Whether a `/`-separated relative path is ignored.
     pub fn is_ignored(&self, rel: &str) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        self.patterns.iter().any(|p| {
-            glob_match(p, rel) || glob_match(p, name)
-        })
+        self.patterns
+            .iter()
+            .any(|p| glob_match(p, rel) || glob_match(p, name))
     }
 }
 

@@ -1,0 +1,65 @@
+{
+    "utc":  "2026-10-10T04:07:15.2345934Z",
+    "processes":  [
+                      {
+                          "modules":  [
+                                          {
+                                              "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65",
+                                              "path":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                                          }
+                                      ],
+                          "path":  "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+                          "pid":  12292,
+                          "command":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+                      },
+                      {
+                          "modules":  [
+                                          {
+                                              "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65",
+                                              "path":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                                          }
+                                      ],
+                          "path":  "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+                          "pid":  9588,
+                          "command":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray "
+                      },
+                      {
+                          "modules":  [
+                                          {
+                                              "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65",
+                                              "path":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                                          }
+                                      ],
+                          "path":  "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+                          "pid":  51424,
+                          "command":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+                      },
+                      {
+                          "modules":  [
+                                          {
+                                              "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65",
+                                              "path":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+                                          }
+                                      ],
+                          "path":  "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+                          "pid":  52088,
+                          "command":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --connect 192.168.0.130 --no-server "
+                      }
+                  ],
+    "tcp":  [
+                {
+                    "OwningProcess":  51424,
+                    "LocalAddress":  "192.168.0.96",
+                    "LocalPort":  14787,
+                    "RemoteAddress":  "119.45.50.106",
+                    "RemotePort":  21116
+                },
+                {
+                    "OwningProcess":  52088,
+                    "LocalAddress":  "192.168.0.96",
+                    "LocalPort":  10648,
+                    "RemoteAddress":  "192.168.0.130",
+                    "RemotePort":  21118
+                }
+            ]
+}

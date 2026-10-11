@@ -28,20 +28,29 @@
 //!
 //! | `NEARDESK_TRANSPORT` | behaviour |
 //! |---|---|
-//! | unset / anything else | unchanged: RustDesk's own transports |
-//! | `nearlink` | nearlink raced first; the legacy transports and the relay remain as fallbacks |
-//! | `nearlink-strict` | nearlink only: no legacy direct transport, no relay fallback |
+//! | unset — the default | nearlink raced first; legacy direct transports remain as fallbacks |
+//! | `nearlink` | the same as unset: named so a deployment can pin the default |
+//! | `nearlink-strict`, `nearlink-only` | nearlink only: no legacy direct transport, no relay fallback |
+//! | `off`, `rustdesk`, `legacy` | legacy direct transports |
+//! | anything else | the default, with a warning — an unknown name is never read as "off" |
 //!
 //! The switch is *policy*; whether this machine is composed with nearlink at all is *structure*, and
 //! it comes first — see [`crate::transport_composition`] and [`mode`] below. A build whose
 //! composition does not mount nearlink cannot have it switched on from outside, and says so in the
 //! log rather than pretending.
 //!
+//! Preferring nearlink costs a peer without it nothing: the nearlink attempt is one parallel arm of
+//! the connection race, so beside a peer that never answers it fails quietly while the legacy arms
+//! connect — never in front of them.
+//!
 //! `NEARDESK_NEARLINK_PORT` overrides the port (default [`DEFAULT_PORT`]).
 //!
 //! Two policies outrank the switch, both because they exist to *hide the peer's address* and a
 //! direct path would defeat them: a force-relay connection policy, and a proxy. The switch is
-//! skipped with a warning rather than silently honoured.
+//! rejected by `connection_policy` rather than bypassed. WebSocket signaling is separate:
+//! it may use direct WebRTC without a session relay.
+
+mod device_identity;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,7 +80,7 @@ const MIN_BUDGET: Duration = Duration::from_millis(4000);
 pub enum Mode {
     /// RustDesk's own transports. Nothing in this module touches a session.
     Off,
-    /// nearlink raced first, legacy transports and the relay kept as fallbacks.
+    /// nearlink raced first, legacy direct transports kept as fallbacks.
     Prefer,
     /// nearlink only. A failure here fails the connection, which is the point: it is what makes
     /// "the session ran over nearlink" a claim that cannot be satisfied by a fallback.
@@ -89,8 +98,10 @@ pub enum Mode {
 ///   variable is not even consulted. It is logged when the variable *was* set, because a switch that
 ///   does nothing is worse than one that is absent: the person who set it would otherwise be left
 ///   believing the session ran over nearlink.
-/// - **Which way to prefer it** — `Prefer` or `Only`, which is a deployment decision and stays an
-///   environment variable for now.
+/// - **Which way to prefer it** — `Prefer` is the default (the product decision "always use
+///   nearLink", 2026-10-02): an unset variable races nearlink first with the legacy transports and
+///   the relay kept as fallbacks. The variable is how a deployment *deviates* from that:
+///   `off`/`rustdesk` for RustDesk's own transports, `nearlink-strict` for the no-fallback mode.
 ///
 /// Note that the two ends are different machines: if one is composed with nearlink and the other is
 /// not, the dialling end is simply not answered, and the connection falls back (or fails, under
@@ -110,13 +121,17 @@ pub fn mode() -> Mode {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "nearlink" => Mode::Prefer,
             "nearlink-strict" | "nearlink-only" => Mode::Only,
-            "" => Mode::Off,
+            "off" | "rustdesk" | "legacy" => Mode::Off,
+            "" => Mode::Prefer,
             other => {
-                log::warn!("NEARDESK_TRANSPORT={other:?} is not a known transport; using RustDesk's own");
-                Mode::Off
+                log::warn!(
+                    "NEARDESK_TRANSPORT={other:?} is not a known transport; keeping the default: \
+                     nearLink preferred, legacy transports as fallbacks"
+                );
+                Mode::Prefer
             }
         },
-        Err(_) => Mode::Off,
+        Err(_) => Mode::Prefer,
     }
 }
 
@@ -136,43 +151,11 @@ pub fn port() -> u16 {
 /// the device's long-term key is what makes the engine's `peer_identity` a trust anchor the session
 /// layer can check against the rendezvous answer.
 ///
-/// RustDesk stores the key as `sodiumoxide`'s 64-byte Ed25519 secret key (seed followed by public
-/// key); `ring` wants PKCS#8. The wrapper is RFC 8410's `OneAsymmetricKey` with no optional fields,
-/// so it is built here rather than pulling in a DER encoder for 16 constant bytes.
+/// The adapter encodes the existing sodium seed and public key as PKCS#8 v2; ring validates
+/// their consistency. No key generation, configuration write or identity rotation occurs here.
 pub fn identity() -> ResultType<Identity> {
     let (sk, pk) = hbb_common::config::Config::get_key_pair();
-    if sk.len() < 32 || pk.len() != 32 {
-        return Err(anyhow!(
-            "device key pair is not an Ed25519 pair ({} + {} bytes)",
-            sk.len(),
-            pk.len()
-        ));
-    }
-    let mut pkcs8 = Vec::with_capacity(48);
-    pkcs8.extend_from_slice(&[
-        0x30, 0x2e, // SEQUENCE, 46 bytes
-        0x02, 0x01, 0x00, // version 0
-        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // AlgorithmIdentifier: OID 1.3.101.112 (Ed25519)
-        0x04, 0x22, 0x04, 0x20, // OCTET STRING { OCTET STRING(32) }
-    ]);
-    pkcs8.extend_from_slice(&sk[..32]);
-    let identity = Identity::from_pkcs8(&pkcs8)
-        .map_err(|e| anyhow!("device key pair is not a usable Ed25519 key: {e}"))?;
-    // The key we hand the engine must be the key RustDesk publishes, or the peer's check of
-    // `peer_identity` against the rendezvous answer would fail for a reason that looks like an
-    // attack. Cheap to verify, and impossible to debug later without it.
-    if identity.public_key() != pk[..] {
-        return Err(anyhow!(
-            "device key pair does not agree with itself: signing key gives {}, registered key is {}",
-            hex(&identity.public_key()),
-            hex(&pk)
-        ));
-    }
-    Ok(identity)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    device_identity::from_key_pair(&sk, &pk)
 }
 
 /// The addresses to try for a peer, from the addresses the rendezvous reported.
@@ -299,8 +282,8 @@ pub fn dial_blocking(
                         // is where we find out it is not the key the rendezvous service signed.
                         return Err(anyhow!(
                             "nearLink peer identity mismatch: handshake proved {}, rendezvous signed {}",
-                            hex(&got),
-                            hex(expected)
+                            hex::encode(&got),
+                            hex::encode(expected)
                         ));
                     }
                 }
@@ -467,35 +450,15 @@ pub fn blocked_by_policy(force_relay: bool, is_proxy: bool) -> Option<&'static s
 mod tests {
     use super::*;
 
-    /// The PKCS#8 wrapper is 16 constant bytes in front of the seed, and a mistake in it does not
-    /// fail loudly — it fails as "bad identity", at connection time, on the far end. So it is
-    /// checked against the one property that matters: the public key `ring` derives must equal the
-    /// public key RustDesk publishes for the same seed.
     #[test]
     fn a_rustdesk_seed_and_its_public_key_make_the_same_nearlink_identity() {
-        // A deterministic seed, so this test says the same thing on every run.
-        let seed: Vec<u8> = (0u8..32).collect();
-        let mut pkcs8 = vec![
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        pkcs8.extend_from_slice(&seed);
-        let identity = Identity::from_pkcs8(&pkcs8).expect("the wrapper must parse");
-
-        // The same seed through sodiumoxide, which is what RustDesk's key pair is made of. Going
-        // through `keypair_from_seed` rather than assembling the 64-byte key by hand keeps the test
-        // about the wrapper: sodiumoxide's own answer for this seed is the expected value.
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&seed);
-        let (expected_pk, _) =
-            hbb_common::sodiumoxide::crypto::sign::keypair_from_seed(
-                &hbb_common::sodiumoxide::crypto::sign::Seed(arr),
-            );
-        assert_eq!(
-            expected_pk.0[..],
-            identity.public_key()[..],
-            "the PKCS#8 wrapper must carry the seed, not some other 32 bytes"
+        let mut seed = [0u8; 32];
+        for (i, byte) in seed.iter_mut().enumerate() { *byte = i as u8; }
+        let (pk, sk) = hbb_common::sodiumoxide::crypto::sign::keypair_from_seed(
+            &hbb_common::sodiumoxide::crypto::sign::Seed(seed),
         );
+        let identity = device_identity::from_key_pair(&sk.0, &pk.0).unwrap();
+        assert_eq!(identity.public_key(), pk.0);
     }
 
     #[test]
@@ -522,20 +485,29 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_has_an_explicit_off_and_refuses_to_guess() {
-        // The parser is the whole reason the modes cannot be confused: `nearlink` and
-        // `nearlink-strict` must not behave the same, or "it ran over nearlink" would be a claim
-        // a relay fallback could satisfy.
+    fn the_switch_defaults_to_preferred_nearlink_and_has_an_explicit_off() {
+        // The default is the product decision "always use nearLink" (2026-10-02): unset races
+        // nearlink first, in parallel with the legacy transports, so a peer without nearlink is
+        // never delayed by the preference. The parser still keeps the modes from being confused:
+        // `nearlink` and `nearlink-strict` must not behave the same, or "it ran over nearlink"
+        // would be a claim a relay fallback could satisfy — and `off` must exist, or the default
+        // would not be a default but a mandate.
         std::env::set_var("NEARDESK_TRANSPORT", "nearlink");
         assert_eq!(mode(), Mode::Prefer);
         std::env::set_var("NEARDESK_TRANSPORT", "nearlink-strict");
         assert_eq!(mode(), Mode::Only);
         std::env::set_var("NEARDESK_TRANSPORT", " NEARLINK ");
         assert_eq!(mode(), Mode::Prefer, "the switch is case- and space-tolerant");
+        std::env::set_var("NEARDESK_TRANSPORT", "");
+        assert_eq!(mode(), Mode::Prefer, "an empty value says nothing, so it gets the default");
+        std::env::set_var("NEARDESK_TRANSPORT", "off");
+        assert_eq!(mode(), Mode::Off);
+        std::env::set_var("NEARDESK_TRANSPORT", "rustdesk");
+        assert_eq!(mode(), Mode::Off);
         std::env::set_var("NEARDESK_TRANSPORT", "webrtc");
-        assert_eq!(mode(), Mode::Off);
+        assert_eq!(mode(), Mode::Prefer, "an unknown value is never read as off; it gets the default");
         std::env::remove_var("NEARDESK_TRANSPORT");
-        assert_eq!(mode(), Mode::Off);
+        assert_eq!(mode(), Mode::Prefer, "the default is nearLink preferred");
     }
 
     #[test]

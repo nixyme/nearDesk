@@ -1,0 +1,455 @@
+use crate::{
+    atomic_write, checked_path, manifest::encode_hex, FileEntry, Lease, Result, VerifiedRelease,
+};
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activation {
+    pub sequence: u64,
+    pub digest: String,
+    pub directory: String,
+}
+
+impl Activation {
+    fn of(release: &VerifiedRelease) -> Self {
+        Self {
+            sequence: release.manifest().sequence,
+            digest: release.digest().to_owned(),
+            directory: release.directory_name(),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.sequence == 0
+            || !crate::manifest::valid_hash(&self.digest)
+            || self.directory != format!("{}-{}", self.sequence, self.digest)
+        {
+            return Err("invalid stored release identity".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    next: Activation,
+    previous: Option<Activation>,
+    #[serde(default = "quarantine_by_default")]
+    quarantine: bool,
+}
+
+fn quarantine_by_default() -> bool {
+    true
+}
+
+/// A single writer owns content-addressed objects, immutable releases and activation pointers.
+/// Payloads are never copied over the running installation by this store.
+pub struct Store {
+    root: PathBuf,
+    _lease: Option<Lease>,
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        checked_path(root, "owner.lock")?;
+        fs::create_dir_all(root)?;
+        let lease = Lease::acquire(&root.join("owner.lock"))?;
+        for name in ["objects", "releases"] {
+            fs::create_dir_all(checked_path(root, name)?)?;
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            _lease: Some(lease),
+        })
+    }
+
+    /// Readers follow atomically published pointers to immutable releases. They never own the
+    /// service's write lease or need write access to its protected installation directory.
+    pub fn view(root: &Path) -> Result<Self> {
+        checked_path(root, "owner.lock")?;
+        if !root.is_dir() {
+            return Err("shared update store is not initialized".into());
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            _lease: None,
+        })
+    }
+
+    pub fn is_writer(&self) -> bool {
+        self._lease.is_some()
+    }
+
+    fn require_writer(&self) -> Result<()> {
+        if !self.is_writer() {
+            return Err("update store is read-only".into());
+        }
+        Ok(())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn active(&self) -> Result<Option<Activation>> {
+        let active: Option<Activation> = self.read_json("active.json")?;
+        if let Some(active) = &active {
+            active.validate()?;
+        }
+        Ok(active)
+    }
+
+    pub fn staged(&self) -> Result<Option<Activation>> {
+        let staged: Option<Activation> = self.read_json("staged.json")?;
+        if let Some(staged) = &staged {
+            staged.validate()?;
+        }
+        Ok(staged)
+    }
+
+    pub fn previous(&self) -> Result<Option<Activation>> {
+        let previous = self
+            .read_json::<Option<Activation>>("previous.json")?
+            .flatten();
+        if let Some(previous) = &previous {
+            previous.validate()?;
+        }
+        // A recovered previous generation must never become its own rollback target.
+        let active = self.active()?;
+        Ok(previous.filter(|previous| {
+            active
+                .as_ref()
+                .is_some_and(|active| previous.sequence < active.sequence)
+        }))
+    }
+
+    pub fn is_rejected(&self, sequence: u64) -> Result<bool> {
+        let rejected: Option<Activation> = self.read_json("rejected.json")?;
+        Ok(rejected.is_some_and(|release| release.sequence == sequence))
+    }
+
+    pub fn can_rollback(&self) -> Result<bool> {
+        let Some(active) = self.active()? else {
+            return Ok(false);
+        };
+        Ok(
+            match self.read_json::<Option<Activation>>("previous.json")? {
+                Some(Some(previous)) => previous.sequence < active.sequence,
+                Some(None) => true,
+                None => false,
+            },
+        )
+    }
+
+    /// Explicit rollback is not evidence that a release is broken. Keep it available for a
+    /// later explicit update; automatic failure recovery still quarantines failed releases.
+    pub fn rollback_active(&self, sequence: u64) -> Result<()> {
+        self.require_writer()?;
+        let active = self.active()?.ok_or("no active version to roll back")?;
+        if active.sequence != sequence || !self.can_rollback()? {
+            return Err("rollback target changed or no previous version is retained".into());
+        }
+        if self.read_json::<Pending>("pending.json")?.is_some() {
+            return Err("an activation is awaiting recovery".into());
+        }
+        let pending = Pending {
+            next: active,
+            previous: self.previous()?,
+            quarantine: false,
+        };
+        self.write_json("pending.json", &pending)?;
+        self.recover_activation()?;
+        Ok(())
+    }
+
+    /// Highest authentic sequence seen is retained even if downloading is interrupted. Retrying
+    /// that exact release is allowed; substituting different bytes at the same sequence is not.
+    fn observe(&self, release: &VerifiedRelease) -> Result<()> {
+        let identity = Activation::of(release);
+        let seen: Option<Activation> = self.read_json("seen.json")?;
+        if let Some(seen) = seen {
+            seen.validate()?;
+            if identity.sequence < seen.sequence
+                || (identity.sequence == seen.sequence && identity != seen)
+            {
+                return Err("release replay or sequence equivocation rejected".into());
+            }
+        }
+        self.write_json("seen.json", &identity)
+    }
+
+    pub fn stage<F>(&self, release: &VerifiedRelease, mut fetch: F) -> Result<PathBuf>
+    where
+        F: FnMut(&FileEntry) -> Result<Box<dyn Read>>,
+    {
+        self.stage_inner(release, false, |entry, _| fetch(entry))
+    }
+
+    /// Retain interrupted objects and request only their remaining bytes. A partial prefix
+    /// is never trusted: the entire completed object is rehashed before it is published.
+    pub fn stage_resumable<F>(&self, release: &VerifiedRelease, fetch: F) -> Result<PathBuf>
+    where
+        F: FnMut(&FileEntry, u64) -> Result<Box<dyn Read>>,
+    {
+        self.stage_inner(release, true, fetch)
+    }
+
+    fn stage_inner<F>(
+        &self,
+        release: &VerifiedRelease,
+        resume: bool,
+        mut fetch: F,
+    ) -> Result<PathBuf>
+    where
+        F: FnMut(&FileEntry, u64) -> Result<Box<dyn Read>>,
+    {
+        self.require_writer()?;
+        self.observe(release)?;
+        let destination = checked_path(
+            &self.root,
+            &format!("releases/{}", release.directory_name()),
+        )?;
+        fs::create_dir_all(&destination)?;
+        for component in &release.manifest().components {
+            let component_dir = checked_path(&destination, &component.id)?;
+            fs::create_dir_all(&component_dir)?;
+            for entry in &component.files {
+                let object = checked_path(&self.root, &format!("objects/{}", entry.sha256))?;
+                if !matches_file(&object, entry)? {
+                    let part = checked_path(&self.root, &format!("objects/{}.part", entry.sha256))?;
+                    let offset = if resume && part.is_file() {
+                        fs::metadata(&part)?.len().min(entry.size)
+                    } else {
+                        0
+                    };
+                    let mut writer = fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&part)?;
+                    writer.set_len(offset)?;
+                    use std::io::{Seek, SeekFrom};
+                    writer.seek(SeekFrom::Start(offset))?;
+                    let mut reader = fetch(entry, offset)?;
+                    let mut size = offset;
+                    let mut buffer = [0u8; 64 * 1024];
+                    loop {
+                        let n = match reader.read(&mut buffer) {
+                            Ok(count) => count,
+                            Err(error) => {
+                                writer.sync_all()?;
+                                return Err(error.into());
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        size += n as u64;
+                        if size > entry.size {
+                            return Err("artifact exceeds signed size".into());
+                        }
+                        writer.write_all(&buffer[..n])?;
+                    }
+                    writer.sync_all()?;
+                    drop(writer);
+                    if !matches_file(&part, entry)? {
+                        // A interrupted response can resume; a complete but corrupt response
+                        // must restart, otherwise its untrusted prefix would poison retries.
+                        if size >= entry.size {
+                            fs::remove_file(&part)?;
+                        }
+                        return Err(format!("artifact checksum mismatch: {}", entry.path).into());
+                    }
+                    // An invalid cached object cannot be replaced while it is used for activation:
+                    // all store mutation and activation requires this same exclusive lease.
+                    if object.exists() {
+                        fs::remove_file(&object)?;
+                    }
+                    fs::rename(&part, &object)?;
+                }
+                let target = checked_path(&component_dir, &entry.path)?;
+                if !matches_file(&target, entry)? {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&object, &target)?;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&target)?
+                        .sync_all()?;
+                }
+            }
+        }
+        // This marker is written only after every component has been verified and materialized.
+        atomic_write(&destination.join("manifest.json"), release.bytes())?;
+        self.write_json("staged.json", &Activation::of(release))?;
+        Ok(destination)
+    }
+
+    pub fn verify_staged(&self, release: &VerifiedRelease) -> Result<PathBuf> {
+        let identity = Activation::of(release);
+        if self.staged()?.as_ref() != Some(&identity) {
+            return Err("release is not the current staged transaction".into());
+        }
+        let root = checked_path(&self.root, &format!("releases/{}", identity.directory))?;
+        for component in &release.manifest().components {
+            for file in &component.files {
+                let path = checked_path(&root, &format!("{}/{}", component.id, file.path))?;
+                if !matches_file(&path, file)? {
+                    return Err(
+                        format!("staged artifact changed: {}/{}", component.id, file.path).into(),
+                    );
+                }
+            }
+        }
+        Ok(root)
+    }
+
+    /// Called after the host has prepared a whole compatible generation. The host retains its
+    /// old live instances until it confirms health; an interrupted activation is rolled back.
+    pub fn begin_activation(&self, release: &VerifiedRelease) -> Result<()> {
+        self.require_writer()?;
+        self.verify_staged(release)?;
+        if self.read_json::<Pending>("pending.json")?.is_some() {
+            return Err("an activation is awaiting health confirmation".into());
+        }
+        let next = Activation::of(release);
+        let rejected: Option<Activation> = self.read_json("rejected.json")?;
+        if rejected.as_ref() == Some(&next) {
+            return Err("failed release is quarantined until a newer release is published".into());
+        }
+        let pending = Pending {
+            next,
+            previous: self.active()?,
+            quarantine: true,
+        };
+        self.write_json("pending.json", &pending)?;
+        self.write_json("active.json", &pending.next)
+    }
+
+    pub fn confirm_activation(&self, release: &VerifiedRelease) -> Result<()> {
+        self.require_writer()?;
+        let pending: Pending = self
+            .read_json("pending.json")?
+            .ok_or("no pending activation")?;
+        if pending.next != Activation::of(release) || self.active()?.as_ref() != Some(&pending.next)
+        {
+            return Err("health confirmation is for a different release".into());
+        }
+        self.write_json("previous.json", &pending.previous)?;
+        fs::remove_file(checked_path(&self.root, "pending.json")?)?;
+        Ok(())
+    }
+
+    /// A plugin may trap on a real input after passing preparation. A stale report must not undo
+    /// a newer generation. The failed release stays quarantined until a new sequence is published.
+    pub fn reject_active(&self, sequence: u64) -> Result<bool> {
+        self.require_writer()?;
+        let Some(active) = self.active()? else {
+            return Ok(false);
+        };
+        if active.sequence != sequence {
+            return Ok(false);
+        }
+        let pending = Pending {
+            previous: self.previous()?,
+            next: active,
+            quarantine: true,
+        };
+        self.write_json("pending.json", &pending)?;
+        self.recover_activation()
+    }
+
+    /// Run before loading the active generation on startup. This is idempotent even if a process
+    /// dies between restoring the old pointer and removing the transaction record.
+    pub fn recover_activation(&self) -> Result<bool> {
+        self.require_writer()?;
+        let Some(pending) = self.read_json::<Pending>("pending.json")? else {
+            return Ok(false);
+        };
+        pending.next.validate()?;
+        if let Some(previous) = &pending.previous {
+            previous.validate()?;
+            self.write_json("active.json", previous)?;
+        } else {
+            match fs::remove_file(checked_path(&self.root, "active.json")?) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if pending.quarantine {
+            self.write_json("rejected.json", &pending.next)?;
+        }
+        fs::remove_file(checked_path(&self.root, "pending.json")?)?;
+        Ok(true)
+    }
+
+    pub fn read_manifest(&self, activation: &Activation) -> Result<Vec<u8>> {
+        activation.validate()?;
+        let path = checked_path(
+            &self.root,
+            &format!("releases/{}/manifest.json", activation.directory),
+        )?;
+        read_bounded(&path, crate::MAX_MANIFEST_BYTES)
+    }
+
+    fn read_json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let path = checked_path(&self.root, name)?;
+        match read_bounded(&path, 4096) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        atomic_write(
+            &checked_path(&self.root, name)?,
+            &serde_json::to_vec(value)?,
+        )
+    }
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("stored file exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn matches_file(path: &Path, entry: &FileEntry) -> Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if file.metadata()?.len() != entry.size {
+        return Ok(false);
+    }
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(encode_hex(hash.finish().as_ref()) == entry.sha256)
+}

@@ -1,0 +1,745 @@
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:41:9
+   |
+41 |         ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+   |
+41 |         let _ = ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:310:9
+    |
+310 | /         [
+311 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+312 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+313 | |         ]
+314 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+310 |         let _ = [
+    |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:451:9
+    |
+451 | /         [
+452 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+453 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+454 | |         ]
+455 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+451 |         let _ = [
+    |         +++++++
+
+warning: `hwcodec` (build script) generated 3 warnings
+warning: constant `MAPPING_REFRESH_INTERVAL` is never used
+  --> D:\projects\neardesk\nearLink\crates\nearlink-engine\src\punch.rs:41:7
+   |
+41 | const MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling hwcodec v0.7.1 (D:\projects\neardesk\nearDesk\libs\hwcodec)
+warning: `nearlink-engine` (lib) generated 1 warning
+warning: direct cast of function item into an integer
+  --> D:\projects\neardesk\nearDesk\libs\base\src\platform\mod.rs:80:62
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as _);
+   |                                                              ^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as *const () as _);
+   |                                                              ++++++++++++
+
+warning: `base` (lib) generated 1 warning (run `cargo fix --lib -p base` to apply 1 suggestion)
+warning: variable `codecID` should have a snake case name
+ --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:7:5
+  |
+7 |     codecID: i32,
+  |     ^^^^^^^ help: convert the identifier to snake case: `codec_id`
+  |
+  = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:25:58
+   |
+25 |     unsafe extern "C" fn(device: *mut c_void, luid: i64, dataFormat: i32) -> *mut c_void;
+   |                                                          ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `outLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:36:5
+   |
+36 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:37:5
+   |
+37 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:38:5
+   |
+38 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:39:5
+   |
+39 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:40:5
+   |
+40 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:46:5
+   |
+46 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:47:5
+   |
+47 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:48:5
+   |
+48 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+warning: variable `outLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:52:5
+   |
+52 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:53:5
+   |
+53 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:54:5
+   |
+54 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:55:5
+   |
+55 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:56:5
+   |
+56 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:59:5
+   |
+59 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:60:5
+   |
+60 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:61:5
+   |
+61 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+   Compiling scrap v0.5.0 (D:\projects\neardesk\nearDesk\libs\scrap)
+warning: `hwcodec` (lib) generated 18 warnings
+   Compiling neardesk-capacity-idle-regression v0.1.0 (D:\projects\neardesk\nearDesk\target\capacity-idle-20261010)
+warning: constant `WINDOW` is never used
+  --> ..\..\src\video_capacity.rs:12:11
+   |
+12 | pub const WINDOW: Duration = Duration::from_secs(3);
+   |           ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MIN_SAMPLES` is never used
+  --> ..\..\src\video_capacity.rs:13:7
+   |
+13 | const MIN_SAMPLES: usize = 6;
+   |       ^^^^^^^^^^^
+
+warning: struct `WorkWindow` is never constructed
+  --> ..\..\src\video_capacity.rs:16:12
+   |
+16 | pub struct WorkWindow {
+   |            ^^^^^^^^^^
+
+warning: methods `observe`, `prune`, and `fps` are never used
+  --> ..\..\src\video_capacity.rs:21:12
+   |
+20 | impl WorkWindow {
+   | --------------- methods in this implementation
+21 |     pub fn observe(&mut self, now: Instant, busy: Duration) {
+   |            ^^^^^^^
+...
+31 |     fn prune(&mut self, now: Instant) {
+   |        ^^^^^
+...
+41 |     pub fn fps(&mut self, now: Instant) -> Option<u32> {
+   |            ^^^
+
+warning: struct `TransitWindow` is never constructed
+  --> ..\..\src\video_capacity.rs:57:12
+   |
+57 | pub struct TransitWindow {
+   |            ^^^^^^^^^^^^^
+
+warning: methods `observe` and `congested` are never used
+  --> ..\..\src\video_capacity.rs:63:12
+   |
+62 | impl TransitWindow {
+   | ------------------ methods in this implementation
+63 |     pub fn observe(&mut self, now: Instant, pts: i64) {
+   |            ^^^^^^^
+...
+86 |     pub fn congested(&self, now: Instant) -> bool {
+   |            ^^^^^^^^^
+
+warning: function `estimate` is never used
+  --> ..\..\src\video_capacity.rs:92:8
+   |
+92 | pub fn estimate(
+   |        ^^^^^^^^
+
+warning: struct `CaptureState` is never constructed
+   --> ..\..\src\video_capacity.rs:104:12
+    |
+104 | pub struct CaptureState {
+    |            ^^^^^^^^^^^^
+
+warning: struct `CaptureActivity` is never constructed
+   --> ..\..\src\video_capacity.rs:110:8
+    |
+110 | struct CaptureActivity {
+    |        ^^^^^^^^^^^^^^^
+
+warning: methods `poll` and `idle` are never used
+   --> ..\..\src\video_capacity.rs:116:8
+    |
+115 | impl CaptureActivity {
+    | -------------------- methods in this implementation
+116 |     fn poll(&mut self, now: Instant, idle: bool) {
+    |        ^^^^
+...
+125 |     fn idle(&self, now: Instant) -> Option<bool> {
+    |        ^^^^
+
+warning: struct `CapacityReading` is never constructed
+   --> ..\..\src\video_capacity.rs:134:12
+    |
+134 | pub struct CapacityReading {
+    |            ^^^^^^^^^^^^^^^
+
+warning: struct `Reading` is never constructed
+   --> ..\..\src\video_capacity.rs:141:12
+    |
+141 | pub struct Reading {
+    |            ^^^^^^^
+
+warning: method `update` is never used
+   --> ..\..\src\video_capacity.rs:148:12
+    |
+147 | impl CapacityReading {
+    | -------------------- method in this implementation
+148 |     pub fn update(
+    |            ^^^^^^
+
+warning: struct `Source` is never constructed
+   --> ..\..\src\video_capacity.rs:196:12
+    |
+196 |     struct Source {
+    |            ^^^^^^
+
+warning: function `next_generation` is never used
+   --> ..\..\src\video_capacity.rs:205:8
+    |
+205 |     fn next_generation() -> u64 {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `sources` is never used
+   --> ..\..\src\video_capacity.rs:210:8
+    |
+210 |     fn sources() -> &'static Mutex<HashMap<usize, Source>> {
+    |        ^^^^^^^
+
+warning: struct `Capture` is never constructed
+   --> ..\..\src\video_capacity.rs:215:16
+    |
+215 |     pub struct Capture {
+    |                ^^^^^^^
+
+warning: associated items `new`, `poll`, and `observe` are never used
+   --> ..\..\src\video_capacity.rs:221:16
+    |
+220 |     impl Capture {
+    |     ------------ associated items in this implementation
+221 |         pub fn new(display: usize) -> Self {
+    |                ^^^
+...
+237 |         pub fn poll(&self, idle: bool, configuration: (u32, bool, Duration)) {
+    |                ^^^^
+...
+250 |         pub fn observe(&self, busy: Duration, ceiling: u32) {
+    |                ^^^^^^^
+
+warning: function `states` is never used
+   --> ..\..\src\video_capacity.rs:271:12
+    |
+271 |     pub fn states(now: Instant) -> HashMap<i32, CaptureState> {
+    |            ^^^^^^
+
+warning: function `fps` is never used
+   --> ..\..\src\video_capacity.rs:280:12
+    |
+280 |     pub fn fps(display: usize, now: Instant) -> Option<u32> {
+    |            ^^^
+
+warning: enum `Stage` is never used
+  --> ..\..\src\video_instrument.rs:67:10
+   |
+67 | pub enum Stage {
+   |          ^^^^^
+
+warning: method `tag` is never used
+  --> ..\..\src\video_instrument.rs:84:12
+   |
+82 | impl Stage {
+   | ---------- method in this implementation
+83 |     /// The tag written to the log, matching the task document's vocabulary.
+84 |     pub fn tag(self) -> &'static str {
+   |            ^^^
+
+warning: static `SINK` is never used
+   --> ..\..\src\video_instrument.rs:101:8
+    |
+101 | static SINK: OnceLock<Mutex<Option<Mutex<std::fs::File>>>> = OnceLock::new();
+    |        ^^^^
+
+warning: static `ENABLED` is never used
+   --> ..\..\src\video_instrument.rs:102:8
+    |
+102 | static ENABLED: AtomicBool = AtomicBool::new(false);
+    |        ^^^^^^^
+
+warning: function `sink_cell` is never used
+   --> ..\..\src\video_instrument.rs:104:4
+    |
+104 | fn sink_cell() -> &'static Mutex<Option<Mutex<std::fs::File>>> {
+    |    ^^^^^^^^^
+
+warning: function `register` is never used
+   --> ..\..\src\video_instrument.rs:118:8
+    |
+118 | pub fn register(path: &std::path::Path) -> Option<InstrumentationHandle> {
+    |        ^^^^^^^^
+
+warning: function `unregister` is never used
+   --> ..\..\src\video_instrument.rs:126:8
+    |
+126 | pub fn unregister() {
+    |        ^^^^^^^^^^
+
+warning: struct `InstrumentationHandle` is never constructed
+   --> ..\..\src\video_instrument.rs:133:12
+    |
+133 | pub struct InstrumentationHandle {
+    |            ^^^^^^^^^^^^^^^^^^^^^
+
+warning: methods `dispose` and `is_registered` are never used
+   --> ..\..\src\video_instrument.rs:139:12
+    |
+137 | impl InstrumentationHandle {
+    | -------------------------- methods in this implementation
+138 |     /// Removes the sink. Idempotent.
+139 |     pub fn dispose(mut self) {
+    |            ^^^^^^^
+...
+147 |     pub fn is_registered(&self) -> bool {
+    |            ^^^^^^^^^^^^^
+
+warning: function `register_from_env` is never used
+   --> ..\..\src\video_instrument.rs:158:8
+    |
+158 | pub fn register_from_env() -> Option<InstrumentationHandle> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `sink_present` is never used
+   --> ..\..\src\video_instrument.rs:167:4
+    |
+167 | fn sink_present() -> bool {
+    |    ^^^^^^^^^^^^
+
+warning: function `enabled` is never used
+   --> ..\..\src\video_instrument.rs:172:8
+    |
+172 | pub fn enabled() -> bool {
+    |        ^^^^^^^
+
+warning: function `wall_ms` is never used
+   --> ..\..\src\video_instrument.rs:177:4
+    |
+177 | fn wall_ms() -> i64 {
+    |    ^^^^^^^
+
+warning: function `mono_ms` is never used
+   --> ..\..\src\video_instrument.rs:188:4
+    |
+188 | fn mono_ms() -> i64 {
+    |    ^^^^^^^
+
+warning: function `tap` is never used
+   --> ..\..\src\video_instrument.rs:198:8
+    |
+198 | pub fn tap(stage: Stage, pts: i64, display: i32) {
+    |        ^^^
+
+warning: function `tap_submission` is never used
+   --> ..\..\src\video_instrument.rs:222:8
+    |
+222 | pub fn tap_submission(decoded_pts: &[i64], display: i32) {
+    |        ^^^^^^^^^^^^^^
+
+warning: function `frame_pts` is never used
+   --> ..\..\src\video_instrument.rs:235:8
+    |
+235 | pub fn frame_pts(vf: &base::message_proto::VideoFrame) -> Vec<i64> {
+    |        ^^^^^^^^^
+
+warning: function `message_frame_pts` is never used
+   --> ..\..\src\video_instrument.rs:262:8
+    |
+262 | pub fn message_frame_pts(msg: &base::message_proto::Message) -> Vec<i64> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: constant `MAX_PENDING_FRAMES` is never used
+  --> ..\..\src\client\video_queue.rs:16:7
+   |
+16 | const MAX_PENDING_FRAMES: usize = 32;
+   |       ^^^^^^^^^^^^^^^^^^
+
+warning: constant `MAX_PENDING_BYTES` is never used
+  --> ..\..\src\client\video_queue.rs:17:7
+   |
+17 | const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+   |       ^^^^^^^^^^^^^^^^^
+
+warning: constant `MAX_QUEUE_AGE` is never used
+  --> ..\..\src\client\video_queue.rs:18:7
+   |
+18 | const MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
+   |       ^^^^^^^^^^^^^
+
+warning: constant `REFRESH_RETRY` is never used
+  --> ..\..\src\client\video_queue.rs:19:7
+   |
+19 | const REFRESH_RETRY: Duration = Duration::from_secs(1);
+   |       ^^^^^^^^^^^^^
+
+warning: constant `MAX_DECODE_BATCH` is never used
+  --> ..\..\src\client\video_queue.rs:20:7
+   |
+20 | const MAX_DECODE_BATCH: usize = 4;
+   |       ^^^^^^^^^^^^^^^^
+
+warning: struct `Queued` is never constructed
+  --> ..\..\src\client\video_queue.rs:22:8
+   |
+22 | struct Queued {
+   |        ^^^^^^
+
+warning: struct `State` is never constructed
+  --> ..\..\src\client\video_queue.rs:30:8
+   |
+30 | struct State {
+   |        ^^^^^
+
+warning: methods `remove_front`, `discard_frames`, and `refresh_due` are never used
+  --> ..\..\src\client\video_queue.rs:42:8
+   |
+41 | impl State {
+   | ---------- methods in this implementation
+42 |     fn remove_front(&mut self) -> Option<Queued> {
+   |        ^^^^^^^^^^^^
+...
+52 |     fn discard_frames(&mut self) {
+   |        ^^^^^^^^^^^^^^
+...
+61 |     fn refresh_due(&mut self, now: Instant) -> bool {
+   |        ^^^^^^^^^^^
+
+warning: struct `VideoQueue` is never constructed
+  --> ..\..\src\client\video_queue.rs:78:19
+   |
+78 | pub(crate) struct VideoQueue {
+   |                   ^^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> ..\..\src\client\video_queue.rs:87:19
+    |
+ 86 | impl VideoQueue {
+    | --------------- associated items in this implementation
+ 87 |     pub(crate) fn new(recording: bool) -> Self {
+    |                   ^^^
+...
+100 |     pub(crate) fn push_frame(&self, vf: VideoFrame) -> bool {
+    |                   ^^^^^^^^^^
+...
+108 |     fn push_at(&self, mut vf: VideoFrame, now: Instant) -> bool {
+    |        ^^^^^^^
+...
+150 |     pub(crate) fn send(&self, data: MediaData) -> Result<(), SendError<MediaData>> {
+    |                   ^^^^
+...
+176 |     pub(crate) fn recv(&self) -> Result<MediaData, RecvError> {
+    |                   ^^^^
+...
+207 |     pub(crate) fn record_capacity(&self, busy: Duration, reset: bool) {
+    |                   ^^^^^^^^^^^^^^^
+...
+216 |     pub(crate) fn estimated_capacity(
+    |                   ^^^^^^^^^^^^^^^^^^
+...
+234 |     pub(crate) fn is_backpressured(&self) -> bool {
+    |                   ^^^^^^^^^^^^^^^^
+...
+241 |     pub(crate) fn len(&self) -> usize {
+    |                   ^^^
+...
+244 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+...
+248 |     pub(crate) fn discard(&self) {
+    |                   ^^^^^^^
+...
+254 |     pub(crate) fn refresh_due(&self) -> bool {
+    |                   ^^^^^^^^^^^
+...
+258 |     pub(crate) fn close(&self) {
+    |                   ^^^^^
+
+warning: function `packets` is never used
+   --> ..\..\src\client\video_queue.rs:271:4
+    |
+271 | fn packets(vf: &VideoFrame) -> Option<&EncodedVideoFrames> {
+    |    ^^^^^^^
+
+warning: function `payload_bytes` is never used
+   --> ..\..\src\client\video_queue.rs:279:4
+    |
+279 | fn payload_bytes(vf: &VideoFrame) -> usize {
+    |    ^^^^^^^^^^^^^
+
+warning: function `restart_from_keyframe` is never used
+   --> ..\..\src\client\video_queue.rs:283:4
+    |
+283 | fn restart_from_keyframe(vf: &mut VideoFrame) -> bool {
+    |    ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `can_batch` is never used
+   --> ..\..\src\client\video_queue.rs:295:4
+    |
+295 | fn can_batch(a: &VideoFrame, b: &VideoFrame) -> bool {
+    |    ^^^^^^^^^
+
+warning: function `append_batch` is never used
+   --> ..\..\src\client\video_queue.rs:306:4
+    |
+306 | fn append_batch(a: &mut VideoFrame, b: VideoFrame) {
+    |    ^^^^^^^^^^^^
+
+warning: constant `DEFAULT_MAX_PENDING_BYTES` is never used
+  --> ..\..\src\server\video_backlog.rs:61:11
+   |
+61 | pub const DEFAULT_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `REFRESH_MIN_INTERVAL` is never used
+  --> ..\..\src\server\video_backlog.rs:70:11
+   |
+70 | pub const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+   |           ^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `ReferenceRecovery` is never constructed
+  --> ..\..\src\server\video_backlog.rs:73:8
+   |
+73 | struct ReferenceRecovery {
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: struct `VideoBacklog` is never constructed
+  --> ..\..\src\server\video_backlog.rs:84:12
+   |
+84 | pub struct VideoBacklog {
+   |            ^^^^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> ..\..\src\server\video_backlog.rs:122:12
+    |
+121 | impl VideoBacklog {
+    | ----------------- associated items in this implementation
+122 |     pub fn new(max_bytes: usize) -> Arc<Self> {
+    |            ^^^
+...
+138 |     pub fn reserve(&self, bytes: usize) -> bool {
+    |            ^^^^^^^
+...
+175 |     pub fn release(&self, bytes: usize) {
+    |            ^^^^^^^
+...
+200 |     pub fn take_overflow(&self) -> bool {
+    |            ^^^^^^^^^^^^^
+...
+206 |     pub fn should_discard_video(
+    |            ^^^^^^^^^^^^^^^^^^^^
+...
+263 |     pub fn refresh_pending(&self) -> bool {
+    |            ^^^^^^^^^^^^^^^
+...
+268 |     pub fn pending_bytes(&self) -> usize {
+    |            ^^^^^^^^^^^^^
+...
+272 |     pub fn overflowed(&self) -> bool {
+    |            ^^^^^^^^^^
+...
+277 |     pub async fn notified(&self) {
+    |                  ^^^^^^^^
+...
+287 |     pub fn claim_refresh(&self, now: Instant) -> bool {
+    |            ^^^^^^^^^^^^^
+...
+304 |     pub fn summary(&self) -> String {
+    |            ^^^^^^^
+
+warning: function `encoded_video_bytes` is never used
+   --> ..\..\src\server\video_backlog.rs:323:8
+    |
+323 | pub fn encoded_video_bytes(msg: &base::message_proto::Message) -> usize {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: `neardesk-capacity-idle-regression` (lib) generated 59 warnings
+warning: method `is_registered` is never used
+   --> ..\..\src\video_instrument.rs:147:12
+    |
+137 | impl InstrumentationHandle {
+    | -------------------------- method in this implementation
+...
+147 |     pub fn is_registered(&self) -> bool {
+    |            ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `capacity` is never used
+   --> ..\..\src\client\video_queue.rs:244:19
+    |
+ 86 | impl VideoQueue {
+    | --------------- method in this implementation
+...
+244 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+
+warning: methods `notified` and `summary` are never used
+   --> ..\..\src\server\video_backlog.rs:277:18
+    |
+121 | impl VideoBacklog {
+    | ----------------- methods in this implementation
+...
+277 |     pub async fn notified(&self) {
+    |                  ^^^^^^^^
+...
+304 |     pub fn summary(&self) -> String {
+    |            ^^^^^^^
+
+warning: `neardesk-capacity-idle-regression` (lib test) generated 4 warnings (1 duplicate)
+    Finished `release` profile [optimized] target(s) in 14.32s
+     Running unittests tests.rs (target\release\deps\neardesk_capacity_idle_regression-a1fa012d97b18e30.exe)
+
+running 48 tests
+test video_backlog::tests::concurrent_producers_do_not_exceed_the_budget ... ok
+test video_backlog::tests::drained_queue_and_control_do_not_repair_missing_references ... ok
+test video_backlog::tests::keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss ... ok
+test video_backlog::tests::overflow_is_consumed_exactly_once_per_episode ... ok
+test video_backlog::tests::refresh_is_rate_limited_but_always_eventually_allowed ... ok
+test video_backlog::tests::refuses_over_budget_and_arms_refresh ... ok
+test video_backlog::tests::release_saturates_instead_of_wrapping ... ok
+test video_backlog::tests::released_bytes_are_reusable ... ok
+test video_backlog::tests::repair_trims_predictions_before_key_without_changing_other_subscribers ... ok
+test video_backlog::tests::second_loss_stays_pending_until_timer_can_request_refresh ... ok
+test video_backlog::tests::zero_byte_messages_are_never_refused ... ok
+test video_capacity::tests::capacity_is_bounded_by_each_stage_and_unknown_is_not_sixty ... ok
+test video_capacity::tests::confirmed_idle_preserves_last_estimate_with_age_not_a_peak ... ok
+test video_capacity::tests::idle_requires_capture_polls_not_silence_and_expires_if_capture_stalls ... ok
+test video_capacity::tests::idle_wait_does_not_reduce_processing_capacity ... ok
+test video_capacity::tests::idle_without_a_recent_estimate_does_not_invent_one ... ok
+test video_capacity::tests::needs_recent_samples_and_ignores_a_single_fast_outlier ... ok
+test video_capacity::tests::old_peers_keep_live_estimates_but_cannot_claim_idle ... ok
+test video_capacity::tests::quality_and_capture_backend_change_invalidate_the_sample_generation ... ok
+test video_capacity::tests::replacement_capture_owns_samples_and_old_drop_cannot_clear_it ... ok
+test video_capacity::tests::slow_work_replaces_old_capacity_and_silence_expires_it ... ok
+test video_capacity::tests::stale_heartbeat_capture_restart_and_queue_pressure_revoke_idle_estimate ... ok
+test video_capacity::tests::transit_detects_queue_growth_not_static_intervals_or_clock_offsets ... ok
+test video_instrument::tests::a_path_that_cannot_be_opened_is_off_rather_than_fatal ... ok
+test video_instrument::tests::instrumentation_is_off_unless_the_environment_asks_for_it ... ok
+test video_instrument::tests::message_helper_finds_video_frames_and_ignores_other_messages ... ok
+test video_instrument::tests::registering_then_disposing_leaves_instrumentation_off_and_writing_stops ... ok
+test video_instrument::tests::stage_tags_match_the_task_vocabulary ... ok
+test video_instrument::tests::wall_and_monotonic_clocks_are_plausible ... ok
+test video_queue::tests::a_display_added_during_recording_preserves_its_first_frames_and_drains_on_close ... ok
+test video_queue::tests::actual_vp9_batch_decodes_the_latest_picture_identically_to_sequential_decode ... ok
+test video_queue::tests::age_limit_recovers_even_when_frame_count_is_small ... ok
+test video_queue::tests::an_arriving_keyframe_replaces_an_overloaded_chain_without_another_request ... ok
+test video_queue::tests::an_overloaded_display_does_not_discard_another_displays_reference_chain ... ok
+test video_queue::tests::batch_never_crosses_a_codec_or_display_boundary ... ok
+test video_queue::tests::byte_limit_bounds_backlog_but_allows_one_large_native_frame ... ok
+test video_queue::tests::congested_transit_cannot_keep_a_high_idle_estimate ... ok
+test video_queue::tests::decoder_reset_and_reference_loss_clear_a_held_idle_estimate ... ok
+test video_queue::tests::discard_preserves_decoder_commands_and_close_wakes_the_worker ... ok
+test video_queue::tests::idle_queue_delivers_immediately_without_waiting_for_a_batch ... ok
+test video_queue::tests::intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh ... ok
+test video_queue::tests::overload_discards_the_broken_chain_and_requests_one_refresh ... ok
+test video_queue::tests::recording_keeps_frames_and_original_backpressure_until_stop_is_drained ... ok
+test video_queue::tests::recovery_removes_predictions_before_the_first_key_in_a_message ... ok
+test video_queue::tests::refresh_retry_remains_available_when_the_peer_becomes_static ... ok
+test video_queue::tests::reset_and_record_commands_keep_their_position_between_frames ... ok
+test video_queue::tests::software_batch_preserves_every_reference_packet_and_is_bounded ... ok
+test video_queue::tests::stalled_decoder_does_not_hide_control_messages_in_an_encrypted_stream ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests neardesk_capacity_idle_regression
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

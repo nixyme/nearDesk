@@ -1,0 +1,1650 @@
+{
+  "version": "1.5.11",
+  "status": "published; both NearDeskTest installations committed and verified; live sample complete; instrumentation restored; normal connection restored",
+  "existing_files": [
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+      "why": "Allow a synchronous per-call callback to consume decoded native planes before the decoder releases them. Existing default callback and reference-only decode remain available."
+    },
+    {
+      "path": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h",
+      "why": "Declare the additive Windows native callback entry with an explicit borrow lifetime contract."
+    },
+    {
+      "path": "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "why": "Export the Windows borrowed I444 view and decode operation from an isolated module."
+    },
+    {
+      "path": "libs/scrap/src/common/hwcodec.rs",
+      "why": "Route Windows HEVC RAM image output through direct borrowed conversion; leave other codec paths unchanged."
+    },
+    {
+      "path": "libs/neardesk-update/src/disk.rs",
+      "why": "Retry transient Windows atomic-replace failures for at most one second; retain the old file and propagate persistent failures. Needed to make verified installation robust to short-lived readers."
+    },
+    {
+      "path": "libs/neardesk-update/src/tests.rs",
+      "why": "Reproduce Windows ERROR_ACCESS_DENIED with a temporary reader and verify bounded failure with an enduring lock."
+    },
+    {
+      "path": "libs/neardesk-update/src/bin/neardesk-update-host/main.rs",
+      "why": "Attach exact replacement, startup-confirmation or commit stage to future installation errors."
+    }
+  ],
+  "new_files": [
+    {
+      "path": "libs/hwcodec/src/ffmpeg_ram/decode/i444.rs",
+      "why": "Encapsulate unsafe native-plane validation and higher-ranked synchronous callback lifetime. Preserve native format order and existing owned fallback."
+    },
+    {
+      "path": "libs/scrap/src/common/hwcodec/i444.rs",
+      "why": "Convert borrowed I444 planes with existing libyuv, validating dimensions, padding and arithmetic. Preserve original conversion-error handling and fallback."
+    }
+  ],
+  "unchanged_behaviors": [
+    "Capture backend and DXGI ownership",
+    "Encoder codec, resolution, rate control and chroma",
+    "Capacity FPS display",
+    "Ordered HEVC reference decoding, four-message batch bound, recording and reset boundaries",
+    "H264 conversion and non-Windows call sites"
+  ],
+  "known_limits": [
+    "Does not eliminate GPU-to-host readback or RGBA upload to Flutter.",
+    "Only current Windows hardware and recorded stream are covered by hardware benchmarks.",
+    "Non-Windows source remains on its original path but was not built.",
+    "UI submission is not physical display presentation. No input-to-photon measurement."
+  ],
+  "source": {
+    "sha256": "7da60a43c2f70cb11de7efe02f24ab05ec20043e28e5c6ad16f375bf113b65f0",
+    "files": 1384,
+    "before": "target/performance-1511-20261011/source-before.json",
+    "after": "target/performance-1511-20261011/source-after.json",
+    "delta_from_1510": [
+      "nearDesk/libs/neardesk-update/src/bin/neardesk-update-host/main.rs",
+      "nearDesk/libs/neardesk-update/src/tests.rs",
+      "nearDesk/libs/neardesk-update/src/disk.rs"
+    ],
+    "identical": true,
+    "final": "target/performance-1511-20261011/source-final.json",
+    "final_identical": true
+  },
+  "tests": {
+    "scrap_hwcodec": {
+      "passed": 16,
+      "ignored": 1,
+      "failed": 0
+    },
+    "callback_source_harness": {
+      "passed": 6,
+      "failed": 0
+    },
+    "production_pixel_and_latency_probe": {
+      "all_pixels_equal": true,
+      "baseline_owned": {
+        "n": 340,
+        "p50_us": 11707,
+        "p90_us": 14417
+      },
+      "candidate_borrowed": {
+        "n": 340,
+        "p50_us": 10067,
+        "p90_us": 12905
+      },
+      "matched_frames": 360,
+      "notes": "Production Windows HEVC I444 decoder, 3840x2160 ABGR. Alternate order per frame. First five frames per round excluded. Timing excludes pixel comparison and UI presentation. No end-to-end latency claim.",
+      "rounds": 4,
+      "source_packets": 90
+    },
+    "batch_reference_probe": {
+      "notes": "Recorded HEVC I444 stream through production Windows RAM decoder. Timing excludes byte comparison and UI presentation. No live drag latency claim.",
+      "output_size": [
+        3840,
+        2160
+      ],
+      "runs": [
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 40468,
+            "p90_us": 48667
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 18299,
+            "p90_us": 21479
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 18636,
+            "p90_us": 22520
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 42471,
+            "p90_us": 45488
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 42187,
+            "p90_us": 49674
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 21434,
+            "p90_us": 24074
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 20255,
+            "p90_us": 22243
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 3
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 46150,
+            "p90_us": 52162
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 3
+        }
+      ],
+      "source_packets": 90
+    },
+    "updater": {
+      "passed": 40,
+      "ignored": 1,
+      "failed": 0,
+      "before_fix": "Transient reader regression failed with Windows error 5; other two atomic-write regressions passed.",
+      "environment_repairs": [
+        "Use release profile to avoid existing MSVC debug-info build failure.",
+        "Use NEARDESK_UPDATE_TEST_ROOT under the workspace; default temporary directory was not writable."
+      ]
+    }
+  },
+  "build": {
+    "success": true,
+    "final_line": "    Finished `release` profile [optimized] target(s) in 4m 57s",
+    "log": "target/performance-1511-20261011/rust-build-final.log",
+    "command": "cargo build --locked --offline --release --lib --features hwcodec,vram,flutter"
+  },
+  "test_repairs": [
+    "Corrected fixture include path and classified both existing HEVC fixtures as subsampled; their purpose is fallback equivalence. Original failed test logs retained.",
+    "Standalone callback harness initially linked the incompatible cargo-test dependency variant. Re-linked the final application crate successfully: six tests passed. No product code changed for this harness link repair."
+  ],
+  "updater_helper": {
+    "sha256": "3e8d076993b26761e1abef93eeb1c1a997f6e209e8a130b9bdb4765a0b43e932",
+    "previous_sha256": "8a2c0d53f0054de3a880a8252f78750bb834cfca5b2b85d71e81efb4d66b895f",
+    "both_installed_verified": true,
+    "original_recovery_task_enabled": true,
+    "backup_name": ".neardesk-update/host-helper.before-1511.exe"
+  },
+  "previous_attempt": {
+    "version": "1.5.10",
+    "sequence": 12,
+    "publication_http_verified_objects": 94,
+    "peer": "committed",
+    "local": "automatic rollback after Windows access denied",
+    "failed_release_quarantine_preserved": true,
+    "actual_failure_operation": "not identified by the previous generic error; new stage context is added",
+    "independent_reproduction": "temporary 100ms Windows reader blocks atomic replacement with error 5; corrected with bounded retries"
+  },
+  "candidate": {
+    "version": "1.5.11",
+    "sequence": 13,
+    "digest": "5886d00bec687c44063d0306e9eafcc1869d212638049262a0edc79a1a4dd4a0",
+    "manifest_sha256": "9e093d870d10e1b2c9ec22ab037f1eee55d8b4406259dfd41ba5c13b72008c25",
+    "dll_sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+    "source_sha256": "7da60a43c2f70cb11de7efe02f24ab05ec20043e28e5c6ad16f375bf113b65f0",
+    "zip_sha256": "f9b7afc606a0d2ac8b6ad9e6479c3cc0b8fc18ccc1d7883f34c0170fc08ff397",
+    "zip_bytes": 36032799
+  },
+  "package_verification": {
+    "files": 95,
+    "same_file_paths": true,
+    "changed_files": [
+      "neardesk.dll"
+    ],
+    "dll_sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029"
+  },
+  "publication": {
+    "sequence": 13,
+    "uploaded_objects": 1,
+    "manifest_sha256": "9e093d870d10e1b2c9ec22ab037f1eee55d8b4406259dfd41ba5c13b72008c25",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installation": {
+    "local": {
+      "previous_version": "1.5.9",
+      "viewers": [],
+      "verified": {
+        "digest": "5886d00bec687c44063d0306e9eafcc1869d212638049262a0edc79a1a4dd4a0",
+        "enrolled": false,
+        "sequence": 13,
+        "version": "1.5.11"
+      },
+      "utc": "2026-10-11T03:28:45.3055086Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "DESKTOP-TAO"
+    },
+    "peer": {
+      "previous_version": "1.5.10",
+      "viewers": [],
+      "verified": {
+        "digest": "5886d00bec687c44063d0306e9eafcc1869d212638049262a0edc79a1a4dd4a0",
+        "enrolled": false,
+        "sequence": 13,
+        "version": "1.5.11"
+      },
+      "utc": "2026-10-11T03:28:01.6903867Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "PC9950"
+    },
+    "method": "Administratively stage the original signed bundle under exclusive cache lock, then install via the existing SYSTEM recovery task with the updated verified helper. All 95 files verified by the native helper.",
+    "local_initial_stage": "Before normal polling saw sequence 13, stage and apply were safely denied. Retried only after the normal poll saw sequence 13; no seen-state bypass.",
+    "peer_first_apply": "Deferred before installation; guarded retry stopped the idle test service background downloader, then the same request completed.",
+    "ui_update_buttons_tested": false,
+    "automatic_download_end_to_end_tested": false,
+    "production_rustdesk_touched": false
+  },
+  "live_sample": {
+    "trace_sha256": {
+      "host": "b930ae32b57d7d21e0699fb7f20e9e2ab3c8358f7f18cc2ca5aac44537a92d7f",
+      "client": "73e7608f1d5a535f621765d66e638a61120b33a123c43d1d2758c51d70a85399"
+    },
+    "episodes": [
+      {
+        "sent": 10,
+        "received": 10
+      },
+      {
+        "sent": 3864,
+        "received": 3861
+      }
+    ],
+    "shutdown_tail_encoded_not_received": 3,
+    "shutdown_tail_pts": [
+      135360,
+      135406,
+      135456
+    ],
+    "full_whole_seconds": {
+      "host_monotonic_seconds": [
+        1,
+        135
+      ],
+      "seconds": 134,
+      "captured": 3822,
+      "received": 3822,
+      "decoded": 3822,
+      "submitted": 3789,
+      "capture_fps": 28.52,
+      "ui_submission_fps": 28.28,
+      "decoded_without_ui_submission": 33,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 3822,
+          "p50": 20,
+          "p90": 22,
+          "p95": 22,
+          "max": 31,
+          "mean": 17.94
+        },
+        "send": {
+          "n": 3822,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 767,
+          "mean": 0.59
+        },
+        "receive_queue_and_decode": {
+          "n": 3822,
+          "p50": 11,
+          "p90": 19,
+          "p95": 23,
+          "max": 38,
+          "mean": 12.93
+        },
+        "ui_handoff": {
+          "n": 3789,
+          "p50": 3,
+          "p90": 4,
+          "p95": 5,
+          "max": 7,
+          "mean": 2.73
+        },
+        "receive_to_ui": {
+          "n": 3789,
+          "p50": 14,
+          "p90": 22,
+          "p95": 25,
+          "max": 38,
+          "mean": 15.49
+        }
+      }
+    },
+    "motion_interval": {
+      "host_monotonic_seconds": [
+        85,
+        113
+      ],
+      "seconds": 28,
+      "captured": 1519,
+      "received": 1519,
+      "decoded": 1519,
+      "submitted": 1496,
+      "capture_fps": 54.25,
+      "ui_submission_fps": 53.43,
+      "decoded_without_ui_submission": 23,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 1519,
+          "p50": 14,
+          "p90": 15,
+          "p95": 16,
+          "max": 19,
+          "mean": 14.52
+        },
+        "send": {
+          "n": 1519,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 3,
+          "mean": 0.24
+        },
+        "receive_queue_and_decode": {
+          "n": 1519,
+          "p50": 14,
+          "p90": 23,
+          "p95": 27,
+          "max": 38,
+          "mean": 15.78
+        },
+        "ui_handoff": {
+          "n": 1496,
+          "p50": 3,
+          "p90": 5,
+          "p95": 5,
+          "max": 7,
+          "mean": 2.99
+        },
+        "receive_to_ui": {
+          "n": 1496,
+          "p50": 17,
+          "p90": 26,
+          "p95": 29,
+          "max": 38,
+          "mean": 18.49
+        }
+      }
+    },
+    "pre_motion": {
+      "host_monotonic_seconds": [
+        4,
+        57
+      ],
+      "seconds": 53,
+      "captured": 1133,
+      "received": 1133,
+      "decoded": 1133,
+      "submitted": 1128,
+      "capture_fps": 21.38,
+      "ui_submission_fps": 21.28,
+      "decoded_without_ui_submission": 5,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 1133,
+          "p50": 21,
+          "p90": 22,
+          "p95": 22,
+          "max": 24,
+          "mean": 20.73
+        },
+        "send": {
+          "n": 1133,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 0.17
+        },
+        "receive_queue_and_decode": {
+          "n": 1133,
+          "p50": 10,
+          "p90": 14,
+          "p95": 15,
+          "max": 33,
+          "mean": 11.03
+        },
+        "ui_handoff": {
+          "n": 1128,
+          "p50": 2,
+          "p90": 3,
+          "p95": 4,
+          "max": 7,
+          "mean": 2.52
+        },
+        "receive_to_ui": {
+          "n": 1128,
+          "p50": 13,
+          "p90": 17,
+          "p95": 19,
+          "max": 35,
+          "mean": 13.48
+        }
+      }
+    },
+    "post_motion": {
+      "host_monotonic_seconds": [
+        113,
+        135
+      ],
+      "seconds": 22,
+      "captured": 469,
+      "received": 469,
+      "decoded": 469,
+      "submitted": 469,
+      "capture_fps": 21.32,
+      "ui_submission_fps": 21.32,
+      "decoded_without_ui_submission": 0,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 469,
+          "p50": 21,
+          "p90": 22,
+          "p95": 22,
+          "max": 24,
+          "mean": 20.97
+        },
+        "send": {
+          "n": 469,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 1,
+          "mean": 0.2
+        },
+        "receive_queue_and_decode": {
+          "n": 469,
+          "p50": 11,
+          "p90": 14,
+          "p95": 15,
+          "max": 20,
+          "mean": 10.92
+        },
+        "ui_handoff": {
+          "n": 469,
+          "p50": 2,
+          "p90": 4,
+          "p95": 4,
+          "max": 7,
+          "mean": 2.65
+        },
+        "receive_to_ui": {
+          "n": 469,
+          "p50": 13,
+          "p90": 17,
+          "p95": 18,
+          "max": 24,
+          "mean": 13.57
+        }
+      }
+    },
+    "notes": [
+      "Every received PTS matches the sent sequence within its episode. Final three encoded frames are a shutdown suffix, not an interior loss.",
+      "Motion interval [85,113) is selected from the visible sustained activity burst in the complete timeline and corroborated by the user completion response. No exact input marker was captured; boundaries are approximate, all per-second counts are retained, and slow seconds within the interval are included.",
+      "Whole-record, pre-motion and post-motion intervals are also reported to prevent selection of only the fastest seconds.",
+      "Costs use matching PTS and same-machine monotonic clocks. T0 follows capture and T5 means UI submission, not display presentation. No input-to-photon or cross-machine latency measurement.",
+      "Synchronous trace writes add measurement overhead. User confirmed no colored blocks; no new subjective latency judgement was supplied."
+    ],
+    "per_second": [
+      [
+        0,
+        35,
+        35,
+        26,
+        25
+      ],
+      [
+        1,
+        24,
+        24,
+        24,
+        24
+      ],
+      [
+        2,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        3,
+        52,
+        52,
+        52,
+        50
+      ],
+      [
+        4,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        5,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        6,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        7,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        8,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        9,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        10,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        11,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        12,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        13,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        14,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        15,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        16,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        17,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        18,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        19,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        20,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        21,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        22,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        23,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        24,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        25,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        26,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        27,
+        21,
+        21,
+        21,
+        19
+      ],
+      [
+        28,
+        22,
+        22,
+        22,
+        21
+      ],
+      [
+        29,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        30,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        31,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        32,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        33,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        34,
+        23,
+        23,
+        23,
+        23
+      ],
+      [
+        35,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        36,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        37,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        38,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        39,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        40,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        41,
+        21,
+        21,
+        21,
+        20
+      ],
+      [
+        42,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        43,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        44,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        45,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        46,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        47,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        48,
+        21,
+        21,
+        21,
+        20
+      ],
+      [
+        49,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        50,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        51,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        52,
+        23,
+        23,
+        23,
+        23
+      ],
+      [
+        53,
+        20,
+        20,
+        20,
+        20
+      ],
+      [
+        54,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        55,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        56,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        57,
+        11,
+        11,
+        11,
+        9
+      ],
+      [
+        58,
+        17,
+        17,
+        17,
+        17
+      ],
+      [
+        59,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        60,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        61,
+        24,
+        24,
+        24,
+        24
+      ],
+      [
+        62,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        63,
+        21,
+        21,
+        21,
+        20
+      ],
+      [
+        64,
+        23,
+        23,
+        23,
+        23
+      ],
+      [
+        65,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        66,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        67,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        68,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        69,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        70,
+        23,
+        23,
+        23,
+        23
+      ],
+      [
+        71,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        72,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        73,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        74,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        75,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        76,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        77,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        78,
+        20,
+        20,
+        20,
+        20
+      ],
+      [
+        79,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        80,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        81,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        82,
+        24,
+        24,
+        24,
+        24
+      ],
+      [
+        83,
+        24,
+        24,
+        24,
+        24
+      ],
+      [
+        84,
+        32,
+        32,
+        32,
+        32
+      ],
+      [
+        85,
+        59,
+        59,
+        59,
+        58
+      ],
+      [
+        86,
+        59,
+        59,
+        59,
+        59
+      ],
+      [
+        87,
+        60,
+        60,
+        60,
+        60
+      ],
+      [
+        88,
+        60,
+        60,
+        60,
+        59
+      ],
+      [
+        89,
+        59,
+        59,
+        59,
+        58
+      ],
+      [
+        90,
+        60,
+        60,
+        60,
+        58
+      ],
+      [
+        91,
+        60,
+        60,
+        60,
+        59
+      ],
+      [
+        92,
+        60,
+        60,
+        60,
+        59
+      ],
+      [
+        93,
+        60,
+        60,
+        60,
+        58
+      ],
+      [
+        94,
+        55,
+        55,
+        55,
+        55
+      ],
+      [
+        95,
+        57,
+        57,
+        57,
+        56
+      ],
+      [
+        96,
+        56,
+        56,
+        56,
+        56
+      ],
+      [
+        97,
+        58,
+        58,
+        58,
+        57
+      ],
+      [
+        98,
+        54,
+        54,
+        54,
+        52
+      ],
+      [
+        99,
+        50,
+        50,
+        50,
+        50
+      ],
+      [
+        100,
+        45,
+        45,
+        45,
+        44
+      ],
+      [
+        101,
+        46,
+        46,
+        46,
+        46
+      ],
+      [
+        102,
+        49,
+        49,
+        49,
+        49
+      ],
+      [
+        103,
+        55,
+        55,
+        55,
+        53
+      ],
+      [
+        104,
+        47,
+        47,
+        47,
+        47
+      ],
+      [
+        105,
+        45,
+        45,
+        45,
+        44
+      ],
+      [
+        106,
+        49,
+        49,
+        49,
+        48
+      ],
+      [
+        107,
+        48,
+        48,
+        48,
+        47
+      ],
+      [
+        108,
+        57,
+        57,
+        57,
+        57
+      ],
+      [
+        109,
+        55,
+        55,
+        55,
+        54
+      ],
+      [
+        110,
+        49,
+        49,
+        49,
+        48
+      ],
+      [
+        111,
+        57,
+        57,
+        57,
+        56
+      ],
+      [
+        112,
+        50,
+        50,
+        50,
+        49
+      ],
+      [
+        113,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        114,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        115,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        116,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        117,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        118,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        119,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        120,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        121,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        122,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        123,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        124,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        125,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        126,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        127,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        128,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        129,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        130,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        131,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        132,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        133,
+        22,
+        22,
+        22,
+        22
+      ],
+      [
+        134,
+        21,
+        21,
+        21,
+        21
+      ],
+      [
+        135,
+        17,
+        14,
+        14,
+        14
+      ]
+    ],
+    "per_second_columns": [
+      "host_second",
+      "capture",
+      "received",
+      "decoded",
+      "submitted"
+    ],
+    "raw_path": "target/performance-1511-live-20261011/{host,client}.jsonl",
+    "analysis_script": "target/performance-1511-live-20261011/analyze-complete.py",
+    "analysis_repair": "Previous analysis-episodes.py stopped on its old two-frame shutdown limit. Exact prefix inspection proved three final sent-only frames, no interior mismatch. Replacement analysis records the entire suffix and requires it to fall within one second; whole-record counts and every second remain available.",
+    "settings": {
+      "resolution": [
+        3840,
+        2160
+      ],
+      "capture": "DXGI",
+      "fastlane": false,
+      "gdi_at_birth": false,
+      "codec": "HEVC native NVENC",
+      "chroma": "I444",
+      "quality": 1.5,
+      "evidence": "target/performance-1511-live-20261011/video-log-peer.json"
+    },
+    "user_feedback": "完成。没有色块。",
+    "subjective_latency_feedback": "Not supplied for 1.5.11; previous acceptance applies to 1.5.9.",
+    "interpretation": "The sustained activity interval averaged 54.25 captured/received/decoded FPS and 53.43 UI-submitted FPS, with capture bins ranging 45 to 60. This is not a stable-60 or physical-presentation claim. Differences from previous live samples are not a controlled binary A/B."
+  },
+  "cleanup": {
+    "local": {
+      "trace_size": 918277,
+      "service": "Running",
+      "dll_sha": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+      "instrumentation_configured": false,
+      "computer": "DESKTOP-TAO",
+      "utc": "2026-10-11T03:34:06.9245045Z",
+      "trace_not_growing": true
+    },
+    "peer": {
+      "trace_size": 922954,
+      "service": "Running",
+      "dll_sha": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+      "instrumentation_configured": false,
+      "computer": "PC9950",
+      "utc": "2026-10-11T03:34:02.7828600Z",
+      "trace_not_growing": true
+    }
+  },
+  "runtime_after_cleanup": {
+    "local": {
+      "loaded": [
+        {
+          "created": "2026-10-11T03:27:53.5470680Z",
+          "pid": 49840,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "created": "2026-10-11T03:27:53.6076190Z",
+          "pid": 52280,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "created": "2026-10-11T03:27:58.8757730Z",
+          "pid": 54316,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        },
+        {
+          "created": "2026-10-11T03:33:52.9985830Z",
+          "pid": 19688,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --connect 192.168.0.130 --no-server"
+        }
+      ],
+      "utc": "2026-10-11T03:35:51.1894188Z",
+      "connections": [
+        {
+          "RemoteAddress": "192.168.0.130",
+          "RemotePort": 21118,
+          "OwningProcess": 19688
+        }
+      ],
+      "computer": "DESKTOP-TAO",
+      "service": "Running"
+    },
+    "peer": {
+      "loaded": [
+        {
+          "created": "2026-10-11T03:27:14.5699800Z",
+          "pid": 116152,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        },
+        {
+          "created": "2026-10-11T03:33:34.6565570Z",
+          "pid": 131388,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "created": "2026-10-11T03:33:34.6941350Z",
+          "pid": 130112,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "created": "2026-10-11T03:33:49.3458790Z",
+          "pid": 129604,
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "sha256": "78e53c72617ad9cf78d717b94a04250b846d9bad5346769946201984a4c72029",
+          "command": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --cm"
+        }
+      ],
+      "utc": "2026-10-11T03:35:46.2716162Z",
+      "connections": [],
+      "computer": "PC9950",
+      "service": "Running"
+    }
+  },
+  "verification_evidence": {
+    "video_tests": "target/performance-1510-20261011/cargo-regressions.log",
+    "callback_tests": "target/performance-1510-20261011/callback-tests.log",
+    "production_probe": "target/performance-1510-20261011/production-probe.json",
+    "batch_probe": "target/performance-1510-20261011/batch-decode-probe.json",
+    "updater_tests": "target/performance-1511-20261011",
+    "publication": "target/publish-1511-20261011/publication.json"
+  }
+}

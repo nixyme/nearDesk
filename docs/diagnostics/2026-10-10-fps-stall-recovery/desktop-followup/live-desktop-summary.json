@@ -1,0 +1,26 @@
+{
+  "T3": {
+    "frames": 1544,
+    "elapsed_ms": 67828,
+    "fps": 22.74871734386979,
+    "gap_ms_p50": 47,
+    "gap_ms_p95": 52,
+    "gap_ms_max": 96
+  },
+  "T4": {
+    "frames": 1544,
+    "elapsed_ms": 67827,
+    "fps": 22.749052737110592,
+    "gap_ms_p50": 47,
+    "gap_ms_p95": 52,
+    "gap_ms_max": 97
+  },
+  "T5": {
+    "frames": 1543,
+    "elapsed_ms": 67827,
+    "fps": 22.73430934583573,
+    "gap_ms_p50": 47.0,
+    "gap_ms_p95": 53,
+    "gap_ms_max": 98
+  }
+}

@@ -37,6 +37,14 @@
 
 ## nearlink 传输的开关
 
-`NEARDESK_TRANSPORT` 环境变量是**策略**（`nearlink` = 优先、`nearlink-strict` = 只用它），
+`NEARDESK_TRANSPORT` 环境变量是**策略**，**默认（未设置）= nearLink 优先**：nearLink 与老传输
+**并行竞速**、先通者胜，老传输与中继仍是退路（2026-10-02 产品决策「以后都用 NearLink」）。
+要偏离默认才设这个变量：
+
+- `nearlink` = 显式钉住默认；
+- `nearlink-strict` / `nearlink-only` = 只用它，无退路（「会话跑在 nearLink 上」的验证口径）；
+- `off` / `rustdesk` / `legacy` = 回到 RustDesk 自有传输；
+- 未知值 = 打 warn 并按默认处理（未知名字绝不读成 off）。
+
 **结构**答案（这台机器有没有 nearlink）先问组成面。组成面没挂 nearlink 时，即使用户设了变量，
 `mode()` 也返回 `Off` **并打一条 warn**——一个什么都不做的开关比没有开关更糟。

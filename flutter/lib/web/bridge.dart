@@ -824,6 +824,16 @@ class RustdeskImpl {
     return Future(() => '');
   }
 
+  String mainUpdateStatus({dynamic hint}) => '{"state":"unsupported"}';
+
+  Future<void> mainUpdateCheckNow({dynamic hint}) async {}
+
+  Future<void> mainUpdateApply({required String digest, dynamic hint}) async {}
+
+  Future<void> mainUpdateRollback({required String digest, dynamic hint}) async {}
+
+  Future<void> mainUpdateSetEnabled({required bool enabled, dynamic hint}) async {}
+
   Future<String> mainGetVersion({dynamic hint}) {
     return Future(() => js.context.callMethod('getByName', ['version']));
   }

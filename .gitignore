@@ -1,5 +1,6 @@
 /build
 /target
+/target-update
 .vscode
 .idea
 .DS_Store

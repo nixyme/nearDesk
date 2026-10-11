@@ -1,0 +1,28 @@
+warning: method `is_registered` is never used
+   --> target/fps-20261010\..\..\src\video_instrument.rs:147:12
+    |
+137 | impl InstrumentationHandle {
+    | -------------------------- method in this implementation
+...
+147 |     pub fn is_registered(&self) -> bool {
+    |            ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `register_from_env` is never used
+   --> target/fps-20261010\..\..\src\video_instrument.rs:158:8
+    |
+158 | pub fn register_from_env() -> Option<InstrumentationHandle> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: method `capacity` is never used
+   --> target/fps-20261010\..\..\src\client\video_queue.rs:203:19
+    |
+ 83 | impl VideoQueue {
+    | --------------- method in this implementation
+...
+203 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+
+warning: 3 warnings emitted
+

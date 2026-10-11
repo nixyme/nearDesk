@@ -121,6 +121,12 @@ impl Drop for SimpleCallOnReturn {
 }
 
 pub fn global_init() -> bool {
+    // Both the native entry point and Flutter can initialize this process.
+    // Register diagnostics once, outside the frame loop; unset env stays free.
+    static INSTRUMENT_INIT: std::sync::Once = std::sync::Once::new();
+    INSTRUMENT_INIT.call_once(|| {
+        let _ = crate::video_instrument::register_from_env();
+    });
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]
@@ -132,7 +138,9 @@ pub fn global_init() -> bool {
     true
 }
 
-pub fn global_clean() {}
+pub fn global_clean() {
+    crate::video_instrument::unregister();
+}
 
 #[inline]
 pub fn set_server_running(b: bool) {
@@ -965,59 +973,6 @@ pub fn get_sysinfo() -> serde_json::Value {
 #[inline]
 pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
     hbb_common::socket_client::check_port(host, port)
-}
-
-/// Resolve a relay independently of the rendezvous address family. Native
-/// dual-stack names already prefer IPv6 in connect_tcp; an IPv4 literal must
-/// remain usable even when signaling happened over IPv6.
-pub async fn connect_relay_server(
-    relay_server: String,
-    prefer_ipv4: bool,
-) -> ResultType<Stream> {
-    let target = check_port(relay_server, config::RELAY_PORT);
-    let translated = socket_client::ipv4_to_ipv6(target.clone(), prefer_ipv4);
-    match socket_client::connect_tcp(target.clone(), CONNECT_TIMEOUT).await {
-        Ok(stream) => Ok(stream),
-        Err(primary_err) if translated != target => {
-            // Preserve the legacy DNS64/NAT64 escape for IPv6-only networks,
-            // without making an ordinary IPv4 relay depend on third-party DNS.
-            log::debug!(
-                "Native relay connection failed ({}); trying DNS64 fallback",
-                primary_err
-            );
-            socket_client::connect_tcp(translated, CONNECT_TIMEOUT)
-                .await
-                .map_err(|fallback_err| {
-                    anyhow!(
-                        "native relay connection failed ({}), DNS64 fallback failed: {}",
-                        primary_err,
-                        fallback_err
-                    )
-                })
-        }
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(test)]
-mod relay_connection_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn ipv6_signaling_keeps_an_ipv4_only_relay_reachable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let relay = connect_relay_server(address.to_string(), false).await.unwrap();
-        assert!(relay.local_addr().is_ipv4());
-    }
-
-    #[tokio::test]
-    async fn explicit_ipv6_relay_survives_ipv4_signaling() {
-        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let relay = connect_relay_server(address.to_string(), true).await.unwrap();
-        assert!(relay.local_addr().is_ipv6());
-    }
 }
 
 #[inline]

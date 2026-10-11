@@ -1,0 +1,313 @@
+{
+  "recorded_utc": "2026-10-10T22:58:32.857146+00:00",
+  "local_date": "2026-10-11",
+  "authorization": "User approved publication and continuation after explicit release-and-two-endpoint upgrade question.",
+  "status": "published-and-installed-both-endpoints; user reports no rectangles; investigating ~40 FPS reading",
+  "version": "1.5.3",
+  "sequence": 4,
+  "source_at_build_sha256": "fcada374fd458d72434632bbf80903f16a45c84e6a64276a0b528bb897e2f45b",
+  "signed_release_digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+  "publication": {
+    "sequence": 4,
+    "uploaded_objects": 3,
+    "manifest_sha256": "f7508b9da9980f56ac143380510656b59698384a4d3a0260a638690f9bcbc5f3",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "regression_tests": {
+    "core_capacity": {
+      "passed": 12,
+      "failed": 0
+    },
+    "joint_capacity_queue_vp9_reference_recovery": {
+      "passed": 48,
+      "failed": 0
+    },
+    "reference_timestamp_boundary_before_fix": "fails deterministically",
+    "dart_analyze": {
+      "errors": 0,
+      "warnings": 0,
+      "existing_infos": 8
+    }
+  },
+  "endpoints": {
+    "local": {
+      "machine": "DESKTOP-TAO",
+      "installation": "C:\\Program Files\\NearDeskTest",
+      "service": {
+        "Name": "NearDeskTest",
+        "State": "Running",
+        "ProcessId": 10884,
+        "PathName": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+      },
+      "processes": [
+        {
+          "ProcessId": 10884,
+          "SessionId": 0,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "ProcessId": 47304,
+          "SessionId": 1,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "ProcessId": 25492,
+          "SessionId": 1,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        }
+      ],
+      "loaded_dlls": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 10884,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 47304,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 25492,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        }
+      ],
+      "host_phase": "committed",
+      "health": [
+        {
+          "release_digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+          "pid": 47304,
+          "ready_unix": 1791672924,
+          "host_version": "1.5.3"
+        }
+      ],
+      "result": {
+        "completed_unix": 1791672919,
+        "error": null,
+        "state": "applied"
+      },
+      "installed_bundle_verification": {
+        "previous_version": "1.5.2",
+        "viewers": [
+          {
+            "ProcessId": 9780,
+            "SessionId": 1,
+            "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --connect 192.168.0.130 --no-server "
+          }
+        ],
+        "verified": {
+          "digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+          "enrolled": false,
+          "sequence": 4,
+          "version": "1.5.3"
+        },
+        "utc": "2026-10-10T22:56:58.7827892Z",
+        "native_exit": 0,
+        "connections": [
+          {
+            "LocalAddress": "192.168.0.96",
+            "LocalPort": 11618,
+            "RemoteAddress": "192.168.0.130",
+            "RemotePort": 21118,
+            "State": 5,
+            "OwningProcess": 9780
+          }
+        ],
+        "phase": "committed",
+        "computer": "DESKTOP-TAO"
+      },
+      "helper_sha256": "8a2c0d53f0054de3a880a8252f78750bb834cfca5b2b85d71e81efb4d66b895f",
+      "staging_method": "administrator copied approved payload into cache under existing exclusive store lease; installed native helper verified source and staged files before atomic marker change",
+      "apply_method": "administrator queued approved digest under request.lock, then invoked existing SYSTEM recovery task; original helper performed admission, replace, health and commit"
+    },
+    "peer": {
+      "machine": "PC9950",
+      "installation": "C:\\Program Files\\NearDeskTest",
+      "service": {
+        "Name": "NearDeskTest",
+        "State": "Running",
+        "ProcessId": 120684,
+        "PathName": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+      },
+      "processes": [
+        {
+          "ProcessId": 120684,
+          "SessionId": 0,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --service"
+        },
+        {
+          "ProcessId": 112464,
+          "SessionId": 1,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --server"
+        },
+        {
+          "ProcessId": 113412,
+          "SessionId": 1,
+          "ExecutablePath": "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+          "CommandLine": "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --tray"
+        }
+      ],
+      "loaded_dlls": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 120684,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 112464,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 113412,
+          "sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A"
+        }
+      ],
+      "host_phase": "committed",
+      "health": [
+        {
+          "release_digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+          "pid": 112464,
+          "ready_unix": 1791672615,
+          "host_version": "1.5.3"
+        }
+      ],
+      "result": {
+        "completed_unix": 1791672566,
+        "error": null,
+        "state": "applied"
+      },
+      "installed_bundle_verification": {
+        "previous_version": "1.5.2",
+        "viewers": [],
+        "verified": {
+          "digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+          "enrolled": false,
+          "sequence": 4,
+          "version": "1.5.3"
+        },
+        "utc": "2026-10-10T22:56:55.8330194Z",
+        "native_exit": 0,
+        "connections": [],
+        "phase": "committed",
+        "computer": "PC9950"
+      },
+      "helper_sha256": "8a2c0d53f0054de3a880a8252f78750bb834cfca5b2b85d71e81efb4d66b895f",
+      "staging_method": "existing service completed automatic download; attempted LAN staging never acquired its store lease",
+      "apply_method": "administrator queued approved digest under request.lock, then invoked existing SYSTEM recovery task; original helper performed admission, replace, health and commit"
+    }
+  },
+  "local_staging_native_verification": {
+    "source_verification": {
+      "digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+      "enrolled": false,
+      "sequence": 4,
+      "version": "1.5.3"
+    },
+    "files": 95,
+    "staged_verification": {
+      "digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+      "enrolled": false,
+      "sequence": 4,
+      "version": "1.5.3"
+    },
+    "method": "administrator cache staging under existing store lease; installed helper verified source and staged bundle",
+    "staged": true,
+    "utc": "2026-10-10T22:54:43.5641855Z"
+  },
+  "temporary_task_cleanup": {
+    "last_result": 1,
+    "removed": "NearDeskTest-stage-approved-153-20261011",
+    "service": "Running",
+    "recovery_task_present": true
+  },
+  "connection": [
+    {
+      "LocalAddress": "192.168.0.96",
+      "LocalPort": 11618,
+      "RemoteAddress": "192.168.0.130",
+      "RemotePort": 21118,
+      "State": 5,
+      "OwningProcess": 9780
+    }
+  ],
+  "viewer_log_evidence": [
+    "flutter: EventToUI_Texture display:0, gpuTexture:false",
+    "flutter: setTextureType: display=0, isGpuTexture=false"
+  ],
+  "limits": [
+    "UI automation unavailable: failed to launch codex app-server (os error 3). No claim to have observed the FPS caption or absence of rectangles in 1.5.3.",
+    "Peer automatic download completed after transient network failures; local automatic download did not complete and used verified administrator cache staging.",
+    "Update activation used the protected helper request, not a UI button; UI button behavior is not covered.",
+    "Previous 1.5.2 is retained by the host journal; actual rollback was not exercised.",
+    "Same-timestamp keyframe recovery defect fixed by this build is not established as the original rectangle cause."
+  ],
+  "regression_surface_this_turn": [
+    {
+      "path": "server:/srv/neardesk/updates",
+      "change": "Published three new content objects, archived signed sequence 4 and atomically switched current manifest",
+      "necessity": "User-approved release of the tested 1.5.3 artifact"
+    },
+    {
+      "path": "local:C:\\Program Files\\NearDeskTest",
+      "change": "Verified cache staging, existing helper applied full signed host package and restarted this service",
+      "necessity": "Install FPS idle semantics on controller; automatic download remained incomplete"
+    },
+    {
+      "path": "peer:C:\\Program Files\\NearDeskTest",
+      "change": "Service downloaded signed package; existing helper applied it and restarted this service",
+      "necessity": "Install explicit capture idle metadata on controlled endpoint"
+    },
+    {
+      "path": "docs/diagnostics/2026-10-10-capacity-fps/README.md and validation-release-1.5.3-20261011.json",
+      "change": "Record publication, installation and unresolved visual acceptance",
+      "necessity": "Keep measured deployment evidence separate from local candidate status"
+    },
+    {
+      "path": "../工具/update-server/README.md",
+      "change": "Add 1.5.3 deployment outcome and explicit test limits",
+      "necessity": "Update shared release status without claiming successful automatic download on both machines"
+    }
+  ],
+  "implementation_regression_surface_reference": "validation-idle-candidate.json",
+  "product_source_changed_this_turn": false,
+  "evidence_directory": "nearDesk/target/publish-153-20261011",
+  "viewer_verified": {
+    "temporary_task_present": false,
+    "started": "2026-10-10T22:56:22.9678455Z",
+    "pid": 9780,
+    "library_sha256": "3BA261C6500502D343A384C8047D4D8A05FEB0A8888374975B179327BD3ECE5A",
+    "tcp": [
+      {
+        "RemoteAddress": "192.168.0.130",
+        "RemotePort": 21118,
+        "State": 5
+      }
+    ],
+    "library": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+    "responding": true
+  },
+  "launcher_wrapper": {
+    "result": "PowerShell subprocess output wait timed out after 180 seconds",
+    "application_result": "Independent check after wrapper termination confirms viewer PID 9780 responding, new DLL loaded and TCP connection established"
+  },
+  "user_feedback_20261011": {
+    "rectangles": "not observed by user",
+    "dragging_fps_reading": "approximately 40 FPS",
+    "after_5_seconds_idle_fps_reading": 33,
+    "idle_caption": "not yet confirmed",
+    "recorded_utc": "2026-10-10T23:03:13.415437+00:00"
+  }
+}

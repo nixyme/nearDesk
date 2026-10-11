@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+// 需求02（免费版每天 30 分钟被控时长）自 2026-09-30 起暂时禁用：产品形态未定，
+// 限时不应干扰测试与验收。计费、拒绝与测试代码原样保留，改回 false 即整体恢复。
+pub const FREE_LIMIT_DISABLED: bool = true;
+
 pub const DAILY_FREE_LIMIT_SECS: u64 = 30 * 60;
 const OPTION_LICENSE_TYPE: &str = "license-type";
 const OPTION_FREE_USAGE: &str = "free-usage";
@@ -130,7 +134,7 @@ fn flush(record: &str) {
 
 // 会话建立时调用：收费版直接放行；免费版在当日预算耗尽时拒绝。
 pub fn try_start_session() -> ResultType<()> {
-    if is_pro() {
+    if FREE_LIMIT_DISABLED || is_pro() {
         return Ok(());
     }
     let date = today();
@@ -150,7 +154,7 @@ pub fn try_start_session() -> ResultType<()> {
 // 由持有 ActiveSessionGuard 的连接每秒调用一次。多个并行会话都调用时，
 // 墙钟去重保证同一秒只结算一次（第二次调用 elapsed < 1s，结算 0 秒）。
 pub fn on_second_tick() -> Tick {
-    if is_pro() {
+    if FREE_LIMIT_DISABLED || is_pro() {
         return Tick::Pro;
     }
     let date = today();

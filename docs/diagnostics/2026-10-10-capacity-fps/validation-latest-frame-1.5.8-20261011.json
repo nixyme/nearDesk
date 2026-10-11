@@ -1,0 +1,622 @@
+{
+  "request": "Dragging feels delayed; discard outdated pictures to preserve responsiveness.",
+  "previous_feedback": {
+    "version": "1.5.7",
+    "idle_numeric_reading": "User confirmed previous 46 FPS remains after 10 seconds idle. Exact idle caption not confirmed.",
+    "dragging": "User reports unsmooth movement and obvious delay. No confirmed timestamp for a controlled 20-second drag in this trace."
+  },
+  "baseline_trace": {
+    "path": "nearDesk/target/drag-latency-157-20261011",
+    "analysis": {
+      "shutdown_tail_frames": 2,
+      "matched_episodes": 4,
+      "packets_per_episode": [
+        8,
+        1570,
+        2887,
+        977
+      ],
+      "active_seconds": 199,
+      "active_frames": 4455,
+      "active_average_fps": 22.39,
+      "changed_per_second": [
+        34,
+        22,
+        22,
+        52,
+        22,
+        21,
+        21,
+        20,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        20,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        23,
+        21,
+        21,
+        35,
+        42,
+        22,
+        38,
+        57,
+        38,
+        38,
+        37,
+        33,
+        22,
+        21,
+        21,
+        24,
+        35,
+        27,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        22,
+        21,
+        21,
+        22,
+        21,
+        22,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        22,
+        22,
+        21,
+        21,
+        22,
+        21,
+        22,
+        22,
+        21,
+        21,
+        22,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        21,
+        21,
+        20,
+        22,
+        21,
+        21,
+        23,
+        21,
+        22,
+        21,
+        21,
+        22,
+        22,
+        21,
+        23,
+        21,
+        21,
+        21,
+        21,
+        22,
+        21,
+        21,
+        22,
+        20
+      ],
+      "received": 4455,
+      "decoded": 4440,
+      "submitted": 4440,
+      "cost_ms": {
+        "encode_and_conversion": {
+          "n": 4455,
+          "p50": 21,
+          "p90": 22,
+          "p95": 22,
+          "max": 29,
+          "mean": 19.67
+        },
+        "send": {
+          "n": 4455,
+          "p50": 0,
+          "p90": 1,
+          "p95": 1,
+          "max": 92,
+          "mean": 0.21
+        },
+        "receive_queue_and_decode": {
+          "n": 4440,
+          "p50": 12,
+          "p90": 18,
+          "p95": 23,
+          "max": 178,
+          "mean": 14.42
+        },
+        "ui_handoff": {
+          "n": 4440,
+          "p50": 2,
+          "p90": 4,
+          "p95": 4,
+          "max": 8,
+          "mean": 2.61
+        },
+        "receive_to_ui": {
+          "n": 4440,
+          "p50": 15,
+          "p90": 21,
+          "p95": 27,
+          "max": 182,
+          "mean": 17.03
+        }
+      },
+      "notes": [
+        "Episode boundaries are resets of encoded PTS; exact sent/received PTS sequences match apart from the explicitly counted shutdown tail; final host second is excluded.",
+        "Active interval is longest consecutive whole host-monotonic seconds with >=20 changed captures, including any refresh boundary.",
+        "T0 starts after capture; T3->T4 includes receive queue; T5 is UI submission, not presentation.",
+        "No cross-machine absolute timing comparison. Synchronous trace writes add overhead."
+      ]
+    },
+    "classification": "Unlabelled continuous desktop activity, including brief faster changes. The 199-second aggregate is NOT a controlled drag FPS measurement.",
+    "queue_wait_lower_bound_max_ms": 123,
+    "fast_interval": "At host monotonic second 66, 57 captured/decoded/submitted frames; receive-to-UI submission P50/P90/max 42/92/102 ms.",
+    "limits": [
+      "T0 follows capture, T5 precedes actual display presentation. Input latency was not measured.",
+      "No synchronized cross-machine absolute latency.",
+      "PTS resets show encoder restarts; exact reason of each restart was not independently logged.",
+      "Sampling writes incur overhead; only bounded evidence, not a general frame-rate claim."
+    ],
+    "cleanup": "Both original service environments restored; services running and traces no longer growing; ordinary test connection was restored."
+  },
+  "implementation": {
+    "queue": "Windows with hwcodec admits same-display HEVC into the existing at-most-four-message batch; all reference packets remain ordered.",
+    "display": "Windows HEVC RAM decode performs reference decodes but converts only the final packet to RGB. Existing VRAM multi-packet decode retains its final texture.",
+    "overload": "Existing 100-ms pending-age, byte/count limits and keyframe recovery remain in effect. No arbitrary inter-frame removal.",
+    "recording": "Existing protected queue entries are not merged; recording and reset FIFO boundaries preserved."
+  },
+  "regression_surface": [
+    {
+      "file": "src/client/video_queue.rs",
+      "path": "Windows hwcodec HEVC live-view dequeue",
+      "necessity": "Admit HEVC into latest-picture batching instead of replaying every queued picture; other codecs and unsupported platforms retain old gating."
+    },
+    {
+      "file": "libs/scrap/src/common/hwcodec.rs",
+      "path": "New Windows RAM decode_batch_to_rgb method",
+      "necessity": "Decode each dependency while avoiding RGB conversion for pictures that will not be shown; existing single-packet method stays intact."
+    },
+    {
+      "file": "libs/scrap/src/common/codec.rs",
+      "path": "Windows HEVC RAM dispatch with multiple packets",
+      "necessity": "Thin hook selects new batch conversion; H264 and single-packet dispatch stay unchanged."
+    },
+    {
+      "file": "src/client/video_queue_tests.rs",
+      "path": "Two Windows hwcodec regressions",
+      "necessity": "Protect packet order, batch limit and recording/reset command boundaries."
+    }
+  ],
+  "tests": {
+    "red": "50 passed, 2 new HEVC regressions failed; earlier non-isolated runner also failed a temp-file permission test, eliminated with dedicated TMP/TEMP.",
+    "green": "52 passed, 0 failed.",
+    "feature_off": "51 passed, including HEVC packets staying separate when native feature disabled.",
+    "codec": "13 passed, 1 explicit benchmark ignored.",
+    "real_stream": {
+      "notes": "Recorded HEVC I444 stream through production Windows RAM decoder. Timing excludes byte comparison and UI presentation. No live drag latency claim.",
+      "output_size": [
+        3840,
+        2160
+      ],
+      "runs": [
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 59507,
+            "p90_us": 70085
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 43172,
+            "p90_us": 50140
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 0
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 45959,
+            "p90_us": 49960
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 62293,
+            "p90_us": 69913
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 1
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 58317,
+            "p90_us": 66165
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 45333,
+            "p90_us": 53633
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 2
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": true,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 46838,
+            "p90_us": 50690
+          },
+          "decoded_packets": 90,
+          "displayed": 23,
+          "round": 3
+        },
+        {
+          "all_final_pixels_equal": true,
+          "batch": false,
+          "cost_per_group": {
+            "n": 21,
+            "p50_us": 61111,
+            "p90_us": 72744
+          },
+          "decoded_packets": 90,
+          "displayed": 90,
+          "round": 3
+        }
+      ],
+      "source_packets": 90
+    },
+    "probe_note": "In-memory isolated codec profile worked; optional profile directory creation logged a failure. No NearDeskTest settings changed. Initial external probe failed linking an unnecessary hash dependency; final probe compares bytes directly."
+  },
+  "build": {
+    "passed": true,
+    "elapsed": "3m46s",
+    "existing_root_warnings": 29,
+    "features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ],
+    "before_after_source_equal": true,
+    "file_count": 1382
+  },
+  "candidate": {
+    "version": "1.5.8",
+    "sequence": 10,
+    "digest": "2a45aeb83a97f3880e5de4760b294748e3e0e1651e35071d026f5366d425ece3",
+    "manifest_sha256": "aa5129baf88060b573c2ae2e4f9f6f106e59409c512a16d33d47dd247a57e53a",
+    "dll_sha256": "6bc7971ff57b1915f45cb7c7693802457ce1ce36a0ded4c38251c59ae0f779bc",
+    "source_sha256": "cad45f33deb24d6289030a7f73f3bd66d3393c7fbbb8dd895a17296eea350222",
+    "zip_sha256": "0ba12a77f7c5346991e0e2edcfbaff5d4d239f2845f5167061539d8c784be62a",
+    "zip_bytes": 36030946
+  },
+  "abandoned_local_candidate": {
+    "published": false,
+    "reason": "Initial local manifest enumeration ran before asynchronous directory copy completed; 7 files were omitted. Discovered by full manifest comparison before verification or publication. Sequence 9 abandoned; verified full 95-file package is signed at sequence 10.",
+    "files_omitted": 7
+  },
+  "publication": {
+    "sequence": 10,
+    "uploaded_objects": 1,
+    "manifest_sha256": "aa5129baf88060b573c2ae2e4f9f6f106e59409c512a16d33d47dd247a57e53a",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installation": {
+    "status": "committed_both",
+    "local": {
+      "previous_version": "1.5.7",
+      "viewers": [],
+      "verified": {
+        "digest": "2a45aeb83a97f3880e5de4760b294748e3e0e1651e35071d026f5366d425ece3",
+        "enrolled": false,
+        "sequence": 10,
+        "version": "1.5.8"
+      },
+      "utc": "2026-10-11T02:05:34.0969851Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "DESKTOP-TAO"
+    },
+    "peer": {
+      "previous_version": "1.5.7",
+      "viewers": [],
+      "verified": {
+        "digest": "2a45aeb83a97f3880e5de4760b294748e3e0e1651e35071d026f5366d425ece3",
+        "enrolled": false,
+        "sequence": 10,
+        "version": "1.5.8"
+      },
+      "utc": "2026-10-11T02:06:24.6334246Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "PC9950"
+    },
+    "peer_deferral": "Initial request remained before transaction; after idle test service was stopped to release background downloader, original helper retried and committed. No rollback/quarantine records edited.",
+    "loaded_dll_sha256": "6bc7971ff57b1915f45cb7c7693802457ce1ce36a0ded4c38251c59ae0f779bc",
+    "services_running": true,
+    "ordinary_connection_restored": true,
+    "sample_cleanup": [
+      {
+        "trace_size": 1297858,
+        "service": "Running",
+        "dll_sha": "6bc7971ff57b1915f45cb7c7693802457ce1ce36a0ded4c38251c59ae0f779bc",
+        "instrumentation_configured": false,
+        "computer": "DESKTOP-TAO",
+        "utc": "2026-10-11T02:06:52.3148856Z",
+        "trace_not_growing": true
+      },
+      {
+        "trace_size": 1301530,
+        "service": "Running",
+        "dll_sha": "6bc7971ff57b1915f45cb7c7693802457ce1ce36a0ded4c38251c59ae0f779bc",
+        "instrumentation_configured": false,
+        "computer": "PC9950",
+        "utc": "2026-10-11T02:06:48.3374612Z",
+        "trace_not_growing": true
+      }
+    ]
+  },
+  "not_verified": [
+    "User still reports remaining drag latency. The completed 1.5.8 drag sample measures receive-to-UI-submission, not input-to-physical-display latency; mouse-release catch-up was not separately confirmed.",
+    "GPU presentation time and total input-to-display latency.",
+    "Stable 60 FPS and long-running absence of artifacts.",
+    "Updater UI button flow and fully automatic download completion."
+  ],
+  "git": "No commit or push; shared dirty checkout bound by source snapshot, not Git HEAD.",
+  "post_update_feedback": "User: 明显改善，但仍有延迟。 Perceived improvement confirmed; remaining latency investigation continues.",
+  "post_update_live_trace": {
+    "shutdown_tail_frames": 2,
+    "matched_episodes": 2,
+    "packets_per_episode": [
+      6,
+      3037
+    ],
+    "active_seconds": 24,
+    "active_frames": 1395,
+    "active_average_fps": 58.12,
+    "changed_per_second": [
+      60,
+      60,
+      60,
+      58,
+      60,
+      60,
+      55,
+      59,
+      60,
+      60,
+      60,
+      60,
+      55,
+      59,
+      60,
+      55,
+      58,
+      56,
+      60,
+      58,
+      57,
+      60,
+      57,
+      48
+    ],
+    "received": 1395,
+    "decoded": 1395,
+    "submitted": 1241,
+    "cost_ms": {
+      "encode_and_conversion": {
+        "n": 1395,
+        "p50": 14,
+        "p90": 15,
+        "p95": 15,
+        "max": 19,
+        "mean": 14.48
+      },
+      "send": {
+        "n": 1395,
+        "p50": 0,
+        "p90": 1,
+        "p95": 1,
+        "max": 2,
+        "mean": 0.31
+      },
+      "receive_queue_and_decode": {
+        "n": 1395,
+        "p50": 24,
+        "p90": 38,
+        "p95": 43,
+        "max": 63,
+        "mean": 25.33
+      },
+      "ui_handoff": {
+        "n": 1241,
+        "p50": 2,
+        "p90": 4,
+        "p95": 5,
+        "max": 9,
+        "mean": 2.73
+      },
+      "receive_to_ui": {
+        "n": 1241,
+        "p50": 26,
+        "p90": 35,
+        "p95": 37,
+        "max": 47,
+        "mean": 25.89
+      }
+    },
+    "notes": [
+      "Episode boundaries are resets of encoded PTS; exact sent/received PTS sequences match apart from the explicitly counted shutdown tail; final host second is excluded.",
+      "Active interval is longest consecutive whole host-monotonic seconds with >=45 changed captures, including any refresh boundary.",
+      "T0 starts after capture; T3->T4 includes receive queue; T5 is UI submission, not presentation.",
+      "No cross-machine absolute timing comparison. Synchronous trace writes add overhead."
+    ],
+    "user_confirmed": "Completed requested drag. User did not separately describe post-release picture catch-up.",
+    "submitted_average_fps": 51.71,
+    "decoded_but_not_presented": 154,
+    "cleanup": "Both instrumentation settings restored, services running, both traces stopped growing. Ordinary connection restarted."
+  }
+}

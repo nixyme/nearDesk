@@ -142,6 +142,10 @@ pub trait TraitCapturer {
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
 
+    /// Capture-event wait and source refresh limit for capacity measurement.
+    /// Unsupported backends report unknown rather than counting idle time as work.
+    fn capacity_capture_timing(&self) -> Option<(std::time::Duration, u32)> { None }
+
     /// Leave a forced GDI fallback and return to DXGI capture.
     fn cancel_gdi(&mut self) {}
 

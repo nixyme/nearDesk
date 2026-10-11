@@ -558,6 +558,14 @@ impl Connection {
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
     ) {
+        #[cfg(windows)]
+        let _update_activity = match crate::auto_update::activity::enter_operation() {
+            Ok(guard) => guard,
+            Err(error) => {
+                log::info!("connection deferred during update: {error}");
+                return;
+            }
+        };
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
@@ -788,7 +796,6 @@ impl Connection {
                 // decision has to be made per message, at the only point where the type is known.
                 _ = video_backlog.notified() => {
                     if video_backlog.take_overflow() {
-                        video_backlog.begin_flush();
                         // The drop is already a fact; whether the refresh is granted now or on the
                         // next window only changes when the picture heals, not whether it is wrong.
                         //
@@ -1157,21 +1164,12 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv(), if video_sender.is_idle() && rx.is_empty() => {
+                Some((instant, mut value)) = rx_video.recv(), if video_sender.can_start_video(!rx.is_empty()) => {
                     let bytes = super::video_backlog::encoded_video_bytes(&value);
-                    // A control message (`SwitchDisplay`) shares this channel to stay ordered against
-                    // video, so it is never discarded by a video backlog -- and it ends the flush,
-                    // because anything after it is newer than the backlog being discarded.
-                    let is_video = matches!(value.union, Some(message::Union::VideoFrame(_)));
-                    if is_video && video_backlog.should_discard_video() {
-                        // Stale predicted video: delivering it would only add latency, and without the
-                        // frame that was refused its predictor chain is broken anyway. The refresh
-                        // requested above is what makes the picture correct again.
+                    // Control messages remain ordered and do not repair prediction references.
+                    if video_backlog.should_discard_video(instant, &mut value) {
                         video_backlog.release(bytes);
                     } else {
-                        if !is_video {
-                            video_backlog.end_flush();
-                        }
                         // This frame leaves the queue, so its bytes go back to the budget. Released
                         // before the send because the send can fail and close the connection: the
                         // bytes must not stay counted against a queue that will never be drained
@@ -1188,7 +1186,7 @@ impl Connection {
                         }
                     }
                 },
-                Some((instant, value)) = rx.recv(), if video_sender.is_idle() => {
+                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(!rx_video.is_empty()) => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1293,6 +1291,12 @@ impl Connection {
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
+                    if video_backlog.refresh_pending()
+                        && conn.should_handle_render_broadcast_message()
+                        && video_backlog.claim_refresh(Instant::now())
+                    {
+                        conn.refresh_video_display(None);
+                    }
                     if last_recv_time.elapsed() >= SEC30 {
                         conn.on_close("Timeout", true).await;
                         break;
@@ -1304,6 +1308,12 @@ impl Connection {
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
                             target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            video_capacity_fps: if conn.view_camera { Default::default() } else { video_sender.capacity_fps() },
+                            video_capacity_state: if conn.view_camera { Default::default() } else {
+                                crate::video_capacity::host::states(std::time::Instant::now()).into_iter().map(|(display, state)| {
+                                    (display, VideoCapacityState { generation: state.generation, idle: state.idle, ..Default::default() })
+                                }).collect()
+                            },
                             ..Default::default()
                         });
                         if video_sender.is_idle() {

@@ -562,7 +562,7 @@ class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);
 
-  Widget _row(String info, String? value, {Color? rightColor}) {
+  Widget _row(String info, String? value, {Color? rightColor, int labelLines = 1}) {
     return Row(
       children: [
         Expanded(
@@ -570,7 +570,7 @@ class QualityMonitor extends StatelessWidget {
             child: AutoSizeText(info,
                 style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
                 textAlign: TextAlign.right,
-                maxLines: 1)),
+                maxLines: labelLines)),
         Spacer(flex: 1),
         Expanded(
             flex: 8,
@@ -595,7 +595,17 @@ class QualityMonitor extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                      Tooltip(
+                        message: '${translate('capacity_fps_tip')}\n'
+                            '${translate('Actual frame rate')}: ${qualityMonitorModel.data.fps ?? '-'} FPS'
+                            '${qualityMonitorModel.capacityAgeText.isEmpty ? '' : '\n${translate('Last estimate age')}: ${qualityMonitorModel.capacityAgeText} s'}',
+                        child: _row(
+                          qualityMonitorModel.capacityLabel,
+                          qualityMonitorModel.capacityText(
+                              View.of(context).display.refreshRate.floor()),
+                          labelLines: 2,
+                        ),
+                      ),
                       // let delay be 0 if fps is 0
                       _row(
                           "Delay",

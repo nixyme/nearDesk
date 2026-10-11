@@ -1,0 +1,44 @@
+//! Product constraint: signaling introduces peers; all session traffic uses direct paths.
+//! Transport preferences cannot override proxy/privacy intent or enable a relay fallback.
+
+use hbb_common::{bail, ResultType};
+
+pub(crate) const DIRECT_UNAVAILABLE: &str =
+    "No direct connection could be established; nearDesk does not use relays";
+
+pub(crate) fn require_direct(proxy: bool, relay_requested: bool) -> ResultType<()> {
+    if proxy {
+        bail!("nearDesk direct connections are unavailable while a proxy is configured");
+    }
+    if relay_requested {
+        bail!("This connection requires a relay, which nearDesk does not support");
+    }
+    Ok(())
+}
+
+/// Legacy WebSocket signaling marks its request force_relay even for full-ICE offers.
+/// Only an explicit full-ICE offer distinguishes that transport hint from privacy intent.
+pub(crate) fn remote_requires_relay(force_relay: bool, all_ice_offer: bool) -> bool {
+    force_relay && !all_ice_offer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_policy_never_bypasses_proxy_or_relay_intent() {
+        assert!(require_direct(false, false).is_ok());
+        assert!(require_direct(true, false).is_err());
+        assert!(require_direct(false, true).is_err());
+        assert!(require_direct(true, true).is_err());
+    }
+
+    #[test]
+    fn websocket_signaling_hint_requires_an_explicit_direct_offer() {
+        assert!(remote_requires_relay(true, false));
+        assert!(!remote_requires_relay(true, true));
+        assert!(!remote_requires_relay(false, false));
+        assert!(!remote_requires_relay(false, true));
+    }
+}

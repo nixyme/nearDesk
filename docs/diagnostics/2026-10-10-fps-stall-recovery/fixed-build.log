@@ -1,0 +1,429 @@
+warning: constant `MAPPING_REFRESH_INTERVAL` is never used
+  --> D:\projects\neardesk\nearDesk\target\fps-stall-snapshot\nearLink\crates\nearlink-engine\src\punch.rs:41:7
+   |
+41 | const MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `nearlink-engine` (lib) generated 1 warning
+warning: direct cast of function item into an integer
+  --> libs\base\src\platform\mod.rs:80:62
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as _);
+   |                                                              ^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as *const () as _);
+   |                                                              ++++++++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+  --> libs\hwcodec\build.rs:41:9
+   |
+41 |         ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+   |
+41 |         let _ = ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> libs\hwcodec\build.rs:310:9
+    |
+310 | /         [
+311 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+312 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+313 | |         ]
+314 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+310 |         let _ = [
+    |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> libs\hwcodec\build.rs:451:9
+    |
+451 | /         [
+452 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+453 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+454 | |         ]
+455 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+451 |         let _ = [
+    |         +++++++
+
+warning: `base` (lib) generated 1 warning (run `cargo fix --lib -p base` to apply 1 suggestion)
+warning: `nearlink-engine` (lib) generated 1 warning (1 duplicate)
+warning: `hwcodec` (build script) generated 3 warnings
+   Compiling hwcodec v0.7.1 (D:\projects\neardesk\nearDesk\target\fps-stall-snapshot\nearDesk\libs\hwcodec)
+warning: variable `codecID` should have a snake case name
+ --> libs\hwcodec\src\vram\inner.rs:7:5
+  |
+7 |     codecID: i32,
+  |     ^^^^^^^ help: convert the identifier to snake case: `codec_id`
+  |
+  = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:25:58
+   |
+25 |     unsafe extern "C" fn(device: *mut c_void, luid: i64, dataFormat: i32) -> *mut c_void;
+   |                                                          ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `outLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:36:5
+   |
+36 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:37:5
+   |
+37 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:38:5
+   |
+38 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:39:5
+   |
+39 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:40:5
+   |
+40 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:46:5
+   |
+46 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:47:5
+   |
+47 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:48:5
+   |
+48 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+warning: variable `outLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:52:5
+   |
+52 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:53:5
+   |
+53 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:54:5
+   |
+54 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:55:5
+   |
+55 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:56:5
+   |
+56 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:59:5
+   |
+59 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:60:5
+   |
+60 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:61:5
+   |
+61 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+   Compiling scrap v0.5.0 (D:\projects\neardesk\nearDesk\target\fps-stall-snapshot\nearDesk\libs\scrap)
+warning: `hwcodec` (lib) generated 18 warnings
+   Compiling rustdesk v1.5.0 (D:\projects\neardesk\nearDesk\target\fps-stall-snapshot\nearDesk)
+warning: unused import: `socket_client`
+  --> src\server.rs:22:5
+   |
+22 |     socket_client,
+   |     ^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `HwRamEncoderConfig` and `HwRamEncoder`
+  --> src\server\video_service.rs:39:22
+   |
+39 | use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
+   |                      ^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `VRamEncoderConfig`
+  --> src\server\video_service.rs:41:32
+   |
+41 | use scrap::vram::{VRamEncoder, VRamEncoderConfig};
+   |                                ^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `Quality` and `aom::AomEncoderConfig`
+  --> src\server\video_service.rs:45:5
+   |
+45 |     aom::AomEncoderConfig,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+46 |     codec::{Encoder, EncoderCfg, Quality},
+   |                                  ^^^^^^^
+
+warning: unused import: `net::SocketAddr`
+ --> src\common.rs:4:5
+  |
+4 |     net::SocketAddr,
+  |     ^^^^^^^^^^^^^^^
+
+warning: unused import: `is_installed`
+  --> src\common.rs:40:69
+   |
+40 |     ui_interface::{get_api_server as ui_get_api_server, get_option, is_installed, set_option},
+   |                                                                     ^^^^^^^^^^^^
+
+warning: unused import: `bail`
+  --> src\ui_cm_interface.rs:23:16
+   |
+23 |     allow_err, bail,
+   |                ^^^^
+
+warning: unused import: `base::config::keys`
+  --> src\transport_composition.rs:36:5
+   |
+36 | use base::config::keys;
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `option2bool`
+  --> src\transport_composition.rs:37:26
+   |
+37 | use hbb_common::config::{option2bool, Config};
+   |                          ^^^^^^^^^^^
+
+warning: unused import: `std::collections::BTreeMap`
+  --> src\sync\diff.rs:22:5
+   |
+22 | use std::collections::BTreeMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `PathBuf`
+  --> src\sync\session.rs:12:23
+   |
+12 | use std::path::{Path, PathBuf};
+   |                       ^^^^^^^
+
+warning: unused import: `BLOCK_SIZE`
+  --> src\sync\session.rs:18:26
+   |
+18 | use super::{apply, diff, BLOCK_SIZE};
+   |                          ^^^^^^^^^^
+
+warning: unused import: `OnceLock`
+  --> src\sync\wire_client.rs:10:24
+   |
+10 | use std::sync::{Mutex, OnceLock};
+   |                        ^^^^^^^^
+
+warning: unused import: `Encoder`
+  --> src\encoder_composition.rs:30:13
+   |
+30 |     codec::{Encoder, EncoderCfg},
+   |             ^^^^^^^
+
+warning: unused import: `std::path::Path`
+  --> src\encoder_composition.rs:34:5
+   |
+34 | use std::path::Path;
+   |     ^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `hbb_common::base64::encode`: Use Engine::encode
+   --> src\hbbs_http\sync.rs:188:52
+    |
+188 |                         hash = hbb_common::base64::encode(&res[..]);
+    |                                                    ^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: variable does not need to be mutable
+   --> src\server\terminal_helper.rs:846:9
+    |
+846 |     let mut input_pipe = open_pipe(input_pipe_name, true)?;
+    |         ----^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src\server\terminal_helper.rs:847:9
+    |
+847 |     let mut output_pipe = open_pipe(output_pipe_name, false)?;
+    |         ----^^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\flutter_ffi.rs:1043:9
+     |
+1043 |     let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
+     |         ----^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src\tray.rs:64:9
+   |
+64 |     let mut event_loop = EventLoopBuilder::new().build();
+   |         ----^^^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: value assigned to `first` is never read
+   --> src\conversation.rs:109:21
+    |
+109 |     let mut first = true;
+    |                     ^^^^ this value is reassigned later and never used
+...
+113 |         first = set.insert(id.to_string());
+    |         ---------------------------------- `first` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MOUSE_MOVE_PROTECTION_TIMEOUT` is never used
+   --> src\server\input_service.rs:535:7
+    |
+535 | const MOUSE_MOVE_PROTECTION_TIMEOUT: Duration = Duration::from_millis(1_000);
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MOUSE_ACTIVE_DISTANCE` is never used
+   --> src\server\input_service.rs:537:7
+    |
+537 | const MOUSE_ACTIVE_DISTANCE: i32 = 5;
+    |       ^^^^^^^^^^^^^^^^^^^^^
+
+warning: associated items `new`, `flushing`, and `overflowed` are never used
+   --> src\server\video_backlog.rs:123:12
+    |
+122 | impl VideoBacklog {
+    | ----------------- associated items in this implementation
+123 |     pub fn new(max_bytes: usize) -> Arc<Self> {
+    |            ^^^
+...
+226 |     pub fn flushing(&self) -> bool {
+    |            ^^^^^^^^
+...
+234 |     pub fn overflowed(&self) -> bool {
+    |            ^^^^^^^^^^
+
+warning: function `with_quality_boost` is never used
+    --> src\server\video_service.rs:1708:4
+     |
+1708 | fn with_quality_boost<R>(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: field `idle_counter` is never read
+    --> src\client\io_loop.rs:2520:5
+     |
+2517 | struct FpsControl {
+     |        ---------- field in this struct
+...
+2520 |     idle_counter: usize,
+     |     ^^^^^^^^^^^^
+     |
+     = note: `FpsControl` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `state` is never used
+   --> src\common\ipv6_probe.rs:253:15
+    |
+253 | pub(crate) fn state() -> Ipv6State {
+    |               ^^^^^
+
+warning: type alias `Children` is never used
+  --> src\ui_interface.rs:36:10
+   |
+36 | pub type Children = Arc<Mutex<(bool, HashMap<(String, String), Child>)>>;
+   |          ^^^^^^^^
+
+warning: method `message` is never used
+    --> src\ui_interface.rs:1066:12
+     |
+1065 | impl DeployResult {
+     | ----------------- method in this implementation
+1066 |     pub fn message(&self) -> String {
+     |            ^^^^^^^
+
+warning: function `create_http_client_async_with_url` is never used
+   --> src\hbbs_http\http_client.rs:260:14
+    |
+260 | pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: calls to `std::mem::drop` with a reference instead of an owned value does nothing
+   --> src\server\video_qos.rs:725:17
+    |
+725 |                 drop(user);
+    |                 ^^^^^----^
+    |                      |
+    |                      argument has type `&mut server::video_qos::UserData`
+    |
+    = note: `#[warn(dropping_references)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+    |
+725 -                 drop(user);
+725 +                 let _ = user;
+    |
+
+warning: calls to `std::mem::drop` with a reference instead of an owned value does nothing
+   --> src\server\video_qos.rs:734:9
+    |
+734 |         drop(user);
+    |         ^^^^^----^
+    |              |
+    |              argument has type `&mut server::video_qos::UserData`
+    |
+help: use `let _ = ...` to ignore the expression or result
+    |
+734 -         drop(user);
+734 +         let _ = user;
+    |
+
+warning: `rustdesk` (lib) generated 32 warnings (run `cargo fix --lib -p rustdesk` to apply 19 suggestions)
+    Finished `release` profile [optimized] target(s) in 3m 22s

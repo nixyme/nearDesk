@@ -1,0 +1,12 @@
+{
+  "service": "Running",
+  "environment": [
+    "RUSTDESK_APP_NAME=NearDeskTest",
+    "NEARDESK_TRANSPORT=nearlink",
+    "DEV_AUTO_ACCEPT_INCOMING=1"
+  ],
+  "test_task_absent": true,
+  "stimulus_absent": true,
+  "host_trace_length": 1736834,
+  "utc": "2026-10-09T14:48:00.2310994Z"
+}

@@ -53,37 +53,55 @@ impl SyncReport {
 }
 
 /// Runs one full sync round for `pair` using `peer`. Idempotent: a converged folder
-/// produces an empty report. The `"sync"`-suffix index is the fingerprint cache, the
+/// produces an empty report. The `"sync"`-suffix index is the last completed local scan, the
 /// `"agreed"`-suffix one the last consensus — see [`diff::diff`].
 pub fn sync_folder(pair: &SyncPair, peer: &mut dyn SyncPeer, tag: &str) -> SyncReport {
-    let root = Path::new(&pair.local_root);
     let mut report = SyncReport::default();
-    let Ok(theirs) = peer.folder_index(&pair.remote_root) else {
-        report
-            .errors
-            .push(format!("failed to fetch index for {}", pair.remote_root));
-        return report;
-    };
-    let cached = scan::load_index(root, "sync");
-    let rules = IgnoreRules::from_folder(root);
-    let mine = scan::scan(root, Some(&cached), &rules);
-    let agreement = scan::load_index(root, "agreed");
+    if let Err(e) = run_round(pair, peer, tag, &mut report) {
+        report.errors.push(format!("sync round: {e:#}"));
+    }
+    report
+}
+
+fn run_round(
+    pair: &SyncPair,
+    peer: &mut dyn SyncPeer,
+    tag: &str,
+    report: &mut SyncReport,
+) -> ResultType<()> {
+    #[cfg(windows)]
+    let _update_activity = crate::auto_update::activity::enter_operation()?;
+    let root = Path::new(&pair.local_root);
+    let theirs = peer.folder_index(&pair.remote_root)?;
+    theirs.validate()?;
+    let rules = IgnoreRules::from_folder(root)?;
+    let mine = scan::scan(root, &rules)?;
+    let agreement = scan::load_index(root, "agreed")?;
     let plan = diff::diff(&mine, &theirs, &agreement);
 
+    let mut unprotected_conflicts = HashSet::new();
     for c in &plan.conflicts {
         let Ok(target) = apply::safe_join(root, &c.path) else {
-            report.errors.push(format!("conflict path escapes root: {}", c.path));
+            report
+                .errors
+                .push(format!("conflict path escapes root: {}", c.path));
+            unprotected_conflicts.insert(c.path.as_str());
             continue;
         };
         if c.winner == "theirs" {
             // The incoming copy wins; keep our loser as a conflict file before landing
             // overwrites it.
             match apply::keep_conflict_copy(&target, &pair.peer_id) {
-                Ok(Some(saved)) => report
-                    .conflicts
-                    .push(format!("{} -> {}", c.path, saved.display())),
+                Ok(Some(saved)) => {
+                    report
+                        .conflicts
+                        .push(format!("{} -> {}", c.path, saved.display()))
+                }
                 Ok(None) => {} // no local copy to protect
-                Err(e) => report.errors.push(format!("conflict copy {}: {e}", c.path)),
+                Err(e) => {
+                    report.errors.push(format!("conflict copy {}: {e}", c.path));
+                    unprotected_conflicts.insert(c.path.as_str());
+                }
             }
         } else {
             // Our copy already won by mtime; nothing to fetch. Still record it.
@@ -99,33 +117,36 @@ pub fn sync_folder(pair: &SyncPair, peer: &mut dyn SyncPeer, tag: &str) -> SyncR
     }
 
     for pull in &plan.pulls {
-        match pull_file(root, &pair.remote_root, pull, peer, tag, &mut report) {
+        if unprotected_conflicts.contains(pull.path.as_str()) {
+            continue;
+        }
+        match pull_file(root, &pair.remote_root, pull, peer, tag, report) {
             true => report.files_pulled += 1,
             false => {
-                report.errors.push(format!("incomplete pull: {}", pull.path));
-                let partial = apply::partial_path(
-                    &apply::safe_join(root, &pull.path).unwrap_or_else(|_| root.to_path_buf()),
-                    tag,
-                );
-                let _ = std::fs::remove_file(partial);
+                report
+                    .errors
+                    .push(format!("incomplete pull: {}", pull.path));
+                if let Ok(target) = apply::safe_join(root, &pull.path) {
+                    let _ = std::fs::remove_file(apply::partial_path(&target, tag));
+                }
             }
         }
     }
 
-    // Bookkeeping: refresh the fingerprint cache from disk (landing changed files), and
+    // Bookkeeping: observe disk again (landing changed files), and
     // on a clean round record the consensus. v1 consensus = peer's view overlaid with
     // local-only files (the peer's own round converges those); a failed round keeps the
     // old agreement so nothing is silently forgotten.
-    let refreshed = scan::scan(root, None, &rules);
-    let _ = scan::store_index(root, &refreshed, "sync");
+    let refreshed = scan::scan(root, &rules)?;
+    scan::store_index(root, &refreshed, "sync")?;
     if report.ok() {
         let mut merged = theirs.clone();
         for (p, e) in refreshed.files {
             merged.files.entry(p).or_insert(e);
         }
-        let _ = scan::store_index(root, &merged, "agreed");
+        scan::store_index(root, &merged, "agreed")?;
     }
-    report
+    Ok(())
 }
 
 fn pull_file(
@@ -139,6 +160,12 @@ fn pull_file(
     let Ok(target) = apply::safe_join(root, &pull.path) else {
         return false;
     };
+    if super::blocks::validate(pull.size, &pull.peer_blocks).is_err() {
+        return false;
+    }
+    if pull.size == 0 && apply::write_block(&target, tag, 0, &[], 0).is_err() {
+        return false;
+    }
     let needed: HashSet<usize> = pull.needed_block_ids.iter().copied().collect();
     // Delta pulls keep the unchanged blocks from the local copy: seed the partial with
     // the current file, then overwrite only the fetched blocks on top. Without this the
@@ -185,9 +212,8 @@ mod tests {
     impl SyncPeer for LocalPeer {
         fn folder_index(&mut self, remote_root: &str) -> ResultType<FolderIndex> {
             assert_eq!(remote_root, self.root.to_string_lossy());
-            let previous = scan::load_index(&self.root, "sync");
-            let rules = IgnoreRules::from_folder(&self.root);
-            Ok(scan::scan(&self.root, Some(&previous), &rules))
+            let rules = IgnoreRules::from_folder(&self.root)?;
+            Ok(scan::scan(&self.root, &rules)?)
         }
 
         fn read_block(
@@ -214,10 +240,8 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             let n = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "nd-sync-s2-{name}-{}-{n}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("nd-sync-s2-{name}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -250,6 +274,73 @@ mod tests {
         )
     }
 
+    #[test]
+    fn empty_files_converge_without_requesting_a_nonexistent_block() {
+        let a = TempDir::new("empty-a");
+        let b = TempDir::new("empty-b");
+        b.write("empty.txt", b"");
+        let (p, mut peer) = pair(&a, &b);
+        let report = sync_folder(&p, &mut peer, "t");
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.files_pulled, 1);
+        assert_eq!(*peer.requests.borrow(), 0);
+        assert_eq!(std::fs::read(a.0.join("empty.txt")).unwrap(), b"");
+        assert!(sync_folder(&p, &mut peer, "t").ok());
+    }
+
+    #[test]
+    fn failed_peer_scan_does_not_propagate_deletions_or_advance_agreement() {
+        let a = TempDir::new("scan-failure-a");
+        let b = TempDir::new("scan-failure-b");
+        b.write("keep.txt", b"keep");
+        let (p, mut peer) = pair(&a, &b);
+        assert!(sync_folder(&p, &mut peer, "t").ok());
+        let agreement = scan::load_index(&a.0, "agreed").unwrap();
+        std::fs::remove_file(b.0.join("keep.txt")).unwrap();
+        // The peer's ignore rules are unreadable; its partial observation must never become a diff.
+        std::fs::create_dir(b.0.join(super::super::IGNORE_FILE)).unwrap();
+        let report = sync_folder(&p, &mut peer, "t");
+        assert!(!report.ok());
+        assert_eq!(report.deleted, 0);
+        assert_eq!(std::fs::read(a.0.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(scan::load_index(&a.0, "agreed").unwrap(), agreement);
+    }
+
+    #[test]
+    fn persistence_failure_reports_failure_and_preserves_agreement() {
+        struct FailingCommitPeer {
+            peer: LocalPeer,
+            cache_path: PathBuf,
+        }
+        impl SyncPeer for FailingCommitPeer {
+            fn folder_index(&mut self, root: &str) -> ResultType<FolderIndex> {
+                self.peer.folder_index(root)
+            }
+            fn read_block(&mut self, root: &str, path: &str, id: usize) -> ResultType<Vec<u8>> {
+                std::fs::create_dir_all(&self.cache_path)?;
+                self.peer.read_block(root, path, id)
+            }
+        }
+        let a = TempDir::new("commit-a");
+        let b = TempDir::new("commit-b");
+        b.write("incoming", b"data");
+        let (p, peer) = pair(&a, &b);
+        let agreement = FolderIndex::default();
+        scan::store_index(&a.0, &agreement, "agreed").unwrap();
+        let name = a.0.file_name().unwrap().to_string_lossy();
+        let mut peer = FailingCommitPeer {
+            peer,
+            cache_path: a.0.join(format!(".{name}.sync-index-sync.json")),
+        };
+        let report = sync_folder(&p, &mut peer, "t");
+        assert!(
+            !report.ok(),
+            "failed persistence must fail the round: {report:?}"
+        );
+        assert_eq!(report.files_pulled, 1);
+        assert_eq!(scan::load_index(&a.0, "agreed").unwrap(), agreement);
+    }
+
     fn bump_mtime(path: &std::path::PathBuf, secs: u64) {
         let t = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
         set_mtime(path, t).unwrap();
@@ -261,7 +352,7 @@ mod tests {
         #[repr(C)]
         struct FileTime(i32, i32);
         let unix_offset: i64 = 11_644_473_600 * 10_000_000; // 100ns ticks between 1601 and 1970
-        // FILETIME counts 100ns ticks from 1601: unix ticks PLUS the epoch distance.
+                                                            // FILETIME counts 100ns ticks from 1601: unix ticks PLUS the epoch distance.
         let ticks = t
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_nanos() as i64 / 100).saturating_add(unix_offset))
@@ -273,7 +364,8 @@ mod tests {
         if handle == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        let ok = unsafe { set_file_time(handle, &ft as *const FileTime as *const core::ffi::c_void) };
+        let ok =
+            unsafe { set_file_time(handle, &ft as *const FileTime as *const core::ffi::c_void) };
         unsafe { close_handle(handle) };
         if ok == 0 {
             Err(std::io::Error::last_os_error())
@@ -351,7 +443,10 @@ mod tests {
         assert!(r1.ok(), "{r1:?}");
         assert_eq!(r1.files_pulled, 3);
         assert_eq!(std::fs::read(a.0.join("big.bin")).unwrap(), big);
-        assert_eq!(std::fs::read(a.0.join("sub/nested.txt")).unwrap(), b"nested");
+        assert_eq!(
+            std::fs::read(a.0.join("sub/nested.txt")).unwrap(),
+            b"nested"
+        );
         assert_eq!(r1.blocks_pulled, 4 + 1 + 1, "{r1:?}");
 
         // Converged: a second round is a no-op.
@@ -386,7 +481,10 @@ mod tests {
         // Round 1 converges both existing files and records the consensus.
         let r1 = sync_folder(&p, &mut peer, "t");
         assert!(r1.ok(), "{r1:?}");
-        assert_eq!(std::fs::read(a.0.join("contested.txt")).unwrap(), b"peer version wins");
+        assert_eq!(
+            std::fs::read(a.0.join("contested.txt")).unwrap(),
+            b"peer version wins"
+        );
 
         // Peer deletes doomed.txt; we have not touched ours since the agreement.
         std::fs::remove_file(b.0.join("doomed.txt")).unwrap();
@@ -416,7 +514,10 @@ mod tests {
         bump_mtime(&b.0.join("shared.txt"), 10);
         let r2 = sync_folder(&p, &mut peer, "t");
         assert!(r2.ok(), "{r2:?}");
-        assert_eq!(std::fs::read(a.0.join("shared.txt")).unwrap(), b"their edit");
+        assert_eq!(
+            std::fs::read(a.0.join("shared.txt")).unwrap(),
+            b"their edit"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&a.0)
             .unwrap()
             .filter_map(|e| e.ok())

@@ -72,6 +72,8 @@ pub struct Session<T: InvokeUiSession> {
     pub reconnect_count: Arc<AtomicUsize>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
+    #[cfg(windows)]
+    pub update_activity: crate::auto_update::activity::SessionActivity,
 }
 
 #[derive(Clone)]
@@ -1933,6 +1935,11 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    #[cfg(windows)]
+    if let Err(error) = handler.update_activity.enter() {
+        handler.msgbox("error", "Connection Error", &error.to_string(), "");
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

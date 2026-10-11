@@ -1,0 +1,239 @@
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:41:9
+   |
+41 |         ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+   |
+41 |         let _ = ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:310:9
+    |
+310 | /         [
+311 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+312 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+313 | |         ]
+314 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+310 |         let _ = [
+    |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> D:\projects\neardesk\nearDesk\libs\hwcodec\build.rs:451:9
+    |
+451 | /         [
+452 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+453 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+454 | |         ]
+455 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+451 |         let _ = [
+    |         +++++++
+
+warning: `hwcodec` (build script) generated 3 warnings
+warning: constant `MAPPING_REFRESH_INTERVAL` is never used
+  --> D:\projects\neardesk\nearLink\crates\nearlink-engine\src\punch.rs:41:7
+   |
+41 | const MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling hwcodec v0.7.1 (D:\projects\neardesk\nearDesk\libs\hwcodec)
+warning: `nearlink-engine` (lib) generated 1 warning
+warning: direct cast of function item into an integer
+  --> D:\projects\neardesk\nearDesk\libs\base\src\platform\mod.rs:80:62
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as _);
+   |                                                              ^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as *const () as _);
+   |                                                              ++++++++++++
+
+warning: `base` (lib) generated 1 warning (run `cargo fix --lib -p base` to apply 1 suggestion)
+warning: variable `codecID` should have a snake case name
+ --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:7:5
+  |
+7 |     codecID: i32,
+  |     ^^^^^^^ help: convert the identifier to snake case: `codec_id`
+  |
+  = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:25:58
+   |
+25 |     unsafe extern "C" fn(device: *mut c_void, luid: i64, dataFormat: i32) -> *mut c_void;
+   |                                                          ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `outLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:36:5
+   |
+36 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:37:5
+   |
+37 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:38:5
+   |
+38 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:39:5
+   |
+39 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:40:5
+   |
+40 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:46:5
+   |
+46 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:47:5
+   |
+47 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:48:5
+   |
+48 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+warning: variable `outLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:52:5
+   |
+52 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:53:5
+   |
+53 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:54:5
+   |
+54 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:55:5
+   |
+55 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:56:5
+   |
+56 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:59:5
+   |
+59 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:60:5
+   |
+60 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> D:\projects\neardesk\nearDesk\libs\hwcodec\src\vram\inner.rs:61:5
+   |
+61 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+   Compiling scrap v0.5.0 (D:\projects\neardesk\nearDesk\libs\scrap)
+warning: `hwcodec` (lib) generated 18 warnings
+   Compiling neardesk-capacity-idle-regression v0.1.0 (D:\projects\neardesk\nearDesk\target\capacity-idle-20261010)
+warning: method `is_registered` is never used
+   --> ..\..\src\video_instrument.rs:147:12
+    |
+137 | impl InstrumentationHandle {
+    | -------------------------- method in this implementation
+...
+147 |     pub fn is_registered(&self) -> bool {
+    |            ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `register_from_env` is never used
+   --> ..\..\src\video_instrument.rs:158:8
+    |
+158 | pub fn register_from_env() -> Option<InstrumentationHandle> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: method `capacity` is never used
+   --> ..\..\src\client\video_queue.rs:244:19
+    |
+ 86 | impl VideoQueue {
+    | --------------- method in this implementation
+...
+244 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+
+warning: methods `notified` and `summary` are never used
+   --> ..\..\src\server\video_backlog.rs:277:18
+    |
+121 | impl VideoBacklog {
+    | ----------------- methods in this implementation
+...
+277 |     pub async fn notified(&self) {
+    |                  ^^^^^^^^
+...
+304 |     pub fn summary(&self) -> String {
+    |            ^^^^^^^
+
+warning: `neardesk-capacity-idle-regression` (lib test) generated 4 warnings
+    Finished `release` profile [optimized] target(s) in 14.21s
+     Running unittests tests.rs (target\release\deps\neardesk_capacity_idle_regression-a1fa012d97b18e30.exe)
+
+running 1 test
+test video_backlog::tests::keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss ... FAILED
+
+failures:
+
+---- video_backlog::tests::keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss stdout ----
+
+thread 'video_backlog::tests::keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss' (40336) panicked at ..\..\src\server\video_backlog.rs:435:9:
+assertion failed: b.should_discard_video(loss, &mut video(0, &[true]))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    video_backlog::tests::keyframe_at_the_loss_timestamp_is_not_proven_to_follow_the_loss
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

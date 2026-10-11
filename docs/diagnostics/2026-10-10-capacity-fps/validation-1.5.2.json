@@ -1,0 +1,46 @@
+{
+  "recorded_utc": "2026-10-10T14:45:05.896100+00:00",
+  "scope": "Resume FPS and visual-corruption validation after managed update",
+  "host_version": "1.5.2",
+  "dll_sha256": "a5b116c853c866dfc073aa7dca6e6e7abf408b0c7fac42441a708f79d590544e",
+  "both_installed_and_loaded_modules_verified": true,
+  "viewer_pid": 29116,
+  "viewer_connection": "192.168.0.96 -> 192.168.0.130:21118",
+  "connection_established": true,
+  "flutter_received_display_texture": true,
+  "capture_setting": "enable-directx-capture=Y in peer service and user configuration",
+  "effective_capture_backend": "not independently observed in this run; current server log is empty",
+  "capacity_fps": "User reports 40-60 FPS while dragging; stationary reading still pending",
+  "actual_fps": "not measured this run",
+  "white_black_rectangles": "User reports no rectangles this run; finite observation, cause not established",
+  "computer_use_error": "failed to launch codex app-server: The system cannot find the path specified. (os error 3)",
+  "runtime_changes": [
+    "Started one viewer from existing managed installation; no deployment or service restart"
+  ],
+  "source_changes": [],
+  "evidence_directory": "target/fps-152-20261010",
+  "prior_validation": "validation.json covers earlier 09a8 build, not this 1.5.2 package",
+  "user_observation": {
+    "recorded_utc": "2026-10-10T14:49:07.036892+00:00",
+    "verbatim": "矩形没出现  拖动时 帧率达到40-60之间",
+    "motion_displayed_fps_range": [
+      40,
+      60
+    ],
+    "stationary_displayed_fps": "32 FPS or Measuring",
+    "rectangles": "not reproduced in this observation",
+    "limits": "User-reported UI reading; no independent stage timing or sustained actual frame-rate measurement"
+  },
+  "calculation_review": {
+    "window_seconds": 3,
+    "aggregation": "Inverse P90 busy time, min across processing stages and configured refresh ceilings",
+    "excluded_waits": [
+      "DXGI AcquireNextFrame wait",
+      "target frame pacing sleep",
+      "client receive wait"
+    ],
+    "congestion": "May cap estimate at actual delivery rate when receive/transit pressure is detected",
+    "conclusion": "No specific bottleneck identified from UI range alone; no runtime settings or code changed"
+  },
+  "stationary_feedback": "32FPS 或 Measuring"
+}

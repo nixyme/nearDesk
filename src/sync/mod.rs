@@ -5,8 +5,8 @@
 //! Two machines agree on a *sync pair* — this local folder and that folder on that peer —
 //! and each keeps the pair converging to the same content:
 //!
-//! - **Scan**: walk the folder, fingerprint every file (size, mtime), and content-hash
-//!   (SHA-256 truncated to 128 bits per 128 KiB block) the files whose fingerprint moved.
+//! - **Scan**: walk the folder and stream-hash every file (SHA-256 truncated to 128 bits
+//!   per 128 KiB block). Size and mtime are metadata, never proof of unchanged content.
 //!   The result is a [`FolderIndex`], and it is also the thing two peers exchange.
 //! - **Diff**: comparing my index, your index, and *the index of our last agreement* yields a
 //!   [`SyncPlan`]: which blocks to pull from you, which of your files my deletions should
@@ -30,8 +30,11 @@
 //! half-written real one — the same discipline the transfer path's `.download` suffix has.
 
 pub mod apply;
+mod blocks;
 pub mod diff;
 pub mod ignore;
+mod paths;
+mod limits;
 pub mod scan;
 pub mod session;
 pub mod wire;

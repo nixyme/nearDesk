@@ -46,7 +46,7 @@
 //! |---|---|---|
 //! | `T0` | host | A changed frame was captured |
 //! | `T1` | host | Encoding finished (the encoded `pts` is assigned here) |
-//! | `T2` | host | Handed to the transport |
+//! | `T2` | host | Transport send/flush completed (not peer receipt) |
 //! | `T3` | client | Encoded frame arrived from the peer |
 //! | `T4` | client | Decoding produced pixels |
 //! | `T5` | client | Pixels submitted for display |
@@ -69,7 +69,7 @@ pub enum Stage {
     Captured,
     /// Host: encoding finished; the frame's `pts` is assigned here.
     Encoded,
-    /// Host: handed to the transport.
+    /// Host: transport send/flush completed; includes socket backpressure.
     Sent,
     /// Client: encoded frame arrived.
     Received,
@@ -217,6 +217,14 @@ pub fn tap(stage: Stage, pts: i64, display: i32) {
     let _ = f.write_all(line.as_bytes());
 }
 
+/// One decoder batch produces one UI callback containing only its latest picture.
+/// Intermediate reference frames were decoded, but were never submitted to the UI.
+pub fn tap_submission(decoded_pts: &[i64], display: i32) {
+    if let Some(&pts) = decoded_pts.last() {
+        tap(Stage::Submitted, pts, display);
+    }
+}
+
 /// Extracts the frame identities from a `VideoFrame`.
 ///
 /// The identities are not at the top level: `VideoFrame` carries a oneof over the codec variants,
@@ -266,7 +274,8 @@ mod tests {
     fn registering_then_disposing_leaves_instrumentation_off_and_writing_stops() {
         // The property this API exists for: a collector that keeps writing after the thing that
         // wanted it has gone is a file growing in the user's directory for a reason nobody can
-        // name. Register, tap, unregister, tap — the second tap must not reach the file.
+        // name. Taps after unregister must not reach the file. A decoded batch records
+        // only the picture actually submitted by its single UI callback.
         let dir = std::env::temp_dir().join("neardesk-instrument-register-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -276,15 +285,25 @@ mod tests {
         let handle = register(&path).expect("a writable path registers");
         assert!(enabled());
         tap(Stage::Captured, 7, 0);
+        tap_submission(&[10, 11, 12], 0);
+        tap_submission(&[], 0);
 
         handle.dispose();
         assert!(!enabled(), "the handle's disposal turned it off");
         tap(Stage::Captured, 8, 0);
+        tap_submission(&[9], 0);
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("\"pts\":7"), "the registered tap was written: {written}");
         assert!(!written.contains("\"pts\":8"), "the tap after disposal was not: {written}");
-        assert_eq!(written.lines().count(), 1, "exactly one record");
+        assert!(!written.contains("\"pts\":9"));
+        let submitted: Vec<serde_json::Value> = written.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &serde_json::Value| record["stage"] == "T5")
+            .collect();
+        assert_eq!(submitted.len(), 1, "one UI callback, not three pictures");
+        assert_eq!(submitted[0]["pts"], 12);
+        assert_eq!(written.lines().count(), 2, "capture plus one submission");
     }
 
     #[test]

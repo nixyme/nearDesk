@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PENDING_FRAMES: usize = 8;
+// TCP can deliver an intact burst faster than the decoder thread is scheduled.
+// The previous eight-frame cap discarded a measured 11-frame/1-ms burst even
+// though decode took 5 ms, forcing a much slower keyframe restart. Count bounds
+// metadata; the independent age and byte limits still handle sustained overload.
+const MAX_PENDING_FRAMES: usize = 32;
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
 const REFRESH_RETRY: Duration = Duration::from_secs(1);
@@ -74,6 +78,9 @@ impl State {
 pub(crate) struct VideoQueue {
     state: Mutex<State>,
     ready: Condvar,
+    capacity: Mutex<crate::video_capacity::WorkWindow>,
+    capacity_reading: Mutex<crate::video_capacity::CapacityReading>,
+    transit: Mutex<crate::video_capacity::TransitWindow>,
 }
 
 impl VideoQueue {
@@ -84,11 +91,18 @@ impl VideoQueue {
                 ..Default::default()
             }),
             ready: Condvar::new(),
+            capacity: Default::default(),
+            capacity_reading: Default::default(),
+            transit: Default::default(),
         }
     }
 
     pub(crate) fn push_frame(&self, vf: VideoFrame) -> bool {
-        self.push_at(vf, Instant::now())
+        let now = Instant::now();
+        if let Some(pts) = packets(&vf).and_then(|p| p.frames.last()).map(|p| p.pts) {
+            self.transit.lock().unwrap().observe(now, pts);
+        }
+        self.push_at(vf, now)
     }
 
     fn push_at(&self, mut vf: VideoFrame, now: Instant) -> bool {
@@ -142,6 +156,10 @@ impl VideoQueue {
         if matches!(data, MediaData::VideoFrame(_)) {
             return Err(SendError(data));
         }
+        if matches!(data, MediaData::Reset) {
+            *self.capacity.lock().unwrap() = Default::default();
+            *self.capacity_reading.lock().unwrap() = Default::default();
+        }
         if let MediaData::RecordScreen(on) = &data {
             state.recording = *on;
         }
@@ -184,6 +202,33 @@ impl VideoQueue {
             }
             state = self.ready.wait(state).unwrap();
         }
+    }
+
+    pub(crate) fn record_capacity(&self, busy: Duration, reset: bool) {
+        let mut work = self.capacity.lock().unwrap();
+        if reset {
+            *work = Default::default();
+            *self.capacity_reading.lock().unwrap() = Default::default();
+        }
+        work.observe(Instant::now(), busy);
+    }
+
+    pub(crate) fn estimated_capacity(
+        &self,
+        host: Option<u32>,
+        delivered: u32,
+        capture: Option<crate::video_capacity::CaptureState>,
+    ) -> crate::video_capacity::Reading {
+        let now = Instant::now();
+        let state = self.state.lock().unwrap();
+        let awaiting_key = state.awaiting_key || state.closed;
+        let queued = state.items.front().is_some_and(|q| now.saturating_duration_since(q.at) > Duration::from_millis(50));
+        drop(state);
+        let congested = queued || self.transit.lock().unwrap().congested(now);
+        let measured = if awaiting_key { None } else {
+            crate::video_capacity::estimate(host, self.capacity.lock().unwrap().fps(now), delivered, congested)
+        };
+        self.capacity_reading.lock().unwrap().update(now, measured, capture, awaiting_key || congested)
     }
 
     pub(crate) fn is_backpressured(&self) -> bool {
@@ -249,6 +294,12 @@ fn restart_from_keyframe(vf: &mut VideoFrame) -> bool {
 
 fn can_batch(a: &VideoFrame, b: &VideoFrame) -> bool {
     use video_frame::Union::*;
+    // Android's MediaCodec path consumes only the first packet in a message.
+    // Keep this extension on the Windows native path, which decodes them all.
+    #[cfg(all(windows, feature = "hwcodec"))]
+    if matches!((&a.union, &b.union), (Some(H265s(_)), Some(H265s(_)))) {
+        return a.display == b.display;
+    }
     a.display == b.display
         && matches!(
             (&a.union, &b.union),
@@ -264,6 +315,8 @@ fn append_batch(a: &mut VideoFrame, b: VideoFrame) {
         (Some(Vp8s(a)), Some(Vp8s(mut b)))
         | (Some(Vp9s(a)), Some(Vp9s(mut b)))
         | (Some(Av1s(a)), Some(Av1s(mut b))) => a.frames.append(&mut b.frames),
+        #[cfg(all(windows, feature = "hwcodec"))]
+        (Some(H265s(a)), Some(H265s(mut b))) => a.frames.append(&mut b.frames),
         _ => unreachable!("can_batch checked both codecs"),
     }
 }

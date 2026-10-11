@@ -3,7 +3,9 @@
 > 本树是 **NearDesk**（比邻）产品源码——从 **RustDesk 上游 `0ac2e7f`** 起步的二开，不是 RustDesk 本体。
 > 全文凡说 `RustDesk` 者，指**上游**（其代码布局、协议、命名机制、上游服务器）；本树自己的改动一律标注
 > `nearDesk fork`。命名口径（哪些 `rustdesk` 字样该改、哪些必须留）见工作区 `README.md`「命名口径」。
-> 产品身份层（exe 名、`%APPDATA%` 目录、服务名、协议前缀）仍是上游的、尚未换装，原因同上。
+> Windows Flutter 产物已换装为 `NearDesk.exe` + `neardesk.dll`；应用身份由 exe 名推导，
+> `RUSTDESK_APP_NAME` 显式覆盖仍有更高优先级。接口名与上游署名按工作区命名口径保留。
+> 当前架构入口是 [ARCHITECTURE.md](ARCHITECTURE.md)，审查状态见其链接的任务与记录。
 
 ## Project Layout
 
@@ -27,16 +29,11 @@
 - **Audio/Video Services**: Real-time audio/video streaming in `src/server/`
 - **File Transfer**: Secure file transfer implementation in `libs/base/src/fs.rs`
 
-> **Local correction (nearDesk fork, 2026-09-20)**: `libs/hbb_common` is **no longer a git
-> submodule** — it is vendored into this repository as ordinary files (commit `36d8660`).
-> The round-trip cost described below no longer applies; editing it is an ordinary edit.
-> See `参考/nearDesk-上游差异与重新套用.md` in the workspace for what this fork changes
-> relative to upstream, and how to re-apply those changes on a new upstream snapshot.
-
-`hbb_common` is a git submodule shared with the server, so changing it costs a
-round-trip. Put client-only code in `libs/base` instead; it is a normal
-workspace member. `base::config::keys` re-exports the handful of keys
-`hbb_common` still reads, so callers get the whole set from that one path.
+`libs/hbb_common` is vendored as ordinary files in this fork, not a git submodule.
+Its rendezvous protocol remains a compatibility boundary with the server. Put client-only
+code in `libs/base` rather than expanding that shared boundary. `base::config::keys`
+re-exports the keys `hbb_common` still reads, so callers use one import path.
+See `../参考/nearDesk-上游差异与重新套用.md` for the upstream delta and reapplication procedure.
 
 ### UI Architecture
 - **Legacy UI**: Sciter-based (deprecated) - files in `src/ui/`

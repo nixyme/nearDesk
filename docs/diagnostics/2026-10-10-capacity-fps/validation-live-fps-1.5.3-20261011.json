@@ -1,0 +1,970 @@
+{
+  "user_feedback": {
+    "before_sampling": "No black/white rectangles; dragging about 40 FPS; five seconds after stopping 33 FPS",
+    "during_sampling": "Completed instructed dragging; displayed 34 FPS",
+    "idle_caption": "not confirmed"
+  },
+  "version": "1.5.3",
+  "dll_sha256": "3ba261c6500502d343a384c8047d4d8a05feb0a8888374975b179327bd3ece5a",
+  "sampling": {
+    "host_episodes": 2,
+    "client_episodes": 1,
+    "counts_all": {
+      "host": {
+        "T0": 786,
+        "T1": 947,
+        "T2": 947
+      },
+      "client": {
+        "T3": 685,
+        "T4": 685,
+        "T5": 683
+      }
+    },
+    "latest_counts": {
+      "host": {
+        "T0": 638,
+        "T1": 685,
+        "T2": 685
+      },
+      "client": {
+        "T3": 685,
+        "T4": 685,
+        "T5": 683
+      }
+    },
+    "active_selection": "longest consecutive host T0 run with at least 20 changed captures per complete local second",
+    "active_frames": 459,
+    "active_seconds": 15,
+    "active_cost_ms": {
+      "encode_and_conversion": {
+        "n": 459,
+        "min": 13,
+        "p50": 18,
+        "p90": 20,
+        "p95": 21,
+        "p99": 22,
+        "max": 26,
+        "mean": 18.06
+      },
+      "dispatch_and_flush": {
+        "n": 459,
+        "min": 0,
+        "p50": 1,
+        "p90": 1,
+        "p95": 1,
+        "p99": 1,
+        "max": 3,
+        "mean": 0.66
+      },
+      "receive_queue_and_decode": {
+        "n": 459,
+        "min": 7,
+        "p50": 11,
+        "p90": 16,
+        "p95": 17,
+        "p99": 19,
+        "max": 21,
+        "mean": 12.11
+      },
+      "ui_handoff": {
+        "n": 459,
+        "min": 1,
+        "p50": 2,
+        "p90": 3,
+        "p95": 4,
+        "p99": 5,
+        "max": 6,
+        "mean": 2.36
+      },
+      "receive_to_ui": {
+        "n": 459,
+        "min": 9,
+        "p50": 14,
+        "p90": 19,
+        "p95": 20,
+        "p99": 22,
+        "max": 25,
+        "mean": 14.47
+      }
+    },
+    "all_cost_ms": {
+      "encode_and_conversion": {
+        "n": 638,
+        "min": 9,
+        "p50": 18,
+        "p90": 20,
+        "p95": 20,
+        "p99": 22,
+        "max": 132,
+        "mean": 16.23
+      },
+      "dispatch_and_flush": {
+        "n": 685,
+        "min": 0,
+        "p50": 0,
+        "p90": 1,
+        "p95": 1,
+        "p99": 1,
+        "max": 3,
+        "mean": 0.51
+      },
+      "receive_queue_and_decode": {
+        "n": 685,
+        "min": 5,
+        "p50": 11,
+        "p90": 16,
+        "p95": 17,
+        "p99": 21,
+        "max": 51,
+        "mean": 11.28
+      },
+      "ui_handoff": {
+        "n": 683,
+        "min": 1,
+        "p50": 2,
+        "p90": 3,
+        "p95": 4,
+        "p99": 5,
+        "max": 7,
+        "mean": 2.47
+      },
+      "receive_to_ui": {
+        "n": 683,
+        "min": 7,
+        "p50": 13,
+        "p90": 18,
+        "p95": 20,
+        "p99": 23,
+        "max": 46,
+        "mean": 13.66
+      }
+    },
+    "per_active_second": [
+      {
+        "host_mono_second": 304,
+        "host_wall_ms": 1791673796458,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 14,
+          "p50": 18,
+          "p90": 20,
+          "p95": 20,
+          "p99": 21,
+          "max": 21,
+          "mean": 17.9
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 9,
+          "p50": 12,
+          "p90": 17,
+          "p95": 17,
+          "p99": 17,
+          "max": 17,
+          "mean": 13.03
+        }
+      },
+      {
+        "host_mono_second": 305,
+        "host_wall_ms": 1791673797458,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 13,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 21,
+          "max": 21,
+          "mean": 17.7
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 9,
+          "p50": 12,
+          "p90": 16,
+          "p95": 17,
+          "p99": 17,
+          "max": 17,
+          "mean": 13.0
+        }
+      },
+      {
+        "host_mono_second": 306,
+        "host_wall_ms": 1791673798458,
+        "changed": 31,
+        "encoded": 31,
+        "received": 31,
+        "submitted": 31,
+        "encode_ms": {
+          "n": 31,
+          "min": 13,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 26,
+          "max": 26,
+          "mean": 17.58
+        },
+        "receive_to_ui_ms": {
+          "n": 31,
+          "min": 9,
+          "p50": 13,
+          "p90": 18,
+          "p95": 18,
+          "p99": 21,
+          "max": 21,
+          "mean": 14.1
+        }
+      },
+      {
+        "host_mono_second": 307,
+        "host_wall_ms": 1791673799449,
+        "changed": 36,
+        "encoded": 36,
+        "received": 36,
+        "submitted": 36,
+        "encode_ms": {
+          "n": 36,
+          "min": 13,
+          "p50": 16,
+          "p90": 19,
+          "p95": 20,
+          "p99": 20,
+          "max": 20,
+          "mean": 16.47
+        },
+        "receive_to_ui_ms": {
+          "n": 36,
+          "min": 10,
+          "p50": 15,
+          "p90": 19,
+          "p95": 21,
+          "p99": 23,
+          "max": 23,
+          "mean": 15.5
+        }
+      },
+      {
+        "host_mono_second": 308,
+        "host_wall_ms": 1791673800449,
+        "changed": 31,
+        "encoded": 31,
+        "received": 31,
+        "submitted": 31,
+        "encode_ms": {
+          "n": 31,
+          "min": 15,
+          "p50": 18,
+          "p90": 19,
+          "p95": 19,
+          "p99": 20,
+          "max": 20,
+          "mean": 17.68
+        },
+        "receive_to_ui_ms": {
+          "n": 31,
+          "min": 11,
+          "p50": 13,
+          "p90": 19,
+          "p95": 20,
+          "p99": 20,
+          "max": 20,
+          "mean": 14.55
+        }
+      },
+      {
+        "host_mono_second": 309,
+        "host_wall_ms": 1791673801449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 17,
+          "p50": 19,
+          "p90": 20,
+          "p95": 21,
+          "p99": 22,
+          "max": 22,
+          "mean": 18.93
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 13,
+          "p90": 17,
+          "p95": 18,
+          "p99": 18,
+          "max": 18,
+          "mean": 13.93
+        }
+      },
+      {
+        "host_mono_second": 310,
+        "host_wall_ms": 1791673802449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 16,
+          "p50": 18,
+          "p90": 20,
+          "p95": 22,
+          "p99": 22,
+          "max": 22,
+          "mean": 18.57
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 10,
+          "p50": 13,
+          "p90": 18,
+          "p95": 18,
+          "p99": 19,
+          "max": 19,
+          "mean": 13.93
+        }
+      },
+      {
+        "host_mono_second": 311,
+        "host_wall_ms": 1791673803449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 15,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 21,
+          "max": 21,
+          "mean": 18.37
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 12,
+          "p90": 18,
+          "p95": 18,
+          "p99": 19,
+          "max": 19,
+          "mean": 13.83
+        }
+      },
+      {
+        "host_mono_second": 312,
+        "host_wall_ms": 1791673804458,
+        "changed": 31,
+        "encoded": 31,
+        "received": 31,
+        "submitted": 31,
+        "encode_ms": {
+          "n": 31,
+          "min": 15,
+          "p50": 18,
+          "p90": 20,
+          "p95": 20,
+          "p99": 20,
+          "max": 20,
+          "mean": 18.0
+        },
+        "receive_to_ui_ms": {
+          "n": 31,
+          "min": 11,
+          "p50": 14,
+          "p90": 18,
+          "p95": 20,
+          "p99": 25,
+          "max": 25,
+          "mean": 15.03
+        }
+      },
+      {
+        "host_mono_second": 313,
+        "host_wall_ms": 1791673805465,
+        "changed": 29,
+        "encoded": 29,
+        "received": 29,
+        "submitted": 29,
+        "encode_ms": {
+          "n": 29,
+          "min": 16,
+          "p50": 18,
+          "p90": 20,
+          "p95": 20,
+          "p99": 20,
+          "max": 20,
+          "mean": 17.9
+        },
+        "receive_to_ui_ms": {
+          "n": 29,
+          "min": 10,
+          "p50": 15,
+          "p90": 20,
+          "p95": 21,
+          "p99": 21,
+          "max": 21,
+          "mean": 14.66
+        }
+      },
+      {
+        "host_mono_second": 314,
+        "host_wall_ms": 1791673806441,
+        "changed": 31,
+        "encoded": 31,
+        "received": 31,
+        "submitted": 31,
+        "encode_ms": {
+          "n": 31,
+          "min": 15,
+          "p50": 18,
+          "p90": 20,
+          "p95": 20,
+          "p99": 21,
+          "max": 21,
+          "mean": 18.13
+        },
+        "receive_to_ui_ms": {
+          "n": 31,
+          "min": 10,
+          "p50": 15,
+          "p90": 19,
+          "p95": 22,
+          "p99": 23,
+          "max": 23,
+          "mean": 15.26
+        }
+      },
+      {
+        "host_mono_second": 315,
+        "host_wall_ms": 1791673807449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 15,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 22,
+          "max": 22,
+          "mean": 18.3
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 14,
+          "p90": 20,
+          "p95": 20,
+          "p99": 21,
+          "max": 21,
+          "mean": 14.53
+        }
+      },
+      {
+        "host_mono_second": 316,
+        "host_wall_ms": 1791673808449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 16,
+          "p50": 19,
+          "p90": 20,
+          "p95": 20,
+          "p99": 21,
+          "max": 21,
+          "mean": 18.57
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 13,
+          "p90": 19,
+          "p95": 20,
+          "p99": 21,
+          "max": 21,
+          "mean": 14.67
+        }
+      },
+      {
+        "host_mono_second": 317,
+        "host_wall_ms": 1791673809449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 16,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 21,
+          "max": 21,
+          "mean": 18.5
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 14,
+          "p90": 20,
+          "p95": 21,
+          "p99": 22,
+          "max": 22,
+          "mean": 14.83
+        }
+      },
+      {
+        "host_mono_second": 318,
+        "host_wall_ms": 1791673810449,
+        "changed": 30,
+        "encoded": 30,
+        "received": 30,
+        "submitted": 30,
+        "encode_ms": {
+          "n": 30,
+          "min": 17,
+          "p50": 18,
+          "p90": 20,
+          "p95": 21,
+          "p99": 21,
+          "max": 21,
+          "mean": 18.6
+        },
+        "receive_to_ui_ms": {
+          "n": 30,
+          "min": 11,
+          "p50": 15,
+          "p90": 21,
+          "p95": 22,
+          "p99": 25,
+          "max": 25,
+          "mean": 16.0
+        }
+      }
+    ],
+    "notes": [
+      "T0 begins after capture, so capture copy time is not separately measured",
+      "T3 to T4 includes receive queue and decode",
+      "T5 is UI handoff, not GPU present",
+      "No cross-machine absolute latency is claimed",
+      "Instrumentation adds synchronous append overhead"
+    ],
+    "client_submissions_per_wall_second": [
+      [
+        1791673744,
+        38
+      ],
+      [
+        1791673745,
+        22
+      ],
+      [
+        1791673746,
+        23
+      ],
+      [
+        1791673747,
+        27
+      ],
+      [
+        1791673748,
+        17
+      ],
+      [
+        1791673751,
+        1
+      ],
+      [
+        1791673754,
+        2
+      ],
+      [
+        1791673757,
+        1
+      ],
+      [
+        1791673760,
+        1
+      ],
+      [
+        1791673763,
+        1
+      ],
+      [
+        1791673766,
+        1
+      ],
+      [
+        1791673769,
+        1
+      ],
+      [
+        1791673772,
+        1
+      ],
+      [
+        1791673775,
+        1
+      ],
+      [
+        1791673778,
+        1
+      ],
+      [
+        1791673781,
+        2
+      ],
+      [
+        1791673782,
+        1
+      ],
+      [
+        1791673783,
+        1
+      ],
+      [
+        1791673784,
+        2
+      ],
+      [
+        1791673787,
+        1
+      ],
+      [
+        1791673789,
+        2
+      ],
+      [
+        1791673790,
+        1
+      ],
+      [
+        1791673791,
+        1
+      ],
+      [
+        1791673792,
+        1
+      ],
+      [
+        1791673793,
+        1
+      ],
+      [
+        1791673794,
+        1
+      ],
+      [
+        1791673795,
+        1
+      ],
+      [
+        1791673796,
+        1
+      ],
+      [
+        1791673797,
+        1
+      ],
+      [
+        1791673798,
+        6
+      ],
+      [
+        1791673799,
+        17
+      ],
+      [
+        1791673800,
+        29
+      ],
+      [
+        1791673801,
+        30
+      ],
+      [
+        1791673802,
+        32
+      ],
+      [
+        1791673803,
+        36
+      ],
+      [
+        1791673804,
+        31
+      ],
+      [
+        1791673805,
+        30
+      ],
+      [
+        1791673806,
+        30
+      ],
+      [
+        1791673807,
+        30
+      ],
+      [
+        1791673808,
+        30
+      ],
+      [
+        1791673809,
+        30
+      ],
+      [
+        1791673810,
+        31
+      ],
+      [
+        1791673811,
+        30
+      ],
+      [
+        1791673812,
+        30
+      ],
+      [
+        1791673813,
+        30
+      ],
+      [
+        1791673814,
+        30
+      ],
+      [
+        1791673815,
+        21
+      ],
+      [
+        1791673818,
+        1
+      ],
+      [
+        1791673821,
+        1
+      ],
+      [
+        1791673824,
+        1
+      ],
+      [
+        1791673826,
+        1
+      ],
+      [
+        1791673829,
+        1
+      ],
+      [
+        1791673832,
+        1
+      ],
+      [
+        1791673835,
+        1
+      ],
+      [
+        1791673838,
+        3
+      ],
+      [
+        1791673839,
+        1
+      ],
+      [
+        1791673841,
+        1
+      ],
+      [
+        1791673842,
+        1
+      ],
+      [
+        1791673843,
+        1
+      ],
+      [
+        1791673844,
+        2
+      ],
+      [
+        1791673847,
+        1
+      ],
+      [
+        1791673849,
+        1
+      ],
+      [
+        1791673850,
+        1
+      ],
+      [
+        1791673851,
+        1
+      ],
+      [
+        1791673852,
+        1
+      ],
+      [
+        1791673853,
+        1
+      ],
+      [
+        1791673855,
+        1
+      ],
+      [
+        1791673856,
+        1
+      ],
+      [
+        1791673857,
+        1
+      ]
+    ]
+  },
+  "cleanup": {
+    "local": {
+      "trace_size": 161187,
+      "service": "Running",
+      "dll_sha": "3ba261c6500502d343a384c8047d4d8a05feb0a8888374975b179327bd3ece5a",
+      "instrumentation_configured": false,
+      "computer": "DESKTOP-TAO",
+      "utc": "2026-10-10T23:15:18.7699758Z",
+      "trace_not_growing": true
+    },
+    "peer": {
+      "trace_size": 212635,
+      "service": "Running",
+      "dll_sha": "3ba261c6500502d343a384c8047d4d8a05feb0a8888374975b179327bd3ece5a",
+      "instrumentation_configured": false,
+      "computer": "PC9950",
+      "utc": "2026-10-10T23:15:15.6931269Z",
+      "trace_not_growing": true
+    }
+  },
+  "evidence": {
+    "host.jsonl": {
+      "path": "nearDesk/target/fps-153-live-20261011/host.jsonl",
+      "sha256": "4de66c708ad58d6c486df88921ec99b62ef33d73e2b6f5d4a2d712be104db782"
+    },
+    "client.jsonl": {
+      "path": "nearDesk/target/fps-153-live-20261011/client.jsonl",
+      "sha256": "73baf789c212288b9ee2f1df5384452d741b52fbdb4b582c6da1c88b7505c818"
+    },
+    "analysis.json": {
+      "path": "nearDesk/target/fps-153-live-20261011/analysis.json",
+      "sha256": "3903a252d078f7cc6b79487bb1f66271701e2d5cef9051f7c805b50fd896575e"
+    },
+    "readback-bench.cpp": {
+      "path": "nearDesk/target/fps-153-live-20261011/readback-bench.cpp",
+      "sha256": "8d72f6d52b43ce61e1ae3d2b798005d6997b46c97bea5b5ed91787b0d023091a"
+    },
+    "readback-bench-5090.json": {
+      "path": "nearDesk/target/fps-153-live-20261011/readback-bench-5090.json",
+      "sha256": "0fcc400010ffb78c34fde7dccc7e331badbeab28ead44f7bd3fa7214fd2682e3"
+    }
+  },
+  "regression_surface": {
+    "product_source_changes": [],
+    "runtime": "Temporary opt-in pipeline timing, restricted to NearDeskTest; service environment restored and viewer relaunched normally. Production RustDesk untouched."
+  },
+  "readback_microbenchmark": {
+    "gpu": "NVIDIA GeForce RTX 5090 D v2",
+    "width": 3840,
+    "height": 2160,
+    "runs": [
+      {
+        "reuse": false,
+        "n": 100,
+        "p50_us": 1205.0,
+        "p90_us": 1222.0,
+        "p99_us": 1267.8,
+        "mean_us": 1206.1
+      },
+      {
+        "reuse": true,
+        "n": 100,
+        "p50_us": 1186.3,
+        "p90_us": 1214.0,
+        "p99_us": 1271.7,
+        "mean_us": 1194.2
+      },
+      {
+        "reuse": true,
+        "n": 100,
+        "p50_us": 1188.2,
+        "p90_us": 1209.4,
+        "p99_us": 1279.9,
+        "mean_us": 1195.9
+      },
+      {
+        "reuse": false,
+        "n": 100,
+        "p50_us": 1208.2,
+        "p90_us": 1242.9,
+        "p99_us": 1310.3,
+        "mean_us": 1214.1
+      },
+      {
+        "reuse": false,
+        "n": 100,
+        "p50_us": 1222.0,
+        "p90_us": 1268.8,
+        "p99_us": 1307.9,
+        "mean_us": 1230.5
+      },
+      {
+        "reuse": true,
+        "n": 100,
+        "p50_us": 1188.1,
+        "p90_us": 1211.3,
+        "p99_us": 1247.2,
+        "mean_us": 1194.5
+      },
+      {
+        "reuse": true,
+        "n": 100,
+        "p50_us": 1196.9,
+        "p90_us": 1257.0,
+        "p99_us": 1595.4,
+        "mean_us": 1214.7
+      },
+      {
+        "reuse": false,
+        "n": 100,
+        "p50_us": 1206.2,
+        "p90_us": 1222.5,
+        "p99_us": 1239.8,
+        "mean_us": 1205.1
+      }
+    ],
+    "pixel_checks_passed": true
+  },
+  "readback_conclusion": "Independent resident-texture readback microbenchmark showed only tens of microseconds difference; not evidence of a material fix for 30 FPS. Synthetic experiment, not complete desktop capture."
+}

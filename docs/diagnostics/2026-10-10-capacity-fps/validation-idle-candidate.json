@@ -1,0 +1,398 @@
+{
+  "recorded_utc": "2026-10-10T15:19:42.443146+00:00",
+  "status": "candidate-ready-not-published-not-installed",
+  "version": "1.5.3",
+  "sequence": 4,
+  "source_sha256": "fcada374fd458d72434632bbf80903f16a45c84e6a64276a0b528bb897e2f45b",
+  "source_files": 1382,
+  "native_build_inputs_verified_unchanged": true,
+  "ui_only_final_rebuild_inputs_verified": true,
+  "builds": {
+    "rust_release": true,
+    "flutter_release": true,
+    "features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ]
+  },
+  "tests": {
+    "core_capacity": {
+      "passed": 12,
+      "failed": 0
+    },
+    "joint_capacity_queue_vp9_reference_recovery": {
+      "passed": 48,
+      "failed": 0
+    },
+    "reference_timestamp_boundary_before_fix": "fails deterministically",
+    "dart_analyze": {
+      "errors": 0,
+      "warnings": 0,
+      "existing_infos": 8
+    }
+  },
+  "candidate": {
+    "file_count": 95,
+    "bytes": 81966115,
+    "dll_sha256": "3ba261c6500502d343a384c8047d4d8a05feb0a8888374975b179327bd3ece5a",
+    "app_sha256": "9399463946679fc5e3ad837bbacdab9d99a089c3364fec90c3cbc906aa7dddbd",
+    "native_sources_unchanged_in_final_ui_build": true
+  },
+  "native_bundle_verification": {
+    "digest": "916c9c20a707d60470526269ee576b3dd2854940776adeef553dd75dee5a5179",
+    "enrolled": false,
+    "sequence": 4,
+    "version": "1.5.3"
+  },
+  "package": "target/capacity-idle-20261010/package-r2",
+  "existing_installed_version": "1.5.2",
+  "server_version_read_before_publication": "1.5.2",
+  "runtime_visual_verification": "pending deployment; no claim that current viewer shows the new idle state",
+  "white_block_cause": "not established; same-timestamp recovery defect reproduced independently",
+  "public_release": "not authorized in this turn; candidate is local only",
+  "superseded_local_candidate": {
+    "sequence": 3,
+    "published": false,
+    "reused": false
+  },
+  "minimization_review": "All 66 changed inputs are owned by this correction; source delta matches backups exactly. No unrelated implementation, dependency or formatting changes.",
+  "regression_surface": [
+    {
+      "file": "flutter/lib/common/widgets/overlay.dart",
+      "runtime_path": "Performance overlay",
+      "necessity": "Show idle caption and age tooltip while keeping actual frame rate available."
+    },
+    {
+      "file": "flutter/lib/models/model.dart",
+      "runtime_path": "Performance monitor model",
+      "necessity": "Clear idle data on timeout/disconnect and distinguish current and last estimates; filter age to valid selected displays."
+    },
+    {
+      "file": "libs/base/protos/message.proto",
+      "runtime_path": "Compatible TestDelay extension",
+      "necessity": "Carry explicit idle and generation metadata so packet loss is not mistaken for a static screen."
+    },
+    {
+      "file": "src/flutter.rs",
+      "runtime_path": "Quality event bridge",
+      "necessity": "Serialize the optional idle age map into existing events."
+    },
+    {
+      "file": "src/video_capacity.rs",
+      "runtime_path": "Capacity status",
+      "necessity": "Require capture-confirmed idle, preserve the last recent estimate with an explicit age, invalidate capture generation changes and stalls; deterministic tests."
+    },
+    {
+      "file": "src/client/helper.rs",
+      "runtime_path": "QualityStatus payload",
+      "necessity": "Add an optional map for per-display idle estimate age."
+    },
+    {
+      "file": "src/client/io_loop.rs",
+      "runtime_path": "Status heartbeat reception and display update",
+      "necessity": "Expire stale host status and forward held estimate and age per display."
+    },
+    {
+      "file": "src/client/video_queue.rs",
+      "runtime_path": "Capacity bookkeeping and decoder reset command",
+      "necessity": "Retain only a safe idle estimate; revoke it on backlog/reference pressure and reset. Frame admission and decoding remain unchanged."
+    },
+    {
+      "file": "src/client/video_queue_tests.rs",
+      "runtime_path": "Tests only",
+      "necessity": "Cover decoder reset/reference loss and transit congestion while an idle value is held."
+    },
+    {
+      "file": "src/lang/ar.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/az.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/be.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/bg.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ca.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/cn.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/cs.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/da.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/de.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/el.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/en.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/eo.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/es.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/et.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/eu.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/fa.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/fi.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/fr.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ge.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/gl.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/gu.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/he.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/hi.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/hr.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/hu.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/id.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/it.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ja.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ko.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/kz.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/lt.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/lv.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ml.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/nb.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/nl.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/pl.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ptbr.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/pt_PT.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ro.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ru.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sc.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sk.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sl.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sq.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sr.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/sv.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ta.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/template.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/th.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/tr.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/tw.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/uk.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/ur.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/lang/vi.rs",
+      "runtime_path": "Performance monitor translations",
+      "necessity": "Add three feature-specific keys and update source/Chinese explanations; other languages retain blank fallback entries."
+    },
+    {
+      "file": "src/server/connection.rs",
+      "runtime_path": "Status heartbeat",
+      "necessity": "Publish capture state alongside capacity; camera sessions stay excluded."
+    },
+    {
+      "file": "src/server/video_backlog.rs",
+      "runtime_path": "Post-overflow reference recovery",
+      "necessity": "Require a keyframe timestamp strictly after the latest drop; equality is ambiguous. Includes red-green regression and deterministic timestamps."
+    },
+    {
+      "file": "src/server/video_service.rs",
+      "runtime_path": "Windows monitor capture loop",
+      "necessity": "Report capture polls and invalidate quality, cadence or capture backend changes; no capture pixels or codec settings changed."
+    }
+  ],
+  "limitations": [
+    "Idle is explicitly the last valid estimate, not a fresh capability measurement or guaranteed current maximum.",
+    "Reported 32 FPS was not independently attributed to a specific processing stage.",
+    "Initial idle without samples shows Screen idle; reference loss and stale heartbeats may legitimately make capacity unavailable."
+  ],
+  "evidence_directory": "target/capacity-idle-20261010"
+}

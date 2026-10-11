@@ -1,0 +1,286 @@
+[
+    {
+        "Name":  "NearDeskTest_rCURRENT.log",
+        "Length":  9718,
+        "LastWriteTime":  "\/Date(1791557324333)\/"
+    },
+    {
+        "Name":  "NearDeskTest_r2026-10-09_22-47-59.log",
+        "Length":  62231,
+        "LastWriteTime":  "\/Date(1791557278966)\/"
+    },
+    {
+        "Name":  "NearDeskTest_r2026-10-09_22-38-03.log",
+        "Length":  1083443,
+        "LastWriteTime":  "\/Date(1791556683314)\/"
+    }
+]
+[2026-10-09 22:47:59.273988 +08:00] INFO [libs\scrap\src\common\codec.rs:1340] skip test av1
+[2026-10-09 22:48:27.064693 +08:00] INFO [src\rendezvous_mediator.rs:1222] direct access from [::ffff:192.168.0.96]:6653
+[2026-10-09 22:48:27.101306 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(192, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:48:27.101478 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:48:27.101486 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:48:27.101815 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(192, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:48:27.101836 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:48:27.101839 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:48:27.103035 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:48:27.212509 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:48:27.212558 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:48:27.212574 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:48:27.212577 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:48:27.212649 +08:00] INFO [libs\scrap\src\common\codec.rs:509] codec fallback: H265 -> VP9
+[2026-10-09 22:48:27.212661 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:48:27.255465 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:48:27.255507 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:48:27.256239 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:48:27.412905 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:48:27.423059 +08:00] INFO [libs\scrap\src\common\codec.rs:562] vp9 i444 probe done in 321.3478ms: pass=true (key=78.5051ms, non-key=2.649966ms)
+[2026-10-09 22:48:27.423131 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:48:27.423162 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:48:27.423166 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:38:03.632829 +08:00] INFO [libs\scrap\src\common\codec.rs:1340] skip test av1
+[2026-10-09 22:38:31.020646 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:38:31.338211 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:39:54.265196 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:39:54.671153 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:44:22.529495 +08:00] INFO [src\rendezvous_mediator.rs:1222] direct access from [::ffff:192.168.0.96]:6605
+[2026-10-09 22:44:22.568998 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(1542, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:44:22.569197 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:44:22.569206 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:44:22.569389 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(1542, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:44:22.569401 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:44:22.569404 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:44:22.569610 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:44:22.678180 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:44:22.678229 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:44:22.678247 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:44:22.678255 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: H265
+[2026-10-09 22:44:22.678328 +08:00] INFO [libs\scrap\src\common\codec.rs:509] codec fallback: H265 -> VP9
+[2026-10-09 22:44:22.678340 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:44:22.720250 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:44:22.720278 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:44:22.720906 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:44:22.880689 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:44:22.895158 +08:00] INFO [libs\scrap\src\common\codec.rs:562] vp9 i444 probe done in 325.7914ms: pass=true (key=77.8361ms, non-key=2.440722ms)
+[2026-10-09 22:44:22.895270 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:44:22.895319 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:44:22.895327 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:33.947262 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 1.00)
+[2026-10-09 22:45:41.215344 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:45:41.279969 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:45:41.280004 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:41.280057 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:41.280062 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:41.310233 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:45:41.379131 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:45:41.379167 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:41.379182 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:41.379185 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:41.379201 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:45:41.417700 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:45:41.417735 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:45:41.418219 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:45:41.563535 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:45:42.111621 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.85)
+[2026-10-09 22:45:46.579006 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:45:46.643678 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:45:46.643712 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:46.643726 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:46.643729 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:46.674075 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:45:46.742005 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:45:46.742042 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:46.742055 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:46.742058 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:46.742073 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:45:46.779518 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:45:46.779546 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:45:46.779949 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:45:46.948266 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:45:47.476054 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.87)
+[2026-10-09 22:45:55.894551 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:45:55.958121 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:45:55.958155 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:55.958168 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:55.958171 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:55.988805 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:45:56.056207 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:45:56.056247 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:56.056262 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:56.056265 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:56.056280 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:45:56.094361 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:45:56.094406 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:45:56.094862 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:45:56.239924 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:45:56.743644 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.84)
+[2026-10-09 22:45:58.728226 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:45:58.791157 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:45:58.791190 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:58.791207 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:58.791210 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:58.821503 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:45:58.909917 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:45:58.909953 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:45:58.909972 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:45:58.909975 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:45:58.909989 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:45:58.946555 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:45:58.946587 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:45:58.947199 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:45:59.087286 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:45:59.592911 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.83)
+[2026-10-09 22:46:01.445289 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:46:01.511881 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:46:01.511916 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:01.511931 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:01.511934 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:01.542237 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:46:01.611296 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:46:01.611330 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:01.611344 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:01.611347 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:01.611361 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:46:01.649263 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:46:01.649293 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:46:01.649697 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:46:01.794317 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:46:02.343553 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.85)
+[2026-10-09 22:46:04.195141 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:46:04.259415 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:46:04.259447 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:04.259462 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:04.259465 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:04.290008 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:46:04.356671 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:46:04.356706 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:04.356719 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:04.356722 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:04.356735 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:46:04.394256 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:46:04.394293 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:46:04.394877 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:46:04.537987 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:46:05.092829 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.82)
+[2026-10-09 22:46:07.029080 +08:00] INFO [src\server\video_service.rs:734] switch to refresh
+[2026-10-09 22:46:07.091224 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:46:07.091277 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:07.091298 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:07.091303 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:07.121750 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:46:07.189921 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:46:07.189954 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:07.189969 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:07.189972 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:07.189985 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:46:07.227999 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:46:07.228025 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:46:07.228426 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:46:07.373413 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:46:07.903960 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.97)
+[2026-10-09 22:46:08.876627 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Remove(1542)
+[2026-10-09 22:46:08.944755 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:46:08.944791 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:22.769939 +08:00] INFO [src\rendezvous_mediator.rs:1222] direct access from [::ffff:192.168.0.96]:7897
+[2026-10-09 22:46:22.785154 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(1543, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:46:22.785215 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:22.785219 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:22.785333 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(1543, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:46:22.785340 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:22.785342 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:22.805854 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:46:22.878117 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:46:22.878151 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:46:22.878166 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:46:22.878169 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:46:22.878183 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:46:22.915775 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:46:22.915817 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:46:22.916198 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:46:23.065830 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:46:23.644554 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.86)
+[2026-10-09 22:46:39.912013 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 8 -> 7 (load 0.21)
+[2026-10-09 22:46:39.980479 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1202 ms, quality cap Some(0.75)
+[2026-10-09 22:46:44.773997 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 2 ms, quality cap Some(0.78749996)
+[2026-10-09 22:46:49.780914 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 2 ms, quality cap Some(0.8268749)
+[2026-10-09 22:46:54.774595 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.8682186)
+[2026-10-09 22:46:59.779243 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.9116295)
+[2026-10-09 22:47:04.775835 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.95721096)
+[2026-10-09 22:47:09.779305 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.0050714)
+[2026-10-09 22:47:14.784304 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.0553249)
+[2026-10-09 22:47:19.781923 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.1080911)
+[2026-10-09 22:47:24.773805 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.1634957)
+[2026-10-09 22:47:29.771237 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.2216704)
+[2026-10-09 22:47:34.773381 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.2827538)
+[2026-10-09 22:47:39.781910 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.3468914)
+[2026-10-09 22:47:44.773829 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.414236)
+[2026-10-09 22:47:49.771276 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.4849477)
+[2026-10-09 22:47:54.782367 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap None
+[2026-10-09 22:31:54.310013 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:31:54.717279 +08:00] INFO [src\server.rs:338] Force to update pk
+[2026-10-09 22:31:57.804902 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(575, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:31:57.804970 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:31:57.804976 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:31:57.805107 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Update(575, SupportedDecoding { ability_vp9: 1, ability_h264: 1, ability_h265: 1, prefer: Auto, ability_vp8: 1, ability_av1: 1, i444: MessageField(Some(CodecAbility { vp8: false, vp9: true, av1: true, h264: false, h265: true, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })), prefer_chroma: I444, special_fields: SpecialFields { unknown_fields: UnknownFields { fields: None }, cached_size: CachedSize { size: 0 } } })
+[2026-10-09 22:31:57.805118 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:31:57.805121 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:31:57.805221 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 3494 ms, quality cap Some(0.5)
+[2026-10-09 22:31:57.816960 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:31:57.904613 +08:00] WARN [libs\scrap\src\dxgi\mod.rs:189] dxgi: DuplicateOutput failed (0x80070005), falling back to GDI at birth
+[2026-10-09 22:31:57.904829 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "" fastlane=false gdi_at_birth=true
+[2026-10-09 22:31:57.904853 +08:00] INFO [src\server\video_service.rs:1237] gdi:true, portable:false
+[2026-10-09 22:31:57.904861 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:31:57.904886 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:31:57.904889 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:31:57.904908 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 0.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:31:57.905129 +08:00] INFO [libs\scrap\src\common\codec.rs:1321] cpu num: 32, cpu usage: Some(2.459871539717256), available memory: 94G, codec thread: 16
+[2026-10-09 22:31:57.941169 +08:00] INFO [src\server\video_service.rs:667] initial quality: 0.5
+[2026-10-09 22:31:57.941218 +08:00] INFO [src\server\video_service.rs:680] gdi: true
+[2026-10-09 22:31:57.961783 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:31:57.961825 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:31:57.961843 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:31:57.961846 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:31:58.052840 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:31:58.120465 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:31:58.120500 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:31:58.120514 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:31:58.120517 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:31:58.120531 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 0.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:31:58.154534 +08:00] INFO [src\server\video_service.rs:667] initial quality: 0.5
+[2026-10-09 22:31:58.154583 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:31:58.155282 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:31:58.279071 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:31:59.921900 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.75)
+[2026-10-09 22:32:00.720373 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 8 -> 7 (load 0.23)
+[2026-10-09 22:32:02.318542 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap None
+[2026-10-09 22:32:02.621121 +08:00] INFO [src\server\video_service.rs:983] adapt vp9 cpu-used 7 -> 8 (load 0.58)
+[2026-10-09 22:32:05.509864 +08:00] INFO [src\server\video_service.rs:1183] stop video service: monitor0
+[2026-10-09 22:32:05.509902 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:32:05.509920 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:32:05.509923 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:32:05.570767 +08:00] INFO [src\server\video_service.rs:1171] new video service: monitor0
+[2026-10-09 22:32:05.638107 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:245] dxgi capturer created: display "\\\\.\\DISPLAY1" origin (0, 0) 3840x2160 rot=1 adapter "NVIDIA GeForce RTX 5090 D v2" fastlane=false gdi_at_birth=false
+[2026-10-09 22:32:05.638140 +08:00] INFO [libs\scrap\src\common\codec.rs:215] update:Check
+[2026-10-09 22:32:05.638153 +08:00] INFO [libs\scrap\src\common\codec.rs:413] usable: vp8=true, av1=true, h264=true, h265=true
+[2026-10-09 22:32:05.638156 +08:00] INFO [libs\scrap\src\common\codec.rs:416] connection count: 1, used preference: Auto, encoder: VP9
+[2026-10-09 22:32:05.638169 +08:00] INFO [libs\scrap\src\common\codec.rs:178] new encoder: VPX(VpxEncoderConfig { width: 3840, height: 2160, quality: 1.5, codec: VP9, keyframe_interval: None }), i444: true
+[2026-10-09 22:32:05.674420 +08:00] INFO [src\server\video_service.rs:667] initial quality: 1.5
+[2026-10-09 22:32:05.674462 +08:00] INFO [src\server\video_service.rs:680] gdi: false
+[2026-10-09 22:32:05.676031 +08:00] INFO [libs\scrap\src\dxgi\mod.rs:70] dxgi: first presented frame (after 0 no-present, 0 timeouts, 0 errors)
+[2026-10-09 22:32:05.807312 +08:00] INFO [src\server\video_service.rs:1003] dxgi capture delivered its first frame
+[2026-10-09 22:34:43.709627 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 400 ms, quality cap Some(0.75)
+[2026-10-09 22:34:50.318531 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 3 ms, quality cap Some(0.78749996)
+[2026-10-09 22:34:55.311616 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.8268749)
+[2026-10-09 22:35:00.314167 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 4 ms, quality cap Some(0.8682186)
+[2026-10-09 22:35:05.313280 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.9116295)
+[2026-10-09 22:35:10.315849 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(0.95721096)
+[2026-10-09 22:35:15.319384 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 2 ms, quality cap Some(1.0050714)
+[2026-10-09 22:35:20.311050 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.0553249)
+[2026-10-09 22:35:25.316129 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.1080911)
+[2026-10-09 22:35:30.314530 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 2 ms, quality cap Some(1.1634957)
+[2026-10-09 22:35:35.323123 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.2216704)
+[2026-10-09 22:35:40.322788 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.2827538)
+[2026-10-09 22:35:45.320970 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.3468914)
+[2026-10-09 22:35:50.317117 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 3 ms, quality cap Some(1.414236)
+[2026-10-09 22:35:55.319269 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap Some(1.4849477)
+[2026-10-09 22:36:00.311223 +08:00] INFO [src\server\video_qos\latency_guard.rs:69] latency guard: delay 1 ms, quality cap None

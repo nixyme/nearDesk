@@ -1,0 +1,181 @@
+{
+  "version": "1.5.7",
+  "sequence": 8,
+  "status": "Published seq8 and full HTTP readback passed. Both1.5.7 installations committed,95files verified, runtime DLLs match and ordinary LAN session restored. On-site idle-readout acceptance pending user reply.",
+  "user_feedback": {
+    "idle": "Stopped10seconds, previous46FPS remained. Numeric preservation confirmed; exact idle caption not supplied.",
+    "motion": "Dragging window feels unsmooth with obvious delay. Investigation continues."
+  },
+  "reproduced_failure": "A valid45FPS estimate held while idle is erased by one sampled active state; without six fresh processing samples it cannot be replaced before capture returns idle. Old code deterministic regression: expected Some(45), got None.",
+  "field_causality": "This is a confirmed state-machine failure compatible with the user report; no state-transition trace of the reported on-site event was collected, so exact field trigger is not proven.",
+  "behavior": "Preserve the previously held idle estimate privately through activity shorter than the3-second sample window. Never display it as live FPS. If capture confirms idle again within that window, resume its aged label without resetting the estimate timestamp. Fresh lower estimates replace it. Sustained activity, congestion, reference loss, capture/config generation changes and expired heartbeats still revoke it.",
+  "regression_surface": [
+    {
+      "file": "src/video_capacity.rs",
+      "runtime_path": "CapacityReading only",
+      "necessity": "A resumed_at timestamp bounds the short-activity transition; blanket deletion on the first active status caused the loss. Capture, encoder/decoder, transport and Flutter paths are unchanged."
+    }
+  ],
+  "tests": {
+    "red": "13passed1failed; deterministic loss of45FPS after brief activity",
+    "green": "50passed0failed; capacity, actual VP9 batching, receive recovery, send backlog and instrumentation",
+    "environment": "Independent boundary harness matches release panic=abort; initial instrumentation file test could not open shared temp path. All50 passed using isolated task temp directory; no product change for this."
+  },
+  "source_sha256": "6d67c759fb2f4f003896bafd4a444c9575c5d0c8191e4fdd49416451c1f078a4",
+  "minimization": "Only src/video_capacity.rs differs from1.5.6 build inputs. Reviewed all added state/reset branches. No broad formatting, dependency or image-pipeline change.",
+  "evidence_root": "target/capacity-idle-157-20261011",
+  "limitations": [
+    "On-site retained idle readout not verified yet.",
+    "No new live throughput measurement or60FPS claim.",
+    "No claim that earlier rectangle root cause is fixed."
+  ],
+  "digest": "fb20fcab35cb65a6d1a849f9645796837aed28fd6a531c812eb206d5c47a111e",
+  "manifest_sha256": "f511a9f212a4cdc17692dd54d6ba5797bba25a6aa050ba0a0fdd97539966e232",
+  "dll_sha256": "aeae5b0f17ab5b1714dd9300d2a31ea45148572fd30d57cd2acc398b24b0429c",
+  "build": {
+    "rust_features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ],
+    "elapsed": "5m21s",
+    "source_files": 1382,
+    "before_after_identical": true,
+    "source_delta_from_1_5_6": [
+      "nearDesk/src/video_capacity.rs"
+    ],
+    "flutter": "Unchanged verified1.5.6 complete payload",
+    "native_bundle_verified": true,
+    "file_count": 95,
+    "existing_warnings": 29
+  },
+  "installed": {
+    "local": {
+      "previous_version": "1.5.6",
+      "viewers": [],
+      "verified": {
+        "digest": "fb20fcab35cb65a6d1a849f9645796837aed28fd6a531c812eb206d5c47a111e",
+        "enrolled": false,
+        "sequence": 8,
+        "version": "1.5.7"
+      },
+      "utc": "2026-10-11T00:48:17.1045484Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "DESKTOP-TAO"
+    },
+    "peer": {
+      "previous_version": "1.5.6",
+      "viewers": [],
+      "verified": {
+        "digest": "fb20fcab35cb65a6d1a849f9645796837aed28fd6a531c812eb206d5c47a111e",
+        "enrolled": false,
+        "sequence": 8,
+        "version": "1.5.7"
+      },
+      "utc": "2026-10-11T00:48:00.2324638Z",
+      "native_exit": 0,
+      "connections": [],
+      "phase": "committed",
+      "computer": "PC9950"
+    },
+    "method": "Administrator cache staging under exclusive leases and native source/staged verification; unchanged installed SYSTEM helper performs activation, health and rollback.",
+    "local_deferral": "Original request was initially retained before any install. Existing recovery task consumed it automatically and committed1.5.7. A manual retry attempt then stopped at missing request.json before any service change."
+  },
+  "final_runtime": {
+    "local": {
+      "version": "1.5.7",
+      "phase": "committed",
+      "service_state": "Running",
+      "loaded_libraries": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 39824,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 27756,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 36164,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 33464,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        }
+      ],
+      "utc": "2026-10-11T00:49:11.0133317Z"
+    },
+    "peer": {
+      "version": "1.5.7",
+      "phase": "committed",
+      "service_state": "Running",
+      "loaded_libraries": [
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 57240,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 97180,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 110936,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        },
+        {
+          "path": "C:\\Program Files\\NearDeskTest\\neardesk.dll",
+          "pid": 128912,
+          "sha256": "AEAE5B0F17AB5B1714DD9300D2A31EA45148572FD30D57CD2ACC398B24B0429C"
+        }
+      ],
+      "utc": "2026-10-11T00:49:06.9885718Z"
+    },
+    "ordinary_connection": {
+      "connected": true,
+      "pid": 33464,
+      "trace_size": 41563,
+      "utc": "2026-10-11T00:48:32.3193851Z"
+    }
+  },
+  "cleanup": {
+    "local": {
+      "trace_size": 41563,
+      "service": "Running",
+      "dll_sha": "aeae5b0f17ab5b1714dd9300d2a31ea45148572fd30d57cd2acc398b24b0429c",
+      "instrumentation_configured": false,
+      "computer": "DESKTOP-TAO",
+      "utc": "2026-10-11T00:49:15.7238445Z",
+      "trace_not_growing": true
+    },
+    "peer": {
+      "trace_size": 40119,
+      "service": "Running",
+      "dll_sha": "aeae5b0f17ab5b1714dd9300d2a31ea45148572fd30d57cd2acc398b24b0429c",
+      "instrumentation_configured": false,
+      "computer": "PC9950",
+      "utc": "2026-10-11T00:49:11.3384269Z",
+      "trace_not_growing": true
+    }
+  },
+  "publication": {
+    "sequence": 8,
+    "uploaded_objects": 1,
+    "manifest_sha256": "f511a9f212a4cdc17692dd54d6ba5797bba25a6aa050ba0a0fdd97539966e232",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  }
+}

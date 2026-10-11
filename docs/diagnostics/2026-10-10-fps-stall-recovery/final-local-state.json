@@ -1,0 +1,18 @@
+{
+    "service":  "Running",
+    "sha256":  "84FDA0886E9DB5F9289A8997FF9CDA267F9FFAA583D0D552CFEAD94DB6E71C65",
+    "viewer":  {
+                   "dll":  "C:\\Program Files\\NearDeskTest\\librustdesk.dll",
+                   "path":  "C:\\Program Files\\NearDeskTest\\NearDeskTest.exe",
+                   "pid":  52088,
+                   "command":  "\"C:\\Program Files\\NearDeskTest\\NearDeskTest.exe\" --connect 192.168.0.130 --no-server "
+               },
+    "tcp":  [
+                {
+                    "state":  "Established",
+                    "OwningProcess":  52088
+                }
+            ],
+    "traceBytes":  1940083,
+    "utc":  "2026-10-10T00:57:33.9477870Z"
+}

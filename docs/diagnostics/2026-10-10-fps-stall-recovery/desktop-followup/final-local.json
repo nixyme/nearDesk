@@ -1,0 +1,15 @@
+{
+    "dll":  [
+                "C:\\Program Files\\NearDeskTest\\librustdesk.dll"
+            ],
+    "pid":  43604,
+    "tcp":  [
+                {
+                    "LocalAddress":  "192.168.0.96",
+                    "RemoteAddress":  "192.168.0.130",
+                    "RemotePort":  21118,
+                    "State":  5
+                }
+            ],
+    "traceBytes":  6720310
+}

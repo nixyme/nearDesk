@@ -3,7 +3,7 @@ use crate::{
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
-use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
+use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 use hbb_common::{
     anyhow::{anyhow, bail, Context},
     bytes::Bytes,
@@ -36,6 +36,8 @@ crate::generate_call_macro!(call_yuv, false);
 
 #[cfg(windows)]
 mod nv12;
+#[cfg(windows)]
+mod i444;
 
 #[cfg(not(target_os = "android"))]
 lazy_static::lazy_static! {
@@ -383,16 +385,42 @@ impl HwRamDecoder {
         data: &[u8],
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
+        chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        if self.info.format == DataFormat::H265 {
+            return i444::decode(self, data, rgb, i420, chroma);
+        }
         let frames = self.decoder.decode(data).map_err(|error| anyhow!(error))?;
         let mut converted = false;
         for frame in frames.iter() {
             match self.nv12.convert(&HwRamDecoderImage { frame }, rgb, i420) {
-                Ok(()) => converted = true,
+                Ok(()) => {
+                    converted = true;
+                    *chroma = Some(HwRamDecoderImage { frame }.chroma());
+                }
                 Err(error) => log::debug!("Decoded image conversion failed: {error}"),
             }
         }
         Ok(converted)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn decode_batch_to_rgb(
+        &mut self,
+        packets: &EncodedVideoFrames,
+        rgb: &mut ImageRgb,
+        i420: &mut Vec<u8>,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        let Some((last, references)) = packets.frames.split_last() else {
+            return Ok(false);
+        };
+        // Decode every dependency in order; download and copy pixels only for
+        // the final picture that will be presented.
+        for packet in references {
+            self.decoder.decode_no_output(&packet.data).map_err(|error| anyhow!(error))?;
+        }
+        self.decode_to_rgb(&last.data, rgb, i420, chroma)
     }
 
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
@@ -424,11 +452,31 @@ fn i420_layout(strides: &[i32], height: i32) -> ResultType<([usize; 2], usize)> 
 }
 
 impl HwRamDecoderImage<'_> {
+    pub(crate) fn chroma(&self) -> Chroma {
+        if self.frame.pixfmt == AVPixelFormat::AV_PIX_FMT_YUV444P {
+            Chroma::I444
+        } else {
+            Chroma::I420
+        }
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn to_fmt(&self, rgb: &mut ImageRgb, i420: &mut Vec<u8>) -> ResultType<()> {
         let frame = self.frame;
         let width = frame.width;
         let height = frame.height;
+        if frame.pixfmt == AVPixelFormat::AV_PIX_FMT_YUV444P {
+            if frame.data.len() < 3 || frame.linesize.len() < 3 || width <= 0 || height <= 0 {
+                bail!("Invalid I444 buffer layout");
+            }
+            for plane in 0..3 {
+                if frame.linesize[plane] < width || (frame.linesize[plane] as usize)
+                    .checked_mul(height as usize).is_none_or(|len| frame.data[plane].len() < len)
+                {
+                    bail!("Invalid I444 plane length");
+                }
+            }
+        }
         rgb.w = width as _;
         rgb.h = height as _;
         let dst_align = rgb.align();
@@ -499,6 +547,19 @@ impl HwRamDecoderImage<'_> {
                         height,
                     ));
                 }
+            }
+            AVPixelFormat::AV_PIX_FMT_YUV444P => {
+                let f = match rgb.fmt() {
+                    ImageFormat::ARGB => I444ToARGB,
+                    ImageFormat::ABGR => I444ToABGR,
+                    _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
+                };
+                call_yuv!(f(
+                    frame.data[0].as_ptr(), frame.linesize[0],
+                    frame.data[1].as_ptr(), frame.linesize[1],
+                    frame.data[2].as_ptr(), frame.linesize[2],
+                    rgb.raw.as_mut_ptr(), bytes_per_row as _, width, height,
+                ));
             }
             AVPixelFormat::AV_PIX_FMT_YUV420P => {
                 let f = match rgb.fmt() {
@@ -808,4 +869,51 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod i444_tests {
+    use super::*;
+
+    #[test]
+    fn full_chroma_survives_odd_sizes_padding_and_rgb_channel_order() {
+        let colors = [(82, 90, 240, [255u8, 0, 0]), (145, 54, 34, [0, 255, 0]),
+                      (41, 240, 110, [0, 0, 255])];
+        let mut frame = DecodeFrame { pixfmt: AVPixelFormat::AV_PIX_FMT_YUV444P,
+            width: 3, height: 3, data: vec![vec![0; 15]; 3],
+            linesize: vec![5; 3], key: true };
+        for y in 0..3 { for x in 0..3 {
+            let (luma, u, v, _) = colors[(x + y) % 3];
+            frame.data[0][y * 5 + x] = luma;
+            frame.data[1][y * 5 + x] = u;
+            frame.data[2][y * 5 + x] = v;
+        }}
+        let image = HwRamDecoderImage { frame: &frame };
+        assert_eq!(image.chroma(), Chroma::I444);
+        for format in [ImageFormat::ARGB, ImageFormat::ABGR] {
+            let mut rgb = ImageRgb::new(format, 16);
+            image.to_fmt(&mut rgb, &mut Vec::new()).unwrap();
+            assert_eq!((rgb.w, rgb.h, rgb.raw.len()), (3, 3, 48));
+            for y in 0..3 { for x in 0..3 {
+                let expected = colors[(x + y) % 3].3;
+                let pixel = &rgb.raw[y * 16 + x * 4..][..4];
+                for channel in 0..3 {
+                    let index = if matches!(format, ImageFormat::ARGB) { 2 - channel } else { channel };
+                    assert!(pixel[index].abs_diff(expected[channel]) <= 3,
+                        "wrong full-chroma pixel ({}, {}): {:?}", x, y, pixel);
+                }
+                assert_eq!(pixel[3], 255);
+            }}
+        }
+    }
+
+    #[test]
+    fn truncated_full_chroma_plane_is_rejected_before_conversion() {
+        let frame = DecodeFrame { pixfmt: AVPixelFormat::AV_PIX_FMT_YUV444P,
+            width: 3, height: 3, data: vec![vec![128; 9], vec![128; 6], vec![128; 9]],
+            linesize: vec![3; 3], key: true };
+        let mut rgb = ImageRgb::new(ImageFormat::ARGB, 1);
+        assert!(HwRamDecoderImage { frame: &frame }.to_fmt(&mut rgb, &mut Vec::new()).is_err());
+        assert!(rgb.raw.is_empty());
+    }
 }

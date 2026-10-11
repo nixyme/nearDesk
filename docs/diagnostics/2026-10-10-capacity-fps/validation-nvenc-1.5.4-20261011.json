@@ -1,0 +1,142 @@
+{
+  "version": "1.5.4",
+  "sequence": 5,
+  "digest": "b9fa9a0c46c54af5175d36dc62e2e609459b9b3d2611829496bd403efc264201",
+  "manifest_sha256": "99abc4f63ab0b491d80e59c16e840c194d310aa8a7b7006ffde5633703bd7bb4",
+  "dll_sha256": "7677669a33d7c29200b8a7c57982f0becb0d7cea8e6ff5025e0b367f72d42bd6",
+  "source_sha256": "673b9a07966a895e6278feff5e80d6e9621b6a75df915a75571341a5726650c9",
+  "status": "Published sequence 5, installed and committed on both test endpoints; real HEVC session fell back to VP9 due to receiver hw_frames_ctx NULL; decoder fix in progress.",
+  "source_before": "673b9a07966a895e6278feff5e80d6e9621b6a75df915a75571341a5726650c9",
+  "source_after": "673b9a07966a895e6278feff5e80d6e9621b6a75df915a75571341a5726650c9",
+  "changed_source_files": [
+    "libs/hwcodec/src/vram/encode.rs"
+  ],
+  "changed_payload_files": [
+    "neardesk.dll"
+  ],
+  "build": {
+    "rust_release": true,
+    "version_env": "1.5.4",
+    "features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ],
+    "flutter": "Unchanged 1.5.3 verified payload reused; no Flutter source change"
+  },
+  "probe_before": {
+    "normal_nv_h265": 0,
+    "ffmpeg_nv_h265": 1,
+    "probes": [
+      {
+        "excluded": true,
+        "return_code": 0,
+        "count": 0,
+        "luids": []
+      },
+      {
+        "excluded": false,
+        "return_code": 0,
+        "count": 1,
+        "luids": [
+          85428
+        ]
+      }
+    ],
+    "hevc_444_initializes": true
+  },
+  "probe_after": {
+    "normal_nv_h265": 1,
+    "ffmpeg_nv_h265": 1,
+    "probes": [
+      {
+        "excluded": true,
+        "return_code": 0,
+        "count": 0,
+        "luids": []
+      },
+      {
+        "excluded": false,
+        "return_code": 0,
+        "count": 1,
+        "luids": [
+          85428
+        ]
+      }
+    ],
+    "hevc_444_initializes": true
+  },
+  "encode_4k": {
+    "frames": 90,
+    "packets": 90,
+    "encode_p50_us": 4243,
+    "encode_p90_us": 4512,
+    "encode_p99_us": 4704,
+    "encode_max_us": 11107
+  },
+  "bitstream": {
+    "programs": [],
+    "streams": [
+      {
+        "codec_name": "hevc",
+        "profile": "Rext",
+        "width": 3840,
+        "height": 2160,
+        "pix_fmt": "yuv444p",
+        "nb_read_frames": "90"
+      }
+    ]
+  },
+  "pixels": {
+    "dimensions": [
+      3840,
+      2160
+    ],
+    "compared_rgb_samples": 24883200,
+    "rgb_psnr_db": 37.72,
+    "rgb_samples_abs_error_gt_32_fraction": 0.0009477076903292182,
+    "note": "First frame of synthetic colored fine-line pattern; not complete desktop quality acceptance"
+  },
+  "regression_surface": [
+    {
+      "file": "libs/hwcodec/src/vram/encode.rs",
+      "path": "Hardware encoder capability discovery",
+      "necessity": "FFmpeg HEVC 4:2:0 success previously excluded the native NVENC HEVC probe required by the existing 4:4:4 selector. Only this native HEVC probe now ignores cross-provider exclusions; other probes and the FFmpeg preference remain unchanged. FFI exclusion count matches the actual arrays."
+    }
+  ],
+  "limitations": [
+    "No sustained real-session HEVC FPS acceptance; receiver error caused fallback to VP9",
+    "Synthetic HEVC output verified; not proof of all desktop visual correctness or all GPU generations",
+    "Previous live VP9 sampling covers capture/encode/send/receive/decode/UI submission, not actual GPU presentation",
+    "Rectangles not observed by user in current 1.5.3 session; original visual artifact cause remains unproven"
+  ],
+  "publication": {
+    "sequence": 5,
+    "uploaded_objects": 1,
+    "manifest_sha256": "99abc4f63ab0b491d80e59c16e840c194d310aa8a7b7006ffde5633703bd7bb4",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installed_validation": [
+    "target/publish-154-20261011/verify-installed-local.json",
+    "target/publish-154-20261011/verify-installed-peer.json"
+  ],
+  "installation_method": "Administrator cache staging under existing exclusive leases, followed by original SYSTEM helper; full automatic download/UI update flow not accepted.",
+  "runtime": {
+    "host": "Native NV H265 3840x2160 i444 true gdi false at 07:34:59",
+    "client_error": "FFMPEG_RAM_DEC hw_frames_ctx is NULL at 07:35:03.617797",
+    "result": "H265 ability disabled after error; VP9 I444 selected",
+    "artifacts": [
+      "target/fps-154-live-20261011/active-codec-peer.json",
+      "target/fps-154-live-20261011/client-codec-log.json"
+    ]
+  },
+  "instrumentation_cleanup": [
+    "target/fps-154-live-20261011/cleanup-final-local.json",
+    "target/fps-154-live-20261011/cleanup-final-peer.json"
+  ]
+}

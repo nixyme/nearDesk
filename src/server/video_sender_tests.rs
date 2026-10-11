@@ -347,3 +347,44 @@ async fn abandoning_webrtc_send_closes_the_session() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn continuous_other_queue_does_not_starve_video_or_reorder_each_queue() {
+    use std::collections::VecDeque;
+
+    let (mut host, mut viewer) = tcp_pair(true);
+    let mut sender = VideoSender::default();
+    let mut other = (0..32)
+        .map(|i| Arc::new(input(i % 2 == 0)))
+        .collect::<VecDeque<_>>();
+    let mut pictures = (1..=3)
+        .map(|pts| video(pts == 1, pts))
+        .collect::<VecDeque<_>>();
+    let mut received_video = Vec::new();
+    // Model ready queues, with control chosen first whenever both guards allow it.
+    // Video must still progress before the 32 other messages have drained.
+    for _ in 0..6 {
+        let next = if !other.is_empty() && sender.can_start_other(!pictures.is_empty()) {
+            other.pop_front().unwrap()
+        } else if !pictures.is_empty() && sender.can_start_video(!other.is_empty()) {
+            pictures.pop_front().unwrap()
+        } else {
+            panic!("ready outbound queues must make progress");
+        };
+        received_video.push(matches!(
+            &next.union,
+            Some(base::message_proto::message::Union::VideoFrame(_))
+        ));
+        sender.start(&mut host, next.clone()).await.unwrap();
+        assert!(!sender.can_start_video(false));
+        assert!(!sender.can_start_other(false));
+        flush_video(&mut sender, &mut host, &mut viewer, &next).await;
+    }
+    assert_eq!(received_video, [false, true, false, true, false, true]);
+    assert_eq!(other.len(), 29);
+    assert!(pictures.is_empty());
+    // An empty competing queue must never withhold an available message or
+    // prevent a receive future from registering its waker.
+    assert!(sender.can_start_other(false));
+    assert!(sender.can_start_video(false));
+}

@@ -49,6 +49,10 @@ impl TraitCapturer for Capturer {
         }
     }
 
+    fn capacity_capture_timing(&self) -> Option<(Duration, u32)> {
+        self.inner.capacity_capture_timing()
+    }
+
     fn is_gdi(&self) -> bool {
         self.inner.is_gdi()
     }
@@ -144,11 +148,21 @@ impl Display {
             }
         };
         // Win+P "Show only on 1/2" still enumerates detached DXGI outputs.
+        let dxgi_raw = displays_dxgi.len();
         displays_dxgi.retain(|d| d.is_online() && d.width() > 0 && d.height() > 0);
+        // The video service re-asks this every Check round (~300ms), so this line
+        // is debug: a level the service log can actually afford.
+        hbb_common::log::debug!(
+            "displays: gdi={} dxgi_online={} (raw {}), names_gdi={:?}",
+            displays_gdi.len(),
+            displays_dxgi.len(),
+            dxgi_raw,
+            displays_gdi.iter().map(|d| d.name()).collect::<Vec<_>>()
+        );
 
         // Return gdi displays if dxgi is not supported
         if displays_dxgi.is_empty() {
-            println!("Display got from gdi");
+            hbb_common::log::warn!("displays: dxgi list empty after retain, using the gdi list");
             return Ok(displays_gdi);
         }
 

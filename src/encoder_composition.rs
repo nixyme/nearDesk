@@ -15,9 +15,9 @@
 //!
 //! ## What is deliberately not here
 //!
-//! No new encoder, no change to any encoder's settings, and no reordering by default: the built-in
-//! order *is* the chain that was there before, provider for provider, so landing this changes no
-//! session's behaviour. What it adds is the ability to take one out.
+//! Codec implementations and tuning stay in scrap. Providers here claim only formats they
+//! implement; the selector applies the software fallback after all eligible providers decline.
+//! This preserves negotiated AV1 instead of letting an earlier VPX fallback hide its provider.
 //!
 //! The preconditions that are not preferences stay in code: the GPU encoder is skipped for GDI
 //! capture, for the portable service, and for the camera source — those are correctness conditions
@@ -27,11 +27,10 @@
 use hbb_common::log;
 use scrap::{
     aom::AomEncoderConfig,
-    codec::{Encoder, EncoderCfg},
+    codec::EncoderCfg,
     vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat,
 };
-use std::path::Path;
 
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::HwRamEncoder;
@@ -171,7 +170,7 @@ impl EncoderProvider for HwRamProvider {
     }
 }
 
-/// The software VP8/VP9 encoder: the fallback that always works.
+/// The software provider for negotiated VP8/VP9. Cross-codec fallback belongs to the selector.
 struct VpxProvider;
 
 impl EncoderProvider for VpxProvider {
@@ -182,21 +181,23 @@ impl EncoderProvider for VpxProvider {
         "the software VP8/VP9 encoder: slower, and always available"
     }
     fn provide(&self, request: &EncoderRequest<'_>) -> Option<EncoderCfg> {
-        // Never declines when it is reached: this is the floor the chain rests on. Its `codec`
-        // follows what was negotiated, which is why it is not a fixed VP9.
-        let codec = if request.negotiated == CodecFormat::VP8 {
-            VpxVideoCodecId::VP8
-        } else {
-            VpxVideoCodecId::VP9
+        let codec = match request.negotiated {
+            CodecFormat::VP8 => VpxVideoCodecId::VP8,
+            CodecFormat::VP9 => VpxVideoCodecId::VP9,
+            _ => return None,
         };
-        Some(EncoderCfg::VPX(VpxEncoderConfig {
-            width: request.width as _,
-            height: request.height as _,
-            quality: request.quality,
-            codec,
-            keyframe_interval: request.keyframe_interval,
-        }))
+        Some(vpx_config(request, codec))
     }
+}
+
+fn vpx_config(request: &EncoderRequest<'_>, codec: VpxVideoCodecId) -> EncoderCfg {
+    EncoderCfg::VPX(VpxEncoderConfig {
+        width: request.width as _,
+        height: request.height as _,
+        quality: request.quality,
+        codec,
+        keyframe_interval: request.keyframe_interval,
+    })
 }
 
 /// The software AV1 encoder, for a peer that negotiated AV1.
@@ -221,11 +222,9 @@ impl EncoderProvider for AomProvider {
     }
 }
 
-/// Every provider this build has, in the order the chain has always used.
-///
-/// The order *is* the pre-existing preference (GPU, then hardware, then software VPX, then AV1's
-/// encoder when AV1 was negotiated) — landing composition did not reorder anything. What the order
-/// can now be is narrowed.
+/// Every provider this build has, in preference order. Each provider must decline formats it
+/// does not implement: software VPX preceding AOM must not turn a negotiated AV1 stream into VP9.
+/// The selector applies the final VPX fallback only after all eligible providers have declined.
 const PROVIDERS: &[&dyn EncoderProvider] = &[
     &VramProvider,
     &HwRamProvider,
@@ -292,7 +291,10 @@ fn load_composition() -> EncoderComposition {
 
 /// The providers in force: the built-in chain minus whatever this machine removed.
 pub fn providers() -> Vec<&'static dyn EncoderProvider> {
-    let removed = &composition().remove;
+    providers_without(&composition().remove)
+}
+
+fn providers_without(removed: &[String]) -> Vec<&'static dyn EncoderProvider> {
     let mut order: Vec<&'static dyn EncoderProvider> = Vec::new();
     for provider in PROVIDERS {
         if !removed.iter().any(|name| name == provider.name()) {
@@ -313,14 +315,37 @@ pub fn providers() -> Vec<&'static dyn EncoderProvider> {
 
 /// Picks an encoder by walking the chain.
 pub fn select(request: &EncoderRequest<'_>) -> EncoderCfg {
-    for provider in providers() {
+    #[cfg(windows)]
+    {
+        let mask = crate::auto_update::encoder_mask(request);
+        if mask != 0 {
+            let permitted: Vec<_> = providers().into_iter().filter(|provider| match provider.name() {
+                "vram" => mask & 1 == 0,
+                "hwram" => mask & 2 == 0,
+                _ => true,
+            }).collect();
+            return select_from(request, &permitted);
+        }
+    }
+    select_from(request, &providers())
+}
+
+fn select_from(request: &EncoderRequest<'_>, providers: &[&dyn EncoderProvider]) -> EncoderCfg {
+    for provider in providers {
         if let Some(cfg) = provider.provide(request) {
+            log::debug!("encoder selection: negotiated={:?}, provider={}", request.negotiated, provider.name());
             return cfg;
         }
     }
-    // Unreachable while `vpx` is the guaranteed floor; kept as a value rather than a panic because a
-    // session that cannot encode should fail as a session, not as a process.
-    VpxProvider.provide(request).expect("the VPX floor always provides")
+    // Existing software recovery policy for unavailable/removed codecs. Applying it here keeps
+    // the guaranteed fallback from hiding a later provider that supports the negotiated format.
+    let codec = if request.negotiated == CodecFormat::VP8 {
+        VpxVideoCodecId::VP8
+    } else {
+        VpxVideoCodecId::VP9
+    };
+    log::debug!("encoder selection: negotiated={:?}, software fallback={codec:?}", request.negotiated);
+    vpx_config(request, codec)
 }
 
 /// The provider names this build has, in order — for the report and for the diagnostics.
@@ -403,23 +428,51 @@ mod tests {
     }
 
     #[test]
-    fn the_software_provider_never_declines_and_follows_the_negotiated_codec() {
-        // The floor: it is what makes "the chain terminated" a fact rather than a hope.
-        for negotiated in [CodecFormat::VP8, CodecFormat::VP9, CodecFormat::H264, CodecFormat::AV1] {
-            let cfg = VpxProvider.provide(&request(negotiated)).expect("vpx always provides");
-            match cfg {
-                EncoderCfg::VPX(vpx) => {
-                    let expected = if negotiated == CodecFormat::VP8 {
-                        VpxVideoCodecId::VP8
-                    } else {
-                        VpxVideoCodecId::VP9
-                    };
-                    assert_eq!(vpx.codec, expected, "VPX follows what was negotiated");
-                    assert_eq!(vpx.width, 1920);
-                }
-                other => panic!("vpx provider returned {other:?}"),
-            }
+    fn software_providers_only_claim_the_formats_they_implement() {
+        for (negotiated, codec) in [
+            (CodecFormat::VP8, VpxVideoCodecId::VP8),
+            (CodecFormat::VP9, VpxVideoCodecId::VP9),
+        ] {
+            let EncoderCfg::VPX(cfg) = VpxProvider.provide(&request(negotiated)).unwrap() else {
+                panic!("VPX provider must produce VPX");
+            };
+            assert_eq!(cfg.codec, codec);
+            assert_eq!(cfg.width, 1920);
         }
+        for negotiated in [CodecFormat::H264, CodecFormat::H265, CodecFormat::AV1, CodecFormat::Unknown] {
+            assert!(VpxProvider.provide(&request(negotiated)).is_none());
+        }
+    }
+
+    #[test]
+    fn default_selection_preserves_negotiated_software_formats() {
+        for (negotiated, codec) in [
+            (CodecFormat::VP8, VpxVideoCodecId::VP8),
+            (CodecFormat::VP9, VpxVideoCodecId::VP9),
+        ] {
+            let EncoderCfg::VPX(cfg) = select_from(&request(negotiated), PROVIDERS) else {
+                panic!("expected negotiated software codec");
+            };
+            assert_eq!(cfg.codec, codec);
+        }
+        assert!(matches!(select_from(&request(CodecFormat::AV1), PROVIDERS), EncoderCfg::AOM(_)));
+    }
+
+    #[test]
+    fn fallback_runs_after_eligible_providers_and_survives_removal() {
+        let software: &[&dyn EncoderProvider] = &[&VpxProvider, &AomProvider];
+        for codec in [CodecFormat::H264, CodecFormat::H265, CodecFormat::Unknown] {
+            let EncoderCfg::VPX(cfg) = select_from(&request(codec), software) else {
+                panic!("unavailable hardware falls back to VP9");
+            };
+            assert_eq!(cfg.codec, VpxVideoCodecId::VP9);
+        }
+        let order = providers_without(&["vram".into(), "hwram".into(), "aom".into(), "vpx".into()]);
+        assert_eq!(order.iter().map(|p| p.name()).collect::<Vec<_>>(), vec!["vpx"]);
+        let EncoderCfg::VPX(cfg) = select_from(&request(CodecFormat::AV1), &order) else {
+            panic!("explicitly removed AV1 falls back to VP9");
+        };
+        assert_eq!(cfg.codec, VpxVideoCodecId::VP9);
     }
 
     #[test]

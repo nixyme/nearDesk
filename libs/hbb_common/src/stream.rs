@@ -27,10 +27,7 @@ impl Stream {
             Stream::WebRTC(s) => s.set_send_timeout(ms),
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
-            // No send timeout to set: a link's send is one datagram into a socket buffer, which does
-            // not block on a peer the way a TCP write can. Accepted and ignored rather than refused,
-            // because the caller is setting a policy this transport already satisfies.
-            Stream::Nearlink(_) => {}
+            Stream::Nearlink(s) => s.set_send_timeout(ms),
         }
     }
 

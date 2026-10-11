@@ -133,8 +133,11 @@ pub async fn connect_tcp<
 ) -> ResultType<crate::Stream> {
     #[cfg(feature = "webrtc")]
     if is_webrtc_endpoint(&target.to_string()) {
+        if crate::config::Config::is_proxy() {
+            anyhow::bail!("Direct WebRTC cannot bypass a configured proxy");
+        }
         return Ok(Stream::WebRTC(
-            webrtc::WebRTCStream::new(&target.to_string(), false, ms_timeout).await?,
+            webrtc::WebRTCStream::new_direct(&target.to_string(), ms_timeout).await?,
         ));
     }
     let target_str = check_ws(&target.to_string());

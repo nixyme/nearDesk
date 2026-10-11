@@ -1,0 +1,17 @@
+
+running 1 test
+test video_sender::tests::continuous_other_queue_does_not_starve_video_or_reorder_each_queue ... FAILED
+
+failures:
+
+failures:
+    video_sender::tests::continuous_other_queue_does_not_starve_video_or_reorder_each_queue
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+
+thread 'video_sender::tests::continuous_other_queue_does_not_starve_video_or_reorder_each_queue' (54504) panicked at target/fps-20261010\red\video_sender_tests.rs:383:5:
+assertion `left == right` failed
+  left: [false, false, false, false, false, false]
+ right: [false, true, false, true, false, true]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

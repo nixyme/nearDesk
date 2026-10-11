@@ -1,0 +1,254 @@
+{
+  "phase": "fixed",
+  "motion": {
+    "start": "2026-10-10T08:38:28.4261629+08:00",
+    "end": "2026-10-10T08:40:07.5018547+08:00",
+    "pid": 50788
+  },
+  "host_window_ms": [
+    1791592713426.162,
+    1791592802501.854
+  ],
+  "host_window_s": 89.07569189453125,
+  "stages": {
+    "T1": {
+      "count": 5188,
+      "span_s": 89.052,
+      "fps_between_first_last": 58.24686699905673,
+      "count_per_host_window_s": 58.24260120418458,
+      "gap_ms": {
+        "n": 5187,
+        "p50": 17,
+        "p95": 18,
+        "p99": 30,
+        "max": 395
+      }
+    },
+    "T2": {
+      "count": 5188,
+      "span_s": 89.052,
+      "fps_between_first_last": 58.24686699905673,
+      "count_per_host_window_s": 58.24260120418458,
+      "gap_ms": {
+        "n": 5187,
+        "p50": 17,
+        "p95": 18,
+        "p99": 29,
+        "max": 397
+      }
+    },
+    "T3": {
+      "count": 5188,
+      "span_s": 89.052,
+      "fps_between_first_last": 58.24686699905673,
+      "count_per_host_window_s": 58.24260120418458,
+      "gap_ms": {
+        "n": 5187,
+        "p50": 17,
+        "p95": 20,
+        "p99": 56,
+        "max": 481
+      }
+    },
+    "T4": {
+      "count": 5125,
+      "span_s": 89.052,
+      "fps_between_first_last": 57.53941517315725,
+      "count_per_host_window_s": 57.53533754268426,
+      "gap_ms": {
+        "n": 5124,
+        "p50": 17,
+        "p95": 20,
+        "p99": 71,
+        "max": 718
+      }
+    },
+    "T5": {
+      "count": 4974,
+      "span_s": 89.051,
+      "fps_between_first_last": 55.84440376862697,
+      "count_per_host_window_s": 55.84015003654859,
+      "gap_ms": {
+        "n": 4973,
+        "p50": 17,
+        "p95": 21,
+        "p99": 82,
+        "max": 718
+      },
+      "largest_gaps": [
+        {
+          "gap_ms": 718,
+          "after_pts": 8168,
+          "before_pts": 0,
+          "wall_ms": 1791592743249
+        },
+        {
+          "gap_ms": 461,
+          "after_pts": 58442,
+          "before_pts": 0,
+          "wall_ms": 1791592733979
+        },
+        {
+          "gap_ms": 448,
+          "after_pts": 7935,
+          "before_pts": 7951,
+          "wall_ms": 1791592742197
+        },
+        {
+          "gap_ms": 441,
+          "after_pts": 0,
+          "before_pts": 0,
+          "wall_ms": 1791592743691
+        },
+        {
+          "gap_ms": 279,
+          "after_pts": 8084,
+          "before_pts": 8101,
+          "wall_ms": 1791592742513
+        }
+      ]
+    }
+  },
+  "local_delays": {
+    "T1_T2_ms": {
+      "n": 5188,
+      "p50": 0,
+      "p95": 1,
+      "p99": 1,
+      "max": 12
+    },
+    "T3_T4_ms": {
+      "n": 5125,
+      "p50": 6,
+      "p95": 18,
+      "p99": 52,
+      "max": 79
+    },
+    "T3_T5_ms": {
+      "n": 4974,
+      "p50": 8,
+      "p95": 11,
+      "p99": 34,
+      "max": 64
+    }
+  },
+  "sent_without_decode": 63,
+  "missing_decode_first20": [
+    [
+      0,
+      0,
+      58457
+    ],
+    [
+      0,
+      0,
+      58474
+    ],
+    [
+      0,
+      0,
+      58492
+    ],
+    [
+      0,
+      0,
+      58509
+    ],
+    [
+      0,
+      0,
+      58524
+    ],
+    [
+      0,
+      0,
+      58542
+    ],
+    [
+      0,
+      0,
+      58557
+    ],
+    [
+      0,
+      0,
+      58574
+    ],
+    [
+      0,
+      0,
+      58594
+    ],
+    [
+      0,
+      0,
+      58612
+    ],
+    [
+      0,
+      0,
+      58635
+    ],
+    [
+      1,
+      0,
+      8185
+    ],
+    [
+      1,
+      0,
+      8203
+    ],
+    [
+      1,
+      0,
+      8217
+    ],
+    [
+      1,
+      0,
+      8234
+    ],
+    [
+      1,
+      0,
+      8251
+    ],
+    [
+      1,
+      0,
+      8267
+    ],
+    [
+      1,
+      0,
+      8283
+    ],
+    [
+      1,
+      0,
+      8301
+    ],
+    [
+      1,
+      0,
+      8317
+    ]
+  ],
+  "host_epochs": 5,
+  "client_epochs": 5,
+  "old_t5_collapsed_by_decoder_batches": true,
+  "limits": [
+    "T5 is UI handoff, not GPU present",
+    "Times have millisecond resolution",
+    "No cross-machine delay computed without clock calibration",
+    "Five seconds excluded at each end of motion"
+  ],
+  "largest_arrival_burst": {
+    "frames_within_1ms": 13,
+    "first_pts": 218,
+    "last_pts": 430,
+    "all_decoded": false,
+    "first_wall_ms": 1791592743226
+  }
+}

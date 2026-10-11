@@ -1,0 +1,79 @@
+use neardesk_update::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Command {
+    Status,
+    Check,
+    Apply { digest: String },
+    Rollback { digest: String },
+    Reject { sequence: u64, reason: String },
+}
+
+pub fn is_follower() -> Result<bool> {
+    Ok(super::activity::managed_directory()
+        .map_err(|error| error.to_string())?
+        .is_some()
+        && !crate::is_server())
+}
+
+/// This is invoked only after the main Windows IPC channel has authenticated the calling
+/// executable and interactive user. It enqueues work; it never blocks that listener on disk.
+pub fn accept(command: Command) -> std::result::Result<String, String> {
+    if !super::owns_product()
+        || !crate::is_server()
+        || super::activity::managed_directory()
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        return Err("managed update service is unavailable".into());
+    }
+    let message = match command {
+        Command::Status => return Ok(super::status_json()),
+        Command::Check => super::Message::Check,
+        Command::Apply { digest } => super::Message::Apply(validate_digest(digest)?),
+        Command::Rollback { digest } => super::Message::Rollback(validate_digest(digest)?),
+        Command::Reject { sequence, reason } => {
+            if reason.len() > 512 {
+                return Err("update rejection detail is too long".into());
+            }
+            super::Message::Rejected(sequence, reason)
+        }
+    };
+    if !matches!(message, super::Message::Check) {
+        super::interrupt_download();
+    }
+    let control = super::CONTROL.lock().unwrap();
+    control
+        .as_ref()
+        .ok_or("update worker is unavailable")?
+        .send(message)
+        .map_err(|error| error.to_string())?;
+    Ok("{}".into())
+}
+
+fn validate_digest(digest: String) -> std::result::Result<String, String> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid requested version identity".into());
+    }
+    Ok(digest)
+}
+
+pub async fn request(command: Command) -> Result<String> {
+    let mut stream = crate::ipc::connect(1000, "")
+        .await
+        .map_err(|error| error.to_string())?;
+    stream
+        .send(&crate::ipc::Data::UpdateCommand(command))
+        .await
+        .map_err(|error| error.to_string())?;
+    match stream
+        .next_timeout(2000)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Some(crate::ipc::Data::UpdateResponse(result)) => result.map_err(Into::into),
+        _ => Err("update service did not acknowledge the request".into()),
+    }
+}

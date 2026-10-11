@@ -1,0 +1,175 @@
+{
+  "version": "1.5.5",
+  "sequence": 6,
+  "digest": "bc83e02b64f77b250ea9fc2e15339dbde9de977349cfa3c719aea3046ef4fd98",
+  "manifest_sha256": "3ff9eae0c75bc511bdadefd6c0cd9890b57c16163a4e556301cc3ee23e0310d1",
+  "dll_sha256": "bdca650f37871e4530f7adedb741f3e6facaa130dd5e46764a051628040d0ca6",
+  "source_sha256": "eeef53710f1f490dc9c6aa9eaa27f46a2670c8f734d871ba67008d1edc62bd07",
+  "status": "Published sequence 6 and HTTP verified. Local viewer installed 1.5.5; peer update automatically rolled back to fully verified 1.5.4 after Windows access-denied. Mixed-version HEVC session verified; sustained 60 FPS acceptance NOT passed.",
+  "changed_source_files": [
+    "libs/hwcodec/cpp/common/ffmpeg_ffi.h",
+    "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+    "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+    "libs/scrap/src/common/hwcodec.rs",
+    "libs/scrap/src/common/codec.rs",
+    "libs/scrap/src/common/hwcodec/nv12_tests.rs"
+  ],
+  "regression_surface": [
+    {
+      "file": "libs/hwcodec/cpp/common/ffmpeg_ffi.h",
+      "path": "FFmpeg pixel-format FFI",
+      "necessity": "Represent YUV444P without constructing an invalid Rust enum."
+    },
+    {
+      "file": "libs/hwcodec/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp",
+      "path": "FFmpeg RAM decoder",
+      "necessity": "Use actual frame pixel format for GPU transfer; only Windows HEVC YUV444P offered by D3D11 attempts existing CUDA device, otherwise software fallback remains. H264 and HEVC420 selection unchanged."
+    },
+    {
+      "file": "libs/hwcodec/src/ffmpeg_ram/decode.rs",
+      "path": "FFI decoded-picture callback",
+      "necessity": "Validate raw format before enum construction and copy all three full-height I444 planes."
+    },
+    {
+      "file": "libs/scrap/src/common/hwcodec.rs",
+      "path": "Decoded RAM image conversion",
+      "necessity": "Convert I444 to RGB directly and report actual chroma; existing NV12 and I420 conversion algorithms unchanged."
+    },
+    {
+      "file": "libs/scrap/src/common/codec.rs",
+      "path": "H26x RAM dispatch",
+      "necessity": "Pass decoded chroma to session reporting; texture capability gate unchanged; correct previously false RExt-support comment."
+    },
+    {
+      "file": "libs/scrap/src/common/hwcodec/nv12_tests.rs",
+      "path": "Existing software decoder regression",
+      "necessity": "Assert I420 still reported by existing H264/HEVC420 paths."
+    }
+  ],
+  "tests": {
+    "scrap": "13 passed, 1 explicitly ignored conversion benchmark, 15 unrelated tests filtered",
+    "callback": "2 passed from exact production module in a boundary harness; Cargo cannot select this external optional package for tests",
+    "raw_default_d3d11_entry": "1800/1800 HEVC I444 pictures; P50 12129us P90 16243us max138681us including startup",
+    "software_only": "90/90 HEVC I444 pictures",
+    "original_red": "same input failed before repair with decode -1 / hw_frames_ctx NULL",
+    "minimization": "Every modified existing runtime path reviewed; no encoder slicing/threading or texture-reuse tuning adopted; no new dependencies."
+  },
+  "build": {
+    "source_before_after_identical": true,
+    "rust_features": [
+      "hwcodec",
+      "vram",
+      "flutter"
+    ],
+    "flutter": "unchanged verified 1.5.3 payload",
+    "native_bundle_verified": true,
+    "file_count": 95
+  },
+  "limitations": [
+    "Synthetic codec timings ran while build work was active and include allocations; not end-to-end FPS.",
+    "1800 frames is bounded coverage, not long-term GPU stability acceptance.",
+    "User has not yet verified 1.5.5 FPS, artifacts or static caption.",
+    "The cause of earlier white/black rectangles remains unproven.",
+    "Real active sample has receive/decode queue buildup and two refreshes; 321 captured/received frames, 304 decoded/submitted. Not lossless frame delivery."
+  ],
+  "publication": {
+    "sequence": 6,
+    "uploaded_objects": 1,
+    "manifest_sha256": "3ff9eae0c75bc511bdadefd6c0cd9890b57c16163a4e556301cc3ee23e0310d1",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates",
+      "verified_objects": 94
+    },
+    "http_verified": true
+  },
+  "installed": {
+    "local": "1.5.5 seq6 committed, full 95 files verified",
+    "peer": "1.5.4 seq5 restored, full 95 files verified. Seq6 journal rolled-back and quarantined; no bypass/retry performed.",
+    "peer_failure": "os error 5 after a 1.5.5 startup health receipt; exact Windows call remains unproven",
+    "method": "administrator staging under existing exclusive leases; original SYSTEM helper performed update/rollback"
+  },
+  "live": {
+    "matched_episodes": 5,
+    "packets_per_episode": [
+      10,
+      115,
+      363,
+      79,
+      60
+    ],
+    "active_seconds": 8,
+    "active_frames": 321,
+    "active_average_fps": 40.12,
+    "changed_per_second": [
+      20,
+      39,
+      50,
+      38,
+      35,
+      36,
+      50,
+      53
+    ],
+    "received": 321,
+    "decoded": 304,
+    "submitted": 304,
+    "cost_ms": {
+      "encode_and_conversion": {
+        "n": 321,
+        "p50": 8,
+        "p90": 16,
+        "p95": 19,
+        "max": 29,
+        "mean": 10.23
+      },
+      "send": {
+        "n": 321,
+        "p50": 0,
+        "p90": 1,
+        "p95": 1,
+        "max": 18,
+        "mean": 0.43
+      },
+      "receive_queue_and_decode": {
+        "n": 304,
+        "p50": 60,
+        "p90": 104,
+        "p95": 122,
+        "max": 158,
+        "mean": 61.84
+      },
+      "ui_handoff": {
+        "n": 304,
+        "p50": 2,
+        "p90": 4,
+        "p95": 5,
+        "max": 7,
+        "mean": 2.58
+      },
+      "receive_to_ui": {
+        "n": 304,
+        "p50": 63,
+        "p90": 106,
+        "p95": 126,
+        "max": 160,
+        "mean": 64.42
+      }
+    },
+    "notes": [
+      "Episode boundaries are resets of encoded PTS; exact sent/received PTS sequences match within all paired episodes.",
+      "Active interval is longest consecutive whole host-monotonic seconds with >=20 changed captures, including any refresh boundary.",
+      "T0 starts after capture; T3->T4 includes receive queue; T5 is UI submission, not presentation.",
+      "No cross-machine absolute timing comparison. Synchronous trace writes add overhead."
+    ],
+    "versions": {
+      "viewer": "1.5.5",
+      "host": "1.5.4 (same native NVENC encoder fix as 1.5.5)"
+    },
+    "codec": "DXGI 3840x2160 NV HEVC i444 true, quality1.5; no fallback to VP9 in observed session"
+  },
+  "cleanup": [
+    "target/fps-155-live-20261011/cleanup-final-local.json",
+    "target/fps-155-live-20261011/cleanup-final-peer.json"
+  ]
+}

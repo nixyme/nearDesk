@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use uuid::Uuid;
 
 use hbb_common::{
     allow_err,
@@ -52,7 +51,6 @@ fn connection_meta(
 lazy_static::lazy_static! {
     static ref SOLVING_PK_MISMATCH: Mutex<String> = Default::default();
     static ref LAST_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
-    static ref LAST_RELAY_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
     static ref WEBRTC_ICE_TXS: Mutex<HashMap<String, IceRoute>> = Default::default();
     static ref ICE_DIGEST_STATE: RandomState = Default::default();
 }
@@ -187,11 +185,13 @@ impl RendezvousMediator {
         }
         crate::hbbs_http::sync::start();
         #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
+        if crate::platform::is_installed() && crate::is_server() && !crate::auto_update::owns_product() {
             crate::updater::start_auto_update();
         }
         check_zombie();
         let server = new_server();
+        #[cfg(windows)]
+        crate::auto_update::health::services_ready();
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
@@ -578,85 +578,45 @@ impl RendezvousMediator {
         }
     }
 
-    async fn handle_request_relay(&self, rr: RequestRelay, server: ServerPtr) -> ResultType<()> {
-        let addr = AddrMangle::decode(&rr.socket_addr);
-        let last = *LAST_RELAY_MSG.lock().await;
-        *LAST_RELAY_MSG.lock().await = (addr, Instant::now());
-        // skip duplicate relay request messages
-        if last.0 == addr && last.1.elapsed().as_millis() < 100 {
-            return Ok(());
-        }
-        let meta = connection_meta(
-            rr.control_permissions.into_option(),
-            rr.controlled_context.into_option(),
-        );
-
-        self.create_relay(
-            rr.socket_addr.into(),
-            rr.relay_server,
-            rr.uuid,
-            server,
-            rr.secure,
-            false,
-            Default::default(),
-            String::new(),
-            meta,
-        )
-        .await
+    async fn handle_request_relay(&self, rr: RequestRelay, _server: ServerPtr) -> ResultType<()> {
+        let mut response = RelayResponse::new();
+        response.socket_addr = rr.socket_addr;
+        response.refuse_reason = crate::connection_policy::DIRECT_UNAVAILABLE.to_owned();
+        let mut message = Message::new();
+        message.set_relay_response(response);
+        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        socket.send(&message).await?;
+        Ok(())
     }
 
-    async fn create_relay(
+    // The old response envelope also carries direct candidates for peers behind symmetric NAT
+    // or using WebSocket signaling. Preserve that exchange without creating a relay session.
+    async fn send_direct_candidates(
         &self,
-        socket_addr: Vec<u8>,
-        relay_server: String,
-        uuid: String,
-        server: ServerPtr,
-        secure: bool,
-        initiate: bool,
+        socket_addr: bytes::Bytes,
         socket_addr_v6: bytes::Bytes,
         webrtc_sdp_answer: String,
-        meta: ConnectionMeta,
     ) -> ResultType<()> {
-        let peer_addr = AddrMangle::decode(&socket_addr);
-        log::info!(
-            "create_relay requested from {:?}, relay_server: {}, uuid: {}, secure: {}",
-            peer_addr,
-            relay_server,
-            uuid,
-            secure,
-        );
-
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-
-        let mut msg_out = Message::new();
-        let mut rr = RelayResponse {
-            socket_addr: socket_addr.into(),
+        if socket_addr_v6.is_empty() && webrtc_sdp_answer.is_empty() {
+            bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
+        }
+        let mut response = RelayResponse {
+            socket_addr,
             version: crate::VERSION.to_owned(),
             socket_addr_v6,
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if initiate {
-            rr.uuid = uuid.clone();
-            rr.relay_server = relay_server.clone();
-            rr.set_id(Config::get_id());
-        }
-        msg_out.set_relay_response(rr);
-        socket.send(&msg_out).await?;
-        crate::create_relay_connection(
-            server,
-            relay_server,
-            uuid,
-            peer_addr,
-            secure,
-            is_ipv4(&self.addr),
-            meta,
-        )
-        .await;
+        response.set_id(Config::get_id());
+        let mut message = Message::new();
+        message.set_relay_response(response);
+        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        socket.send(&message).await?;
         Ok(())
     }
 
     async fn handle_intranet(&self, fla: FetchLocalAddr, server: ServerPtr) -> ResultType<()> {
+        crate::connection_policy::require_direct(Config::is_proxy(), false)?;
         let addr = AddrMangle::decode(&fla.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (addr, Instant::now());
@@ -686,24 +646,12 @@ impl RendezvousMediator {
                 )
                 .await
             {
-                log::debug!("Failed to handle intranet: {:?}, will try relay", err);
+                log::debug!("Failed to handle intranet TCP path: {:?}", err);
             } else {
                 return Ok(());
             }
         }
-        let uuid = Uuid::new_v4().to_string();
-        self.create_relay(
-            fla.socket_addr.into(),
-            relay_server,
-            uuid,
-            server,
-            true,
-            true,
-            socket_addr_v6,
-            String::new(),
-            meta,
-        )
-        .await
+        self.send_direct_candidates(fla.socket_addr, socket_addr_v6, String::new()).await
     }
 
     async fn handle_intranet_(
@@ -746,13 +694,12 @@ impl RendezvousMediator {
     async fn spawn_webrtc_answerer(
         &self,
         ph: &PunchHole,
-        relay_only_ice: bool,
         server: ServerPtr,
         peer_addr: SocketAddr,
         meta: ConnectionMeta,
     ) -> ResultType<String> {
         let mut stream =
-            WebRTCStream::new(&ph.webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
+            WebRTCStream::new_direct(&ph.webrtc_sdp_offer, CONNECT_TIMEOUT).await?;
         let answer = stream.local_endpoint().to_owned();
         let session_key = stream.session_key().to_owned();
         let return_route = ph.socket_addr.clone();
@@ -871,6 +818,11 @@ impl RendezvousMediator {
                 stream.close().await;
                 return;
             }
+            if stream.is_relayed().await != Some(false) {
+                log::warn!("{}", crate::connection_policy::DIRECT_UNAVAILABLE);
+                stream.close().await;
+                return;
+            }
             // create_tcp_connection takes ownership of the stream; keep a handle to close the pc
             // once the session returns. It runs the whole session and returns Ok on normal end,
             // Err on setup failure — either way the pc must be closed, else it lingers forever in
@@ -895,6 +847,13 @@ impl RendezvousMediator {
     }
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
+        crate::connection_policy::require_direct(
+            Config::is_proxy(),
+            crate::connection_policy::remote_requires_relay(
+                ph.force_relay,
+                WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer),
+            ),
+        )?;
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (peer_addr, Instant::now());
@@ -919,12 +878,11 @@ impl RendezvousMediator {
         // costs a delay on failure rather than a lost capability.
         if crate::nearlink_transport::mode() != crate::nearlink_transport::Mode::Off {
             if relay {
-                // `relay` is force_relay or a proxy, both of which exist to keep this machine's
-                // address off the wire; a direct transport is what they forbid. The peer asked for
-                // it, so the legacy relay path below is the answer.
+                // Privacy intent was rejected above; the remaining legacy hint belongs to
+                // WebSocket signaling. It can still carry a direct WebRTC offer.
                 log::warn!(
-                    "nearLink transport is enabled but this request must be relayed \
-                     (force_relay: {}, proxy: {}); using the legacy path",
+                    "nearLink transport is unavailable with this legacy signaling hint \
+                     (force_relay: {}, proxy: {}); trying direct WebRTC",
                     ph.force_relay,
                     local_proxy
                 );
@@ -938,28 +896,19 @@ impl RendezvousMediator {
                 .await
                 {
                     Ok(()) => return Ok(()),
+                    Err(e) if crate::nearlink_transport::mode() == crate::nearlink_transport::Mode::Only => return Err(e),
                     Err(e) => log::warn!(
-                        "nearLink did not produce a link ({e}); falling back to the legacy transports"
+                        "nearLink did not produce a link ({e}); trying legacy direct transports"
                     ),
                 }
             }
         }
-        // The controller's force_relay alone does not say whether ICE must be Relay-only; its
-        // offer envelope does. `ice_policy: "all"` means the relay was forced by the transport
-        // (ws), so answer with full ICE and let a direct pair form.
-        let webrtc_relay_only =
-            ph.force_relay && !WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer);
-        // No enable-webrtc check here: it is LocalConfig, which the UI process writes and never
-        // syncs over IPC, so this (server) process would read the private-server default of "N"
-        // and refuse to answer in exactly the self-hosted deployments the transport is for.
-        // A proxy still rules it out — ICE would bypass it and leak the real IP.
-        let webrtc_viable = !ph.webrtc_sdp_offer.is_empty()
-            && !Config::is_proxy()
-            && (!webrtc_relay_only || WebRTCStream::has_turn_server());
+        // WebRTC uses Direct ICE admission even when the legacy request says force_relay
+        // for WebSocket signaling. Proxy and explicit relay intent were rejected above.
+        let webrtc_viable = !ph.webrtc_sdp_offer.is_empty();
         let webrtc_sdp_answer = if webrtc_viable {
             self.spawn_webrtc_answerer(
                 &ph,
-                webrtc_relay_only,
                 server.clone(),
                 peer_addr,
                 meta.clone(),
@@ -977,31 +926,18 @@ impl RendezvousMediator {
                 start_ipv6(peer_addr_v6, peer_addr, server.clone(), meta.clone()).await;
         }
         let relay_server = self.get_relay_server(ph.relay_server);
-        // for ensure, websocket go relay directly
-        // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
-        // built above rides along on the relay request, and ICE probes the candidate pairs rather
-        // than trusting this classification, so a direct WebRTC pair can still form on a
-        // connection this branch has already called relay-only. Do not gate the answerer on
-        // nat_type to make the two agree.
+        // A legacy NAT classification can rule out TCP punching but not direct ICE.
+        // Send the remaining direct candidates using the compatible response envelope.
         if ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
             || Config::get_nat_type() == NatType::SYMMETRIC as i32
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0)
         {
-            let uuid = Uuid::new_v4().to_string();
-            return self
-                .create_relay(
-                    ph.socket_addr.into(),
-                    relay_server,
-                    uuid,
-                    server,
-                    true,
-                    true,
-                    socket_addr_v6.clone(),
-                    webrtc_sdp_answer.clone(),
-                    meta,
-                )
-                .await;
+            return self.send_direct_candidates(
+                ph.socket_addr,
+                socket_addr_v6,
+                webrtc_sdp_answer,
+            ).await;
         }
         use hbb_common::protobuf::Enum;
         let nat_type = NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT);

@@ -1,0 +1,274 @@
+--- a/src/server/video_sender.rs
++++ b/src/server/video_sender.rs
+@@ -1,4 +1,4 @@
+-use base::message_proto::Message;
++use base::message_proto::{message, Message};
+ use bytes::BytesMut;
+ use hbb_common::{
+     anyhow::bail,
+@@ -30,6 +30,9 @@
+ #[derive(Default)]
+ pub(super) struct VideoSender {
+     pending: Option<Pending>,
++    // The other queue carries audio and clipboard as well as control. Waiting for it
++    // to become empty can starve video indefinitely; alternate when both have work.
++    prefer_video: bool,
+     /// Frame identities of the message currently in flight, for the T2 tap.
+     ///
+     /// Remembered rather than re-derived at completion because the completion point (`Event::Sent`)
+@@ -42,7 +45,15 @@
+         self.pending.is_none()
+     }
+ 
+-    /// Records T2 for the message that just left the sender.
++    pub fn can_start_video(&self, other_pending: bool) -> bool {
++        self.is_idle() && (!other_pending || self.prefer_video)
++    }
++
++    pub fn can_start_other(&self, video_pending: bool) -> bool {
++        self.is_idle() && (!video_pending || !self.prefer_video)
++    }
++
++    /// Records T2 after the transport's send/flush completes, not at queue dequeue.
+     fn tap_sent(&mut self) {
+         if self.pending_frames.is_empty() {
+             return;
+@@ -61,6 +72,7 @@
+         } else {
+             Vec::new()
+         };
++        let is_video = matches!(&message.union, Some(message::Union::VideoFrame(_)));
+         match stream {
+             Stream::Tcp(tcp) => {
+                 let mut bytes = message.write_to_bytes()?;
+@@ -105,6 +117,7 @@
+                 self.tap_sent();
+             }
+         }
++        self.prefer_video = !is_video;
+         Ok(())
+     }
+ 
+--- a/src/server/video_sender_tests.rs
++++ b/src/server/video_sender_tests.rs
+@@ -347,3 +347,44 @@
+     .await
+     .unwrap();
+ }
++
++#[tokio::test]
++async fn continuous_other_queue_does_not_starve_video_or_reorder_each_queue() {
++    use std::collections::VecDeque;
++
++    let (mut host, mut viewer) = tcp_pair(true);
++    let mut sender = VideoSender::default();
++    let mut other = (0..32)
++        .map(|i| Arc::new(input(i % 2 == 0)))
++        .collect::<VecDeque<_>>();
++    let mut pictures = (1..=3)
++        .map(|pts| video(pts == 1, pts))
++        .collect::<VecDeque<_>>();
++    let mut received_video = Vec::new();
++    // Model ready queues, with control chosen first whenever both guards allow it.
++    // Video must still progress before the 32 other messages have drained.
++    for _ in 0..6 {
++        let next = if !other.is_empty() && sender.can_start_other(!pictures.is_empty()) {
++            other.pop_front().unwrap()
++        } else if !pictures.is_empty() && sender.can_start_video(!other.is_empty()) {
++            pictures.pop_front().unwrap()
++        } else {
++            panic!("ready outbound queues must make progress");
++        };
++        received_video.push(matches!(
++            &next.union,
++            Some(base::message_proto::message::Union::VideoFrame(_))
++        ));
++        sender.start(&mut host, next.clone()).await.unwrap();
++        assert!(!sender.can_start_video(false));
++        assert!(!sender.can_start_other(false));
++        flush_video(&mut sender, &mut host, &mut viewer, &next).await;
++    }
++    assert_eq!(received_video, [false, true, false, true, false, true]);
++    assert_eq!(other.len(), 29);
++    assert!(pictures.is_empty());
++    // An empty competing queue must never withhold an available message or
++    // prevent a receive future from registering its waker.
++    assert!(sender.can_start_other(false));
++    assert!(sender.can_start_video(false));
++}
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1157,7 +1157,7 @@
+                         break;
+                     }
+                 }
+-                Some((instant, value)) = rx_video.recv(), if video_sender.is_idle() && rx.is_empty() => {
++                Some((instant, value)) = rx_video.recv(), if video_sender.can_start_video(!rx.is_empty()) => {
+                     let bytes = super::video_backlog::encoded_video_bytes(&value);
+                     // A control message (`SwitchDisplay`) shares this channel to stay ordered against
+                     // video, so it is never discarded by a video backlog -- and it ends the flush,
+@@ -1188,7 +1188,7 @@
+                         }
+                     }
+                 },
+-                Some((instant, value)) = rx.recv(), if video_sender.is_idle() => {
++                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(!rx_video.is_empty()) => {
+                     let latency = instant.elapsed().as_millis() as i64;
+                     #[allow(unused_mut)]
+                     let mut msg = value;
+--- a/src/client/video_queue.rs
++++ b/src/client/video_queue.rs
+@@ -9,7 +9,11 @@
+     time::{Duration, Instant},
+ };
+ 
+-const MAX_PENDING_FRAMES: usize = 8;
++// TCP can deliver an intact burst faster than the decoder thread is scheduled.
++// The previous eight-frame cap discarded a measured 11-frame/1-ms burst even
++// though decode took 5 ms, forcing a much slower keyframe restart. Count bounds
++// metadata; the independent age and byte limits still handle sustained overload.
++const MAX_PENDING_FRAMES: usize = 32;
+ const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+ const MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
+ const REFRESH_RETRY: Duration = Duration::from_secs(1);
+--- a/src/client/video_queue_tests.rs
++++ b/src/client/video_queue_tests.rs
+@@ -98,10 +98,10 @@
+         assert!(!queue.push_at(frame(i as _, i == 0), now));
+     }
+     assert!(!queue.is_backpressured());
+-    assert!(queue.push_at(frame(8, false), now));
+-    assert_eq!(queue.len(), 0);
+-    for i in 9..200 {
+-        assert!(!queue.push_at(frame(i, false), now));
++    assert!(queue.push_at(frame(MAX_PENDING_FRAMES as _, false), now));
++    assert_eq!(queue.len(), 0);
++    for i in (MAX_PENDING_FRAMES + 1)..200 {
++        assert!(!queue.push_at(frame(i as _, false), now));
+     }
+     assert_eq!(queue.len(), 0);
+     assert!(!queue.push_at(frame(200, true), now));
+@@ -117,8 +117,8 @@
+     for i in 0..MAX_PENDING_FRAMES {
+         queue.push_at(frame(i as _, i == 0), now);
+     }
+-    assert!(!queue.push_at(frame(8, true), now));
+-    assert_eq!(pts(&take(&queue)), [8]);
++    assert!(!queue.push_at(frame(MAX_PENDING_FRAMES as _, true), now));
++    assert_eq!(pts(&take(&queue)), [MAX_PENDING_FRAMES as i64]);
+     assert!(!queue.refresh_due());
+ }
+ 
+@@ -383,3 +383,20 @@
+         decode(&[frames[0].clone(), frames[1].clone(), recovered])
+     );
+ }
++
++#[test]
++fn intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh() {
++    let queue = VideoQueue::default();
++    let now = Instant::now();
++    // Replays the observed arrival burst, independently of the capacity constant.
++    for pts in 0..11 {
++        assert!(!queue.push_at(frame(pts, pts == 0), now));
++    }
++    assert!(!queue.is_backpressured());
++    let mut decoded = Vec::new();
++    while queue.len() > 0 {
++        decoded.extend(pts(&take(&queue)));
++    }
++    assert_eq!(decoded, (0..11).collect::<Vec<_>>());
++    assert!(!queue.refresh_due());
++}
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3998,13 +3998,10 @@
+                                     // frame internally (see the deferred-frame path in `flutter.rs`),
+                                     // so T5 is a lower bound on when the user sees the frame, never an
+                                     // exact present time.
+-                                    for pts in &decoded_ids {
+-                                        crate::video_instrument::tap(
+-                                            crate::video_instrument::Stage::Submitted,
+-                                            *pts,
+-                                            display as i32,
+-                                        );
+-                                    }
++                                    crate::video_instrument::tap_submission(
++                                        &decoded_ids,
++                                        display as i32,
++                                    );
+ 
+                                     // chroma
+                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+--- a/src/video_instrument.rs
++++ b/src/video_instrument.rs
+@@ -46,7 +46,7 @@
+ //! |---|---|---|
+ //! | `T0` | host | A changed frame was captured |
+ //! | `T1` | host | Encoding finished (the encoded `pts` is assigned here) |
+-//! | `T2` | host | Handed to the transport |
++//! | `T2` | host | Transport send/flush completed (not peer receipt) |
+ //! | `T3` | client | Encoded frame arrived from the peer |
+ //! | `T4` | client | Decoding produced pixels |
+ //! | `T5` | client | Pixels submitted for display |
+@@ -69,7 +69,7 @@
+     Captured,
+     /// Host: encoding finished; the frame's `pts` is assigned here.
+     Encoded,
+-    /// Host: handed to the transport.
++    /// Host: transport send/flush completed; includes socket backpressure.
+     Sent,
+     /// Client: encoded frame arrived.
+     Received,
+@@ -215,6 +215,14 @@
+     );
+     // A failed write must not take the session down; the file is diagnostic, not load-bearing.
+     let _ = f.write_all(line.as_bytes());
++}
++
++/// One decoder batch produces one UI callback containing only its latest picture.
++/// Intermediate reference frames were decoded, but were never submitted to the UI.
++pub fn tap_submission(decoded_pts: &[i64], display: i32) {
++    if let Some(&pts) = decoded_pts.last() {
++        tap(Stage::Submitted, pts, display);
++    }
+ }
+ 
+ /// Extracts the frame identities from a `VideoFrame`.
+@@ -266,7 +274,8 @@
+     fn registering_then_disposing_leaves_instrumentation_off_and_writing_stops() {
+         // The property this API exists for: a collector that keeps writing after the thing that
+         // wanted it has gone is a file growing in the user's directory for a reason nobody can
+-        // name. Register, tap, unregister, tap — the second tap must not reach the file.
++        // name. Taps after unregister must not reach the file. A decoded batch records
++        // only the picture actually submitted by its single UI callback.
+         let dir = std::env::temp_dir().join("neardesk-instrument-register-test");
+         let _ = std::fs::remove_dir_all(&dir);
+         std::fs::create_dir_all(&dir).unwrap();
+@@ -276,15 +285,25 @@
+         let handle = register(&path).expect("a writable path registers");
+         assert!(enabled());
+         tap(Stage::Captured, 7, 0);
++        tap_submission(&[10, 11, 12], 0);
++        tap_submission(&[], 0);
+ 
+         handle.dispose();
+         assert!(!enabled(), "the handle's disposal turned it off");
+         tap(Stage::Captured, 8, 0);
++        tap_submission(&[9], 0);
+ 
+         let written = std::fs::read_to_string(&path).unwrap();
+         assert!(written.contains("\"pts\":7"), "the registered tap was written: {written}");
+         assert!(!written.contains("\"pts\":8"), "the tap after disposal was not: {written}");
+-        assert_eq!(written.lines().count(), 1, "exactly one record");
++        assert!(!written.contains("\"pts\":9"));
++        let submitted: Vec<serde_json::Value> = written.lines()
++            .map(|line| serde_json::from_str(line).unwrap())
++            .filter(|record: &serde_json::Value| record["stage"] == "T5")
++            .collect();
++        assert_eq!(submitted.len(), 1, "one UI callback, not three pictures");
++        assert_eq!(submitted[0]["pts"], 12);
++        assert_eq!(written.lines().count(), 2, "capture plus one submission");
+     }
+ 
+     #[test]

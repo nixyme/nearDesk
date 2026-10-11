@@ -198,6 +198,8 @@ pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行
             && (is_quick_support_exe(&arg_exe)
                 || config::LocalConfig::get_option("pre-elevate-service") == "Y"
                 || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));
+        // A UI-only launch must not create a privileged host helper.
+        _is_quick_support &= !no_server;
         crate::portable_service::client::set_quick_support(_is_quick_support);
     }
     let mut log_name = "".to_owned();
@@ -214,6 +216,14 @@ pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行
         }
     }
     hbb_common::init_log(false, &log_name);
+
+    #[cfg(windows)]
+    if args.is_empty() || matches!(args.first().map(String::as_str),
+        Some("--server" | "--tray" | "--connect" | "--file-transfer"
+            | "--view-camera" | "--port-forward" | "--terminal" | "--rdp"))
+    {
+        crate::auto_update::start_scheduler();
+    }
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]

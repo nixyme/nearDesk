@@ -24,8 +24,10 @@
 //! **Sync meets async in one place.** nearlink's `Link` is blocking (a UDP socket and a receive
 //! loop, no runtime), while everything above here is tokio. Two threads own the link: one receives
 //! and reassembles, one paces, windows and retransmits. `send_bytes` hands frames to the sender
-//! through a bounded tokio channel, so the async side gets backpressure without blocking a
-//! runtime thread.
+//! through a bounded tokio channel. A separate byte and frame budget stays attached until ACK,
+//! so moving a frame to the retransmit queue cannot defeat async backpressure. Dropping the
+//! stream cancels both workers, including waits on full channels, without joining on a runtime
+//! thread. Pending writes are discarded on close; queue acceptance is not delivery confirmation.
 //!
 //! ## The reliability layer: why it is here and what it guarantees
 //!
@@ -56,8 +58,9 @@
 //!   against.
 //!
 //! A stall therefore no longer means a broken session: a frame with missing chunks is asked for
-//! again, for as long as the link lives. A dead peer is detected by the link's own liveness, which
-//! ends the reader thread and makes `next` report EOF the same way a closed TCP connection does.
+//! again, while the stream is open. An idle `Link::recv` returns a timeout, not a death signal;
+//! session-level receive deadlines decide when to close a silent peer. Dropping the stream or
+//! either worker exiting cancels the workers and makes the receive side reach EOF.
 //!
 //! **The engine had to change with this layer, and they must move together.** The engine's replay
 //! check used to reject any datagram below the newest sequence number seen, which made ordinary
@@ -70,6 +73,9 @@
 //! duplicates: the caller wants "is the peer still saying anything", and a duplicated datagram is
 //! evidence of life exactly as a fresh one is.
 
+mod lifecycle;
+
+use lifecycle::{CancelOnDrop, OutboundFrame, SendBudget};
 use crate::{bytes_codec::BytesCodec, ResultType};
 use bytes::{Bytes, BytesMut};
 use sodiumoxide::crypto::secretbox::Key;
@@ -81,6 +87,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::codec::{Decoder, Encoder};
+use tokio_util::sync::CancellationToken;
 
 /// How long the receive thread waits for a datagram before checking its own timers.
 ///
@@ -124,11 +131,14 @@ const MAX_FUTURE_FRAMES: usize = 256;
 /// consumer into silent message loss, which the reliability layer exists precisely to prevent.
 const CHANNEL_DEPTH: usize = 64;
 
-/// Frames queued for the sender thread before `send_bytes` begins to await.
-///
-/// Async-side backpressure, standing in for TCP's send buffer. A session that outruns its peer by
-/// this much *should* slow its writer down.
+/// Channel messages, including ACKs. Budget waits happen before enqueueing a frame, so a full
+/// frame budget cannot stop ACKs from reaching the sender and releasing that same budget.
 const SEND_QUEUE_DEPTH: usize = 128;
+
+/// Total encoded payload retained across the channel and retransmit queue, plus a conservative
+/// four-byte framing allowance per frame. The separate frame limit also bounds tiny-frame metadata.
+const SEND_BUFFER_BYTES: usize = 16 << 20;
+const SEND_BUFFER_FRAMES: usize = 128;
 
 /// Unacknowledged bytes the sender may put on the wire before waiting for ACKs.
 ///
@@ -185,7 +195,7 @@ const KIND_ACK_REQUEST: u8 = 3;
 
 /// What the async side and the reader thread tell the sender thread.
 enum ToSender {
-    Frame(Arc<Vec<u8>>),
+    Frame(OutboundFrame),
     /// Cumulative ack plus per-frame hole bitmaps (`frame id`, missing-chunk bitmap).
     Ack { cum: u32, entries: Vec<(u32, Vec<u8>)> },
 }
@@ -196,8 +206,12 @@ pub struct NearlinkStream {
     link: Arc<nearlink_engine::Link>,
     /// Whole framed messages from the peer, reassembled and in order. Deframed by `next_timeout`.
     rx: mpsc::Receiver<BytesMut>,
-    /// Keeping this alive keeps the sender thread alive; dropping it is how shutdown reaches it.
+    /// Frames and incoming ACKs for the sender worker.
     tx: mpsc::Sender<ToSender>,
+    budget: SendBudget,
+    cancel: CancellationToken,
+    /// Admission deadline, in milliseconds; zero leaves it to the session's cancellation policy.
+    send_timeout: u64,
     /// The same codec the TCP transport uses, in both directions.
     codec: BytesCodec,
     /// Counts segments received, for `rx_progress`.
@@ -218,17 +232,21 @@ impl NearlinkStream {
         let (tx, rx) = mpsc::channel::<BytesMut>(CHANNEL_DEPTH);
         let (stx, srx) = mpsc::channel::<ToSender>(SEND_QUEUE_DEPTH);
         let progress = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
 
         // Receiver: owns the socket's read side, reassembles frames by identifier, answers ACKs.
         let reader_link = link.clone();
         let reader_progress = progress.clone();
         let reader_to_sender = stx.clone();
         let trace = std::env::var("ND_STREAM_TRACE").is_ok();
-        std::thread::spawn(move || {
+        let reader_guard = CancelOnDrop(cancel.clone());
+        std::thread::Builder::new().name("nearlink-reader".into()).spawn(move || {
+            let _guard = reader_guard;
+            let reader_cancel = &_guard.0;
             let mut reasm = Reassembler::new();
             let mut last_ack = Instant::now();
             let (mut acks_out, mut last_trace) = (0u64, Instant::now());
-            loop {
+            while !reader_cancel.is_cancelled() {
                 if trace && last_trace.elapsed() >= Duration::from_millis(300) {
                     last_trace = Instant::now();
                     let holes = reasm.current.as_ref().map(|f| f.chunks.len() - f.received as usize);
@@ -267,7 +285,7 @@ impl NearlinkStream {
                                 }
                                 // Completed frames go to the session in order.
                                 while let Some(complete) = reasm.next_delivered() {
-                                    if tx.blocking_send(complete).is_err() {
+                                    if !lifecycle::deliver(&tx, complete, reader_cancel) {
                                         // The async side is gone; the session is over.
                                         return;
                                     }
@@ -275,7 +293,7 @@ impl NearlinkStream {
                             }
                             Some(Segment::Ack { cum, entries }) => {
                                 // Forwarded, not acted on here: the sender owns flight state.
-                                if reader_to_sender.blocking_send(ToSender::Ack { cum, entries }).is_err() {
+                                if !lifecycle::deliver(&reader_to_sender, ToSender::Ack { cum, entries }, reader_cancel) {
                                     return;
                                 }
                             }
@@ -302,13 +320,21 @@ impl NearlinkStream {
                     Err(_) => break,
                 }
             }
-        });
+        })?;
 
-        // Sender: paces first transmissions inside the window, retransmits from NACKs and timeouts.
+        // The guard also cancels the reader if spawning the sender fails.
         let sender_link = link.clone();
-        std::thread::spawn(move || Sender::new(sender_link).run(srx));
+        let sender_guard = CancelOnDrop(cancel.clone());
+        std::thread::Builder::new().name("nearlink-sender".into()).spawn(move || {
+            let _guard = sender_guard;
+            Sender::new(sender_link, _guard.0.clone()).run(srx);
+        })?;
 
-        Ok(Self { link, rx, tx: stx, codec: BytesCodec::new(), progress, local })
+        Ok(Self {
+            link, rx, tx: stx, codec: BytesCodec::new(), progress, local,
+            budget: SendBudget::new(SEND_BUFFER_BYTES, SEND_BUFFER_FRAMES),
+            cancel, send_timeout: 0,
+        })
     }
 
     /// The underlying link, for the few callers that need its measurements.
@@ -322,13 +348,44 @@ impl NearlinkStream {
     /// accepts the bytes, not after the peer has them. Order is the queue's order; delivery is the
     /// reliability layer's problem.
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        let mut framed = BytesMut::new();
-        self.codec.encode(bytes, &mut framed)?;
-        let framed = framed.to_vec();
-        if framed.len() > MAX_FRAME_BYTES {
-            return Err(frame_too_large(framed.len()));
+        // Reject before copying. Reserve the largest BytesCodec header (four bytes), so its
+        // variable-width framing remains defined in one place, including raw mode.
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(frame_too_large(bytes.len()));
         }
-        self.tx.send(ToSender::Frame(Arc::new(framed))).await.map_err(|_| send_queue_closed())
+        let budget = &self.budget;
+        let codec = &mut self.codec;
+        let tx = &self.tx;
+        let cancel = &self.cancel;
+        let send_timeout = self.send_timeout;
+        let admission = async {
+            let reservation = budget.reserve((bytes.len() + 4) as u32).await;
+            let mut framed = BytesMut::with_capacity(bytes.len() + 4);
+            codec.encode(bytes, &mut framed)?;
+            if framed.len() > MAX_FRAME_BYTES {
+                return Err(frame_too_large(framed.len()));
+            }
+            // An empty raw write has no bytes to deliver and must not pin an unacknowledgeable
+            // zero-chunk frame. An empty framed message still has its normal codec header.
+            if framed.is_empty() {
+                return Ok(());
+            }
+            let frame = reservation.frame(framed.freeze());
+            tx.send(ToSender::Frame(frame)).await.map_err(|_| send_queue_closed())
+        };
+        let send = async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(send_queue_closed()),
+                result = admission => result,
+            }
+        };
+        if send_timeout == 0 {
+            send.await
+        } else {
+            tokio::time::timeout(Duration::from_millis(send_timeout), send)
+                .await.map_err(|_| Error::new(ErrorKind::TimedOut, "nearlink transport: send budget deadline elapsed"))?
+        }
     }
 
     /// Sends bytes that are not a framed message.
@@ -388,10 +445,11 @@ impl NearlinkStream {
         log::debug!("nearlink transport: ignoring the session secretbox key; the link is already AEAD-encrypted");
     }
 
-    /// No send timeout to set: the window and the retransmit timers own pacing here, and the
-    /// deadline policy the caller asks for is one this transport already satisfies. Accepted
-    /// rather than refused, because the caller is setting a policy, not asking a question.
-    pub fn set_send_timeout(&mut self, _ms: u64) {}
+    /// Bounds queue admission (budget plus channel), not acknowledgement by the peer. As on TCP,
+    /// zero disables this deadline. A cancelled/timed-out admission releases its reservation.
+    pub fn set_send_timeout(&mut self, ms: u64) {
+        self.send_timeout = ms;
+    }
 
     /// Always true: the link authenticates the peer and encrypts every frame. Callers use this to
     /// decide whether they may send secrets, and the answer is yes.
@@ -417,6 +475,12 @@ impl NearlinkStream {
     /// notion of path quality.
     pub fn metrics(&self) -> nearlink_engine::LinkMetrics {
         self.link.metrics()
+    }
+}
+
+impl Drop for NearlinkStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -626,6 +690,7 @@ impl Reassembler {
 /// Sender-side flight bookkeeping.
 struct Sender {
     link: Arc<nearlink_engine::Link>,
+    cancel: CancellationToken,
     next_id: u32,
     flight: VecDeque<FlightFrame>,
     /// Bytes of frames in `flight` that have been transmitted and not acknowledged.
@@ -639,7 +704,7 @@ struct Sender {
 
 struct FlightFrame {
     id: u32,
-    data: Arc<Vec<u8>>,
+    frame: OutboundFrame,
     chunks: u16,
     /// Next chunk never transmitted (the pacing position).
     next_chunk: u16,
@@ -649,10 +714,11 @@ struct FlightFrame {
 }
 
 impl Sender {
-    fn new(link: Arc<nearlink_engine::Link>) -> Self {
+    fn new(link: Arc<nearlink_engine::Link>, cancel: CancellationToken) -> Self {
         let rto = clamp_rto(link.metrics().rtt_ms);
         Self {
             link,
+            cancel,
             next_id: 0,
             flight: VecDeque::new(),
             unacked: 0,
@@ -665,7 +731,7 @@ impl Sender {
     fn run(mut self, mut rx: mpsc::Receiver<ToSender>) {
         let trace = std::env::var("ND_STREAM_TRACE").is_ok();
         let (mut firsts, mut retxs, mut acks_in, mut last_trace) = (0u64, 0u64, 0u64, Instant::now());
-        loop {
+        while !self.cancel.is_cancelled() {
             if trace && last_trace.elapsed() >= Duration::from_millis(300) {
                 last_trace = Instant::now();
                 eprintln!(
@@ -684,12 +750,20 @@ impl Sender {
             if self.flight.is_empty() {
                 // Nothing queued, nothing in flight: park until there is. This is the common
                 // state of an interactive session, and a busy loop here would be a bug.
-                match rx.blocking_recv() {
+                let msg = futures::executor::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => None,
+                        msg = rx.recv() => msg,
+                    }
+                });
+                match msg {
                     Some(msg) => self.handle(msg),
-                    None => break, // The stream is gone; let the frames' Arcs go with it.
+                    None => break,
                 }
             }
-            while let Ok(msg) = rx.try_recv() {
+            while !self.cancel.is_cancelled() {
+                let Ok(msg) = rx.try_recv() else { break };
                 if matches!(msg, ToSender::Ack { .. }) {
                     acks_in += 1;
                 }
@@ -706,18 +780,14 @@ impl Sender {
 
     fn handle(&mut self, msg: ToSender) {
         match msg {
-            ToSender::Frame(data) => {
-                // `send_bytes` already refused anything over the ceiling; this is a bug net.
-                if data.len() > MAX_FRAME_BYTES {
-                    return;
-                }
-                let chunks = data.len().div_ceil(SEND_CHUNK).min(u16::MAX as usize) as u16;
+            ToSender::Frame(frame) => {
+                let chunks = frame.data.len().div_ceil(SEND_CHUNK) as u16;
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1);
                 let now = Instant::now();
                 self.flight.push_back(FlightFrame {
                     id,
-                    data,
+                    frame,
                     chunks,
                     next_chunk: 0,
                     last_activity: now,
@@ -744,11 +814,12 @@ impl Sender {
             let link = self.link.clone();
             let f = &mut self.flight[i];
             while (f.next_chunk as usize) < f.chunks as usize {
-                let sz = chunk_size(&f.data, f.next_chunk as usize);
+                if self.cancel.is_cancelled() { return sent; }
+                let sz = chunk_size(&f.frame.data, f.next_chunk as usize);
                 if (i > 0 && self.unacked + sz > self.cwnd) || sent >= PACING_BURST {
                     break 'outer;
                 }
-                if send_segment(&link, f.id, f.next_chunk, f.chunks, chunk_at(&f.data, f.next_chunk as usize)) {
+                if send_segment(&link, f.id, f.next_chunk, f.chunks, chunk_at(&f.frame.data, f.next_chunk as usize)) {
                     sent += 1;
                     self.unacked += sz;
                     f.next_chunk += 1;
@@ -776,7 +847,8 @@ impl Sender {
             }
             if now.duration_since(f.last_activity) > rto {
                 for idx in 0..f.next_chunk {
-                    if send_segment(&link, f.id, idx, f.chunks, chunk_at(&f.data, idx as usize)) {
+                    if self.cancel.is_cancelled() { return retransmitted; }
+                    if send_segment(&link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
                         retransmitted += 1;
                     }
                 }
@@ -804,7 +876,7 @@ impl Sender {
             // not, with no wrap inside one session's lifetime; `id_before` names the seam.
             if id_before(f.id, cum) {
                 let f = self.flight.pop_front().unwrap();
-                let sent_bytes = ((f.next_chunk as usize) * SEND_CHUNK).min(f.data.len());
+                let sent_bytes = ((f.next_chunk as usize) * SEND_CHUNK).min(f.frame.data.len());
                 self.unacked = self.unacked.saturating_sub(sent_bytes);
                 advanced = true;
             } else {
@@ -842,10 +914,11 @@ impl Sender {
             }
             let mut resent = 0usize;
             for idx in 0..f.chunks as usize {
+                if self.cancel.is_cancelled() { return; }
                 if bitmap[idx / 8] & (1 << (7 - (idx % 8))) != 0
                     && (idx as u16) < f.next_chunk
                     && f.last_bitmap_retx.elapsed() >= RETRANSMIT_MIN_INTERVAL
-                    && send_segment(&link, f.id, idx as u16, f.chunks, chunk_at(&f.data, idx))
+                    && send_segment(&link, f.id, idx as u16, f.chunks, chunk_at(&f.frame.data, idx))
                 {
                     resent += 1;
                 }
@@ -965,250 +1038,4 @@ fn short_frame() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Establishes a nearlink link on loopback, without any signalling: this test is about the
-    /// transport, and a rendezvous would make it about the rendezvous too.
-    fn loopback_link() -> (nearlink_engine::Link, nearlink_engine::Link) {
-        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr_b = b.local_addr().unwrap();
-        let id_a = nearlink_engine::Identity::generate();
-        let id_b = nearlink_engine::Identity::generate();
-        let session = nearlink_engine::SessionId::random();
-
-        let accepting = std::thread::spawn(move || {
-            nearlink_engine::Link::accept(b, &id_b, Duration::from_secs(5)).expect("accept")
-        });
-        let link_a = nearlink_engine::Link::handshake(a, addr_b, &id_a, Duration::from_secs(5), session)
-            .expect("handshake");
-        (link_a, accepting.join().unwrap())
-    }
-
-    /// A deterministic forwarder that drops and reorders, so the reliability layer can be tested
-    /// against the failures it exists for without needing a real bad network.
-    ///
-    /// One socket sits between the two links: both peers send to it, and it forwards toward the
-    /// other peer — or drops, or holds one datagram and releases it after the next, swapping their
-    /// order. The handshake passes through it too, which is fine: the engine retransmits its own
-    /// control messages.
-    fn lossy_link(drop_pct: u32, reorder_pct: u32) -> (nearlink_engine::Link, nearlink_engine::Link) {
-        let sa = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sb = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let proxy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let proxy_addr = proxy.local_addr().unwrap();
-        let addr_a = sa.local_addr().unwrap();
-        let addr_b = sb.local_addr().unwrap();
-        proxy.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
-
-        std::thread::spawn(move || {
-            let mut state = 0xdead_beefu64;
-            let mut rand = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            let mut held: Option<(std::net::SocketAddr, Vec<u8>)> = None;
-            let mut buf = [0u8; 2048];
-            loop {
-                if let Ok((n, from)) = proxy.recv_from(&mut buf) {
-                    let out = if from == addr_a { addr_b } else { addr_a };
-                    if rand() % 100 < drop_pct as u64 {
-                        continue;
-                    }
-                    let data = buf[..n].to_vec();
-                    match held.take() {
-                        // A held datagram and a fresh one: send the fresh one first now and then,
-                        // with the reorder probability, the held one goes after it — swapped.
-                        Some((held_out, held_data)) => {
-                            if rand() % 100 < reorder_pct as u64 {
-                                let _ = proxy.send_to(&data, out);
-                                let _ = proxy.send_to(&held_data, held_out);
-                            } else {
-                                let _ = proxy.send_to(&held_data, held_out);
-                                let _ = proxy.send_to(&data, out);
-                            }
-                        }
-                        None => {
-                            if reorder_pct > 0 && rand() % 100 < reorder_pct as u64 {
-                                held = Some((out, data));
-                            } else {
-                                let _ = proxy.send_to(&data, out);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let id_a = nearlink_engine::Identity::generate();
-        let id_b = nearlink_engine::Identity::generate();
-        let session = nearlink_engine::SessionId::random();
-        let accepting = std::thread::spawn(move || {
-            nearlink_engine::Link::accept(sb, &id_b, Duration::from_secs(10)).expect("accept")
-        });
-        let link_a =
-            nearlink_engine::Link::handshake(sa, proxy_addr, &id_a, Duration::from_secs(10), session)
-                .expect("handshake");
-        (link_a, accepting.join().unwrap())
-    }
-
-    /// A payload whose position is checkable: byte i is (i % 251), so any corruption or
-    /// misordering shows up as a mismatch at the exact place it happened.
-    fn pattern(size: usize) -> Vec<u8> {
-        (0..size).map(|i| (i % 251) as u8).collect()
-    }
-
-    #[tokio::test]
-    async fn payloads_cross_a_nearlink_link_unchanged() {
-        // The transport's own property: bytes handed to `send_bytes` arrive framed exactly as the TCP
-        // transport would have framed them, so nothing above this layer has to know which transport
-        // it is on. The proof that *RustDesk's own messages* survive the trip belongs one layer up,
-        // in `base`, where those message types live -- this crate cannot name them without a cycle.
-        let (link_a, link_b) = loopback_link();
-        let mut a = NearlinkStream::open(link_a).expect("wrap a");
-        let mut b = NearlinkStream::open(link_b).expect("wrap b");
-
-        let payload: Vec<u8> = b"a whole message, framed once".to_vec();
-        a.send_bytes(Bytes::from(payload.clone())).await.expect("send");
-        let got = b
-            .next_timeout(3_000)
-            .await
-            .expect("a message must arrive")
-            .expect("and must be readable");
-        assert_eq!(got.as_ref(), &payload[..], "the payload must arrive unchanged");
-        assert!(a.rx_progress().is_some(), "this transport can report arrival progress");
-    }
-
-    #[tokio::test]
-    async fn a_large_payload_survives_a_single_message_boundary() {
-        // RustDesk's frame header is variable-length, so the interesting sizes are the ones where
-        // the header itself changes width. Around 64 bytes the length field goes from one byte to
-        // two, and a codec mistake shows up as a truncated or offset payload rather than an error.
-        let (link_a, link_b) = loopback_link();
-        let mut a = NearlinkStream::open(link_a).expect("wrap a");
-        let mut b = NearlinkStream::open(link_b).expect("wrap b");
-
-        // Sizes chosen around the two places a mistake hides: where RustDesk's frame header changes
-        // width (63/64/65), and where a frame stops fitting in one datagram (MAX_PAYLOAD onward).
-        for size in [1usize, 63, 64, 65, 16_383, 16_384, 1_100, 1_201, 8_000, 60_000] {
-            let payload = pattern(size);
-            a.send_bytes(Bytes::from(payload.clone())).await.expect("send");
-            let got = b
-                .next_timeout(5_000)
-                .await
-                .expect("a message must arrive")
-                .expect("readable");
-            assert_eq!(got.len(), size, "size {size} must survive the frame header");
-            assert_eq!(got.as_ref(), &payload[..], "size {size} must arrive unchanged");
-        }
-    }
-
-    #[tokio::test]
-    async fn loss_and_reorder_are_repaired_not_fatal() {
-        // The property this rewrite exists for: a substrate that drops 5% of datagrams and
-        // reorders another 5% still delivers every message, in order, unchanged. Before the
-        // reliability layer the first lost datagram ended the session.
-        for (drop_pct, reorder_pct) in [(0u32, 0u32), (1, 0), (5, 0), (1, 10), (5, 5)] {
-            let (link_a, link_b) = lossy_link(drop_pct, reorder_pct);
-            let mut a = NearlinkStream::open(link_a).expect("wrap a");
-            let mut b = NearlinkStream::open(link_b).expect("wrap b");
-
-            const MESSAGES: usize = 24;
-            const SIZE: usize = 128 * 1024; // a file-transfer block, the motivating size
-            let send = tokio::spawn(async move {
-                for i in 0..MESSAGES {
-                    let mut payload = pattern(SIZE);
-                    payload[0] = i as u8; // order checkable, not just content
-                    a.send_bytes(Bytes::from(payload)).await.expect("send");
-                }
-            });
-            for i in 0..MESSAGES {
-                let got = b
-                    .next_timeout(30_000)
-                    .await
-                    .unwrap_or_else(|| panic!("drop={drop_pct}% reorder={reorder_pct}%: message {i} never arrived"))
-                    .expect("readable");
-                assert_eq!(got.len(), SIZE, "drop={drop_pct}% msg {i}");
-                let mut want = pattern(SIZE);
-                want[0] = i as u8;
-                assert_eq!(got.as_ref(), &want[..], "drop={drop_pct}% reorder={reorder_pct}% msg {i} corrupted");
-            }
-            send.await.expect("sender task");
-        }
-    }
-
-    #[tokio::test]
-    async fn heavy_loss_is_survived_by_retransmission() {
-        // 30% loss is far past anything a real path does to UDP; it is here to prove the repair
-        // machinery converges rather than livelocks when the NACKs themselves keep going missing.
-        let (link_a, link_b) = lossy_link(30, 0);
-        let mut a = NearlinkStream::open(link_a).expect("wrap a");
-        let mut b = NearlinkStream::open(link_b).expect("wrap b");
-
-        const MESSAGES: usize = 8;
-        const SIZE: usize = 64 * 1024;
-        for i in 0..MESSAGES {
-            let mut payload = pattern(SIZE);
-            payload[0] = i as u8;
-            a.send_bytes(Bytes::from(payload)).await.expect("send");
-        }
-        for i in 0..MESSAGES {
-            let got = b
-                .next_timeout(60_000)
-                .await
-                .unwrap_or_else(|| panic!("message {i} never arrived under 30% loss"))
-                .expect("readable");
-            let mut want = pattern(SIZE);
-            want[0] = i as u8;
-            assert_eq!(got.as_ref(), &want[..], "message {i} corrupted under 30% loss");
-        }
-    }
-
-    /// The bulk benchmark: numbers for the task record, and a completeness proof at a size no
-    /// scattered-loss test can fake. Ignored by default — it moves hundreds of megabytes.
-    #[tokio::test]
-    #[ignore]
-    async fn bulk_transfer_benchmark_100mb() {
-        for (drop_pct, reorder_pct) in [(0u32, 0u32), (5, 0), (10, 0)] {
-            let (link_a, link_b) = lossy_link(drop_pct, reorder_pct);
-            let mut a = NearlinkStream::open(link_a).expect("wrap a");
-            let mut b = NearlinkStream::open(link_b).expect("wrap b");
-
-            const MESSAGES: usize = 800; // 800 x 128 KiB = 100 MiB
-            const SIZE: usize = 128 * 1024;
-            let started = Instant::now();
-            let send = tokio::spawn(async move {
-                for i in 0..MESSAGES {
-                    let mut payload = pattern(SIZE);
-                    payload[0] = i as u8;
-                    a.send_bytes(Bytes::from(payload)).await.expect("send");
-                }
-            });
-            for i in 0..MESSAGES {
-                let got = b
-                    .next_timeout(300_000)
-                    .await
-                    .unwrap_or_else(|| panic!("drop={drop_pct}%: message {i} never arrived"))
-                    .expect("readable");
-                assert_eq!(got.len(), SIZE);
-                let mut want = pattern(SIZE);
-                want[0] = i as u8;
-                assert_eq!(got.as_ref(), &want[..], "drop={drop_pct}% msg {i}");
-            }
-            send.await.expect("sender task");
-            let elapsed = started.elapsed();
-            let mib = (MESSAGES * SIZE) as f64 / 1_048_576.0;
-            println!(
-                "nearlink reliable stream: {mib:.0} MiB at drop={drop_pct}% reorder={reorder_pct}%: \
-                 {elapsed:.2?} ({:.1} MiB/s), engine counters: sent={} received={} rejected={}",
-                mib / elapsed.as_secs_f64(),
-                b.metrics().sent,
-                b.metrics().received,
-                b.metrics().rejected
-            );
-        }
-    }
-}
+mod tests;
