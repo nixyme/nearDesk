@@ -74,6 +74,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 #[cfg(windows)]
 use crate::virtual_display_manager;
+mod video_receipts;
+
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -418,6 +420,7 @@ pub struct Connection {
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
     video_ack_required: bool,
+    video_receipts: Option<video_receipts::Window>,
     server_audit_conn: String,
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
@@ -658,6 +661,7 @@ impl Connection {
             show_my_cursor: false,
             tx_input,
             video_ack_required: false,
+            video_receipts: None,
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
             controlled_context,
@@ -1164,18 +1168,35 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, mut value)) = rx_video.recv(), if video_sender.can_start_video(!rx.is_empty()) => {
+                Some((instant, mut value)) = rx_video.recv(), if video_sender.can_start_video(!rx.is_empty()) && conn.video_receipts.as_ref().map_or(true, |window| window.can_send()) => {
                     let bytes = super::video_backlog::encoded_video_bytes(&value);
                     // Control messages remain ordered and do not repair prediction references.
                     if video_backlog.should_discard_video(instant, &mut value) {
                         video_backlog.release(bytes);
+                        // A discarded message cannot produce a receipt. Recovery still waits
+                        // for a keyframe, but capture must be allowed to produce that keyframe.
+                        if conn.video_receipts.is_some() {
+                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(Instant::now().into()));
+                            }
+                        }
                     } else {
                         // This frame leaves the queue, so its bytes go back to the budget. Released
                         // before the send because the send can fail and close the connection: the
                         // bytes must not stay counted against a queue that will never be drained
                         // again.
                         video_backlog.release(bytes);
-                        if !conn.video_ack_required {
+                        if let Some(window) = conn.video_receipts.as_mut() {
+                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                if !window.try_send(vf.display as usize) {
+                                    conn.on_close("video receipt window exhausted", false).await;
+                                    break;
+                                }
+                                if window.can_send() {
+                                    video_service::notify_video_frame_fetched(vf.display as usize, id, Some(Instant::now().into()));
+                                }
+                            }
+                        } else if !conn.video_ack_required {
                             if let Some(message::Union::VideoFrame(vf)) = &value.union {
                                 video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                             }
@@ -1186,7 +1207,7 @@ impl Connection {
                         }
                     }
                 },
-                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(!rx_video.is_empty()) => {
+                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(!rx_video.is_empty() && conn.video_receipts.as_ref().map_or(true, |window| window.can_send())) => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -2965,7 +2986,13 @@ impl Connection {
                 }
             }
         }
-        self.video_ack_required = lr.video_ack_required;
+        if !self.authorized {
+            self.video_ack_required = lr.video_ack_required;
+            // Native Windows KCP/WebRTC clients acknowledge each complete VideoFrame in wire order.
+            // Web clients keep their existing receipt semantics and stop-and-wait behavior.
+            self.video_receipts = (lr.video_ack_required && lr.my_platform == "Windows")
+                .then(video_receipts::Window::default);
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4189,10 +4216,18 @@ impl Connection {
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
-                        video_service::notify_video_frame_fetched_by_conn_id(
-                            self.inner.id,
-                            Some(Instant::now().into()),
-                        );
+                        if let Some(window) = self.video_receipts.as_mut() {
+                            if let Some(display) = window.received() {
+                                video_service::notify_video_frame_fetched(
+                                    display, self.inner.id, Some(Instant::now().into()),
+                                );
+                            }
+                        } else {
+                            video_service::notify_video_frame_fetched_by_conn_id(
+                                self.inner.id,
+                                Some(Instant::now().into()),
+                            );
+                        }
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]

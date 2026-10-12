@@ -388,3 +388,45 @@ async fn continuous_other_queue_does_not_starve_video_or_reorder_each_queue() {
     assert!(sender.can_start_other(false));
     assert!(sender.can_start_video(false));
 }
+
+#[path = "connection/video_receipts.rs"]
+mod receipt_window;
+
+#[tokio::test]
+async fn webrtc_flush_cannot_release_receipt_credit_or_block_incoming_input() {
+    let (mut host, mut viewer) = webrtc_pair().await;
+    let mut sender = VideoSender::default();
+    let mut window = receipt_window::Window::default();
+    for pts in 1..=2 {
+        let mut message = video(pts == 1, pts);
+        Arc::make_mut(&mut message).mut_video_frame().mut_h264s().frames[0].data =
+            vec![pts as u8; 1024].into();
+        assert!(window.try_send(0));
+        sender.start(&mut host, message).await.unwrap();
+        assert!(matches!(
+            time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
+            Event::Sent(Ok(()))
+        ));
+    }
+    // The app has read neither picture even though both writes completed.
+    assert!(sender.is_idle());
+    assert!(!window.can_send());
+    assert!(!window.try_send(0));
+    viewer.send(&input(false)).await.unwrap();
+    receive_input(&mut sender, &mut host, &input(false)).await;
+    assert!(!window.can_send());
+    for pts in 1..=2 {
+        let bytes = time::timeout(Duration::from_secs(5), viewer.next())
+            .await.unwrap().unwrap().unwrap();
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(message.video_frame().h264s().frames[0].pts, pts);
+    }
+    // One application receipt releases exactly one message, regardless of flushes.
+    let mut receipt = Message::new();
+    receipt.mut_misc().set_video_received(true);
+    viewer.send(&receipt).await.unwrap();
+    receive_input(&mut sender, &mut host, &receipt).await;
+    assert_eq!(window.received(), Some(0));
+    assert!(window.try_send(0));
+    assert!(!window.can_send());
+}

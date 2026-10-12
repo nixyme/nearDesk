@@ -1,0 +1,79 @@
+{
+  "version": "1.5.17",
+  "sequence": 19,
+  "state": "public_desktop_established_latency_unacceptable",
+  "source_sha256": "dad672bf2ffd862f4d0135ef1448064bd82ff99031b5bae0fba44a259640d78d",
+  "validation": {
+    "targeted_udp_tests": {
+      "passed": 4,
+      "failed": 0,
+      "platform": "Windows",
+      "method": "standalone rustc harness imports final production source module",
+      "includes": [
+        "changed source port and KCP first packet",
+        "invalid response deadline",
+        "LAN and overlay exclusion",
+        "3 and 1500 port offset with lost ACK"
+      ]
+    },
+    "public_desktop_session": {
+      "transport": "UDP/KCP",
+      "public_transport_established": true,
+      "peer_identity_handshake": "secure_connection ok",
+      "signaled_peer": "116.147.105.154:23399",
+      "actual_peer": "116.147.105.154:21507",
+      "host_observed_controller": "122.193.165.208:12210",
+      "signaling_ms": 131,
+      "udp_connect_ms": 6371,
+      "private_and_tailscale_paths_blocked_for_formal_exe_on_both_hosts": true,
+      "video_records": 1344,
+      "desktop_acceptance": "normal host acceptance completed; decoded video reached UI; user reports about 8 seconds latency",
+      "viewer_pid": 16372,
+      "frame_evidence": {
+        "records": 1344,
+        "stages": {
+          "T3": 911,
+          "T4": 303,
+          "T5": 130
+        },
+        "first_wall_ms": 1791705947601,
+        "last_wall_ms": 1791706009447,
+        "duration_ms": 61845
+      },
+      "user_confirmed_desktop": true,
+      "user_reported_latency_seconds": 8
+    },
+    "release_build": "passed",
+    "source_unchanged_during_build": true,
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.17",
+        "sequence": 19,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "ebeb86bc2746c0d3a9569446f88105cf78315f932cd102c6797808b0fb100815"
+      },
+      "peer": {
+        "version": "1.5.17",
+        "sequence": 19,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "ebeb86bc2746c0d3a9569446f88105cf78315f932cd102c6797808b0fb100815"
+      }
+    }
+  },
+  "evidence_directory": "target/direct-candidates-1517-20261011",
+  "public_release": "stable remains 1.5.15 seq17",
+  "digest": "c999db200b88a08910f50ceba2c92420cf0e144cabd4c743609d10f08bfe6452",
+  "manifest_sha256": "ec070e5df8951fb3fc563a2a2e7fc7bc0bf88e2f28893e751ddcb45098bde906",
+  "dll_sha256": "ebeb86bc2746c0d3a9569446f88105cf78315f932cd102c6797808b0fb100815",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "397169ca6a99e96be0715bc5fc27e79241fc9271027a4249c38f3ef9df95723b",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "changed_objects": [
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+    "ebeb86bc2746c0d3a9569446f88105cf78315f932cd102c6797808b0fb100815"
+  ]
+}

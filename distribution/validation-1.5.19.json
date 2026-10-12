@@ -1,0 +1,71 @@
+{
+  "version": "1.5.19",
+  "sequence": 21,
+  "digest": "81ddc24c55ede3c9c6f7940466ae3fb3944abceae9e7cbd5517894329c59c164",
+  "manifest_sha256": "f5f4767650d68317bf4076e2bb2a5c14e18ca48084ddf4d93dc9794bfed82195",
+  "dll_sha256": "d5c596c29f43ea2d290bb7d72d5c8f77a7e662ef7eba2175fb7d247d8ec0e153",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "cc84b93c2d5a2890fed7fee46a982fb96804548a8cd009ff783f51fa230321cd",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "f988570d7ea285adbb3cec3eace0fff071ba103582a0f0c3a279a40ba493dc9b",
+  "changed_objects": [
+    "d5c596c29f43ea2d290bb7d72d5c8f77a7e662ef7eba2175fb7d247d8ec0e153",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "state": "three_public_punch_timeouts_latency_unvalidated",
+  "validation": {
+    "release_build": "passed",
+    "source_unchanged_during_build": true,
+    "windows_kcp_tests": {
+      "passed": 5,
+      "failed": 0
+    },
+    "runtime_latency": "not evaluated: no successful connection on this version",
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.19",
+        "sequence": 21,
+        "signed_inventory_verified": true,
+        "dll_sha256": "d5c596c29f43ea2d290bb7d72d5c8f77a7e662ef7eba2175fb7d247d8ec0e153",
+        "service": "Running",
+        "start_mode": "Auto"
+      },
+      "peer": {
+        "version": "1.5.19",
+        "sequence": 21,
+        "signed_inventory_verified": true,
+        "dll_sha256": "d5c596c29f43ea2d290bb7d72d5c8f77a7e662ef7eba2175fb7d247d8ec0e153",
+        "service": "Running",
+        "start_mode": "Auto"
+      }
+    },
+    "peer_ipv6": {
+      "adapter_enabled": true,
+      "router_discovery_enabled": true,
+      "preferred_global_address": false,
+      "default_route": false
+    },
+    "connection_attempts": [
+      {
+        "local_time": "16:44:39",
+        "result": "timeout",
+        "sent": 4223,
+        "received": 0
+      },
+      {
+        "local_time": "16:45:54",
+        "result": "timeout",
+        "sent": 4223,
+        "received": 0
+      },
+      {
+        "local_time": "16:48:10",
+        "result": "timeout",
+        "sent": 4223,
+        "received": 0
+      }
+    ]
+  },
+  "public_release": "stable remains 1.5.15 seq17",
+  "evidence_directory": "target/direct-candidates-1519-20261011"
+}

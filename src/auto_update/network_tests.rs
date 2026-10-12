@@ -1,5 +1,5 @@
 use super::*;
-use std::{io::Write, net::TcpListener, thread};
+use std::{io::Write, net::TcpListener, sync::mpsc, thread};
 
 fn fixture() -> (Vec<u8>, [u8; 32]) {
     let fixture: serde_json::Value =
@@ -137,38 +137,37 @@ fn object_server(
 
 #[test]
 fn object_download_resumes_at_exact_offset_and_bounds_each_http_request() {
-    let content: Vec<u8> = (0..OBJECT_CHUNK * 2 + 99)
-        .map(|index| (index % 251) as u8)
-        .collect();
-    let start = 19;
-    let mut replies = Vec::new();
-    let mut offset = start;
-    while offset < content.len() {
-        let end = (offset + OBJECT_CHUNK as usize).min(content.len());
-        replies.push((
-            206,
-            format!("bytes {}-{}/{}", offset, end - 1, content.len()),
-            content[offset..end].to_vec(),
-        ));
-        offset = end;
-    }
-    let (url, worker) = object_server(replies);
-    let mut download = ObjectDownload::new(
-        Network::default().client().unwrap(),
-        url,
-        content.len() as u64,
-        start as u64,
-        || true,
-        || 1_000_000_000,
-    );
-    let mut actual = Vec::new();
-    download.read_to_end(&mut actual).unwrap();
-    assert_eq!(actual, content[start..]);
-    let requests = worker.join().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[0].contains("range: bytes=19-262162"));
-    assert!(requests[1].contains("range: bytes=262163-524306"));
-    assert!(requests[2].contains("range: bytes=524307-524386"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/object", listener.local_addr().unwrap());
+    let payload: Vec<u8> = (0..400000).map(|n| (n % 251) as u8).collect();
+    let served = payload.clone();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); headers.push(byte[0]);
+            }
+            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+            let range = headers.lines().find_map(|l| l.strip_prefix("range: bytes=")).unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            let start: usize = start.parse().unwrap(); let end: usize = end.parse().unwrap();
+            tx.send((start, end)).unwrap();
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", start, end, served.len(), end + 1 - start).unwrap();
+            stream.write_all(&served[start..=end]).unwrap();
+            if end + 1 == served.len() { break; }
+        }
+    });
+    let client = Client::builder().no_proxy().build().unwrap();
+    let mut download = ObjectDownload::new(client, url, payload.len() as u64, 1234, || true, || u64::MAX);
+    let mut received = Vec::new(); download.read_to_end(&mut received).unwrap(); server.join().unwrap();
+    assert_eq!(received, payload[1234..]);
+    let ranges: Vec<_> = rx.into_iter().collect();
+    assert_eq!(ranges[0], (1234, 1234 + 65536 - 1));
+    assert!(ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0));
+    assert!(ranges.iter().all(|(a, b)| b + 1 - a <= 262144));
 }
 
 #[test]
@@ -200,8 +199,8 @@ fn user_action_interrupts_before_the_next_object_request() {
     };
     let (url, worker) = object_server(vec![(
         206,
-        "bytes 0-262143/262145".into(),
-        vec![7; OBJECT_CHUNK as usize],
+        "bytes 0-65535/262145".into(),
+        vec![7; INITIAL_OBJECT_CHUNK as usize],
     )]);
     let proceed = Arc::new(AtomicBool::new(true));
     let flag = proceed.clone();
@@ -217,4 +216,11 @@ fn user_action_interrupts_before_the_next_object_request() {
     proceed.store(false, Ordering::Release);
     assert!(download.read(&mut [0; 16]).is_err());
     assert_eq!(worker.join().unwrap().len(), 1);
+}
+
+#[test]
+fn download_adapts_to_slow_links_without_reducing_fast_link_limit() {
+    assert_eq!(next_chunk_size(65536, Duration::from_secs(8)), 16384);
+    assert_eq!(next_chunk_size(65536, Duration::from_secs(2)), 65536);
+    assert_eq!(next_chunk_size(65536, Duration::from_millis(100)), 262144);
 }

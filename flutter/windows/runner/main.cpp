@@ -10,6 +10,7 @@
 #include "win32_desktop.h"
 #include "flutter_window.h"
 #include "utils.h"
+#include "single_instance.h"
 
 typedef char** (*FUNC_RUSTDESK_CORE_MAIN)(int*);
 typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
@@ -87,6 +88,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     if (get_rustdesk_app_name(app_name_buffer, 512) == 0) {
       app_name = std::wstring(app_name_buffer);
     }
+  }
+
+  bool singleton = app_name == L"NearDesk";
+  for (const auto& parameter : parameters_white_list) {
+    if (std::find(command_line_arguments.begin(), command_line_arguments.end(), parameter)
+        != command_line_arguments.end()) singleton = false;
+  }
+  NearDeskMainInstance main_instance(singleton);
+  if (!main_instance.owner()) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      HWND existing = ::FindWindowW(getWindowClassName(), app_name.c_str());
+      if (existing) {
+        if (!command_line_arguments.empty()) DispatchToUniLinksDesktop(existing);
+        else { ::ShowWindow(existing, SW_NORMAL); ::SetForegroundWindow(existing); }
+        return EXIT_SUCCESS;
+      }
+      Sleep(50);
+    }
+    return EXIT_FAILURE;
   }
 
   // Uri links dispatch

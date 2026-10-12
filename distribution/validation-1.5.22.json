@@ -1,0 +1,207 @@
+{
+  "version": "1.5.22",
+  "state": "public_direct_video_usable_motion_stability_needs_improvement",
+  "source_sha256": "62d903d069cb68398bcf525587704090fc319b6ff52fd6c2fb814f6bac0d5641",
+  "source_file_count": 1394,
+  "validation": {
+    "related_regressions": {
+      "passed": 51,
+      "failed": 0,
+      "evidence": "target/direct-candidates-1522-20261011/tests.log"
+    },
+    "initialization_replay": {
+      "baseline": {
+        "admitted_frames": 10,
+        "refresh_requested": true
+      },
+      "deferred_receipts": {
+        "admitted_frames": 2,
+        "refresh_requested": false,
+        "retained_reference_frames": 1
+      }
+    },
+    "runtime_public_video": {
+      "transport": "IPv4 UDP/KCP",
+      "peer": "116.147.105.154:21513",
+      "connection_ms": 6370,
+      "secure_connection": "passed",
+      "private_and_tailscale_paths": "blocked on both formal exes during establishment and first video",
+      "video_records_at_final_check": 12251
+    },
+    "release_build": "passed; 29 existing warnings",
+    "source_unchanged_during_build": true,
+    "installed_inventory": {
+      "DESKTOP-TAO": "passed signed full inventory; Auto/Running",
+      "PC9950": "passed signed full inventory; Auto/Running",
+      "evidence": [
+        "local-verify-installed.log",
+        "peer-verify-installed.log"
+      ]
+    },
+    "startup_observation": {
+      "host_episodes": 1,
+      "client_episodes": 1,
+      "first_decode_ms": 161,
+      "arrivals_before_first_decode": 2,
+      "paired_episodes": [
+        {
+          "episode": 0,
+          "matched_frames": 737,
+          "extra_arrival_delay_vs_fastest_ms": {
+            "n": 737,
+            "p50_ms": 2,
+            "p95_ms": 296,
+            "max_ms": 792
+          },
+          "first_20s_extra_arrival_delay_ms": {
+            "n": 263,
+            "p50_ms": 2,
+            "p95_ms": 455,
+            "max_ms": 792
+          },
+          "after_20s_extra_arrival_delay_ms": {
+            "n": 474,
+            "p50_ms": 2.0,
+            "p95_ms": 158,
+            "max_ms": 233
+          },
+          "encode_ms": {
+            "n": 737,
+            "p50_ms": 21,
+            "p95_ms": 22,
+            "max_ms": 24
+          },
+          "decode_ms": {
+            "n": 1651,
+            "p50_ms": 11,
+            "p95_ms": 23,
+            "max_ms": 166
+          }
+        }
+      ]
+    },
+    "steady_runtime_observation": {
+      "episodes": {
+        "host": 1,
+        "client": 1
+      },
+      "paired_frames": 6258,
+      "paired_pts_last_ms": 330864,
+      "activity": "uncontrolled desktop; not a motion-capacity measurement",
+      "absolute_input_to_display_latency": "not measured",
+      "steady_after_20_seconds": {
+        "extra_arrival_delay_vs_fastest_ms": {
+          "n": 5995,
+          "p50_ms": 3,
+          "p95_ms": 160,
+          "max_ms": 444
+        },
+        "encode_ms": {
+          "n": 5995,
+          "p50_ms": 21,
+          "p95_ms": 22,
+          "max_ms": 39
+        },
+        "local_decode_ms": {
+          "n": 5995,
+          "p50_ms": 11,
+          "p95_ms": 21,
+          "max_ms": 34
+        }
+      },
+      "relative_capture_wait_ms": {
+        "n": 5995,
+        "p50_ms": 26,
+        "p95_ms": 27,
+        "max_ms": 43
+      },
+      "sender_to_next_capture_start_ms": {
+        "n": 5994,
+        "p50_ms": 0.0,
+        "p95_ms": 0,
+        "max_ms": 314
+      }
+    },
+    "client_continuity": {
+      "duration_ms": 415043,
+      "counts": {
+        "T3": 7758,
+        "T4": 7758,
+        "T5": 7756
+      },
+      "received_episodes": 1,
+      "activity": "uncontrolled; continuous motion not verified",
+      "last_windows": [
+        {
+          "start_ms": 350000,
+          "received_fps": 16.1,
+          "decode_p95_ms": 26
+        },
+        {
+          "start_ms": 360000,
+          "received_fps": 16.0,
+          "decode_p95_ms": 19
+        },
+        {
+          "start_ms": 370000,
+          "received_fps": 21.1,
+          "decode_p95_ms": 14
+        },
+        {
+          "start_ms": 380000,
+          "received_fps": 18.3,
+          "decode_p95_ms": 22
+        },
+        {
+          "start_ms": 390000,
+          "received_fps": 17.6,
+          "decode_p95_ms": 22
+        },
+        {
+          "start_ms": 400000,
+          "received_fps": 18.5,
+          "decode_p95_ms": 15
+        }
+      ]
+    }
+  },
+  "public_release": "stable remains 1.5.15 seq17",
+  "evidence_directory": "target/direct-candidates-1522-20261011",
+  "sequence": 24,
+  "digest": "1aef519dd15d6d8ae8af133fa2340aa38287e254634c80559524b8fc9f0d6e5f",
+  "manifest_sha256": "efbe9d3502caf06dde5f6a3d3cb637abea1c309b8d9263df8036bf973254c4dd",
+  "dll_sha256": "b0381ad3274122538f1d9014e8b7951ced2145616c2db0d07d7390b4ca3dadc4",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "aea10fad74b24360a2a6ec3d52314bf6d3012b4b5552239e1ec8e2a58979027a",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "changed_objects": [
+    "b0381ad3274122538f1d9014e8b7951ced2145616c2db0d07d7390b4ca3dadc4",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "acceptance": {
+    "startup_admission": "passed; 2 arrivals during 161 ms first decode",
+    "motion_latency_fps": "User reports peaks near 46 FPS / displayed delay 21 ms; dragging oscillates between fast and slow, with FPS falling and displayed delay rising.",
+    "absolute_input_to_display_latency": "not measured",
+    "release_gate": "not passed"
+  },
+  "cleanup": {
+    "private_isolation_rules_local": 0,
+    "private_isolation_rules_peer": 0,
+    "temporary_https_transfer_zip": "removed",
+    "peer_service_environment": "restored for next startup; active video sampling retained",
+    "viewer_pid": 55120,
+    "viewer": "retained for motion feedback"
+  },
+  "remaining_gate": {
+    "requirement": "controlled window dragging and release must confirm responsiveness, no old-frame catch-up, and no block artifacts",
+    "status": "feedback received; fixing motion stability",
+    "automatic_motion_tool": "sky.list_windows failed: codex app-server launch os error 3",
+    "user_feedback": "User reports peaks near 46 FPS / displayed delay 21 ms; dragging oscillates between fast and slow, with FPS falling and displayed delay rising.",
+    "blocking_condition": "Prior missing-feedback blocker cleared; controlled before/after motion stability remains unverified.",
+    "current_viewer": {
+      "pid": 55120,
+      "alive": true,
+      "video_stage_records": 33656
+    }
+  }
+}

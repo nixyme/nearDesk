@@ -4,7 +4,8 @@
 > 全文凡说 `RustDesk` 者，指**上游**（其代码布局、协议、命名机制、上游服务器）；本树自己的改动一律标注
 > `nearDesk fork`。命名口径（哪些 `rustdesk` 字样该改、哪些必须留）见工作区 `README.md`「命名口径」。
 > Windows Flutter 产物已换装为 `NearDesk.exe` + `neardesk.dll`；应用身份由 exe 名推导，
-> `RUSTDESK_APP_NAME` 显式覆盖仍有更高优先级。接口名与上游署名按工作区命名口径保留。
+> 正式 `NearDesk.exe` 固定 NearDesk 身份，防止旧系统环境污染；其他文件名仍允许
+> `RUSTDESK_APP_NAME` 显式覆盖。接口名与上游署名按工作区命名口径保留。
 > 当前架构入口是 [ARCHITECTURE.md](ARCHITECTURE.md)，审查状态见其链接的任务与记录。
 
 ## Project Layout

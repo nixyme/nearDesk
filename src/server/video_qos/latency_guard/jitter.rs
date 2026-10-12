@@ -7,6 +7,7 @@ const CONFIRM: u32 = 3;
 const URGENT_EXCESS_MS: u32 = 300;
 const RECOVERY_FACTOR: f32 = 1.05;
 const STEP_INTERVAL: Duration = Duration::from_secs(2);
+const CLEAN_RECOVERY_TIME: Duration = Duration::from_secs(15);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default)]
@@ -14,6 +15,7 @@ pub(super) struct Guard {
     history: u8,
     limit: Option<f32>,
     clean: u8,
+    clean_since: Option<Instant>,
     observed_at: Option<Instant>,
     changed_at: Option<Instant>,
 }
@@ -26,19 +28,23 @@ impl Guard {
         {
             self.history = 0;
             self.clean = 0;
+            self.clean_since = None;
         }
         self.observed_at = Some(now);
         // Seconds of delay have their own stronger protection in the parent guard.
         if delay >= SEVERE_REPLY_MS {
             self.history = 0;
             self.clean = 0;
+            self.clean_since = None;
             return;
         }
         let bad = excess >= BAD_EXCESS_MS;
         self.history = ((self.history << 1) | u8::from(bad)) & HISTORY_MASK;
         self.clean = if excess < CLEAN_EXCESS_MS {
+            self.clean_since.get_or_insert(now);
             self.clean.saturating_add(1)
         } else {
+            self.clean_since = None;
             0
         };
         if excess >= URGENT_EXCESS_MS || (bad && self.history.count_ones() >= CONFIRM) {
@@ -51,19 +57,24 @@ impl Guard {
                 self.changed_at = Some(now);
                 self.history = 0;
                 self.clean = 0;
+                self.clean_since = None;
             }
         } else if self.clean >= VALVE_GOOD_RECOVERY as u8
+            && self
+                .clean_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= CLEAN_RECOVERY_TIME)
             && self
                 .changed_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= STEP_INTERVAL)
         {
-            // A clean interval proves the current budget, not the old congested one.
-            // Probe upward slowly so recovery does not recreate the same backlog.
+            // A few clean replies only show that the last backlog drained. Wait for
+            // sustained stability before probing upward into the same bottleneck.
             self.limit = self.limit.and_then(|limit| {
                 let next = limit * RECOVERY_FACTOR;
                 (next < BR_BEST).then_some(next)
             });
             self.clean = 0;
+            self.clean_since = None;
             self.history = 0;
             self.changed_at = self.limit.map(|_| now);
         }
@@ -124,7 +135,7 @@ mod tests {
             sample(&mut qos, 2, 19);
         }
         assert_eq!(qos.ratio(), BR_BEST * 0.75);
-        for _ in 0..4 {
+        for _ in 0..15 {
             sample(&mut qos, 1, 19);
         }
         assert_eq!(qos.ratio(), BR_BEST * 0.75);
@@ -192,7 +203,7 @@ mod tests {
         sample(&mut qos, 1, 20);
         sample(&mut qos, 1, 900);
         assert_eq!(qos.ratio(), BR_BEST * 0.5);
-        for _ in 0..5 {
+        for _ in 0..16 {
             sample(&mut qos, 1, 20);
         }
         assert_eq!(qos.ratio(), BR_BEST * 0.5 * RECOVERY_FACTOR);
@@ -209,7 +220,7 @@ mod tests {
         sample(&mut qos, 1, 20);
         sample(&mut qos, 1, 900);
         let mut previous = qos.ratio();
-        for _ in 0..100 {
+        for _ in 0..300 {
             sample(&mut qos, 1, 20);
             let current = qos.ratio();
             assert!(current >= previous);
@@ -239,5 +250,88 @@ mod tests {
         late_queues.sort_unstable();
         assert!(late_queues[late_queues.len() * 95 / 100] < 200, "{late_queues:?}");
         assert!(late_queues.last().copied().unwrap() < 400, "{late_queues:?}");
+    }
+
+    #[test]
+    fn recovery_requires_sustained_clean_time_not_just_five_replies() {
+        let now = Instant::now();
+        let mut guard = Guard::default();
+        guard.observe(now, 900, 880);
+        let reduced = guard.cap();
+        for second in 1..=15 {
+            guard.observe(now + Duration::from_secs(second), 20, 0);
+            assert_eq!(guard.cap(), reduced, "premature recovery at {second}s");
+        }
+        guard.observe(now + Duration::from_secs(16), 20, 0);
+        assert_eq!(guard.cap(), reduced.map(|v| v * RECOVERY_FACTOR));
+    }
+
+    #[test]
+    fn moderate_queue_growth_restarts_the_clean_recovery_interval() {
+        let now = Instant::now();
+        let mut guard = Guard::default();
+        guard.observe(now, 900, 880);
+        let reduced = guard.cap();
+        for second in 1..=14 {
+            guard.observe(now + Duration::from_secs(second), 20, 0);
+        }
+        guard.observe(now + Duration::from_secs(15), 70, 50);
+        for second in 16..=30 {
+            guard.observe(now + Duration::from_secs(second), 20, 0);
+            assert_eq!(guard.cap(), reduced);
+        }
+        guard.observe(now + Duration::from_secs(31), 20, 0);
+        assert_eq!(guard.cap(), reduced.map(|v| v * RECOVERY_FACTOR));
+    }
+
+    #[test]
+    fn missing_or_burst_feedback_cannot_prove_sustained_recovery() {
+        let now = Instant::now();
+        let mut guard = Guard::default();
+        guard.observe(now, 900, 880);
+        let reduced = guard.cap();
+        for _ in 0..100 {
+            guard.observe(now + Duration::from_secs(1), 20, 0);
+        }
+        assert_eq!(guard.cap(), reduced);
+        for second in 20..=34 {
+            guard.observe(now + Duration::from_secs(second), 20, 0);
+            assert_eq!(guard.cap(), reduced);
+        }
+        guard.observe(now + Duration::from_secs(35), 20, 0);
+        assert_eq!(guard.cap(), reduced.map(|v| v * RECOVERY_FACTOR));
+    }
+
+    #[test]
+    fn sustained_motion_on_a_constrained_link_keeps_recovery_spikes_infrequent() {
+        let mut outcomes = Vec::new();
+        for capacity_fraction in [0.25, 0.4, 0.65] {
+            let mut qos = VideoQoS::quality_first();
+            qos.on_connection_open(1);
+            sample(&mut qos, 1, 20);
+            let capacity = BR_BEST * capacity_fraction;
+            let mut queue_ms = 0.0_f32;
+            let mut delayed_seconds = 0;
+            let mut total_ratio = 0.0_f32;
+            // Continuous motion, fixed link capacity: no desktop idle interval can
+            // drain the queue for us. This is a controller model, not a WAN test.
+            for second in 0..660 {
+                queue_ms = (queue_ms + 1000.0 * (qos.ratio() / capacity - 1.0)).max(0.0);
+                sample(&mut qos, 1, 20 + queue_ms as u32);
+                if second >= 60 {
+                    delayed_seconds += usize::from(queue_ms > 80.0);
+                    total_ratio += qos.ratio();
+                }
+            }
+            println!(
+                "motion model capacity={capacity_fraction} delayed_seconds={delayed_seconds}/600 mean_budget_fraction={:.3}",
+                total_ratio / (600.0 * capacity)
+            );
+            outcomes.push((capacity_fraction, delayed_seconds, total_ratio / (600.0 * capacity)));
+        }
+        for (capacity, delayed_seconds, mean_budget) in outcomes {
+            assert!(delayed_seconds <= 50, "capacity={capacity}: {delayed_seconds}");
+            assert!(mean_budget > 0.7, "capacity={capacity}: {mean_budget}");
+        }
     }
 }

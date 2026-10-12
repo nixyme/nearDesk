@@ -654,9 +654,13 @@ impl WebRTCStream {
         // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
         // gathering one never yields a candidate - only a failed bind and a warning per address.
         // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
-        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
+        let excluded = policy.excluded_local_ips().await;
+        s.set_ip_filter(Box::new(move |ip: IpAddr| {
+            if excluded.contains(&ip) { return false; }
+            match ip {
             IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
             IpAddr::V4(_) => true,
+            }
         }));
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
@@ -1109,6 +1113,7 @@ impl WebRTCStream {
         // `(remote) <protocol> <typ> <address>:<port>`, and `protocol` is only udp/tcp, so the
         // family has to come from the address — an IPv6 literal is the only one with two colons.
         let pair = pair.to_string();
+        log::info!("Selected WebRTC ICE pair: {}", pair);
         let remote = pair.split(" <-> ").nth(1)?;
         Some(remote.split_whitespace().nth(3)?.matches(':').count() > 1)
     }

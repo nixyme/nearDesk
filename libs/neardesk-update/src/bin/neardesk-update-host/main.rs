@@ -1,6 +1,14 @@
 #[cfg(windows)]
 mod bootstrap;
 #[cfg(windows)]
+mod fresh_install;
+#[cfg(windows)]
+mod lifecycle;
+#[cfg(windows)]
+mod installation;
+#[cfg(windows)]
+mod install_update;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
@@ -166,7 +174,18 @@ fn run() -> Result<()> {
         .next()
         .ok_or("usage: neardesk-update-host --run|--inspect INSTALL_ROOT")?;
     let root = PathBuf::from(args.next().ok_or("missing installation root")?).canonicalize()?;
-    if action == "--verify-bundle" || action == "--verify-target" || action == "--enroll" {
+    if action == "--install-update" {
+        let source = PathBuf::from(args.next().ok_or("missing installer bundle")?).canonicalize()?;
+        if args.next().is_some() { return Err("unexpected installer argument".into()); }
+        return install_update::install(&root, &source);
+    }
+    if action == "--reconcile-installation" {
+        if args.next().is_some() { return Err("unexpected reconciliation argument".into()); }
+        let host = HostInstallation::open(&root, "windows-x86_64")?;
+        let _owner = Lease::acquire(&checked_path(host.activity_directory(), "request.lock")?)?;
+        return installation::reconcile(&root);
+    }
+    if action == "--verify-bundle" || action == "--verify-target" || action == "--enroll" || action == "--bootstrap-install" {
         let manifest = PathBuf::from(args.next().ok_or("missing signed baseline manifest")?);
         let service = args
             .next()
@@ -180,6 +199,12 @@ fn run() -> Result<()> {
             bootstrap::verify(&root, &manifest, &service, action != "--verify-target")?;
         if action == "--enroll" {
             bootstrap::enroll(&root, &release, &config)?;
+        }
+        if action == "--bootstrap-install" {
+            fresh_install::complete(&root, &service)?;
+            let host = HostInstallation::open(&root, "windows-x86_64")?;
+            let _owner = Lease::acquire(&checked_path(host.activity_directory(), "request.lock")?)?;
+            return installation::reconcile(&root);
         }
         println!(
             "{}",
@@ -198,6 +223,9 @@ fn run() -> Result<()> {
     let config = ManagedHost::read(&directory)?;
     let host = HostInstallation::open(&root, "windows-x86_64")?;
     let state = host.activity_directory();
+    if action == "--run" {
+        lifecycle::maintain(&root, &host, &config)?;
+    }
     let service = windows::Service::open(&root, &config)?;
     if action == "--verify-startup"
         || (action == "--run" && checked_path(state, "bootstrap-pending")?.exists())
@@ -381,5 +409,10 @@ fn run() -> Result<()> {
         fs::remove_file(request_path)?;
     }
     println!("{receipt}");
+    if result.is_ok() {
+        if let Err(error) = installation::maintain(&root, &host, &config) {
+            eprintln!("installation maintenance deferred: {error}");
+        }
+    }
     result.map(|_| ())
 }

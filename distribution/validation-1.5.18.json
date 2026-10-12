@@ -1,0 +1,78 @@
+{
+  "version": "1.5.18",
+  "sequence": 20,
+  "digest": "bd743a96a020aa08729169ef1818febfcf6d4868f31796d098dc52cc6658afaf",
+  "manifest_sha256": "b5b2e1557f1c21d163d455f5d48ac0cc6be49a92f2f8d35cd7c926f9828755cc",
+  "dll_sha256": "111bbce15b735aad5507b09986d3fba2c57e7774f7f385e038fbb7f827af097b",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "f00ec13228869a8600b81d5b057f4fc62e0a569518a7732cba8987744c60411e",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "007c550f5c26bdd862a6a7d2cef46853c12df3f37eb75db51a8e491408ab7bdf",
+  "changed_objects": [
+    "111bbce15b735aad5507b09986d3fba2c57e7774f7f385e038fbb7f827af097b",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "state": "public_desktop_established_latency_unacceptable",
+  "validation": {
+    "release_build": "passed",
+    "source_unchanged_during_build": true,
+    "receiver_pacing": "active, insufficient: user reports huge lag and low FPS",
+    "public_desktop_session": "first frames received after normal user acceptance; latency validation pending",
+    "packer_tests": {
+      "passed": 9,
+      "failed": 0
+    },
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.18",
+        "sequence": 20,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "111bbce15b735aad5507b09986d3fba2c57e7774f7f385e038fbb7f827af097b"
+      },
+      "peer": {
+        "version": "1.5.18",
+        "sequence": 20,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "111bbce15b735aad5507b09986d3fba2c57e7774f7f385e038fbb7f827af097b",
+        "computer": "PC9950"
+      }
+    },
+    "connection_attempts": [
+      {
+        "local_time": "16:21:23",
+        "result": "timeout",
+        "probes_sent": 4224,
+        "probes_received": 0
+      },
+      {
+        "local_time": "16:23:03",
+        "result": "timeout",
+        "probes_sent": 4223,
+        "probes_received": 0,
+        "user_screenshot": "codex-clipboard-c9cd2f7b-a485-4b52-8d7d-2f81ac5705a5.png"
+      },
+      {
+        "local_time": "16:28:21",
+        "result": "public_udp_kcp_identity_verified_and_video_received",
+        "connect_ms": 6368.7,
+        "advertised_peer": "116.147.105.154:22261",
+        "actual_peer": "116.147.105.154:22381",
+        "host_observed_client": "122.193.165.208:11744",
+        "first_frame_local_time": "16:29:20"
+      }
+    ],
+    "user_feedback": "看到画面，能操作，但是延迟巨大，帧率很低，且不是IPv6",
+    "address_family": "IPv4; current PC9950 has no preferred global IPv6 address"
+  },
+  "evidence_directory": "target/direct-candidates-1518-20261011",
+  "public_release": "stable remains 1.5.15 seq17",
+  "installer": {
+    "name": "NearDesk-1.5.18-windows-x64-install.exe",
+    "size": 30022656,
+    "sha256": "686df384f44a76094df8d0cd6196d862bc51d139b124c97643c033aa41db8c8b"
+  }
+}

@@ -10,6 +10,14 @@ use std::{
 };
 
 const OBJECT_CHUNK: u64 = 256 * 1024;
+const INITIAL_OBJECT_CHUNK: u64 = 64 * 1024;
+
+fn next_chunk_size(bytes: u64, elapsed: Duration) -> u64 {
+    // Target two seconds per request. A slow link must make durable progress inside the
+    // ten-second cancellation bound; fast links retain the existing 256 KiB request size.
+    let rate = bytes as f64 / elapsed.as_secs_f64().max(0.001);
+    ((rate * 2.0) as u64).clamp(16 * 1024, OBJECT_CHUNK)
+}
 
 /// Every request is bounded in size and time. Pacing happens between buffered reads, so a
 /// large object does not inherit one short whole-response timeout, and UI actions can
@@ -24,6 +32,7 @@ pub(super) struct ObjectDownload {
     proceed: Box<dyn Fn() -> bool>,
     rate: Box<dyn Fn() -> u64>,
     bytes_per_second: u64,
+    request_bytes: u64,
 }
 
 impl ObjectDownload {
@@ -45,11 +54,13 @@ impl ObjectDownload {
             proceed: Box::new(proceed),
             rate: Box::new(rate),
             bytes_per_second: 1,
+            request_bytes: INITIAL_OBJECT_CHUNK,
         }
     }
 
     fn refill(&mut self) -> Result<()> {
-        let end = (self.offset + OBJECT_CHUNK).min(self.size) - 1;
+        let started = Instant::now();
+        let end = (self.offset + self.request_bytes).min(self.size) - 1;
         let response = self
             .client
             .get(&self.url)
@@ -95,6 +106,7 @@ impl ObjectDownload {
         if bytes.len() as u64 != expected {
             return Err("incomplete or oversized artifact range".into());
         }
+        self.request_bytes = next_chunk_size(expected, started.elapsed());
         self.bytes_per_second = (self.rate)().max(1);
         self.chunk = Cursor::new(bytes);
         Ok(())

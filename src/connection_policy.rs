@@ -22,9 +22,24 @@ pub(crate) fn remote_requires_relay(force_relay: bool, all_ice_offer: bool) -> b
     force_relay && !all_ice_offer
 }
 
+/// This is a protocol capability allowlist, separate from upstream public-server/licensing rules.
+pub(crate) fn has_direct_signaling(server: &str) -> bool {
+    let server = server.strip_suffix(":21116").unwrap_or(server);
+    hbb_common::config::RENDEZVOUS_SERVERS.contains(&server)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_signaling_defaults_only_apply_to_our_deployed_server() {
+        assert!(has_direct_signaling("119.45.50.106"));
+        assert!(has_direct_signaling("119.45.50.106:21116"));
+        assert!(!has_direct_signaling("119.45.50.106:21117"));
+        assert!(!has_direct_signaling("custom.example.com"));
+        assert!(!has_direct_signaling("119.45.50.106.attacker.example"));
+    }
 
     #[test]
     fn direct_policy_never_bypasses_proxy_or_relay_intent() {

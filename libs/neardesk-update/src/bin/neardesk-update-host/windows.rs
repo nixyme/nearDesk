@@ -166,18 +166,41 @@ impl Drop for ServiceHandle {
 pub struct Service(ServiceHandle);
 impl Service {
     pub fn open(root: &Path, config: &ManagedHost) -> Result<Self> {
-        let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+        Self::open_impl(root, config, false)
+    }
+
+    pub(super) fn open_automatic(root: &Path, config: &ManagedHost) -> Result<Self> {
+        if config.service != "NearDesk" {
+            return Err("automatic availability is limited to NearDesk".into());
+        }
+        Self::open_impl(root, config, true)
+    }
+
+    fn open_impl(root: &Path, config: &ManagedHost, automatic: bool) -> Result<Self> {
+        let access = SC_MANAGER_CONNECT | if automatic { SC_MANAGER_CREATE_SERVICE } else { 0 };
+        let manager = unsafe { OpenSCManagerW(null(), null(), access) };
         if manager.is_null() {
             return Err(error());
         }
         let manager = ServiceHandle(manager);
-        let handle = unsafe {
+        let rights = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP
+            | if automatic { SERVICE_CHANGE_CONFIG } else { 0 };
+        let mut handle = unsafe {
             OpenServiceW(
                 manager.0,
                 wide(&config.service).as_ptr(),
-                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP,
+                rights,
             )
         };
+        if handle.is_null() && automatic
+            && std::io::Error::last_os_error().raw_os_error() == Some(1060)
+        {
+            let command = format!("\"{}\" --service", plain(&root.join(&config.executable)));
+            handle = unsafe { CreateServiceW(manager.0, wide(&config.service).as_ptr(),
+                wide("NearDesk").as_ptr(), rights, SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, wide(&command).as_ptr(),
+                null(), null_mut(), null(), null(), null()) };
+        }
         if handle.is_null() {
             return Err(error());
         }
@@ -196,7 +219,7 @@ impl Service {
             return Err(error());
         }
         let configuration = unsafe { &*configuration };
-        if configuration.dwStartType == SERVICE_DISABLED {
+        if configuration.dwStartType == SERVICE_DISABLED && !automatic {
             return Err("managed service is disabled".into());
         }
         let pointer = configuration.lpBinaryPathName;
@@ -216,7 +239,34 @@ impl Service {
         if !command.eq_ignore_ascii_case(&expected) {
             return Err("service executable differs from managed installation".into());
         }
+        if automatic {
+            service.configure_automatic()?;
+        }
         Ok(service)
+    }
+
+    fn configure_automatic(&self) -> Result<()> {
+        if unsafe { ChangeServiceConfigW(self.0 .0, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+            SERVICE_NO_CHANGE, null(), null(), null_mut(), null(), null(), null(), null()) } == 0 {
+            return Err(error());
+        }
+        let mut actions = [
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 1000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 3000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 10000 },
+        ];
+        let policy = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 3600, lpRebootMsg: null_mut(),
+            lpCommand: null_mut(), cActions: actions.len() as u32, lpsaActions: actions.as_mut_ptr() };
+        if unsafe { ChangeServiceConfig2W(self.0 .0, SERVICE_CONFIG_FAILURE_ACTIONS,
+            &policy as *const _ as *const _) } == 0 {
+            return Err(error());
+        }
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+        if unsafe { ChangeServiceConfig2W(self.0 .0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            &flag as *const _ as *const _) } == 0 {
+            return Err(error());
+        }
+        Ok(())
     }
 
     fn state(&self) -> Result<u32> {

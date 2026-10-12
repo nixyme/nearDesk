@@ -42,11 +42,19 @@ pub fn verify(
             "baseline must be a complete host release for this installation identity".into(),
         );
     }
-    for entry in &components[0].files {
-        let path = checked_path(root, &entry.path)?;
-        if !verify_content {
-            continue;
+    if verify_content {
+        verify_installed(root, &release)?;
+    } else {
+        for entry in &components[0].files {
+            checked_path(root, &entry.path)?;
         }
+    }
+    Ok((release, config))
+}
+
+pub(super) fn verify_installed(root: &Path, release: &VerifiedRelease) -> Result<()> {
+    for entry in &release.manifest().components[0].files {
+        let path = checked_path(root, &entry.path)?;
         let file = fs::File::open(path)?;
         if file.metadata()?.len() != entry.size {
             return Err("baseline artifact size mismatch".into());
@@ -73,7 +81,7 @@ pub fn verify(
             return Err("baseline artifact hash mismatch".into());
         }
     }
-    Ok((release, config))
+    Ok(())
 }
 
 pub fn enroll(root: &Path, release: &VerifiedRelease, config: &ManagedHost) -> Result<()> {

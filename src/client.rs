@@ -106,6 +106,7 @@ mod ipv6_priority;
 mod connection_status;
 pub mod screenshot;
 pub(crate) mod video_queue;
+mod video_receipts;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -1012,7 +1013,9 @@ impl Client {
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
                                 if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
+                                    if !crate::common::udp_candidates::needs_candidate_search(peer_addr) {
+                                        allow_err!(s.connect(peer_addr).await);
+                                    }
                                     udp.0 = Some(s);
                                 }
                             }
@@ -1379,6 +1382,11 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        // The old one-second symmetric-NAT budget assumed a relay fallback. Direct-only
+        // sessions must allow a full probe/response round without extending local connections.
+        if !is_local {
+            connect_timeout = connect_timeout.max(4000);
+        }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1455,8 +1463,11 @@ impl Client {
             if let Some(udp_socket_nat) = udp_socket_nat {
                 direct_futures.push(
                     async move {
-                        let (conn, kcp, typ) =
-                            udp_nat_connect(udp_socket_nat, TransportKind::Udp, connect_timeout).await?;
+                        let (conn, kcp, typ) = if crate::common::udp_candidates::needs_candidate_search(peer) {
+                            udp_nat_connect_candidates(udp_socket_nat, peer, connect_timeout).await?
+                        } else {
+                            udp_nat_connect(udp_socket_nat, TransportKind::Udp, connect_timeout).await?
+                        };
                         Ok((conn, kcp, typ, true))
                     }
                     .boxed(),
@@ -2721,6 +2732,8 @@ pub struct LoginConfigHandler {
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
     pub direct: Option<bool>,
+    // KCP flush completes at its internal queue, so video needs receiver-driven pacing.
+    video_ack_required: bool,
     pub received: bool,
     switch_uuid: Option<String>,
     #[cfg(feature = "flutter")]
@@ -3722,6 +3735,7 @@ impl LoginConfigHandler {
             my_id,
             my_name: display_name,
             my_platform,
+            video_ack_required: self.video_ack_required,
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             version: crate::VERSION.to_string(),
@@ -3901,6 +3915,7 @@ pub(crate) fn start_video_thread<F, T>(
     video_receiver: Arc<video_queue::VideoQueue>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
+    receipt_startup: Option<Arc<video_receipts::DecoderStartup>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -3924,6 +3939,7 @@ pub(crate) fn start_video_thread<F, T>(
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(vf) => {
+                        let _startup = receipt_startup.as_ref().and_then(|s| s.attempt());
                         let vf = *vf;
                         session.send(Data::VideoQueueReady);
                         let display = vf.display as usize;
@@ -5483,6 +5499,16 @@ async fn udp_nat_connect(
             anyhow!(err)
         })?;
     Ok((res.1, Some(res.0), typ))
+}
+
+async fn udp_nat_connect_candidates(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    ms_timeout: u64,
+) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
+    crate::common::udp_candidates::punch(socket.clone(), peer, false).await?;
+    let (kcp, stream) = KcpStream::connect(socket, Duration::from_millis(ms_timeout)).await?;
+    Ok((stream, Some(kcp), TransportKind::Udp))
 }
 
 #[cfg(test)]

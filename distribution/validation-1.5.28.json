@@ -1,0 +1,156 @@
+{
+  "version": "1.5.28",
+  "status": "superseded-candidate-empty-interface-name-regression",
+  "source_sha256": "4c293343988a2eb03625a6b801143d7ce205d4dcb3ce603bc2a84e05a93c0e9b",
+  "source_file_count": 1397,
+  "changed_files": [
+    "libs/hbb_common/src/webrtc.rs",
+    "libs/hbb_common/src/webrtc/ice_policy.rs",
+    "src/flutter.rs"
+  ],
+  "ice_tests": {
+    "exit": 0,
+    "passed": 35,
+    "failed": 0,
+    "executable_sha256": "f24d0cb8fc1bc80a3e8ad2092d51659de00a31eec9309294397e9ceda69d8a7b",
+    "log": "test-ice.log"
+  },
+  "scope": "Direct ICE Tailscale candidate exclusion; selected-pair and optional exact UI quality logging. No codec, pacing, receipt-window or FPS-formula changes.",
+  "wan_acceptance": "pending; public IPv4 UDP jitter remains under investigation",
+  "build_exit": 0,
+  "installer": {
+    "name": "NearDesk-1.5.28-windows-x64-install.exe",
+    "version": "1.5.28",
+    "sha256": "4448c1ec1b4d0d00e1b3f33d1776668a714c1977afac5e8220af5ed5b8ac1a51",
+    "bytes": 30045696,
+    "payload_sha256": "9f82c8b85717c4226225ee2b250ef27e9901ed6e4c7e2aa96ea64d764818638c",
+    "source_sha256": "4c293343988a2eb03625a6b801143d7ce205d4dcb3ce603bc2a84e05a93c0e9b"
+  },
+  "candidate": {
+    "version": "1.5.28",
+    "sequence": 31,
+    "digest": "0f45a4b9b402b7fcedd46913a3ceae6821cf85161de112197490acadad7c92bb",
+    "manifest_sha256": "f94fa41623369877912f23c0b48d3a96db2891081522580921987f1611750640",
+    "dll_sha256": "4cff3da89be4358ab4ad15b323fc8db5f137b260f8ea3efa6759bc8fa781f56e",
+    "helper_sha256": "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+    "zip_sha256": "f1430ea8c1fed6b08fab89643213d10d3ddbfe27baf4fae506732416e56d2b47",
+    "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+    "source_sha256": "4c293343988a2eb03625a6b801143d7ce205d4dcb3ce603bc2a84e05a93c0e9b",
+    "changed_objects": [
+      "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+      "4cff3da89be4358ab4ad15b323fc8db5f137b260f8ea3efa6759bc8fa781f56e",
+      "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+      "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+      "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+      "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+      "8e986108e32ce219622366313ea119adc01589d0ea3acd4c5a8db1df343e2f38",
+      "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+      "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+      "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+      "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+      "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+      "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+      "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59"
+    ]
+  },
+  "wrapper_tests": {
+    "passed": 9,
+    "failed": 0
+  },
+  "local": {
+    "installation": {
+      "version": "1.5.28",
+      "phase": "committed",
+      "digest": "0f45a4b9b402b7fcedd46913a3ceae6821cf85161de112197490acadad7c92bb",
+      "files_verified": 96,
+      "registered_version": "1.5.28",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 28388,
+            "session": 0
+          },
+          {
+            "pid": 54080,
+            "session": 1
+          },
+          {
+            "pid": 29120,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "runtime": {
+      "computer": "DESKTOP-TAO",
+      "application_processes": 3,
+      "versions": [
+        "1.5.28"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "configuration": {
+      "identity_files": 2,
+      "identity_preserved": true
+    }
+  },
+  "peer": {
+    "phase": "verified",
+    "time": 1791808341.6019263,
+    "installation": {
+      "version": "1.5.28",
+      "phase": "committed",
+      "digest": "0f45a4b9b402b7fcedd46913a3ceae6821cf85161de112197490acadad7c92bb",
+      "files_verified": 96,
+      "registered_version": "1.5.28",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 136244,
+            "session": 0
+          },
+          {
+            "pid": 132328,
+            "session": 1
+          },
+          {
+            "pid": 133408,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "runtime": {
+      "computer": "pc9950",
+      "application_processes": 3,
+      "versions": [
+        "1.5.28"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "configuration": {
+      "identity_files": 2,
+      "identity_preserved": true
+    }
+  },
+  "diagnostic_viewer_pid": 47308,
+  "live_finding": "WebRTC grouped all Windows adapter addresses under an empty name. Interface-level exclusion is too broad; corrected in 1.5.29 using native per-adapter address enumeration."
+}

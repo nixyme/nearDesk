@@ -99,6 +99,8 @@ use winreg::{enums::*, RegKey};
 mod acl;
 mod installer_handoff;
 mod installer_shell;
+mod managed_install;
+pub(crate) mod lifecycle;
 mod msi_registry;
 pub(crate) use acl::current_process_user_sid_string;
 pub use acl::{
@@ -1600,7 +1602,8 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
-    let versions: Vec<&str> = crate::VERSION.split(".").collect();
+    let install_version = crate::auto_update::host_version();
+    let versions: Vec<&str> = install_version.split(".").collect();
     if versions.len() > 0 {
         version_major = versions[0];
     }
@@ -1620,6 +1623,19 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
+    if let Some(commands) = managed_install::upgrade_commands(
+        current_exe.parent().ok_or_else(|| anyhow!("Installer has no directory"))?,
+        Path::new(&path), &app_name,
+    )? {
+        run_cmds(commands, debug, "install_update")?;
+        run_after_run_cmds(silent);
+        return Ok(());
+    }
+    let public_setup = managed_install::commands(
+        current_exe.parent().ok_or_else(|| anyhow!("Installer has no directory"))?,
+        Path::new(&path),
+        &app_name,
+    )?;
     let config_path = Config::file();
     validate_install_value(
         config_path
@@ -1747,15 +1763,19 @@ reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
 {shortcuts}
 copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {dels}
+{before_managed_service}
 {import_config}
 {after_install}
+{after_managed_service}
 {install_remote_printer}
 {sleep}
     ",
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
-        version = crate::VERSION.replace("-", "."),
+        version = install_version.replace("-", "."),
         build_date = crate::BUILD_DATE,
+        before_managed_service = public_setup.as_ref().map(|c| c.before_service.as_str()).unwrap_or(""),
+        after_managed_service = public_setup.as_ref().map(|c| c.after_service.as_str()).unwrap_or(""),
         after_install = get_after_install(
             &exe,
             Some(reg_value_start_menu_shortcuts),
@@ -1796,6 +1816,7 @@ fn get_before_uninstall(kill_self: bool) -> String {
     format!(
         "
     chcp 65001
+    {managed_tasks}
     sc stop {app_name}
     sc delete {app_name}
     taskkill /F /IM {broker_exe}
@@ -1804,6 +1825,7 @@ fn get_before_uninstall(kill_self: bool) -> String {
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
     ",
+        managed_tasks = managed_install::uninstall_commands(&app_name),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     )
 }
@@ -3282,6 +3304,10 @@ pub fn try_lock_tray_single_instance() -> bool {
 }
 
 pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
+    if lifecycle::automatic() {
+        log::info!("NearDesk manages availability automatically; uninstall the application to remove it");
+        return false;
+    }
     log::info!("Uninstalling service...");
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     Config::set_option("stop-service".into(), "Y".into());
@@ -3339,6 +3365,10 @@ copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsof
 }
 
 pub fn install_service() -> bool {
+    if lifecycle::automatic() {
+        lifecycle::request_start();
+        return false;
+    }
     log::info!("Installing service...");
     let _installing = crate::platform::InstallingService::new();
     let (_, path, _, exe) = get_install_info();
@@ -3928,10 +3958,12 @@ fn get_import_config(exe: &str) -> String {
 sc stop {app_name}
 sc delete {app_name}
 sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{app_name} Service\"
+{service_identity}
 sc start {app_name}
 sc stop {app_name}
 sc delete {app_name}
 ",
+    service_identity = managed_install::service_identity_commands(&crate::get_app_name()),
     app_name = crate::get_app_name(),
 )
 }
@@ -3940,7 +3972,7 @@ fn get_create_service(exe: &str) -> String {
     if config::is_outgoing_only() {
         return "".to_string();
     }
-    let stop = Config::get_option("stop-service") == "Y";
+    let stop = !lifecycle::automatic() && Config::get_option("stop-service") == "Y";
     if stop {
         format!("
 if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
@@ -3949,8 +3981,10 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
         let exe = escape_nested_cmd_ampersands(exe);
         format!("
 sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
+{service_identity}
 sc start {app_name}
 ",
+    service_identity = managed_install::service_identity_commands(&crate::get_app_name()),
     app_name = crate::get_app_name())
     }
 }

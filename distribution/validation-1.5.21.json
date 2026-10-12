@@ -1,0 +1,173 @@
+{
+  "version": "1.5.21",
+  "sequence": 23,
+  "digest": "fe0b71691364e3219255cfc90d2bb3c0b821f129f6704074c1a7844f8b8c0554",
+  "manifest_sha256": "6ef2e85297d756d7736695cc0277b66c258733dee3fb7cf6c28cda9c450c5683",
+  "dll_sha256": "6e58b54555a1f630ac4a658aaf9fc9bc8cbae82534a01ecaa9136fc32f0d4488",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "ec2928f328255fc72f48e0a6f3b2c90e31acb4bca7a0848c09a909c2d99d4be6",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "a9a432460c17839f532306944079da9e372d49b9d6c6f49b6f2fcdea069690e1",
+  "changed_objects": [
+    "6e58b54555a1f630ac4a658aaf9fc9bc8cbae82534a01ecaa9136fc32f0d4488",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "state": "public_desktop_established_bounded_pipeline_improves_observed_fps_feedback_pending",
+  "validation": {
+    "release_build": "passed; 29 existing warnings",
+    "source_unchanged_during_build": true,
+    "source_file_count": 1393,
+    "receipt_window_tests": {
+      "passed": 3,
+      "failed": 0
+    },
+    "baseline_capture_wait": "target/direct-candidates-1520-20261011/capture-wait-analysis.json",
+    "runtime_latency": "Startup extra arrival delay reached 3510 ms; stable-period jitter P95 201 ms; absolute latency not measured. Subjective drag result pending.",
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.21",
+        "sequence": 23,
+        "signed_inventory_verified": true,
+        "dll_sha256": "6e58b54555a1f630ac4a658aaf9fc9bc8cbae82534a01ecaa9136fc32f0d4488",
+        "service": "Running",
+        "start_mode": "Auto"
+      },
+      "peer": {
+        "version": "1.5.21",
+        "sequence": 23,
+        "signed_inventory_verified": true,
+        "dll_sha256": "6e58b54555a1f630ac4a658aaf9fc9bc8cbae82534a01ecaa9136fc32f0d4488",
+        "service": "Running",
+        "start_mode": "Auto"
+      }
+    },
+    "public_connection": {
+      "started_local": "17:24:08",
+      "transport": "public IPv4 UDP/KCP",
+      "connect_ms": 6373.9,
+      "advertised_peer": "116.147.105.154:22351",
+      "actual_peer": "116.147.105.154:22397",
+      "host_observed_client": "122.193.165.208:12858",
+      "secure_connection": true,
+      "video_received": true,
+      "private_overlay_isolation_rules_each_host": 2
+    },
+    "cleanup": {
+      "temporary_download_object_removed": true,
+      "peer_service_environment_restored_for_next_start": true,
+      "private_overlay_firewall_rules_remaining": {
+        "local": 0,
+        "peer": 0
+      },
+      "existing_public_session_preserved": false,
+      "active_video_sampling": "Owned viewer 39320 closed for the 1.5.22 update; host capture stopped with that session; service environment already restored"
+    },
+    "pipeline": {
+      "episode_count": 2,
+      "selected_episode": 1,
+      "capture_call_ms": {
+        "n": 1444,
+        "p50_ms": 25.0,
+        "p95_ms": 27,
+        "max_ms": 42
+      },
+      "encode_ms": {
+        "n": 1443,
+        "p50_ms": 21,
+        "p95_ms": 22,
+        "max_ms": 25
+      },
+      "post_send_to_next_capture_start_ms": {
+        "n": 1443,
+        "p50_ms": 0,
+        "p95_ms": 39,
+        "max_ms": 314
+      },
+      "absolute_latency": "not measured; cross-machine clock uncertainty is too large",
+      "sample_activity": "uncontrolled; drag feedback pending",
+      "relative_arrival_jitter_vs_fastest_frame_ms": {
+        "n": 1443,
+        "p50_ms": 10,
+        "p95_ms": 243,
+        "max_ms": 3510
+      },
+      "stable_after_20s_relative_arrival_jitter_ms": {
+        "n": 1278,
+        "p50_ms": 3.0,
+        "p95_ms": 201,
+        "max_ms": 356
+      }
+    },
+    "client_sample": {
+      "records": 3984,
+      "frames_received": 1334,
+      "span_ms": 85453,
+      "decode_ms": {
+        "n": 1324,
+        "p50": 11.0,
+        "p95": 26,
+        "max": 34
+      },
+      "fps_windows": [
+        {
+          "start_ms": 0,
+          "fps": 8.9
+        },
+        {
+          "start_ms": 10000,
+          "fps": 8.2
+        },
+        {
+          "start_ms": 20000,
+          "fps": 17.8
+        },
+        {
+          "start_ms": 30000,
+          "fps": 16.0
+        },
+        {
+          "start_ms": 40000,
+          "fps": 17.2
+        },
+        {
+          "start_ms": 50000,
+          "fps": 19.2
+        },
+        {
+          "start_ms": 60000,
+          "fps": 18.5
+        },
+        {
+          "start_ms": 70000,
+          "fps": 18.0
+        }
+      ]
+    },
+    "codec": "DXGI 3840x2160, RTX 5090 D v2, VRAM H265 4:4:4",
+    "hardware_snapshot": {
+      "display": "3840x2160 at 60 Hz",
+      "gpu": "NVIDIA GeForce RTX 5090 D v2",
+      "gpu_pstate": "P8",
+      "gpu_util_percent": 9,
+      "encoder_util_percent": 21,
+      "power_plan": "Balanced",
+      "limitation": "one uncontrolled-activity snapshot; does not prove power state causes the active-motion performance problem"
+    },
+    "automated_motion_test": "Windows computer-use helper failed to launch app-server (os error 3); manual drag feedback requested",
+    "startup_findings": {
+      "first_decode_ms": 158,
+      "arrivals_during_first_decode": 10,
+      "host_refresh_local_time": "17:24:42.185604",
+      "replay_without_deferred_receipts": {
+        "frames": 10,
+        "refresh_requested": true
+      },
+      "replay_with_deferred_receipts": {
+        "frames": 2,
+        "refresh_requested": false
+      }
+    }
+  },
+  "public_release": "stable remains 1.5.15 seq17",
+  "evidence_directory": "target/direct-candidates-1521-20261011"
+}

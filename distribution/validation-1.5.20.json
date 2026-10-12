@@ -1,0 +1,104 @@
+{
+  "version": "1.5.20",
+  "sequence": 22,
+  "digest": "433f43e987294ed35ea0948c537418c9ec629a72306d424f6f78fa7daa1b0c45",
+  "manifest_sha256": "a7dfe0b57d6a408b92393f873c136357b282aa1e16173b2ff3f9015015d48bb4",
+  "dll_sha256": "31abc69d77c2f0873e08a63c9eb1984755398c9289460ec03938e29aed15de3f",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "b1e37af16f7028f3d59477843f878b76931198865f001eb273068c4891f48858",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "01ed0d135d268fc804ae5bab44bfa6b0610c7c21ff39bdfd77046b373c5874f5",
+  "changed_objects": [
+    "31abc69d77c2f0873e08a63c9eb1984755398c9289460ec03938e29aed15de3f",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "state": "public_desktop_established_stop_and_wait_bottleneck_measured",
+  "validation": {
+    "release_build": "passed",
+    "source_unchanged_during_build": true,
+    "windows_kcp_tests": {
+      "passed": 5,
+      "failed": 0
+    },
+    "windows_udp_candidate_tests": {
+      "passed": 5,
+      "failed": 0
+    },
+    "delayed_filter_baseline": "failed as expected; one added revisit passes",
+    "runtime_latency": "receiving desktop; active-drag feedback pending",
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.20",
+        "sequence": 22,
+        "signed_inventory_verified": true,
+        "dll_sha256": "31abc69d77c2f0873e08a63c9eb1984755398c9289460ec03938e29aed15de3f",
+        "service": "Running",
+        "start_mode": "Auto",
+        "private_overlay_isolation_rules": 2
+      },
+      "peer": {
+        "version": "1.5.20",
+        "sequence": 22,
+        "signed_inventory_verified": true,
+        "dll_sha256": "31abc69d77c2f0873e08a63c9eb1984755398c9289460ec03938e29aed15de3f",
+        "service": "Running",
+        "start_mode": "Auto",
+        "private_overlay_isolation_rules": 2
+      }
+    },
+    "public_connection": {
+      "started_local": "16:59:17",
+      "transport": "public IPv4 UDP/KCP",
+      "connect_ms": 6373.8,
+      "advertised_peer": "116.147.105.154:22348",
+      "actual_peer": "116.147.105.154:22403",
+      "host_observed_client": "122.193.165.208:11649",
+      "secure_connection": true,
+      "video_received": true
+    },
+    "clock_calibration": {
+      "client_minus_host_ms": 5048.5,
+      "uncertainty_floor_ms": 163.5,
+      "precise_end_to_end_latency": "not evaluable with this clock uncertainty"
+    },
+    "sample_activity": "uncontrolled desktop activity; continuous-drag result not yet confirmed",
+    "pipeline_report": "target/direct-candidates-1520-20261011/pipeline-observed/report.json",
+    "precise_latency_gate": "not passed: clock uncertainty 163.5 ms",
+    "high_fps_gate": "not evaluated under confirmed continuous motion",
+    "cleanup": {
+      "temporary_download_object_removed": true,
+      "temporary_clock_listener_removed": true,
+      "private_overlay_firewall_rules_remaining": {
+        "local": 0,
+        "peer": 0
+      },
+      "peer_service_environment_restored_for_next_start": true,
+      "existing_public_session_preserved": false,
+      "active_video_sampling": "Owned viewer closed to prepare 1.5.21; host capture ended with the session; service environment already restored for next start"
+    },
+    "capture_wait_analysis": {
+      "method": "same-host monotonic timestamps; PTS assigned before capture call; no cross-machine clock correction",
+      "capture_call_ms": {
+        "n": 4966,
+        "p50_ms": 9.0,
+        "p95_ms": 17,
+        "max_ms": 19
+      },
+      "encode_ms": {
+        "n": 4966,
+        "p50_ms": 19.0,
+        "p95_ms": 21,
+        "max_ms": 60
+      },
+      "post_send_to_next_capture_start_ms": {
+        "n": 4965,
+        "p50_ms": 70,
+        "p95_ms": 117,
+        "max_ms": 483
+      },
+      "received_content_activity": "uncontrolled; not an active-drag FPS acceptance"
+    }
+  },
+  "public_release": "stable remains 1.5.15 seq17",
+  "evidence_directory": "target/direct-candidates-1520-20261011"
+}

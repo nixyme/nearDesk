@@ -700,6 +700,9 @@ impl InvokeUiSession for FlutterHandler {
     fn close_success(&self) {}
 
     fn update_quality_status(&self, status: QualityStatus) {
+        log::debug!(target: "neardesk::quality",
+            "quality sessions={:?} actual_fps={:?} capacity_fps={:?} idle_age_s={:?} delay_ms={:?} speed={:?}",
+            self.session_handlers.read().unwrap().keys(), status.fps, status.capacity_fps, status.capacity_idle, status.delay, status.speed);
         const NULL: String = String::new();
         self.push_event(
             "update_quality_status",

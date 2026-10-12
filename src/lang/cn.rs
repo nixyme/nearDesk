@@ -798,5 +798,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Last capacity estimate (idle)", "最近估算（静止）"),
         ("Screen idle", "画面静止"),
         ("Last estimate age", "距上次估算"),
+        ("Ready to connect", "可连接"),
+        ("Starting NearDesk...", "NearDesk 正在启动…"),
+        ("Connection unavailable, retrying...", "连接暂不可用，正在重试…"),
     ].iter().cloned().collect();
 }

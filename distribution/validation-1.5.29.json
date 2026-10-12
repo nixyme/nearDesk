@@ -1,0 +1,180 @@
+{
+  "version": "1.5.29",
+  "status": "both-installed-public-udp-established-awaiting-user-authorization",
+  "source_sha256": "c85ff243534300c664b3d314bd1eedba51d17089a65bccb4616dd66525aa36cf",
+  "source_file_count": 1398,
+  "changed_existing_files": [
+    "Cargo.lock",
+    "libs/hbb_common/Cargo.toml",
+    "libs/hbb_common/src/webrtc.rs",
+    "libs/hbb_common/src/webrtc/ice_policy.rs",
+    "src/flutter.rs"
+  ],
+  "new_files": [
+    "libs/hbb_common/src/webrtc/ice_policy/windows.rs"
+  ],
+  "ice_tests": {
+    "passed": 37,
+    "failed": 0,
+    "exit": 0,
+    "executable": "target\\release\\deps\\hbb_common-a5ed8b1e1a421399.exe",
+    "executable_sha256": "329145688af0ab9e955e70098fed3049c9a511582ec4795a83beaa20927eea86",
+    "log": "test-ice.log"
+  },
+  "known_open_issue": "Public IPv4 UDP has intermittent latency spikes; motion performance not yet accepted. Current 1.5.28 viewer did not complete user authorization and later disconnected, so its probe-only 22-31 ms is not video performance evidence.",
+  "build_exit": 0,
+  "installer": {
+    "name": "NearDesk-1.5.29-windows-x64-install.exe",
+    "version": "1.5.29",
+    "sha256": "1c8a1c7aea5cec6016f9653e74f704a929cdf4b864b7034813e45027a0a217f9",
+    "bytes": 30046720,
+    "payload_sha256": "317e8ad6beb23f23bfa5fd74d7bc6d0b9afdf007ad34baeb01f7e2b6d33c6931",
+    "source_sha256": "c85ff243534300c664b3d314bd1eedba51d17089a65bccb4616dd66525aa36cf"
+  },
+  "candidate": {
+    "version": "1.5.29",
+    "sequence": 32,
+    "digest": "d566ec18dcf9371d51edc48c7c2f6e3a57c4bfa7313b259a35f7a8969f953f8f",
+    "manifest_sha256": "ff7e72e128b7e0993d5d7126f764fea2385a243a2f4865f08b95a27c52d0ad06",
+    "dll_sha256": "8fc30727a054865b135b13d1460e59b5b5e8de3de779a2016900a786e306c704",
+    "helper_sha256": "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+    "zip_sha256": "05dc38860ce7941db866b86791d50ee4356cca9c8f3c1e25d3a935c90068fb54",
+    "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+    "source_sha256": "c85ff243534300c664b3d314bd1eedba51d17089a65bccb4616dd66525aa36cf",
+    "changed_objects": [
+      "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+      "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+      "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+      "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+      "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+      "8fc30727a054865b135b13d1460e59b5b5e8de3de779a2016900a786e306c704",
+      "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+      "c15ec2d6cb4249b59ae021835d73806379cb38d6497e49cb9a471c6525832dd2",
+      "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+      "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+      "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+      "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+      "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+      "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59"
+    ]
+  },
+  "wrapper_tests": {
+    "passed": 9,
+    "failed": 0
+  },
+  "local": {
+    "installation": {
+      "version": "1.5.29",
+      "phase": "committed",
+      "digest": "d566ec18dcf9371d51edc48c7c2f6e3a57c4bfa7313b259a35f7a8969f953f8f",
+      "files_verified": 96,
+      "registered_version": "1.5.29",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 14012,
+            "session": 0
+          },
+          {
+            "pid": 46424,
+            "session": 1
+          },
+          {
+            "pid": 45356,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "runtime": {
+      "computer": "DESKTOP-TAO",
+      "application_processes": 3,
+      "versions": [
+        "1.5.29"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "configuration": {
+      "identity_files": 2,
+      "identity_preserved": true
+    }
+  },
+  "peer": {
+    "phase": "verified",
+    "time": 1791809465.779832,
+    "installation": {
+      "version": "1.5.29",
+      "phase": "committed",
+      "digest": "d566ec18dcf9371d51edc48c7c2f6e3a57c4bfa7313b259a35f7a8969f953f8f",
+      "files_verified": 96,
+      "registered_version": "1.5.29",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 137592,
+            "session": 0
+          },
+          {
+            "pid": 138228,
+            "session": 1
+          },
+          {
+            "pid": 129372,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "runtime": {
+      "computer": "pc9950",
+      "application_processes": 3,
+      "versions": [
+        "1.5.29"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "configuration": {
+      "identity_files": 2,
+      "identity_preserved": true
+    },
+    "elapsed_seconds": 75,
+    "downloaded_bytes": 0
+  },
+  "diagnostic_viewer_pid": 21216,
+  "diagnostic_collection": {
+    "mode": "exact UI quality updates",
+    "per_frame_logging": false,
+    "reason": "bounded normal application logging; avoid indefinite per-frame file growth"
+  },
+  "live_route": {
+    "transport": "public IPv4 UDP",
+    "peer": "116.147.105.154:22254",
+    "connected_at_local": "2026-10-12 20:52:52 +08:00",
+    "local_tailscale_exclusion_confirmed": true,
+    "peer_tailscale_exclusion_confirmed": true
+  },
+  "live_video": {
+    "authenticated_video_received": false,
+    "actual_fps": null,
+    "capacity_fps": null,
+    "motion_latency_ms": null
+  }
+}

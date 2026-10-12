@@ -869,14 +869,10 @@ impl RendezvousMediator {
             ph.control_permissions.clone().into_option(),
             ph.controlled_context.clone().into_option(),
         );
-        // ── nearLink, when switched on, is tried before every transport below ──────────────────
-        //
-        // Ahead of the WebRTC answerer and the v6 listener on purpose: those exist to serve the
-        // legacy direct attempts, and building an ICE responder for a connection that is about to
-        // arrive over nearlink is work whose only effect is a socket that has to be torn down. When
-        // the accept does not produce a link the whole function runs on unchanged, so the switch
-        // costs a delay on failure rather than a lost capability.
-        if crate::nearlink_transport::mode() != crate::nearlink_transport::Mode::Off {
+        // Preferred transports must listen concurrently: serial acceptance withholds the UDP/ICE
+        // answer for four seconds and provokes duplicate rendezvous retries before punching starts.
+        let nearlink_mode = crate::nearlink_transport::mode();
+        if nearlink_mode != crate::nearlink_transport::Mode::Off {
             if relay {
                 // Privacy intent was rejected above; the remaining legacy hint belongs to
                 // WebSocket signaling. It can still carry a direct WebRTC offer.
@@ -887,20 +883,20 @@ impl RendezvousMediator {
                     local_proxy
                 );
             } else {
-                match crate::nearlink_transport::accept_for_session(
+                let accept = crate::nearlink_transport::accept_for_session(
                     peer_addr,
                     peer_addr_v6,
                     server.clone(),
                     meta.clone(),
-                )
-                .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(e) if crate::nearlink_transport::mode() == crate::nearlink_transport::Mode::Only => return Err(e),
-                    Err(e) => log::warn!(
-                        "nearLink did not produce a link ({e}); trying legacy direct transports"
-                    ),
+                );
+                if nearlink_mode == crate::nearlink_transport::Mode::Only {
+                    return accept.await;
                 }
+                tokio::spawn(async move {
+                    if let Err(e) = accept.await {
+                        log::debug!("nearLink accept ended while other direct transports run: {e}");
+                    }
+                });
             }
         }
         // WebRTC uses Direct ICE admission even when the legacy request says force_relay
@@ -926,12 +922,9 @@ impl RendezvousMediator {
                 start_ipv6(peer_addr_v6, peer_addr, server.clone(), meta.clone()).await;
         }
         let relay_server = self.get_relay_server(ph.relay_server);
-        // A legacy NAT classification can rule out TCP punching but not direct ICE.
-        // Send the remaining direct candidates using the compatible response envelope.
-        if ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
-            || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0)
+        // NAT classification alone does not prove a direct path impossible. Keep the bounded
+        // punch attempt, including asymmetric/symmetric pairs; respect disabled TCP and privacy.
+        if relay || (config::is_disable_tcp_listen() && ph.udp_port <= 0)
         {
             return self.send_direct_candidates(
                 ph.socket_addr,
@@ -1224,8 +1217,12 @@ async fn udp_nat_listen(
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        socket.connect(peer_addr).await?;
-        let init_packet = crate::punch_udp(socket.clone(), true).await?;
+        let init_packet = if crate::common::udp_candidates::needs_candidate_search(peer_addr) {
+            crate::common::udp_candidates::punch(socket.clone(), peer_addr, true).await?
+        } else {
+            socket.connect(peer_addr).await?;
+            crate::punch_udp(socket.clone(), true).await?
+        };
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
             Duration::from_millis(CONNECT_TIMEOUT as _),

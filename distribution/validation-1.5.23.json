@@ -1,0 +1,129 @@
+{
+  "version": "1.5.23",
+  "state": "installed_public_reconnect_pending",
+  "source_sha256": "0c256e3a6f40361b338341551b1969eb0d05c972a5f7dc8a0d3636990861115d",
+  "source_file_count": 1394,
+  "delta_from_1.5.22": [
+    "src/server/video_qos/latency_guard/jitter.rs"
+  ],
+  "validation": {
+    "qos_regressions": {
+      "passed": 127,
+      "failed": 0,
+      "ignored": 3,
+      "source_binding": "target/stability-1523-20261011/qos-source-binding.json"
+    },
+    "red_regressions": {
+      "new_recovery_tests_failed_against_baseline": 2
+    },
+    "controller_model": {
+      "scope": "identical fluid queue simulation, continuous motion, 60-second warmup and 600-second observation; not measured WAN performance",
+      "baseline": [
+        {
+          "capacity_fraction": 0.25,
+          "seconds_with_queue_over_80ms": 48,
+          "mean_budget_fraction": 0.9
+        },
+        {
+          "capacity_fraction": 0.4,
+          "seconds_with_queue_over_80ms": 45,
+          "mean_budget_fraction": 0.879
+        },
+        {
+          "capacity_fraction": 0.65,
+          "seconds_with_queue_over_80ms": 51,
+          "mean_budget_fraction": 0.9
+        }
+      ],
+      "candidate": [
+        {
+          "capacity_fraction": 0.25,
+          "seconds_with_queue_over_80ms": 12,
+          "mean_budget_fraction": 0.842
+        },
+        {
+          "capacity_fraction": 0.4,
+          "seconds_with_queue_over_80ms": 9,
+          "mean_budget_fraction": 0.73
+        },
+        {
+          "capacity_fraction": 0.65,
+          "seconds_with_queue_over_80ms": 18,
+          "mean_budget_fraction": 0.887
+        }
+      ]
+    },
+    "pre_upgrade_additional_observation": {
+      "captured_utc": "2026-10-11T10:54:33.1482083Z",
+      "paired_frames": 16844,
+      "pts_range": [
+        1307795,
+        2111270
+      ],
+      "activity": "uncontrolled; includes user-reported drag instability; not standardized benchmark",
+      "extra_arrival_delay_vs_fastest_ms": {
+        "p50": 6.0,
+        "p95": 161,
+        "max": 753
+      },
+      "worst": [
+        {
+          "pts": 1561161,
+          "extra_arrival_ms": 753,
+          "encode_ms": 18
+        },
+        {
+          "pts": 1561214,
+          "extra_arrival_ms": 703,
+          "encode_ms": 18
+        },
+        {
+          "pts": 1560770,
+          "extra_arrival_ms": 657,
+          "encode_ms": 24
+        },
+        {
+          "pts": 1558693,
+          "extra_arrival_ms": 590,
+          "encode_ms": 25
+        },
+        {
+          "pts": 1619630,
+          "extra_arrival_ms": 528,
+          "encode_ms": 22
+        }
+      ]
+    },
+    "source_unchanged_during_build": true,
+    "package": {
+      "signed_files": 96,
+      "bytes": 83339299
+    },
+    "installed_inventory": {
+      "local": "passed complete signed inventory; matching DLL; Auto/Running",
+      "peer": "passed complete signed inventory; matching DLL; Auto/Running"
+    }
+  },
+  "behavior": "Require 15 seconds of clean feedback before each upward quality probe; immediate pressure reduction and no-FPS-cap policy unchanged. Quality restoration after congestion takes longer.",
+  "evidence_directory": "target/stability-1523-20261011",
+  "acceptance": {
+    "release_build": "passed; 4m47s, 29 existing warnings",
+    "installed_inventory": "passed on DESKTOP-TAO and PC9950",
+    "public_direct_video": "pending",
+    "motion_stability": "pending user drag feedback after upgrade",
+    "absolute_input_to_display_latency": "not measured",
+    "release_gate": "not passed"
+  },
+  "public_release": "stable remains 1.5.15 seq17",
+  "sequence": 25,
+  "digest": "13d710909f9802f2d30dc6fc3576842dde2b155704ba978f3fd1354463e312c9",
+  "manifest_sha256": "9102e3a5d44f2b50f99555e892f31f3ea4c99c267c72c826e96b5c5f3d8cfd80",
+  "dll_sha256": "c0451f8755ae05780baaa491f67ea9bc576015a02cb371a26fe7e918d62b2e19",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "f5890ccd4781e46cb635c414a432a5885136454c2bd6d7f2c8915621a14256a1",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "changed_objects": [
+    "c0451f8755ae05780baaa491f67ea9bc576015a02cb371a26fe7e918d62b2e19",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ]
+}

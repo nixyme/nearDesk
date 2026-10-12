@@ -1,0 +1,77 @@
+{
+  "version": "1.5.16",
+  "sequence": 18,
+  "digest": "873e79163e538489db6ce53d755a0d52027cf2f2752e9009f983f585dd5a2d0c",
+  "manifest_sha256": "cab1c6e505eac1efbc3f37ff3463c12b06b16256e78c0a8b6260eb3c5c938b70",
+  "dll_sha256": "35ddf261c7c85d150dbb41b743335f0b7788065ec5aa17e84b32995ba30f510e",
+  "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+  "zip_sha256": "29b4fd6203eb936c615d569feac9282729e1937cc6d472ba80f3d66f34df35fe",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "3116cd037f27808d922eb59971f15b20774c3eb0442f35c96f33205cbe16245c",
+  "changed_objects": [
+    "35ddf261c7c85d150dbb41b743335f0b7788065ec5aa17e84b32995ba30f510e",
+    "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+  ],
+  "git_head": "1eef5f45e554d607c2021dd2ca754318b1b8c72c",
+  "state": "candidate_validation_in_progress",
+  "validation": {
+    "release_build": "passed",
+    "source_unchanged_during_build": true,
+    "targeted_udp_tests": {
+      "passed": 4,
+      "failed": 0,
+      "platform": "Windows",
+      "method": "standalone rustc harness imports the final source module and existing compiled dependencies"
+    },
+    "whole_application_tests": "interrupted before completion; not claimed passed",
+    "public_desktop_session": {
+      "transport": "UDP/KCP",
+      "public_transport_established": true,
+      "peer_identity_handshake": "secure_connection ok",
+      "signaled_peer": "116.147.105.154:22322",
+      "actual_peer": "116.147.105.154:22398",
+      "host_observed_controller": "122.193.165.208:12601",
+      "private_and_tailscale_paths_blocked_for_formal_exe_on_both_hosts": true,
+      "video_records": 0,
+      "desktop_acceptance": "pending login/permission and first decoded frame",
+      "viewer_pid": 32392,
+      "subsequent_result": {
+        "closed_after_seconds": 180,
+        "video_records": 0,
+        "automatic_reconnect": "failed after 14-second UDP candidate deadline, 2179 probes sent and 0 received",
+        "desktop_acceptance": "not passed"
+      }
+    },
+    "packer_tests": {
+      "passed": 9,
+      "failed": 0
+    },
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.16",
+        "sequence": 18,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "35ddf261c7c85d150dbb41b743335f0b7788065ec5aa17e84b32995ba30f510e",
+        "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+      },
+      "peer": {
+        "version": "1.5.16",
+        "sequence": 18,
+        "signed_inventory_verified": true,
+        "service": "Running",
+        "start_mode": "Auto",
+        "dll_sha256": "35ddf261c7c85d150dbb41b743335f0b7788065ec5aa17e84b32995ba30f510e",
+        "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d"
+      }
+    }
+  },
+  "evidence_directory": "target/direct-candidates-1516-20261011",
+  "installer": {
+    "name": "NearDesk-1.5.16-windows-x64-install.exe",
+    "size": 30021120,
+    "sha256": "d458ebbf6abb0132f4fdfc902f13a8da4d3bebe6cd65bfbf6b497c936a3f2921"
+  },
+  "public_release": "stable remains 1.5.15 seq17; 1.5.16 not published"
+}

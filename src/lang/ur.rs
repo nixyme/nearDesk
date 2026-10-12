@@ -798,6 +798,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Last capacity estimate (idle)", ""),
         ("Screen idle", ""),
         ("Last estimate age", ""),
+        ("Ready to connect", ""),
+        ("Starting NearDesk...", ""),
+        ("Connection unavailable, retrying...", ""),
     ].iter().cloned().collect();
 }
 

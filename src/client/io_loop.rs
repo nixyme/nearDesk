@@ -92,6 +92,7 @@ pub struct Remote<T: InvokeUiSession> {
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
     video_threads: HashMap<usize, VideoThread>,
+    pending_video_receipts: Option<super::video_receipts::Pending>,
     host_capacity: Option<(std::time::Instant, HashMap<i32, u32>, HashMap<i32, VideoCapacityState>)>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
@@ -142,6 +143,7 @@ impl<T: InvokeUiSession> Remote<T> {
             elevation_requested: false,
             peer_info: Default::default(),
             video_threads: Default::default(),
+            pending_video_receipts: None,
             host_capacity: None,
             chroma: Default::default(),
             last_record_state: false,
@@ -193,6 +195,11 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                let video_ack_required = super::video_receipts::required(
+                    kcp.is_some(), peer.is_webrtc(), conn_type,
+                );
+                self.handler.lc.write().unwrap().video_ack_required = video_ack_required;
+                self.pending_video_receipts = video_ack_required.then(Default::default);
                 self.handler
                     .connection_round_state
                     .lock()
@@ -646,7 +653,7 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
-            Data::VideoQueueReady => {}
+            Data::VideoQueueReady => return self.flush_video_receipts(peer).await,
             Data::Close => {
                 self.send_close_reason(peer, "").await;
                 return false;
@@ -665,11 +672,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
+                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                                 v.video_queue.discard();
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                                 v.video_queue.discard();
                             }
                         }
@@ -1362,6 +1371,17 @@ impl<T: InvokeUiSession> Remote<T> {
                     };
                     if thread.video_queue.push_frame(vf) {
                         self.handler.refresh_video(display as _);
+                    }
+                    if let (Some(pending), Some(startup)) =
+                        (self.pending_video_receipts.as_mut(), thread.receipt_startup.as_ref())
+                    {
+                        if !pending.push(startup) {
+                            log::warn!("peer exceeded the pending video receipt limit");
+                            return false;
+                        }
+                    }
+                    if !self.flush_video_receipts(peer).await {
+                        return false;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2435,13 +2455,30 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    async fn flush_video_receipts(&mut self, peer: &mut Stream) -> bool {
+        while self.pending_video_receipts.as_mut().is_some_and(|pending| pending.take_ready()) {
+            let mut receipt = Misc::new();
+            receipt.set_video_received(true);
+            let mut message = Message::new();
+            message.set_misc(receipt);
+            if let Err(error) = peer.send(&message).await {
+                log::warn!("video receipt failed: {error}");
+                return false;
+            }
+        }
+        true
+    }
+
     fn new_video_thread(&mut self, display: usize) {
+        let receipt_startup = self.pending_video_receipts.as_ref()
+            .map(|_| super::video_receipts::DecoderStartup::new(self.sender.clone()));
         let video_queue = Arc::new(VideoQueue::new(self.last_record_state));
         let video_sender = video_queue.clone();
         let video_receiver = video_queue.clone();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let video_thread = VideoThread {
+            receipt_startup: receipt_startup.clone(),
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
@@ -2455,6 +2492,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_receiver,
             decode_fps,
             self.chroma.clone(),
+            receipt_startup,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -2542,6 +2580,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
+    receipt_startup: Option<Arc<super::video_receipts::DecoderStartup>>,
     video_queue: Arc<VideoQueue>,
     video_sender: Arc<VideoQueue>,
     decode_fps: Arc<RwLock<Option<usize>>>,
@@ -2551,6 +2590,7 @@ struct VideoThread {
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
+        if let Some(startup) = self.receipt_startup.as_ref() { startup.finish(); }
         self.video_queue.close();
     }
 }

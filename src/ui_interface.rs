@@ -422,6 +422,11 @@ pub fn set_options(m: HashMap<String, String>) {
 #[inline]
 pub fn set_option(key: String, value: String) {
     if &key == "stop-service" {
+        #[cfg(windows)]
+        if crate::platform::windows::lifecycle::automatic() {
+            crate::platform::windows::lifecycle::request_start();
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let is_stop = value == "Y";
@@ -586,7 +591,12 @@ pub fn check_mouse_time() {
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_connect_status() -> UiStatus {
-    UI_STATUS.lock().unwrap().clone()
+    let status = UI_STATUS.lock().unwrap().clone();
+    #[cfg(windows)]
+    if status.status_num < 0 {
+        crate::platform::windows::lifecycle::request_start();
+    }
+    status
 }
 
 #[inline]

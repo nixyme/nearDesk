@@ -1,0 +1,160 @@
+{
+  "version": "1.5.26",
+  "sequence": 29,
+  "digest": "6b54e99d82bb215e3184350b4c7809a86d6d1383bc55f5dfd13bf898b9b890b0",
+  "manifest_sha256": "4dcfda2826dc21677a5c69f82f21a8840d433c67f71a7ba15959d4039ee644b5",
+  "dll_sha256": "57bf1b1a1363ad09a7b7121454595a3309b1b22b51d0d6d083c2022c078e7d52",
+  "helper_sha256": "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+  "zip_sha256": "b7c9fb857b7590326410e3389d2ce2c7dbecde6a7675a6273fe84e14755c2f2e",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "1744c598545e47ace316b8a91bc4253141f40cb2db393ee161ec9156520f17dc",
+  "changed_objects": [
+    "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+    "57bf1b1a1363ad09a7b7121454595a3309b1b22b51d0d6d083c2022c078e7d52",
+    "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+    "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+    "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+    "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+    "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+    "ba02929f7accd3cc63ec9a5e45eff868157d7681ddf7adea2e91d3cd21809ea6",
+    "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+    "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+    "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+    "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+    "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+    "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59"
+  ],
+  "installer": {
+    "name": "NearDesk-1.5.26-windows-x64-install.exe",
+    "version": "1.5.26",
+    "sha256": "643140871cfb80e030d43c8d8eb3b7239c63d5bc6122e44e1795ea44202f43b2",
+    "bytes": 30043648,
+    "payload_sha256": "8e3ed0d2f31098def6c01bd47b246a0fa85bfc6b46598970b4c7fec61d7acbd3",
+    "source_sha256": "1744c598545e47ace316b8a91bc4253141f40cb2db393ee161ec9156520f17dc"
+  },
+  "state": "both_hosts_installed_and_verified",
+  "validation": {
+    "source_files": 1397,
+    "source_unchanged": true,
+    "updater_tests": {
+      "passed": 43,
+      "failed": 0,
+      "ignored": 1,
+      "evidence": "target/single-install-1525-20261012-final/helper-tests.log",
+      "note": "Updater source unchanged in 1.5.26; only application installer COPY path formatting changed."
+    },
+    "wrapper_tests": {
+      "passed": 9,
+      "failed": 0
+    },
+    "main_instance": {
+      "simultaneous": 24,
+      "owners": 1,
+      "duplicates_rejected": 23,
+      "worker_exemption": true,
+      "evidence": "target/single-install-1524-20261012",
+      "note": "Production C++ header unchanged."
+    },
+    "complete_installer": {
+      "local": "passed",
+      "peer": "passed",
+      "identical_reinstall": "passed"
+    },
+    "signature_inventory_files": 96,
+    "identity_preserved": true,
+    "legacy_installations_absent": true,
+    "gui": "not automated; computer-use app-server unavailable"
+  },
+  "hosts": {
+    "local": {
+      "version": "1.5.26",
+      "phase": "committed",
+      "digest": "6b54e99d82bb215e3184350b4c7809a86d6d1383bc55f5dfd13bf898b9b890b0",
+      "files_verified": 96,
+      "registered_version": "1.5.26",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 57180,
+            "session": 0
+          },
+          {
+            "pid": 48416,
+            "session": 1
+          },
+          {
+            "pid": 51876,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "peer": {
+      "version": "1.5.26",
+      "phase": "committed",
+      "digest": "6b54e99d82bb215e3184350b4c7809a86d6d1383bc55f5dfd13bf898b9b890b0",
+      "files_verified": 96,
+      "registered_version": "1.5.26",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 131556,
+            "session": 0
+          },
+          {
+            "pid": 135240,
+            "session": 1
+          },
+          {
+            "pid": 108688,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "local_identity": {
+      "identity_files": 2,
+      "identity_preserved": true
+    },
+    "peer_identity": {
+      "identity_files": 2,
+      "identity_preserved": true
+    },
+    "local_runtime": {
+      "computer": "DESKTOP-TAO",
+      "application_processes": 3,
+      "versions": [
+        "1.5.26"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "peer_runtime": {
+      "computer": "pc9950",
+      "application_processes": 3,
+      "versions": [
+        "1.5.26"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    }
+  },
+  "evidence_directory": "target/single-install-1526-20261012",
+  "public_release": "Not published to the public stable feed or download page in this task."
+}

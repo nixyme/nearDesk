@@ -37,6 +37,10 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcIsUsingPublicServer = true.obs;
   Timer? _updateTimer;
 
+  final _started = Stopwatch()..start();
+  bool _starting = true;
+  bool get _automatic => isWindows && appName == 'NearDesk';
+
   double get em => 14.0;
   double? get height => bind.isIncomingOnly() ? null : em * 3;
 
@@ -67,7 +71,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   Widget build(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     startServiceWidget() => Offstage(
-          offstage: !_svcStopped.value,
+          offstage: _automatic || !_svcStopped.value,
           child: InkWell(
                   onTap: () async {
                     await start_service(true);
@@ -117,7 +121,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
               width: 8,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(4),
-                color: _svcStopped.value ||
+                color: (!_automatic && _svcStopped.value) ||
                         stateGlobal.svcStatus.value == SvcStatus.connecting
                     ? kColorWarn
                     : (stateGlobal.svcStatus.value == SvcStatus.ready
@@ -156,13 +160,21 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   _buildConnStatusMsg() {
     widget.onSvcStatusChanged?.call();
     return Text(
-      _svcStopped.value
-          ? translate("Service is not running")
-          : stateGlobal.svcStatus.value == SvcStatus.connecting
-              ? translate("connecting_status")
-              : stateGlobal.svcStatus.value == SvcStatus.notReady
-                  ? translate("not_ready_status")
-                  : translate('Ready'),
+      _automatic
+          ? translate(stateGlobal.svcStatus.value == SvcStatus.ready
+              ? "Ready to connect"
+              : stateGlobal.svcStatus.value == SvcStatus.connecting
+                  ? "Connecting..."
+                  : _starting
+                      ? "Starting NearDesk..."
+                      : "Connection unavailable, retrying...")
+          : _svcStopped.value
+              ? translate("Service is not running")
+              : stateGlobal.svcStatus.value == SvcStatus.connecting
+                  ? translate("connecting_status")
+                  : stateGlobal.svcStatus.value == SvcStatus.notReady
+                      ? translate("not_ready_status")
+                      : translate('Ready'),
       style: TextStyle(fontSize: em),
     );
   }
@@ -179,6 +191,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
       stateGlobal.svcStatus.value = SvcStatus.ready;
     } else {
       stateGlobal.svcStatus.value = SvcStatus.notReady;
+    }
+    if (_automatic && _starting && _started.elapsed.inSeconds >= 10 && mounted) {
+      setState(() => _starting = false);
     }
     _svcIsUsingPublicServer.value = await bind.mainIsUsingPublicServer();
     try {

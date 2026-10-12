@@ -14,6 +14,9 @@ use kcp_sys::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
+#[cfg(windows)]
+mod socket_buffer;
+
 pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
@@ -64,6 +67,8 @@ impl KcpStream {
         timeout: std::time::Duration,
         init_packet: Option<BytesMut>,
     ) -> ResultType<(Self, Stream)> {
+        #[cfg(windows)]
+        socket_buffer::configure(&udp_socket);
         let mut endpoint = KcpEndpoint::new();
         Self::apply_kcp_config(&mut endpoint);
         endpoint.run().await;
@@ -101,6 +106,8 @@ impl KcpStream {
         udp_socket: Arc<UdpSocket>,
         timeout: std::time::Duration,
     ) -> ResultType<(Self, Stream)> {
+        #[cfg(windows)]
+        socket_buffer::configure(&udp_socket);
         let mut endpoint = KcpEndpoint::new();
         Self::apply_kcp_config(&mut endpoint);
         endpoint.run().await;

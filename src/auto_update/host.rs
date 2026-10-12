@@ -142,3 +142,39 @@ pub fn queue(request: HostRequest) -> Result<()> {
         .spawn()?;
     Ok(())
 }
+
+/// A committed signed host release owns its recovery helper too. Refresh only after
+/// the previous updater relinquishes its request lease; never replace a running helper.
+pub(super) fn refresh_recovery_helper() -> Result<()> {
+    use std::{io::Read, sync::Mutex};
+    static REFRESHED: Mutex<String> = Mutex::new(String::new());
+    if !crate::is_server() || crate::get_app_name() != "NearDesk" {
+        return Ok(());
+    }
+    let Some((host, _, root)) = installation()? else { return Ok(()) };
+    let state = host.activity_directory();
+    let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
+    let release = host.installed_release()?.ok_or("no committed helper baseline")?;
+    let entry = release.manifest().components[0].files.iter()
+        .find(|entry| entry.path == "neardesk-update-host.exe")
+        .ok_or("signed recovery helper is missing from the installed release")?;
+    let destination = checked_path(state, "host-helper.exe")?;
+    let mut refreshed = REFRESHED.lock().unwrap();
+    if *refreshed == entry.sha256 && destination.is_file() {
+        return Ok(());
+    }
+    if entry.size > 16 * 1024 * 1024 { return Err("recovery helper exceeds size limit".into()) }
+    let mut bytes = Vec::new();
+    fs::File::open(checked_path(&root, &entry.path)?)?.take(entry.size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != entry.size || neardesk_update::sha256(&bytes) != entry.sha256 {
+        return Err("installed recovery helper differs from its signed release".into());
+    }
+    let existing_matches = fs::metadata(&destination).is_ok_and(|m| m.len() == entry.size)
+        && fs::read(&destination).is_ok_and(|b| neardesk_update::sha256(&b) == entry.sha256);
+    if !existing_matches {
+        atomic_write(&destination, &bytes)?;
+    }
+    *refreshed = entry.sha256.clone();
+    drop(owner);
+    Ok(())
+}

@@ -1,0 +1,78 @@
+{
+  "version": "1.5.24",
+  "state": "withdrawn_after_upgrade_failure",
+  "sequence": 26,
+  "digest": "870c2de73444f4ff9c9bff6d73ba4ee9d1b8d88223b608c25fc0e9a05ff97cb8",
+  "manifest_sha256": "fbb45196d858110d1c2813ac92aff05e54325ab0f423065ff3c07c4154c06ff5",
+  "dll_sha256": "fc4b4b7a2f2a563ac54b12161dee96cdab0cc1703ed21234f32e6d2e1765cf5c",
+  "helper_sha256": "b5ed4cc020b4ecc721bfac8b39041cbcf7345cfa55f5126dd00d80a375c26a73",
+  "zip_sha256": "3ef3a621e654628c542f7343ec6180fbef28eacaac5626c494d8561109ecde9b",
+  "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+  "source_sha256": "c77702370e161b5abc31ba1f2f94e8ae64dd7b77794fe0650ed173c8063c849e",
+  "changed_objects": [
+    "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+    "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+    "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+    "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+    "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+    "b5ed4cc020b4ecc721bfac8b39041cbcf7345cfa55f5126dd00d80a375c26a73",
+    "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+    "c5fc729b370e9eabc8f921f06f9d72169caf902e8789338c7198603497d86108",
+    "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+    "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+    "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+    "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+    "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59",
+    "fc4b4b7a2f2a563ac54b12161dee96cdab0cc1703ed21234f32e6d2e1765cf5c"
+  ],
+  "installer": {
+    "name": "NearDesk-1.5.24-windows-x64-install.exe",
+    "version": "1.5.24",
+    "sha256": "36a8ba9231863d2d6d6cac14a2603de5082916060ffd5df8e8a81a03c28e32d6",
+    "bytes": 33028096,
+    "payload_sha256": "8a27c0188809915539db7585b47ebf2df25f4ff1babb9dd749feb9f6b3047267",
+    "source_sha256": "c77702370e161b5abc31ba1f2f94e8ae64dd7b77794fe0650ed173c8063c849e"
+  },
+  "validation": {
+    "source_unchanged": true,
+    "source_files": 1397,
+    "updater_tests": {
+      "passed": 42,
+      "failed": 0,
+      "ignored": 1
+    },
+    "wrapper_tests": {
+      "passed": 9,
+      "failed": 0
+    },
+    "main_instance": {
+      "simultaneous": 24,
+      "owners": 1,
+      "duplicates_rejected": 23,
+      "worker_exemption": true
+    },
+    "installer_boundaries": {
+      "tamper": "rejected",
+      "downgrade": "rejected",
+      "identical_version": "passed",
+      "active_session": "replacement blocked; no request queued"
+    },
+    "legacy_cleanup": {
+      "local": "passed",
+      "peer": "passed"
+    },
+    "actual_1524_upgrade": "failed startup library inspection under elevated user; rolled back to 1.5.23; candidate quarantined",
+    "ui": "unavailable: computer-use app-server os error 3",
+    "installer_wrapper": {
+      "attempted": true,
+      "replacement_confirmed": false,
+      "result": "elevated installer returned exit 1; installed version remains 1.5.23; detailed elevated stdout is not retained",
+      "activity_gate": "separate helper invocation and final lock probe confirmed active session busy (Win32 32); no update request queued"
+    },
+    "diff_check": "passed"
+  },
+  "evidence_directory": "target/single-install-1524-20261012",
+  "public_release": "stable unchanged; 1.5.24 not published",
+  "delivery_directory": "D:/projects/neardesk/dist",
+  "superseded_by": "1.5.25"
+}

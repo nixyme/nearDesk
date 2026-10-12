@@ -1,0 +1,165 @@
+{
+  "version": "1.5.15",
+  "sequence": 17,
+  "git_head": "1eef5f45e554d607c2021dd2ca754318b1b8c72c",
+  "source_sha256": "d007350ff2642b2b367b30bae659bef3fc6166b30479f7edfb449feb794134d6",
+  "release_digest": "d894d25e790c99c7ad1d01b33668ea881045ef38863358e0ab1c47ed6d7b123f",
+  "installer": {
+    "name": "NearDesk-1.5.15-windows-x64-install.exe",
+    "size": 30014464,
+    "sha256": "e8a262115e41789d607f19c31c7c0131241e5b323b38997ee720a73028f33117"
+  },
+  "files": {
+    "NearDesk.exe": "25d01fbe5b9c3ef387aa474cf260f5eb82b99979ef7f91dd921beb95eaaa6681",
+    "neardesk.dll": "6666710bb90ec482698389a36797fd6bb039b1f1909db96116ab20db81ca1644",
+    "neardesk-update-host.exe": "6ca65913fb5048604737d1a7df70cf3326a93b331395868b29f4eeea43caa8c5",
+    "data/app.so": "97b16eddde80043175ef73ccbe58f082c488344f9f2cfb0d69cc9c79b35c6bc1"
+  },
+  "validation": {
+    "updater_core": {
+      "passed": 40,
+      "ignored": 1
+    },
+    "updater_host": {
+      "passed": 1
+    },
+    "packer": {
+      "passed": 9
+    },
+    "ui_analysis": {
+      "errors": 0,
+      "warnings": 0,
+      "existing_info": 6
+    },
+    "local_runtime": "local-test-availability.log",
+    "wan_session": "failed_before_authentication",
+    "client_identity": {
+      "passed": 1
+    },
+    "connection_policy": {
+      "passed": 3
+    },
+    "adaptive_download": {
+      "passed": 6
+    },
+    "local_availability": {
+      "crash_recovery_ms": 1408,
+      "open_recovery_ms": 1070,
+      "stale_environment_identity_preserved": true,
+      "test_instance_pid_preserved": true
+    },
+    "installed_hosts": {
+      "local": {
+        "version": "1.5.15",
+        "sequence": 17,
+        "signed_inventory_verified": true,
+        "service_state": "Running",
+        "start_mode": "Auto"
+      },
+      "peer": {
+        "version": "1.5.15",
+        "sequence": 17,
+        "signed_inventory_verified": true,
+        "service_state": "Running",
+        "start_mode": "Auto"
+      }
+    },
+    "public_udp_probe": {
+      "method": "20 seconds of bidirectional UDP to rendezvous-observed public endpoints; random marker; same socket; endpoint exchange over management only",
+      "valid_run": 3,
+      "results": {
+        "local": {
+          "send_errors": 0,
+          "peer_port": 23289,
+          "complete": true,
+          "local_port": 62895,
+          "mapped_port": 12622,
+          "sources": {},
+          "sent": 184,
+          "received": 0,
+          "computer": "DESKTOP-TAO"
+        },
+        "peer": {
+          "send_errors": 0,
+          "peer_port": 12622,
+          "complete": true,
+          "local_port": 58294,
+          "mapped_port": 23289,
+          "sources": {},
+          "sent": 183,
+          "received": 0,
+          "computer": "PC9950"
+        }
+      },
+      "limitations": [
+        "No desktop session established. This does not prove every possible direct strategy impossible.",
+        "Run 1 invalid: peer child ended with SSH session. Run 2 invalid: controller status-file sharing violation.",
+        "Local PktMon missed control UDP sends, so absence from its trace is not evidence of application packet loss."
+      ]
+    },
+    "signaling_forwarding": {
+      "counts": {
+        "TCP:controller:IceCandidate": 30,
+        "TCP:controller:PunchHoleRequest": 4,
+        "TCP:host:IceCandidate": 8,
+        "TCP:host:PunchHoleSent": 2,
+        "TCP:server_to_controller:IceCandidate": 8,
+        "TCP:server_to_controller:PunchHoleResponse": 7,
+        "UDP:controller:RegisterPeer": 4,
+        "UDP:controller:TestNatRequest": 2,
+        "UDP:host:PunchHoleSent": 6,
+        "UDP:host:RegisterPeer": 3,
+        "UDP:server_to_controller:RegisterPeerResponse": 4,
+        "UDP:server_to_controller:TestNatResponse": 2,
+        "UDP:server_to_host:IceCandidate": 30,
+        "UDP:server_to_host:PunchHole": 4,
+        "UDP:server_to_host:RegisterPeerResponse": 3
+      },
+      "unique_candidates": {
+        "UDP:server_to_host:IceCandidate": 15,
+        "TCP:controller:IceCandidate": 15,
+        "TCP:host:IceCandidate": 8,
+        "TCP:server_to_controller:IceCandidate": 8
+      },
+      "unparsed_messages": 0
+    },
+    "cleanup": {
+      "local": {
+        "isolation_rules": 0,
+        "probe_rules": 0,
+        "test_state": "Running",
+        "packet_monitor": "stopped, filters empty"
+      },
+      "peer": {
+        "isolation_rules": 0,
+        "probe_rules": 0,
+        "test_state": "Running",
+        "packet_monitor": "stopped, filters empty"
+      }
+    }
+  },
+  "public_feed": {
+    "sequence": 17,
+    "uploaded_objects": 4,
+    "manifest_sha256": "a6076fc9597357cc541d7c0092460bff8fa94b57c958bc2056f51b434e9bf1b5",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates/stable",
+      "verified_objects": 95
+    },
+    "http_verified": true
+  },
+  "post_release_source_fix": {
+    "file": "libs/neardesk-update/src/bin/neardesk-update-host/bootstrap.rs",
+    "purpose": "Preserve original checked_path validation for --verify-target after extracting full inventory verification",
+    "included_in_sequence_17": false,
+    "core_tests_passed": 40,
+    "host_tests_passed": 1,
+    "core_tests_ignored": 1,
+    "runtime_regression": {
+      "normal_target_passed": true,
+      "helper_sha256": "ea8f19cef964b7da50da2e1e8a5f1f58205c402a3c70faf1ba889de57515352d",
+      "junction_target_rejected": true
+    }
+  }
+}

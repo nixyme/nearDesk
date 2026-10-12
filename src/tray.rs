@@ -82,6 +82,9 @@ fn make_tray() -> hbb_common::ResultType<()> {
     }
     let tooltip = |count: usize| {
         if count == 0 {
+            if cfg!(windows) && crate::get_app_name() == "NearDesk" {
+                return crate::get_app_name();
+            }
             format!(
                 "{} {}",
                 crate::get_app_name(),

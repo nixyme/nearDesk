@@ -77,6 +77,10 @@ pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行
         // 相同，无行为变化）。
         *config::APP_NAME.write().unwrap() = app_name;
     }
+    #[cfg(windows)]
+    crate::platform::windows::lifecycle::pin_identity();
+    #[cfg(windows)]
+    if crate::platform::windows::lifecycle::redirect_to_installed() { return None; }
     if !crate::common::global_init() {
         return None;
     }
@@ -222,6 +226,7 @@ pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行
         Some("--server" | "--tray" | "--connect" | "--file-transfer"
             | "--view-camera" | "--port-forward" | "--terminal" | "--rdp"))
     {
+        crate::platform::windows::lifecycle::initialize();
         crate::auto_update::start_scheduler();
     }
 

@@ -290,5 +290,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Previous version", ""),
         ("Built-in version", ""),
         ("Update requires an idle restart", ""),
+        ("Ready to connect", ""),
+        ("Starting NearDesk...", ""),
+        ("Connection unavailable, retrying...", ""),
     ].iter().cloned().collect();
 }

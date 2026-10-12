@@ -237,6 +237,9 @@ pub fn start_scheduler() {
                             } else if let Err(error) = restore_local() {
                                 log::debug!("local update synchronization deferred: {error}");
                             }
+                            if let Err(error) = host::refresh_recovery_helper() {
+                                log::debug!("recovery helper refresh deferred: {error}");
+                            }
                             if let Err(error) = refresh_service_status(&rpc) {
                                 log::debug!("update service status: {error}");
                             }

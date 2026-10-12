@@ -1,0 +1,158 @@
+{
+  "version": "1.5.27",
+  "status": "both-installed-route-misselection-proven-public-udp-jitter-open",
+  "installer": {
+    "name": "NearDesk-1.5.27-windows-x64-install.exe",
+    "version": "1.5.27",
+    "sha256": "451ab0f02175b858829817b5c575dce49ca8752ccd76caa6546a2b0418c17d5a",
+    "bytes": 30041088,
+    "payload_sha256": "68f218cd8918016d6f8510d47cee26266448bf866cf065fd7cfc48f56dce18da",
+    "source_sha256": "def94c44912274393cc1a6de18130f9af365b562297baa2aaf94502dca3465af"
+  },
+  "candidate": {
+    "version": "1.5.27",
+    "sequence": 30,
+    "digest": "d36fee1c2b5bd130418b339fe3b8df642bb068574c9ef82def2e252cb9827bf9",
+    "manifest_sha256": "5ee877a2effb77001ed8af00f5c4453ecc50591f674e71b04b2252cad486f043",
+    "dll_sha256": "f13cf6823cb9f7b3c03853e0b073f374b26787e2cf4094d0609ddf4972e82bd8",
+    "helper_sha256": "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+    "zip_sha256": "46310d4bb317b4d3bfb9d8b276051a6d66fe23e295a64ff5737a1ebd10f76a66",
+    "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+    "source_sha256": "def94c44912274393cc1a6de18130f9af365b562297baa2aaf94502dca3465af",
+    "changed_objects": [
+      "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+      "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+      "6d1dad790c25941d782feee44ee003ba37fcedf9bad8e3aa86e8a1cd715575d1",
+      "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+      "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+      "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+      "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+      "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+      "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+      "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+      "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+      "f13cf6823cb9f7b3c03853e0b073f374b26787e2cf4094d0609ddf4972e82bd8",
+      "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+      "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59"
+    ]
+  },
+  "source_test_and_build_stable": true,
+  "native_test_executions": 61,
+  "native_test_failures": 0,
+  "wrapper_tests": 9,
+  "embedded_payload_matches": true,
+  "installed_endpoints": [
+    {
+      "host": "DESKTOP-TAO",
+      "version": "1.5.27",
+      "phase": "committed",
+      "digest": "d36fee1c2b5bd130418b339fe3b8df642bb068574c9ef82def2e252cb9827bf9",
+      "files_verified": 96,
+      "registered_version": "1.5.27",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 29688,
+            "session": 0
+          },
+          {
+            "pid": 53708,
+            "session": 1
+          },
+          {
+            "pid": 26436,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    {
+      "host": "PC9950",
+      "phase": "verified",
+      "time": 1791805378.4736423,
+      "installation": {
+        "version": "1.5.27",
+        "phase": "committed",
+        "digest": "d36fee1c2b5bd130418b339fe3b8df642bb068574c9ef82def2e252cb9827bf9",
+        "files_verified": 96,
+        "registered_version": "1.5.27",
+        "automatic_start": true,
+        "runtime": {
+          "phase": "committed",
+          "processes": [
+            {
+              "pid": 136288,
+              "session": 0
+            },
+            {
+              "pid": 122772,
+              "session": 1
+            },
+            {
+              "pid": 132644,
+              "session": 1
+            }
+          ],
+          "service_running": true
+        },
+        "legacy_absent": true,
+        "recovery_helper_matches": true,
+        "system_recovery_task": true
+      },
+      "runtime": {
+        "computer": "pc9950",
+        "application_processes": 3,
+        "versions": [
+          "1.5.27"
+        ],
+        "executable_paths": [
+          "C:\\Program Files\\NearDesk\\NearDesk.exe"
+        ],
+        "legacy_processes": 0
+      },
+      "configuration": {
+        "identity_files": 2,
+        "identity_preserved": true
+      }
+    }
+  ],
+  "wan_latency_acceptance": {
+    "user_feedback": "大幅降低，但仍然延时明显，从几百ms 降到 几十ms，不过帧率也降下来了。",
+    "transport": "public IPv4 UDP/KCP; connection log confirms peer 116.147.105.154:21918",
+    "limits": "Transport changed from WebRTC before upgrade to UDP/KCP after upgrade; improvement cannot be attributed solely to the WebRTC receipt fix. Exact FPS and stable latency distribution not measured.",
+    "motion_feedback": "持续拖动时，FPS 在1 - 60之间波动，延迟在 20ms - 180ms波动"
+  },
+  "regression_surface": "distribution/regression-surface.md",
+  "packet_sample": {
+    "file": "target/webrtc-receipts-1527-20261012/packet-analysis-1527.json",
+    "duration_seconds": 20.0487,
+    "observed_packets": 7424,
+    "late_first_segments": 858,
+    "late_first_segment_ms": {
+      "p50": 54.865,
+      "p95": 134.009,
+      "max": 175.358
+    },
+    "ack_dispatch_ms": {
+      "p50": 0.451,
+      "p95": 9.743,
+      "max": 11.503
+    },
+    "limits": "Receiver-side physical NIC headers, first KCP segment per datagram only. Out-of-order/retransmission delay observed; not physical RTT, total loss rate or video frame rate."
+  },
+  "diagnostic_session": {
+    "user_feedback": "几百到上千毫秒，约2 FPS",
+    "transport": "WebRTC",
+    "route": "Tailscale IPv6 host candidates",
+    "evidence": "webrtc-route-summary.json",
+    "client_pipeline": "webrtc-tailscale-pipeline.json",
+    "restored_transport": "public IPv4 UDP",
+    "remaining_feedback": "有时候比较丝滑，有时候卡顿，不稳定"
+  }
+}

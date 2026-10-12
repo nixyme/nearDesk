@@ -1243,7 +1243,8 @@ pub fn get_local_option(key: &str) -> String {
         || key == keys::OPTION_ENABLE_WEBRTC
     {
         if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
+            let server = Config::get_rendezvous_server();
+            if !is_public(&server) && !crate::connection_policy::has_direct_signaling(&server) {
                 return "N".to_owned();
             }
         }
@@ -2469,6 +2470,12 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    #[cfg(windows)]
+    if key == base::config::keys::OPTION_HIDE_STOP_SERVICE
+        && crate::platform::windows::lifecycle::automatic()
+    {
+        return "Y".into();
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()
@@ -2537,6 +2544,8 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 // probe. The punch it replaces sent a zero-length datagram and called the hole open on whatever
 // arrived next - which the rendezvous NAT test's own leftover replies satisfied instantly, so the
 // retry loop below never actually ran and its success meant nothing.
+pub(crate) mod udp_candidates;
+
 const PUNCH_PROBE: [u8; 4] = *b"RDP?";
 const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
