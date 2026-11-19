@@ -31,6 +31,11 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Agent-readable progress events, kept apart from the display history — see the module docs
+/// of [`event_log`].
+pub mod event_log;
+
 /// How many entries a conversation keeps. Older entries are trimmed when a new one arrives;
 /// DragTo keeps history as a convenience, not an archive.
 pub const MAX_ENTRIES: usize = 1000;
@@ -38,6 +43,12 @@ pub const MAX_ENTRIES: usize = 1000;
 /// Entry kinds. `screenshot` is its own kind, not `file`: the conversation window shows it as
 /// the captured image, and the receiving side wants to open it from the inbox.
 pub const KIND_TEXT: &str = "text";
+/// Formatted text: a safe Markdown subset (bold/italic/code/lists/links).
+///
+/// A separate kind rather than a flag on `text`, because the rendering decision must be made by
+/// the *sender*: a message the sender intended as literal text must never be re-rendered because
+/// it happens to contain asterisks.
+pub const KIND_MARKDOWN: &str = "markdown";
 pub const KIND_FILE: &str = "file";
 pub const KIND_FOLDER: &str = "folder";
 pub const KIND_SCREENSHOT: &str = "screenshot";
@@ -76,10 +87,81 @@ static ID_COUNTER: Mutex<u64> = Mutex::new(0);
 /// with path-forbidden characters). The `.jsonl` extension keeps it out of the peer-config
 /// listing, which only reads `.toml`.
 fn file_for(id: &str) -> PathBuf {
+    peers_dir().join(format!("{}.conversation.jsonl", peer_base(id)))
+}
+
+/// Root of the per-peer stores.
+///
+/// One function so both stores resolve the same way (a peer with two different homes would be
+/// split into two). Tests redirect it: writing into the real config directory from a test suite
+/// is a bet that the directory is writable by whoever runs the tests, and on a machine where the
+/// service created it that bet loses with `Access is denied`.
+fn peers_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = test_support::current() {
+        return dir;
+    }
+    hbb_common::config::Config::path(hbb_common::config::PEERS)
+}
+
+/// Test-only redirection of [`peers_dir`].
+///
+/// Thread-local: each test owns one directory, so parallel tests cannot see each other's peers
+/// and the suite leaves nothing behind.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    thread_local! {
+        static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    static COUNTER: Mutex<u64> = Mutex::new(0);
+
+    pub(crate) fn current() -> Option<PathBuf> {
+        DIR.with(|dir| dir.borrow().clone())
+    }
+
+    /// A scratch store root that removes itself and resets the redirection on drop.
+    pub struct StoreDir(PathBuf);
+
+    impl StoreDir {
+        pub fn new(tag: &str) -> Self {
+            let n = {
+                let mut counter = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+                *counter += 1;
+                *counter
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "neardesk-conversation-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create store dir");
+            DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+            Self(dir)
+        }
+    }
+
+    impl Drop for StoreDir {
+        fn drop(&mut self) {
+            DIR.with(|slot| *slot.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The filename stem for a peer id: the id itself when it is safe as a filename, base64
+/// otherwise.
+///
+/// Shared with [`event_log`] so the two per-peer stores cannot disagree about what a peer's
+/// files are called — a disagreement here would silently split one peer into two histories.
+fn peer_base(id: &str) -> String {
     let forbidden = id.bytes().any(|b| {
         matches!(b, b'<' | b'>' | b':' | b'/' | b'\\' | b'|' | b'?' | b'*')
     });
-    let name = if forbidden {
+    if forbidden {
         // Same alphabet and padding as the peer-config decoder expects (sodiumoxide's
         // "Original" variant and base64 0.22's STANDARD agree).
         use hbb_common::base64::Engine;
@@ -89,8 +171,7 @@ fn file_for(id: &str) -> PathBuf {
         )
     } else {
         id.to_string()
-    };
-    hbb_common::config::Config::path(hbb_common::config::PEERS).join(format!("{name}.conversation.jsonl"))
+    }
 }
 
 /// Reads a peer's history, folded to one record per id, oldest first.
@@ -263,6 +344,7 @@ mod tests {
 
     #[test]
     fn append_load_roundtrip_and_folding() {
+        let _store = test_support::StoreDir::new("round");
         let id = temp_peer("round");
         let a = append(&id, sample(DIR_OUT, KIND_TEXT)).unwrap();
         let mut b = sample(DIR_OUT, KIND_FILE);
@@ -278,6 +360,7 @@ mod tests {
 
     #[test]
     fn stale_sending_is_interrupted_on_load() {
+        let _store = test_support::StoreDir::new("stale");
         let id = temp_peer("stale");
         let mut rec = sample(DIR_OUT, KIND_FOLDER);
         rec.status = STATUS_SENDING.to_string();
@@ -292,6 +375,7 @@ mod tests {
 
     #[test]
     fn torn_last_line_does_not_lose_history() {
+        let _store = test_support::StoreDir::new("torn");
         let id = temp_peer("torn");
         append(&id, sample(DIR_IN, KIND_TEXT)).unwrap();
         let mut f = std::fs::OpenOptions::new()
@@ -306,6 +390,7 @@ mod tests {
 
     #[test]
     fn cap_trims_oldest() {
+        let _store = test_support::StoreDir::new("cap");
         let id = temp_peer("cap");
         for i in 0..MAX_ENTRIES + 5 {
             let mut r = sample(DIR_IN, KIND_TEXT);
