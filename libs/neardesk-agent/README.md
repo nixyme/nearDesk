@@ -139,6 +139,21 @@ NearDesk.exe --agent mcp C:/NearDeskController/agent-controller.json
 续传会核对已下载前缀；远端源文件已变化时明确失败并保留部分文件，不拼接两次飞行的日志。
 网络超时代表命令完成状态可能未知，不自动重发命令。
 
+### 发布推送（任务31 S5）
+
+`fleet_push_release` 把本机一个**已签名**的发布目录（`manifest.json` + `objects/<sha256>`）原样送进
+每台目标机器的 `updates-incoming`。对端先写入临时目录、逐文件校验 SHA-256，全部到齐后原子改名为
+最终发布目录；同名发布不会被覆盖。工具不负责签名或验签——信任来自发布者签名，收侧`Arrival::open`
+用钉死公钥判定，**传输通道的身份不等于发布者身份**：
+
+```json
+{"peers":["laptop"], "release":"C:/NearDeskController/releases/release-1.5.33", "timeout_ms":60000}
+```
+
+返回逐台结果矩阵，每行含 `peer`/`arrived`/`files`/`bytes`（失败时还有 `error`）；某台不可达不会掩盖
+其它台的结果。接收端必须已在 `agent-host.json` 中与发送端配对；发布落到对端身份文件所在目录的
+`updates-incoming`（正式客户端就是它的配置目录）。
+
 ## 开发验证
 
 ```bash

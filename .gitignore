@@ -61,3 +61,5 @@ flutter/web/
 /third_party/libdrmtap/
 # the standalone update crate builds its own target tree
 libs/neardesk-update/target/
+# the standalone agent crate builds its own target tree
+libs/neardesk-agent/target/

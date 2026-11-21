@@ -145,6 +145,15 @@ enum Message {
         prefix_sha256: String,
         max_bytes: u64,
     },
+    Put {
+        release: String,
+        path: String,
+        size: u64,
+        sha256: String,
+    },
+    PutDone {
+        release: String,
+    },
     Ready {
         size: u64,
         offset: u64,
@@ -362,6 +371,13 @@ pub fn serve_host(config: HostConfig, stop: &AtomicBool) -> Result<(), String> {
             return Err("duplicate controller key".into());
         }
     }
+    // A push lands beside this host's identity, which for the client is the same configuration
+    // directory the update worker scans for updates-incoming.
+    let identity_dir = config
+        .identity_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let (connection, _validated) = config.listen_with_options(ConnectOptions {
         reconnect: ReconnectPolicy::forever(),
         ..Default::default()
@@ -395,6 +411,9 @@ pub fn serve_host(config: HostConfig, stop: &AtomicBool) -> Result<(), String> {
         let mut stream =
             NearlinkStream::open(SessionLink(session.clone())).map_err(|e| e.to_string())?;
         stream.set_send_timeout(10_000);
+        // An unfinished push from a dead session is discarded when this value is dropped: the
+        // release is only published by PutDone.
+        let mut upload: Option<transfer::Upload> = None;
         // A disconnected peer cannot hold a file sender indefinitely: admission and the
         // session both have deadlines. All replies remain on this exact Session object.
         let result = runtime.block_on(async {
@@ -425,6 +444,41 @@ pub fn serve_host(config: HostConfig, stop: &AtomicBool) -> Result<(), String> {
                                 result.map_err(|_| "file transfer deadline elapsed".to_owned()).and_then(|r| r),
                         };
                         if let Err(message) = result { send(&mut stream, &Message::Error { message }).await?; }
+                    }
+                    Message::Put { release, path, size, sha256 } => {
+                        // A paired controller may hand this machine a candidate release. It gains
+                        // no authority to make it a release: the arrival is adopted only after the
+                        // pinned signature verifies, so the channel carries bytes, not trust.
+                        if grants.is_none() {
+                            send(&mut stream, &Message::Error { message: "push is only accepted from a paired controller".into() }).await?;
+                            continue;
+                        }
+                        let result = tokio::select! {
+                            _ = async {
+                                while !stop.load(Ordering::Relaxed) && connection.is_current_session(&session) {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            } => Err("push session closed or replaced".to_owned()),
+                            result = tokio::time::timeout(Duration::from_secs(600),
+                                transfer::receive_file(&mut stream, &identity_dir, &mut upload, release, path, size, sha256)) =>
+                                result.map_err(|_| "push deadline elapsed".to_owned()).and_then(|r| r),
+                        };
+                        // Keep the session after a refusal: the stream queues frames and transmits
+                        // them asynchronously, so ending the session here would drop the Error the
+                        // peer is waiting for and turn a clean refusal into a timeout.
+                        if let Err(message) = result {
+                            send(&mut stream, &Message::Error { message }).await?;
+                        }
+                    }
+                    Message::PutDone { release } => {
+                        let result = match upload.take() {
+                            Some(active) if active.release() == release => active.finish(),
+                            _ => Err("push completion does not match an open release".to_owned()),
+                        };
+                        match result {
+                            Ok(()) => send(&mut stream, &Message::Received).await?,
+                            Err(message) => send(&mut stream, &Message::Error { message }).await?,
+                        }
                     }
                     _ => return Err("unexpected client frame".to_owned()),
                 }
