@@ -297,7 +297,11 @@ fn main() -> Result<(), String> {
         &mut ui,
     ) {
         if click_setup {
-            args = vec!["--install".to_owned()];
+            // An installer installs. The interactive page asks for a click that
+            // an unattended (or headless) install cannot provide, and it leaves
+            // the machine half-installed when nobody answers. The page stays
+            // reachable by passing --install explicitly.
+            args = vec!["--silent-install".to_owned()];
         } else if quick_support {
             args = vec!["--quick_support".to_owned()];
         }
