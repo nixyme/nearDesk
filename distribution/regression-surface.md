@@ -284,3 +284,32 @@ Final surface relative to 1.5.27: five existing files (including the Flutter log
 1.5.29 verification: current-source native Windows ICE/WebRTC tests 37 passed (including native adapter enumeration), complete Rust DLL and Flutter release builds passed, offline installer wrapper tests 9 passed. The 1,398-input source fingerprint before tests/build and after packaging is `c85ff243534300c664b3d314bd1eedba51d17089a65bccb4616dd66525aa36cf`. Installer SHA256: `1c8a1c7aea5cec6016f9653e74f704a929cdf4b864b7034813e45027a0a217f9`. These checks establish implementation and package integrity; they do not establish WAN frame-rate stability.
 
 Final deployment: both hosts verified all 96 signed files of 1.5.29, automatic startup, recovery helper, one canonical installed version and preserved identity settings. Both live logs now exclude exactly their Tailscale adapter addresses. The client established public IPv4 UDP to 116.147.105.154:22254 at 20:52:52 +08:00. As of 20:53:24, no authorized video had arrived; FPS and motion latency remain unmeasured. No stable-performance claim or public stable-feed update has been made.
+
+
+## 1.5.30 — Receiver progress governs buffered video receipts (2026-10-13)
+
+A Windows viewer using the latest supplied download (expected 1.5.29; its binary has not been inspected) connected to DESKTOP-TAO at 3840x2160 and reported persistent Measuring with uneven motion. Host logs show 1,748 capture/encoder restarts (median interval 380 ms) and HEVC 4:4:4 encoding. The viewer log is unavailable, so the exact origin of those refresh requests remains unobserved. Repeated restart clears the capacity window; this evidence does not measure WAN input-to-display latency.
+
+Runtime surface: src/client/video_receipts.rs now defers receipts until decoder startup has finished and that display has no queued pictures. Dequeue admits overlap with the current decode without acknowledging further arrivals during slow decoding. Weak queue references preserve receipt wire order without retaining removed displays. Refresh and close wake the receipt loop even after startup has finished; src/client/io_loop.rs performs those wakes after queue discard/close. The same login negotiation now includes Nearlink, whose writes also complete on buffered acceptance. Host receipt-window size remains two; capacity semantics, codecs, quality settings and connection racing are unchanged.
+
+Only the two client files change runtime behavior. The two host receipt comments name the additional transport. src/server/video_sender_tests.rs reuses the real buffered-transport receipt/control-input check for a Nearlink loopback pair. Six new receiver regressions cover sustained slow consumption, reset, discarded references, removed displays, global order and post-startup discard/close wakeups. Five queue-progress regressions failed with the original logic (six existing tests passed); final-source validation and candidate packaging are recorded below when completed.
+
+The sender module comment is also corrected: Nearlink start completes on buffered acceptance and has no later Event::Sent. The initial new Nearlink test incorrectly waited for such an event and timed out; the test now handles synchronous acceptance and deferred WebRTC completion separately before checking receipt credit and incoming input. No sender runtime algorithm changed.
+
+Final-source video validation: 68 test executions passed, zero failures (65 unique tests; the three host receipt tests are also included by the sender module). This includes real WebRTC and Nearlink pairs, control-input delivery while video receipt credit is closed, slow-decoder pacing, discard/close wakeups, queue recovery and the unchanged capacity estimator. Source fingerprint before/after tests is 4e06bda9c4f5eb644c74184f35cc59eda96364751d37c4b9279c3410a580751f across 1,400 enumerated inputs. The enumerator includes two generated portable-package inputs; packaging will replace those outputs and record their delta separately from the native-source identity.
+
+1.5.30 candidate delivery: Rust DLL and Flutter Windows release builds passed; all 9 installer-wrapper unit tests passed. DESKTOP-TAO completed the full offline installer, verified all 96 signed files, automatic startup, recovery helper and preserved identity/password configuration; no legacy NearDesk version remains active. The public named installer was fully downloaded over certificate-verified HTTPS and matched SHA256 e5dde6e2568a042de0a2aa0da7f41cdebc9b9916c0b00f54a9107ac084614f06. The public stable feed remains unchanged. The new external viewer has not yet reconnected with 1.5.30, so no post-fix WAN FPS/latency claim is made. See validation-1.5.30.json.
+
+## 2026-10-15 — 默认空闲自动安装
+
+- src/auto_update.rs：既有单写入者在本地同步/下载结束后尝试自动生效；关闭、活动、已安装、请求待完成、隔离及手动回退保留均不发起自动安装。下载锁释放后再排队，接受请求后暂停新清单下载，避免替换其候选。手动操作沿用既有事务。
+- src/auto_update/host.rs 与 helper main.rs：失败回执绑定摘要，避免同一失败发布反复重启；已有结果兼容读取，安装/健康/恢复机制不变。
+- libs/neardesk-update/src/store.rs、tests.rs：持久保存主动回退保留序号；自动候选限定写入者、开关、新完整发布及未隔离状态，手动再次更新仍可用。
+- flutter/lib/desktop/widgets/automatic_updates.dart、src/lang/*.rs：开关明确包含安装，显示等待空闲，新增 key 按语言表规则登记；不改既有翻译。
+- libs/neardesk-update/README.md：同步上述运行语义。无图传/网络路径新增改动。测试和完整安装证据待本轮完成后追加。
+
+本轮验证：更新核心 43 项、helper 3 项、HTTP 客户端 6 项、发布 17 项、包装器 9 项通过；Dart 定向分析通过。实机 1.5.31 → 1.5.32 无点击自动安装通过，活动守卫持有时不安装，释放后约 16.23 秒完成；96 文件、运行版本、配置保留通过。详见 docs/diagnostics/2026-10-15-automatic-install/ 与 distribution/validation-1.5.32.json。工具层新增 deliver_windows.py、download-page.html、test_deliver_windows.py 和 verify_automatic_install.py；既有 deploy.py/publish.py 不变。
+
+## 2026-10-16 — 固定短下载页
+
+工作区工具/update-server/nginx-locations.conf 新增 /nd 内部映射到原 HTML 下载页，/nd/ 规范化到 /nd；下载按钮继续随正式发布更新。README.md 记录固定入口，未修改客户端或安装包。服务器配置备份后通过 nginx -t 并平滑重载；公网 HTTPS /nd 返回 200 且与 /neardesk/ 内容一致，HTTP 跳转和尾斜杠规范化通过，1.5.32 安装包 Range 返回 206，公开校验文件与已发布摘要一致，原 WebOTA 首页内容不变。证据：工具/update-server/validation-download-page-20261016.json。

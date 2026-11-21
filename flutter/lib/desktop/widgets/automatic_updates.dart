@@ -67,7 +67,8 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     final checking = state == 'checking' || state == 'downloading';
     final label = switch (state) {
       'checking' => translate('Waiting'),
-      'waiting-idle' || 'applying' || 'rolling-back' => translate('Waiting'),
+      'waiting-idle' => translate('Will update when idle'),
+      'applying' || 'rolling-back' => translate('Waiting'),
       'downloading' =>
         translate('Downloading {}').replaceAll('{}', target ?? ''),
       'applied' => translate('Finished'),
@@ -80,7 +81,8 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SwitchListTile.adaptive(
         contentPadding: EdgeInsets.zero,
-        title: Text(translate('Automatically download updates')),
+        title: Text(translate('Automatically update NearDesk')),
+        subtitle: Text(translate('Download updates and install when no sessions or transfers are active')),
         value: _status['enabled'] == true,
         onChanged: (value) async {
           await bind.mainUpdateSetEnabled(enabled: value);

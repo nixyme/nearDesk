@@ -1,4 +1,4 @@
-//! Bounds native KCP/WebRTC video admission across transport flushes, which only enqueue bytes.
+//! Bounds native KCP/WebRTC/Nearlink video admission across transport flushes, which only enqueue bytes.
 //! Two complete messages may be in flight: capture/encode can overlap one receipt round trip,
 //! but a delayed receiver cannot accumulate an unbounded stream inside either transport.
 

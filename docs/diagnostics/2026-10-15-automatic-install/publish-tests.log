@@ -1,0 +1,49 @@
+test_incomplete_publication_does_not_change_visible_manifest (test_publish.PublicationTests) ... ok
+test_interruption_after_archiving_cannot_equivocate_a_release (test_publish.PublicationTests) ... ok
+test_key_cannot_be_part_of_release_and_source_cannot_contain_destination (test_publish.PublicationTests) ... ok
+test_only_host_publications_can_advance_a_valid_security_floor (test_publish.PublicationTests) ... ok
+test_replay_is_rejected_and_unchanged_objects_are_reused (test_publish.PublicationTests) ... ok
+test_signature_and_objects_describe_exact_published_bytes (test_publish.PublicationTests) ... ok
+test_wrong_signing_key_and_unsafe_paths_are_rejected (test_publish.PublicationTests) ... ok
+test_interrupted_and_corrupt_upload_keep_previous_manifest (test_deploy.DeploymentTests) ... ok
+test_large_objects_require_working_public_byte_ranges (test_deploy.DeploymentTests) ... ----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 57068)
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/socketserver.py", line 683, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.10/socketserver.py", line 360, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/usr/lib/python3.10/http/server.py", line 668, in __init__
+    super().__init__(*args, **kwargs)
+  File "/usr/lib/python3.10/socketserver.py", line 747, in __init__
+    self.handle()
+  File "/usr/lib/python3.10/http/server.py", line 433, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.10/http/server.py", line 421, in handle_one_request
+    method()
+  File "/mnt/d/projects/neardesk/工具/update-server/test_deploy.py", line 125, in do_GET
+    else: super().do_GET()
+  File "/usr/lib/python3.10/http/server.py", line 675, in do_GET
+    self.copyfile(f, self.wfile)
+  File "/usr/lib/python3.10/http/server.py", line 875, in copyfile
+    shutil.copyfileobj(source, outputfile)
+  File "/usr/lib/python3.10/shutil.py", line 198, in copyfileobj
+    fdst_write(buf)
+  File "/usr/lib/python3.10/socketserver.py", line 826, in write
+    self._sock.sendall(b)
+ConnectionResetError: [Errno 104] Connection reset by peer
+----------------------------------------
+ok
+test_publication_lock_and_symlink_are_rejected (test_deploy.DeploymentTests) ... ok
+test_signed_commit_idempotency_delta_and_public_http (test_deploy.DeploymentTests) ... ok
+test_stalled_receiver_has_a_bounded_deadline (test_deploy.DeploymentTests) ... ok
+test_tampered_signature_and_sequence_rollback_are_rejected (test_deploy.DeploymentTests) ... ok
+test_installer_and_page_bind_to_the_same_release (test_deliver_windows.DeliveryTests) ... ok
+test_mismatched_installer_or_test_identity_is_rejected (test_deliver_windows.DeliveryTests) ... ok
+test_page_cannot_announce_a_different_stable_release (test_deliver_windows.DeliveryTests) ... ok
+test_receiver_rejects_interruption_and_immutable_replacement (test_deliver_windows.DeliveryTests) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 2.674s
+
+OK

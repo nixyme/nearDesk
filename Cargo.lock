@@ -4976,6 +4976,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "neardesk-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "hex",
+ "libc",
+ "log",
+ "nearlink-engine",
+ "nearlink-fleet",
+ "nearlink-protocol",
+ "nearlink-sdk",
+ "protobuf",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "neardesk-update"
 version = "0.1.0"
 dependencies = [
@@ -7260,6 +7283,7 @@ dependencies = [
  "libxdo-sys",
  "mac_address",
  "magnum-opus",
+ "neardesk-agent",
  "neardesk-update",
  "nearlink-context",
  "nix 0.29.0",

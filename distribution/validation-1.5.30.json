@@ -1,0 +1,163 @@
+{
+  "version": "1.5.30",
+  "sequence": 33,
+  "created_utc": "2026-10-13T01:59:11.850Z",
+  "git_base": "5844d976ab6398e9b63e9c5e8b4610d8008c2af3",
+  "uncommitted_changes": true,
+  "source": {
+    "native_source_sha256": "a941ce44c4666df39771e39c07b0b6583c3834e5c1d5231673e6e1939de34d85",
+    "source_inputs": 1398,
+    "source_unchanged": true,
+    "generated_packaging_delta": [
+      "nearDesk/libs/portable/app_metadata.toml",
+      "nearDesk/libs/portable/data.bin"
+    ],
+    "scope": "Rust/Flutter/NearLink inputs excluding generated src/version.rs and portable data.bin/app_metadata.toml outputs"
+  },
+  "tests": {
+    "executable": "D:\\projects\\neardesk\\nearDesk\\target\\release\\deps\\neardesk-9d1fb072b867bfe6.exe",
+    "exe_sha256": "9eefcbf454bf8bc26e763a334a1627365c1ae5c00de2536d766e38183d2f2778",
+    "groups": [
+      {
+        "group": "client::video_receipts::",
+        "exit_code": 0,
+        "summary": "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 638 filtered out; finished in 0.00s"
+      },
+      {
+        "group": "server::connection::video_receipts::",
+        "exit_code": 0,
+        "summary": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 647 filtered out; finished in 0.00s"
+      },
+      {
+        "group": "server::video_sender::",
+        "exit_code": 0,
+        "summary": "test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 632 filtered out; finished in 0.45s"
+      },
+      {
+        "group": "client::video_queue::",
+        "exit_code": 0,
+        "summary": "test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 629 filtered out; finished in 0.01s"
+      },
+      {
+        "group": "video_capacity::",
+        "exit_code": 0,
+        "summary": "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 636 filtered out; finished in 0.00s"
+      }
+    ],
+    "source_sha256": "4e06bda9c4f5eb644c74184f35cc59eda96364751d37c4b9279c3410a580751f",
+    "source_unchanged": true,
+    "executions": 68,
+    "unique_tests": 65,
+    "limit": "Unit and loopback verification; no new-viewer WAN performance acceptance."
+  },
+  "builds": {
+    "rust_release": true,
+    "flutter_release": true,
+    "installer_tests_passed": 9
+  },
+  "candidate": {
+    "version": "1.5.30",
+    "sequence": 33,
+    "digest": "d98582c56b3f8d35caa83c8df35055008a867d0308ebf82e240e6171b36446bd",
+    "manifest_sha256": "eb882ec6e844a683454f54c619a18a7a78bbc236faaaa855ed0e5faa6f2081a1",
+    "dll_sha256": "a8a4457626b0d4830be97618110eb35b347db8242b3023d97996e88dff4c096e",
+    "helper_sha256": "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+    "zip_sha256": "e50fe7135eba40f1a53d84165720a1a401c83306ac233c8c237cde7fcd568035",
+    "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+    "source_sha256": "4e06bda9c4f5eb644c74184f35cc59eda96364751d37c4b9279c3410a580751f",
+    "changed_objects": [
+      "15de0e531c15eb9974f8a4ce29a985f4ab6e24682a79ecea6634da7e9f3dc6ed",
+      "5bd28b1b91f17bf8fbde88bb045cb132caee871dcfb925914e0f6d4660a9988c",
+      "84142fe7fe6c91c77347922a82e92b912ece80318a9eb2dee487451a9aba0a6b",
+      "842e4b5226068d15df0350ff1126ba2113842405d5b6fb03b905f8127a408738",
+      "87cef50935700582fec510d9acd4250dd01713ce94b11d21b8202cdcbba2eb60",
+      "932171049840428127c25cf586435ebc734232913f9a532f8320b84e167f5180",
+      "96dfed6d0ea41a13337a6eb0fc361e594646da18a44f793e9ecb44565e27bc90",
+      "a8a4457626b0d4830be97618110eb35b347db8242b3023d97996e88dff4c096e",
+      "c35994a2201660069376ac9149b876e43ba5cf3bf817ffba8a4253c1ac8eda1f",
+      "e0e1011ae8bbfcccefa500e5f68ff9349d9c23a14554e7de408a813bd570e71d",
+      "e8ca78b5f48dbab6dbe51b00e530a0b76f71ce9f7423bf5c32f074ff083069b5",
+      "e9310752886360f617039856c83d85bb41a38e13cfd9990d69e0a00568315df1",
+      "f2d27811bd13dc9206530a16cf467394c8f75c3a47cb0cfe58391efbb3f5ac7d",
+      "f5c77848811a0be228c0c73e78f68774c5c72ab150475a9894091379768cee59"
+    ]
+  },
+  "installer": {
+    "name": "NearDesk-1.5.30-windows-x64-install.exe",
+    "version": "1.5.30",
+    "sha256": "e5dde6e2568a042de0a2aa0da7f41cdebc9b9916c0b00f54a9107ac084614f06",
+    "bytes": 30044672,
+    "payload_sha256": "0ace1dd4cc0d7eba83db10c79d482c4fd7dc50224390532426ad093a705bb759",
+    "source_sha256": "4e06bda9c4f5eb644c74184f35cc59eda96364751d37c4b9279c3410a580751f"
+  },
+  "installation": {
+    "installed": {
+      "version": "1.5.30",
+      "phase": "committed",
+      "digest": "d98582c56b3f8d35caa83c8df35055008a867d0308ebf82e240e6171b36446bd",
+      "files_verified": 96,
+      "registered_version": "1.5.30",
+      "automatic_start": true,
+      "runtime": {
+        "phase": "committed",
+        "processes": [
+          {
+            "pid": 48372,
+            "session": 0
+          },
+          {
+            "pid": 17520,
+            "session": 1
+          },
+          {
+            "pid": 9820,
+            "session": 1
+          }
+        ],
+        "service_running": true
+      },
+      "legacy_absent": true,
+      "recovery_helper_matches": true,
+      "system_recovery_task": true
+    },
+    "runtime": {
+      "computer": "DESKTOP-TAO",
+      "application_processes": 3,
+      "versions": [
+        "1.5.30"
+      ],
+      "executable_paths": [
+        "C:\\Program Files\\NearDesk\\NearDesk.exe"
+      ],
+      "legacy_processes": 0
+    },
+    "configuration": {
+      "identity_files": 2,
+      "identity_preserved": true
+    }
+  },
+  "public_download": {
+    "url": "https://119.45.50.106/neardesk/downloads/NearDesk-1.5.30-windows-x64-install.exe",
+    "status": 200,
+    "bytes": 30044672,
+    "type": "application/octet-stream",
+    "disposition": "attachment",
+    "sha256": "e5dde6e2568a042de0a2aa0da7f41cdebc9b9916c0b00f54a9107ac084614f06",
+    "full_download_verified": true,
+    "tls_certificate_verified": true,
+    "curl_result": "200 30044672 359278 0",
+    "initial_short_download_timed_out": true
+  },
+  "live_acceptance": {
+    "new_viewer_updated": false,
+    "new_viewer_session_observed": false,
+    "wan_fps_or_latency_measured": false,
+    "status": "pending external viewer update and reconnect"
+  },
+  "public_stable_feed_changed": false,
+  "notes": [
+    "Receiver pacing bug reproduced by five failing regressions and fixed; all final-source video groups pass.",
+    "Host logs prove repeated restarts; their exact trigger on the external viewer remains unobserved.",
+    "This candidate changes video receipt pacing, not the capacity-number formula, codec, resolution or quality preference."
+  ]
+}

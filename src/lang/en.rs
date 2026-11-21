@@ -293,5 +293,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Ready to connect", ""),
         ("Starting NearDesk...", ""),
         ("Connection unavailable, retrying...", ""),
+        ("Automatically update NearDesk", ""),
+        ("Download updates and install when no sessions or transfers are active", ""),
+        ("Will update when idle", ""),
     ].iter().cloned().collect();
 }

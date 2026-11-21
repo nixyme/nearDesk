@@ -1,0 +1,11 @@
+{
+  "passed": true,
+  "from_version": "1.5.31",
+  "to_version": "1.5.32",
+  "sequence": 35,
+  "automatic_download": true,
+  "no_apply_request_from_test": true,
+  "activity_gate_blocked_install": true,
+  "automatic_install_after_activity": true,
+  "scope": "installed Windows client; activity guard held by test, not a remote session"
+}

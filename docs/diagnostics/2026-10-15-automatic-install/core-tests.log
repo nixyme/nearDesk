@@ -1,0 +1,66 @@
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running unittests src\lib.rs (target-update\release\deps\neardesk_update-c9c25e28c2d8416d.exe)
+
+running 44 tests
+test activity::tests::child_admission ... ignored, subprocess helper for admission_is_enforced_across_processes
+test plugin::tests::refuses_imports_start_functions_and_excess_memory ... ok
+test plugin::tests::executes_real_code_and_keeps_old_readers_alive_across_swap ... ok
+test plugin::tests::cannot_remove_software_providers_or_exceed_execution_budget ... ok
+test plugin::tests::failed_old_call_cannot_rollback_newer_generation ... ok
+test tests::plugins_cannot_change_the_host_security_floor ... ok
+test tests::rejects_case_collisions_and_directory_file_collisions ... ok
+test tests::rejects_expired_wrong_platform_unknown_fields_and_unicode_signature ... ok
+test tests::rejects_windows_path_aliases_on_every_platform ... ok
+test activity::tests::active_operations_block_activation_and_activation_blocks_new_operations ... ok
+test poll::tests::abandoned_owner_does_not_suppress_another_process ... ok
+test tests::validates_host_and_dependency_versions ... ok
+test tests::verifies_exact_payload_bytes_and_rejects_tampering ... ok
+test activity::tests::admission_is_enforced_across_processes ... ok
+test tests::exclusive_writer_lease_is_released_when_owner_drops ... ok
+test tests::atomic_state_replaces_existing_file ... ok
+test poll::tests::profiles_share_deadline_but_manual_and_source_changes_are_immediate ... ok
+test tests::rejects_rollback_and_same_sequence_different_content ... ok
+test tests::automatic_updates_require_enabled_writer_and_a_newer_complete_release ... ok
+test tests::damaged_cache_is_redownloaded_and_stage_is_rechecked_before_activation ... ok
+test tests::atomic_state_waits_for_a_transient_windows_reader ... ok
+test tests::failed_activation_and_invalid_hold_never_schedule_an_automatic_retry ... ok
+test tests::initial_activation_can_rollback_to_builtins ... ok
+test tests::read_only_processes_follow_publication_without_acquiring_write_access ... ok
+test tests::rejects_truncated_oversized_and_wrong_hash_downloads ... ok
+test tests::download_failure_preserves_previous_ready_release ... ok
+test tests::stage_is_idempotent_and_reuses_verified_unchanged_objects ... ok
+test tests::first_explicit_rollback_restores_builtins_without_quarantining_the_download ... ok
+test tests::resumable_objects_survive_interruption_but_corrupt_prefixes_never_stage ... ok
+test host::tests::bootstrap_preflight_rejects_recovery_paths_and_pending_health_blocks_admission ... ok
+test tests::automatic_rollback_hold_survives_restart_but_allows_a_later_release ... ok
+test tests::signed_code_release_changes_execution_without_restarting_host ... ok
+test host::tests::corrupted_candidate_or_foreign_guard_cannot_change_the_installation ... ok
+test tests::interrupted_activation_recovers_complete_previous_generation_and_quarantines_failure ... ok
+test tests::late_failure_rolls_back_once_and_stale_reports_cannot_undo_new_release ... ok
+test host::tests::supervisor_death_does_not_reopen_admission_into_an_unconfirmed_installation ... ok
+test tests::explicit_rollback_preserves_the_download_and_allows_updating_again ... ok
+test host::tests::drifted_installed_files_cannot_become_a_verified_rollback_target ... ok
+test host::tests::corrupt_backup_keeps_recovery_pending_without_partly_restoring_files ... ok
+test host::tests::only_matching_health_confirmation_commits_and_obsolete_managed_files_are_removed ... ok
+test host::tests::explicit_host_rollback_can_update_again_but_must_respect_the_security_floor ... ok
+test host::tests::interrupted_partial_replacement_and_failed_startup_restore_the_complete_previous_version ... ok
+test host::tests::security_floor_advances_only_after_health_and_cannot_be_lowered_by_later_releases ... ok
+test tests::atomic_state_does_not_replace_a_persistently_locked_file ... ok
+
+test result: ok. 43 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.09s
+
+     Running unittests src\bin\neardesk-update-host\main.rs (target-update\release\deps\neardesk_update_host-1a32a7d8935e1808.exe)
+
+running 3 tests
+test install_update::tests::installer_preserves_newer_version_and_rejects_equivocation ... ok
+test windows::tests::process_identity_requires_the_full_executable_path ... ok
+test install_update::tests::completion_waits_for_request_consumption_and_recovery_lease_release ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+   Doc-tests neardesk_update
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

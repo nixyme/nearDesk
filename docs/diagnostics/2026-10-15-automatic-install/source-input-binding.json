@@ -1,0 +1,35 @@
+{
+  "excluded": [
+    "nearDesk/libs/portable/app_metadata.toml",
+    "nearDesk/libs/portable/data.bin",
+    "nearDesk/libs/neardesk-update/README.md"
+  ],
+  "exclusion_reason": "Portable payload and metadata are generated wrapper inputs, separately bound by installer SHA and payload SHA; updater README was refreshed with acceptance results after native builds.",
+  "baseline31": {
+    "file_count": 1397,
+    "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+  },
+  "final_build32": {
+    "file_count": 1397,
+    "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+  },
+  "final_working_tree": {
+    "file_count": 1397,
+    "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+  },
+  "raw_build32_sha256": "76362b3ddf5b33ee70b32139e683d9e3b6f96544a94982856507bf0d5607f9b2",
+  "raw_final_sha256": "7eac68e45b72c957374f799c34050c18802d6f83f53c8f194a6eb2397143bceb",
+  "changed_after_native_build": [
+    "nearDesk/libs/neardesk-update/README.md",
+    "nearDesk/libs/portable/app_metadata.toml",
+    "nearDesk/libs/portable/data.bin"
+  ],
+  "version_environment": {
+    "NEARDESK_RELEASE_VERSION": "1.5.32",
+    "NEARDESK_UPDATE_BASE_URL": "https://119.45.50.106/neardesk/updates/stable",
+    "FLUTTER_BUILD_NAME": "1.5.32",
+    "FLUTTER_BUILD_NUMBER": "35"
+  },
+  "git_head": "5844d976ab6398e9b63e9c5e8b4610d8008c2af3",
+  "dirty_tree": true
+}

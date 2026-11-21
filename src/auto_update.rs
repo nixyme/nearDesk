@@ -193,6 +193,7 @@ pub fn start_scheduler() {
             if let Err(error) = restore_local() {
                 log::warn!("update restore: {error}");
             }
+            let mut automatic_retry = Instant::now();
             let mut network = network::Network::default();
             let mut due = Instant::now() + Duration::from_secs(2);
             let mut local_due = Instant::now() + Duration::from_secs(5);
@@ -243,6 +244,9 @@ pub fn start_scheduler() {
                             if let Err(error) = refresh_service_status(&rpc) {
                                 log::debug!("update service status: {error}");
                             }
+                            if rejections.is_empty() {
+                                run_automatic_update(&mut automatic_retry);
+                            }
                             local_due = Instant::now() + Duration::from_secs(5);
                         }
                         if Instant::now() < due || !rejections.is_empty() {
@@ -261,6 +265,9 @@ pub fn start_scheduler() {
                 } else {
                     Ok(())
                 };
+                if result.is_ok() {
+                    run_automatic_update(&mut automatic_retry);
+                }
                 due = Instant::now()
                     + if result.is_ok() {
                         CHECK_INTERVAL
@@ -428,6 +435,52 @@ fn refresh_choices(store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn run_automatic_update(retry: &mut Instant) {
+    if Instant::now() < *retry {
+        return;
+    }
+    if let Err(error) = apply_automatically() {
+        *retry = Instant::now() + RETRY_INTERVAL;
+        log::warn!("automatic update deferred: {error}");
+        let target = status().lock().unwrap().target_version.clone();
+        report("action-error", target, Some(error.to_string()));
+    }
+}
+
+fn apply_automatically() -> Result<()> {
+    if !enabled() || coordinator::is_follower()? || host::requested()? {
+        return Ok(());
+    }
+    let store = open_store()?;
+    // Read installed identities afresh: a startup worker can run while the helper is still
+    // confirming health. Never use a UI status snapshot to decide which release to replace.
+    let running_sequence = store.active()?.map_or(0, |a| a.sequence)
+        .max(host::installed()?.map_or(0, |host| host.sequence));
+    let Some(candidate) = store.automatic_candidate(enabled(), running_sequence)? else {
+        return Ok(());
+    };
+    if host::failed_digest()?.as_deref() == Some(candidate.digest.as_str()) {
+        return Ok(()); // A failed installation needs a newer release or an explicit retry.
+    }
+    let release = local_release(&store, &candidate)?;
+    release.compatible_with(HOST_VERSION, 1)?;
+    if !HotGeneration::supports(&release) && !host::supports(&release)? {
+        return Ok(());
+    }
+    if has_activity() {
+        report("waiting-idle", Some(release.manifest().version.clone()), None);
+        return Ok(());
+    }
+    // Both the download owner and poll lease must be released before the independent helper
+    // opens the same store. It takes the exclusive activity gate again, closing the idle race.
+    drop(store);
+    if enabled() {
+        log::info!("automatically applying verified update {}", release.manifest().version);
+        apply_downloaded(&candidate.digest)?;
+    }
+    Ok(())
+}
+
 fn apply_downloaded(digest: &str) -> Result<()> {
     let store = open_store()?;
     let staged = store.staged()?.ok_or("no downloaded update is ready")?;
@@ -466,6 +519,7 @@ fn rollback_running(digest: &str) -> Result<()> {
             if !installed.can_rollback {
                 return Err("no previous host version is eligible for rollback".into());
             }
+            store.hold_automatic_updates_through(installed.sequence)?;
             drop(store);
             host::queue(HostRequest::Rollback {
                 digest: digest.to_owned(),
@@ -554,6 +608,10 @@ fn sync_active(store: &Store) -> Result<()> {
 }
 
 fn check_and_download(manual: bool, network: &mut network::Network) -> Result<()> {
+    // Keep the accepted request bound to its staged release until the helper consumes it.
+    if host::requested()? {
+        return Ok(());
+    }
     let store = open_store()?;
     if !store.is_writer() {
         return Ok(());

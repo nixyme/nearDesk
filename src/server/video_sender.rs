@@ -116,8 +116,8 @@ impl VideoSender {
                     stream: webrtc.clone(),
                 });
             }
-            // The nearlink transport completes the send here, like WebSocket: there is no separate
-            // flush to wait for, because a link's send is one datagram per chunk into a socket.
+            // Nearlink accepts the buffered write here, with no later Event::Sent.
+            // Application receipts, not this acceptance, bound outstanding video.
             // T2 is recorded the same way as for the other transports, so the pipeline accounting does
             // not develop a hole on whichever transport happens to be in use.
             Stream::Nearlink(_) => {

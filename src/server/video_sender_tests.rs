@@ -394,7 +394,30 @@ mod receipt_window;
 
 #[tokio::test]
 async fn webrtc_flush_cannot_release_receipt_credit_or_block_incoming_input() {
-    let (mut host, mut viewer) = webrtc_pair().await;
+    buffered_write_preserves_receipt_credit(webrtc_pair().await).await;
+}
+
+#[tokio::test]
+async fn nearlink_buffered_write_cannot_release_receipt_credit_or_block_incoming_input() {
+    use hbb_common::{nearlink_engine::{Identity, Link, SessionId}, nearlink_stream::NearlinkStream};
+    let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = b.local_addr().unwrap();
+    let identity_a = Identity::generate();
+    let identity_b = Identity::generate();
+    let accepting = std::thread::spawn(move || {
+        Link::accept(b, &identity_b, Duration::from_secs(5)).unwrap()
+    });
+    let link_a = Link::handshake(a, address, &identity_a, Duration::from_secs(5), SessionId::random()).unwrap();
+    let link_b = accepting.join().unwrap();
+    let pair = (
+        Stream::Nearlink(NearlinkStream::open(link_a).unwrap()),
+        Stream::Nearlink(NearlinkStream::open(link_b).unwrap()),
+    );
+    buffered_write_preserves_receipt_credit(pair).await;
+}
+
+async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream, Stream)) {
     let mut sender = VideoSender::default();
     let mut window = receipt_window::Window::default();
     for pts in 1..=2 {
@@ -402,11 +425,14 @@ async fn webrtc_flush_cannot_release_receipt_credit_or_block_incoming_input() {
         Arc::make_mut(&mut message).mut_video_frame().mut_h264s().frames[0].data =
             vec![pts as u8; 1024].into();
         assert!(window.try_send(0));
-        sender.start(&mut host, message).await.unwrap();
-        assert!(matches!(
-            time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
-            Event::Sent(Ok(()))
-        ));
+        time::timeout(Duration::from_secs(5), sender.start(&mut host, message)).await.unwrap().unwrap();
+        // Nearlink accepts the buffered write inside start; WebRTC completes via Sent.
+        if !sender.is_idle() {
+            assert!(matches!(
+                time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
+                Event::Sent(Ok(()))
+            ));
+        }
     }
     // The app has read neither picture even though both writes completed.
     assert!(sender.is_idle());

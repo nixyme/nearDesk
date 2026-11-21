@@ -1,0 +1,39 @@
+{"event": "watching-before-publication", "utc": "2026-10-15T15:11:08.044339+00:00", "from_version": "1.5.31", "to_version": "1.5.32", "sequence": 35, "missing_bytes": 42200064}
+{"event": "client-observed-signed-release", "utc": "2026-10-15T15:13:09.612828+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:13:09.612828+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:13:24.608303+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:13:39.684907+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:13:54.718345+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:14:09.796959+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:14:24.899622+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:14:39.964177+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:14:54.990940+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:15:10.069352+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:15:25.055608+00:00", "remaining_bytes": 42200064}
+{"event": "download-progress", "utc": "2026-10-15T15:15:40.135147+00:00", "remaining_bytes": 42084729}
+{"event": "download-progress", "utc": "2026-10-15T15:15:55.135972+00:00", "remaining_bytes": 42020214}
+{"event": "download-progress", "utc": "2026-10-15T15:16:10.215360+00:00", "remaining_bytes": 42020214}
+{"event": "download-progress", "utc": "2026-10-15T15:16:25.300304+00:00", "remaining_bytes": 42020214}
+{"event": "download-progress", "utc": "2026-10-15T15:16:40.374587+00:00", "remaining_bytes": 42020214}
+{"event": "download-progress", "utc": "2026-10-15T15:16:55.368442+00:00", "remaining_bytes": 41911288}
+{"event": "download-progress", "utc": "2026-10-15T15:17:10.461229+00:00", "remaining_bytes": 36740100}
+{"event": "download-progress", "utc": "2026-10-15T15:17:25.460743+00:00", "remaining_bytes": 31497220}
+{"event": "download-progress", "utc": "2026-10-15T15:17:40.529845+00:00", "remaining_bytes": 25992196}
+{"event": "download-progress", "utc": "2026-10-15T15:17:55.535601+00:00", "remaining_bytes": 20487172}
+{"event": "download-progress", "utc": "2026-10-15T15:18:10.592651+00:00", "remaining_bytes": 16817156}
+{"event": "download-progress", "utc": "2026-10-15T15:18:25.673399+00:00", "remaining_bytes": 16817156}
+{"event": "download-progress", "utc": "2026-10-15T15:18:40.739426+00:00", "remaining_bytes": 16817156}
+{"event": "download-progress", "utc": "2026-10-15T15:18:55.819379+00:00", "remaining_bytes": 16817156}
+{"event": "download-progress", "utc": "2026-10-15T15:19:10.884969+00:00", "remaining_bytes": 16817156}
+{"event": "download-progress", "utc": "2026-10-15T15:19:25.975992+00:00", "remaining_bytes": 14654468}
+{"event": "download-progress", "utc": "2026-10-15T15:19:41.030580+00:00", "remaining_bytes": 10198020}
+{"event": "download-progress", "utc": "2026-10-15T15:19:56.052017+00:00", "remaining_bytes": 6265860}
+{"event": "download-progress", "utc": "2026-10-15T15:20:11.119488+00:00", "remaining_bytes": 2333700}
+{"event": "activity-guard-held", "utc": "2026-10-15T15:20:11.911332+00:00", "remaining_bytes": 2087940}
+{"event": "download-progress", "utc": "2026-10-15T15:20:26.209790+00:00", "remaining_bytes": 1285124}
+{"event": "download-progress", "utc": "2026-10-15T15:20:41.303290+00:00", "remaining_bytes": 512000}
+{"event": "download-complete-install-blocked-by-activity", "utc": "2026-10-15T15:20:51.228209+00:00"}
+{"event": "download-progress", "utc": "2026-10-15T15:20:56.306391+00:00", "remaining_bytes": 0}
+{"event": "activity-ended", "utc": "2026-10-15T15:21:03.305740+00:00", "held_seconds": 51.406}
+{"event": "download-progress", "utc": "2026-10-15T15:21:11.345582+00:00", "remaining_bytes": 0}
+{"event": "automatically-installed", "utc": "2026-10-15T15:21:19.537835+00:00", "version": "1.5.32", "phase": "committed", "result": {"completed_unix": 1792077679, "digest": "6c1f5fd5fe78aa0f330ed3b4cb69ee187c446e735827e792ea37f75bd22989a6", "error": null, "state": "applied"}}

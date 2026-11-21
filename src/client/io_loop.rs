@@ -196,7 +196,7 @@ impl<T: InvokeUiSession> Remote<T> {
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 let video_ack_required = super::video_receipts::required(
-                    kcp.is_some(), peer.is_webrtc(), conn_type,
+                    kcp.is_some(), peer.is_webrtc(), matches!(&peer, Stream::Nearlink(_)), conn_type,
                 );
                 self.handler.lc.write().unwrap().video_ack_required = video_ack_required;
                 self.pending_video_receipts = video_ack_required.then(Default::default);
@@ -672,14 +672,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                                 v.video_queue.discard();
+                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                                 v.video_queue.discard();
+                                if let Some(startup) = v.receipt_startup.as_ref() { startup.finish(); }
                             }
                         }
                         _ => {}
@@ -1375,7 +1375,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     if let (Some(pending), Some(startup)) =
                         (self.pending_video_receipts.as_mut(), thread.receipt_startup.as_ref())
                     {
-                        if !pending.push(startup) {
+                        if !pending.push(startup, &thread.video_queue) {
                             log::warn!("peer exceeded the pending video receipt limit");
                             return false;
                         }
@@ -2590,7 +2590,7 @@ struct VideoThread {
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
-        if let Some(startup) = self.receipt_startup.as_ref() { startup.finish(); }
         self.video_queue.close();
+        if let Some(startup) = self.receipt_startup.as_ref() { startup.finish(); }
     }
 }

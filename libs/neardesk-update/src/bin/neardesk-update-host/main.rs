@@ -280,6 +280,9 @@ fn run() -> Result<()> {
         .as_ref()
         .map(|bytes| serde_json::from_slice(bytes))
         .transpose()?;
+    let request_digest = pending_request.as_ref().map(|request| match request {
+        HostRequest::Apply { digest } | HostRequest::Rollback { digest } => digest.clone(),
+    });
     // A concurrent download or another user's operation is a deferral, not a failed release.
     // Acquire these leases before entering the consuming transaction below so the request is
     // retained for the independently registered recovery task to retry.
@@ -400,7 +403,8 @@ fn run() -> Result<()> {
         service.start()?;
     }
     let receipt = serde_json::json!({"state": result.as_ref().copied().unwrap_or("failed"),
-        "error": result.as_ref().err().map(|error| error.to_string()), "completed_unix": now()?});
+        "error": result.as_ref().err().map(|error| error.to_string()),
+        "digest": request_digest, "completed_unix": now()?});
     atomic_write(
         &checked_path(state, "result.json")?,
         &serde_json::to_vec(&receipt)?,

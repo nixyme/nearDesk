@@ -79,7 +79,7 @@ pub fn requested() -> Result<bool> {
         .is_some_and(|(host, _, _)| host.activity_directory().join("request.json").exists()))
 }
 
-pub fn action_error() -> Result<Option<String>> {
+fn action_result() -> Result<Option<serde_json::Value>> {
     use std::io::Read;
     let Some((host, _, _)) = installation()? else {
         return Ok(None);
@@ -95,11 +95,20 @@ pub fn action_error() -> Result<Option<String>> {
     if bytes.len() > 8192 {
         return Err("host result exceeds size limit".into());
     }
-    let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
-    Ok(receipt
-        .get("error")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned))
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub fn action_error() -> Result<Option<String>> {
+    Ok(action_result()?.and_then(|receipt| {
+        receipt.get("error").and_then(|value| value.as_str()).map(str::to_owned)
+    }))
+}
+
+pub fn failed_digest() -> Result<Option<String>> {
+    Ok(action_result()?.and_then(|receipt| {
+        receipt.get("error").and_then(|value| value.as_str())?;
+        receipt.get("digest").and_then(|value| value.as_str()).map(str::to_owned)
+    }))
 }
 
 pub fn queue(request: HostRequest) -> Result<()> {

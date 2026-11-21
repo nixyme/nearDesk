@@ -73,12 +73,12 @@
 //! duplicates: the caller wants "is the peer still saying anything", and a duplicated datagram is
 //! evidence of life exactly as a fresh one is.
 
+#[path = "nearlink_stream/lifecycle.rs"]
 mod lifecycle;
 
 use lifecycle::{CancelOnDrop, OutboundFrame, SendBudget};
 use crate::{bytes_codec::BytesCodec, ResultType};
 use bytes::{Bytes, BytesMut};
-use sodiumoxide::crypto::secretbox::Key;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Error, ErrorKind};
 use std::net::SocketAddr;
@@ -200,10 +200,30 @@ enum ToSender {
     Ack { cum: u32, entries: Vec<(u32, Vec<u8>)> },
 }
 
+/// An already authenticated datagram session. Implementations must remain attached to that
+/// exact session; reconnecting to even the same device requires a fresh reliable stream.
+pub trait PacketLink: Send + Sync + 'static {
+    fn send(&self, bytes: &[u8]) -> Result<(), String>;
+    fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
+    fn local_addr(&self) -> SocketAddr;
+    fn metrics(&self) -> nearlink_engine::LinkMetrics;
+}
+
+impl PacketLink for nearlink_engine::Link {
+    fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        nearlink_engine::Link::send(self, bytes).map_err(|e| e.to_string())
+    }
+    fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        nearlink_engine::Link::recv(self, timeout).map_err(|e| e.to_string())
+    }
+    fn local_addr(&self) -> SocketAddr { nearlink_engine::Link::local_addr(self) }
+    fn metrics(&self) -> nearlink_engine::LinkMetrics { nearlink_engine::Link::metrics(self) }
+}
+
 /// A RustDesk frame stream carried by a nearlink link.
-pub struct NearlinkStream {
+pub struct NearlinkStream<L: PacketLink = nearlink_engine::Link> {
     /// Shared with both threads. `send` takes `&self`, so no lock is needed to write.
-    link: Arc<nearlink_engine::Link>,
+    link: Arc<L>,
     /// Whole framed messages from the peer, reassembled and in order. Deframed by `next_timeout`.
     rx: mpsc::Receiver<BytesMut>,
     /// Frames and incoming ACKs for the sender worker.
@@ -220,13 +240,13 @@ pub struct NearlinkStream {
     local: SocketAddr,
 }
 
-impl NearlinkStream {
+impl<L: PacketLink> NearlinkStream<L> {
     /// Takes a link that is already established and turns it into a transport.
     ///
     /// The link must be *established* (a nearlink handshake completed), not merely punched: this
     /// function does no authentication, and pretending otherwise would put the trust decision in a
     /// constructor instead of in the signalling/identity check that earned it.
-    pub fn open(link: nearlink_engine::Link) -> ResultType<Self> {
+    pub fn open(link: L) -> ResultType<Self> {
         let local = link.local_addr();
         let link = Arc::new(link);
         let (tx, rx) = mpsc::channel::<BytesMut>(CHANNEL_DEPTH);
@@ -279,7 +299,7 @@ impl NearlinkStream {
                                     || ((outcome.gap || outcome.dup)
                                         && last_ack.elapsed() >= ACK_MIN_INTERVAL)
                                 {
-                                    reasm.send_ack(&reader_link);
+                                    reasm.send_ack(&*reader_link);
                                     last_ack = Instant::now();
                                     acks_out += 1;
                                 }
@@ -298,7 +318,7 @@ impl NearlinkStream {
                                 }
                             }
                             Some(Segment::AckRequest) => {
-                                reasm.send_ack(&reader_link);
+                                reasm.send_ack(&*reader_link);
                                 last_ack = Instant::now();
                                 acks_out += 1;
                             }
@@ -312,7 +332,7 @@ impl NearlinkStream {
                         // Nothing arrived in this slice. A frame that has been stalled still
                         // deserves its NACK refreshed — that is what asks for its chunks back.
                         if reasm.in_progress() && last_ack.elapsed() >= ACK_REFRESH {
-                            reasm.send_ack(&reader_link);
+                            reasm.send_ack(&*reader_link);
                             last_ack = Instant::now();
                             acks_out += 1;
                         }
@@ -338,7 +358,7 @@ impl NearlinkStream {
     }
 
     /// The underlying link, for the few callers that need its measurements.
-    pub fn link(&self) -> &Arc<nearlink_engine::Link> {
+    pub fn link(&self) -> &Arc<L> {
         &self.link
     }
 
@@ -441,7 +461,7 @@ impl NearlinkStream {
     ///
     /// Logged once at debug level so that a reader of a session log can see the encryption in use is
     /// the link's, not this layer's.
-    pub fn set_key(&mut self, _key: Key) {
+    pub fn set_key<K>(&mut self, _key: K) {
         log::debug!("nearlink transport: ignoring the session secretbox key; the link is already AEAD-encrypted");
     }
 
@@ -478,7 +498,7 @@ impl NearlinkStream {
     }
 }
 
-impl Drop for NearlinkStream {
+impl<L: PacketLink> Drop for NearlinkStream<L> {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
@@ -653,7 +673,7 @@ impl Reassembler {
     /// loss as one frame per ~120 ms — 1.1 MiB/s for 128 KiB frames, whatever the window. Each
     /// entry is at most `count/8` bytes (~16 for a file block), and the number of entries is
     /// bounded so one ACK stays well inside a datagram.
-    fn send_ack(&self, link: &nearlink_engine::Link) {
+    fn send_ack<L: PacketLink>(&self, link: &L) {
         let mut seg = Vec::with_capacity(SEGMENT_HEADER + 2 + 1024);
         seg.push(KIND_ACK);
         seg.extend_from_slice(&self.next_id.to_be_bytes());
@@ -688,8 +708,8 @@ impl Reassembler {
 }
 
 /// Sender-side flight bookkeeping.
-struct Sender {
-    link: Arc<nearlink_engine::Link>,
+struct Sender<L: PacketLink = nearlink_engine::Link> {
+    link: Arc<L>,
     cancel: CancellationToken,
     next_id: u32,
     flight: VecDeque<FlightFrame>,
@@ -713,8 +733,8 @@ struct FlightFrame {
     last_bitmap_retx: Instant,
 }
 
-impl Sender {
-    fn new(link: Arc<nearlink_engine::Link>, cancel: CancellationToken) -> Self {
+impl<L: PacketLink> Sender<L> {
+    fn new(link: Arc<L>, cancel: CancellationToken) -> Self {
         let rto = clamp_rto(link.metrics().rtt_ms);
         Self {
             link,
@@ -819,7 +839,7 @@ impl Sender {
                 if (i > 0 && self.unacked + sz > self.cwnd) || sent >= PACING_BURST {
                     break 'outer;
                 }
-                if send_segment(&link, f.id, f.next_chunk, f.chunks, chunk_at(&f.frame.data, f.next_chunk as usize)) {
+                if send_segment(&*link, f.id, f.next_chunk, f.chunks, chunk_at(&f.frame.data, f.next_chunk as usize)) {
                     sent += 1;
                     self.unacked += sz;
                     f.next_chunk += 1;
@@ -848,7 +868,7 @@ impl Sender {
             if now.duration_since(f.last_activity) > rto {
                 for idx in 0..f.next_chunk {
                     if self.cancel.is_cancelled() { return retransmitted; }
-                    if send_segment(&link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
+                    if send_segment(&*link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
                         retransmitted += 1;
                     }
                 }
@@ -918,7 +938,7 @@ impl Sender {
                 if bitmap[idx / 8] & (1 << (7 - (idx % 8))) != 0
                     && (idx as u16) < f.next_chunk
                     && f.last_bitmap_retx.elapsed() >= RETRANSMIT_MIN_INTERVAL
-                    && send_segment(&link, f.id, idx as u16, f.chunks, chunk_at(&f.frame.data, idx))
+                    && send_segment(&*link, f.id, idx as u16, f.chunks, chunk_at(&f.frame.data, idx))
                 {
                     resent += 1;
                 }
@@ -959,7 +979,7 @@ fn chunk_at(data: &[u8], idx: usize) -> &[u8] {
     &data[start..start + chunk_size(data, idx)]
 }
 
-fn send_segment(link: &nearlink_engine::Link, id: u32, idx: u16, count: u16, payload: &[u8]) -> bool {
+fn send_segment<L: PacketLink>(link: &L, id: u32, idx: u16, count: u16, payload: &[u8]) -> bool {
     let mut seg = Vec::with_capacity(SEGMENT_HEADER + payload.len());
     seg.push(KIND_DATA);
     seg.extend_from_slice(&id.to_be_bytes());
@@ -1038,4 +1058,5 @@ fn short_frame() -> io::Error {
 }
 
 #[cfg(test)]
+#[path = "nearlink_stream/tests.rs"]
 mod tests;

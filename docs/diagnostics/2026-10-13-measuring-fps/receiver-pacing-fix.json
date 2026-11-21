@@ -1,0 +1,26 @@
+{
+  "reported_viewer_version": "User reports the latest supplied download; expected 1.5.29, viewer binary not inspected.",
+  "scenario": "4K remote control from a newly tested viewer to DESKTOP-TAO",
+  "host_refresh_count": 1748,
+  "host_refresh_interval_ms": {
+    "p50": 380,
+    "p95": 464
+  },
+  "confirmed_code_defect": "After initial decode attempt, incoming video granted receipts even while queued pictures awaited decoding.",
+  "regression_before_fix": {
+    "passed": 6,
+    "failed": 5,
+    "log": "target/receiver-pacing-1530-20261013/test-red.log"
+  },
+  "changes": [
+    "Receiver receipts require completed startup and an empty per-display picture queue.",
+    "Refresh and close wake pending receipts after discarding queued pictures.",
+    "Nearlink negotiates existing video receipt pacing."
+  ],
+  "unverified": [
+    "Exact origin of refresh requests on the new viewer.",
+    "New viewer decoder hardware/software path.",
+    "4K WAN latency, sustained frame rate and comparison with ToDesk after update."
+  ],
+  "evidence_limit": "Unit and loopback checks do not establish WAN performance."
+}

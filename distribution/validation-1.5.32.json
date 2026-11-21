@@ -1,0 +1,212 @@
+{
+  "created_utc": "2026-10-15T15:29:47.794Z",
+  "version": "1.5.32",
+  "sequence": 35,
+  "request": "默认从服务器自动更新并在空闲时安装",
+  "source": {
+    "excluded": [
+      "nearDesk/libs/portable/app_metadata.toml",
+      "nearDesk/libs/portable/data.bin",
+      "nearDesk/libs/neardesk-update/README.md"
+    ],
+    "exclusion_reason": "Portable payload and metadata are generated wrapper inputs, separately bound by installer SHA and payload SHA; updater README was refreshed with acceptance results after native builds.",
+    "baseline31": {
+      "file_count": 1397,
+      "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+    },
+    "final_build32": {
+      "file_count": 1397,
+      "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+    },
+    "final_working_tree": {
+      "file_count": 1397,
+      "sha256": "879dcc0343d02d95de20aa1ed34852364a8b54740dd878f50205e5628066831e"
+    },
+    "raw_build32_sha256": "76362b3ddf5b33ee70b32139e683d9e3b6f96544a94982856507bf0d5607f9b2",
+    "raw_final_sha256": "7eac68e45b72c957374f799c34050c18802d6f83f53c8f194a6eb2397143bceb",
+    "changed_after_native_build": [
+      "nearDesk/libs/neardesk-update/README.md",
+      "nearDesk/libs/portable/app_metadata.toml",
+      "nearDesk/libs/portable/data.bin"
+    ],
+    "version_environment": {
+      "NEARDESK_RELEASE_VERSION": "1.5.32",
+      "NEARDESK_UPDATE_BASE_URL": "https://119.45.50.106/neardesk/updates/stable",
+      "FLUTTER_BUILD_NAME": "1.5.32",
+      "FLUTTER_BUILD_NUMBER": "35"
+    },
+    "git_head": "5844d976ab6398e9b63e9c5e8b4610d8008c2af3",
+    "dirty_tree": true
+  },
+  "builds": {
+    "bootstrap": {
+      "version": "1.5.31",
+      "sequence": 34,
+      "build_before_after_identical": true,
+      "raw_source_sha256": "d022e1c265e35afd58202217766220414024624e3c68312b2562d92b99a10c70"
+    },
+    "final": {
+      "version": "1.5.32",
+      "sequence": 35,
+      "build_before_after_identical": true,
+      "raw_source_sha256": "76362b3ddf5b33ee70b32139e683d9e3b6f96544a94982856507bf0d5607f9b2"
+    }
+  },
+  "artifacts": {
+    "candidate": {
+      "version": "1.5.32",
+      "sequence": 35,
+      "digest": "6c1f5fd5fe78aa0f330ed3b4cb69ee187c446e735827e792ea37f75bd22989a6",
+      "manifest_sha256": "33a040f72c5305b58cfc6cf8bdc1f53f5c26e99589e937ce8a0e582c03a06064",
+      "dll_sha256": "7f401d9f403bbbc3f863387df5ba4f15e517fd6d273869131e634a3be58ae357",
+      "helper_sha256": "4e7d7d9dc21209ca6fde8842ef9e9db83ad4c443ed7204df00f12cf02627e3ad",
+      "zip_sha256": "b187d6835e11670a94f5577729f4ead4cd9187ee708426d62a59e4c21d1304ec",
+      "stager_sha256": "05c51364c7c75e98935abe56102d44784a895af0d6c01e19129a4adb5df6c5a2",
+      "source_sha256": "76362b3ddf5b33ee70b32139e683d9e3b6f96544a94982856507bf0d5607f9b2",
+      "changed_objects": [
+        "06373bf3a7095bddf9445c0471aa5687935c708285c1ca113cf10d1ddb3a53b9",
+        "123c626dfee9775b0a00598438fa0f5daa94506d5d847d6dfa4662abce04ed84",
+        "376789bf1939c7ad83ccd3ed51ce33540098065554e398498e73293439651da0",
+        "3d8312f4ba3c4a588cc958f38a1208ded306d8cd0b18f6d80a926cbb5b1d2766",
+        "4494cce381d50d8b7f103814ea874411d31333228119b316de550a94ff0d6c1a",
+        "4e7d7d9dc21209ca6fde8842ef9e9db83ad4c443ed7204df00f12cf02627e3ad",
+        "4ec4198e7d36fc7dd61dbe3be0f97b223c11306514c2462a6d34c49da82ae7b2",
+        "5c44497504328f6a9e18e494d60d515f7d7a60fdd98af731225a88c3a251c76b",
+        "6c681a801c00ac7476100fcb104de82c9e8e6406cfeeec84c305af7d28aa8553",
+        "755c540dbef706b5d60809f49a9709953514b72a90bce8c9aa5f1969125e2fc4",
+        "7f401d9f403bbbc3f863387df5ba4f15e517fd6d273869131e634a3be58ae357",
+        "991518d6d1af1c0b9eb25e3109418522e0ed153fe786982ec68c044b36b4531b",
+        "d908a648769e330ec8ca54c5b2db58bd11de6b283ef8d8f5c39271d4b2b88bcc",
+        "e7655077df72e1513bc57a65c72b80d7606b9d78b6fde85863dbf46b82e41a58",
+        "f0187ab4c8badffdec6846aca32373f92bc99efb01dac7c611bca401c15eefae"
+      ]
+    },
+    "installer": {
+      "name": "NearDesk-1.5.32-windows-x64-install.exe",
+      "version": "1.5.32",
+      "sha256": "2629885ba45a058639397933da1514778527ac9de823215bcb9f82b616eaa881",
+      "bytes": 30053888,
+      "payload_sha256": "99333a8e4dcf46355de0dd91c727991927df6890c874af12833fe1d75a103e2e",
+      "source_sha256": "76362b3ddf5b33ee70b32139e683d9e3b6f96544a94982856507bf0d5607f9b2"
+    },
+    "local_installer": "D:/projects/neardesk/dist/NearDesk-1.5.32-windows-x64-install.exe"
+  },
+  "checks": {
+    "updater_core": {
+      "passed": 43,
+      "ignored_helper": 1,
+      "helper_invoked_by_parent": true
+    },
+    "host_helper": {
+      "passed": 3
+    },
+    "client_network": {
+      "passed": 6
+    },
+    "publication": {
+      "passed": 17
+    },
+    "installer_wrapper": {
+      "passed": 9
+    },
+    "dart_analyze": {
+      "errors": 0,
+      "warnings": 0
+    },
+    "git_diff_check": "passed"
+  },
+  "automatic_acceptance": {
+    "passed": true,
+    "from_version": "1.5.31",
+    "to_version": "1.5.32",
+    "sequence": 35,
+    "automatic_download": true,
+    "no_apply_request_from_test": true,
+    "activity_gate_blocked_install": true,
+    "automatic_install_after_activity": true,
+    "scope": "installed Windows client; activity guard held by test, not a remote session",
+    "missing_object_bytes": 42200064,
+    "observed_at": "2026-10-15T15:13:09.612828+00:00",
+    "download_complete_at": "2026-10-15T15:20:51.228209+00:00",
+    "activity_end_at": "2026-10-15T15:21:03.305740+00:00",
+    "committed_at": "2026-10-15T15:21:19.537835+00:00",
+    "seconds_after_activity": 16.232,
+    "real_network_timeouts_resumed": true,
+    "client_log_trigger": "2026-10-15 23:21:06.478685 +08:00 automatically applying verified update 1.5.32"
+  },
+  "installed": {
+    "version": "1.5.32",
+    "phase": "committed",
+    "digest": "6c1f5fd5fe78aa0f330ed3b4cb69ee187c446e735827e792ea37f75bd22989a6",
+    "files_verified": 96,
+    "registered_version": "1.5.32",
+    "automatic_start": true,
+    "runtime": {
+      "phase": "committed",
+      "processes": [
+        {
+          "pid": 48928,
+          "session": 0
+        },
+        {
+          "pid": 38664,
+          "session": 1
+        },
+        {
+          "pid": 53468,
+          "session": 1
+        }
+      ],
+      "service_running": true
+    },
+    "legacy_absent": true,
+    "recovery_helper_matches": true,
+    "system_recovery_task": true
+  },
+  "runtime": {
+    "computer": "DESKTOP-TAO",
+    "application_processes": 3,
+    "versions": [
+      "1.5.32"
+    ],
+    "executable_paths": [
+      "C:\\Program Files\\NearDesk\\NearDesk.exe"
+    ],
+    "legacy_processes": 0
+  },
+  "configuration": {
+    "identity_files": 2,
+    "identity_preserved": true
+  },
+  "delivery": {
+    "installer": {
+      "version": "1.5.32",
+      "sequence": 35,
+      "name": "NearDesk-1.5.32-windows-x64-install.exe",
+      "size": 30053888,
+      "sha256": "2629885ba45a058639397933da1514778527ac9de823215bcb9f82b616eaa881",
+      "manifest_sha256": "33a040f72c5305b58cfc6cf8bdc1f53f5c26e99589e937ce8a0e582c03a06064"
+    },
+    "feed": {
+      "sequence": 35,
+      "uploaded_objects": 0,
+      "manifest_sha256": "33a040f72c5305b58cfc6cf8bdc1f53f5c26e99589e937ce8a0e582c03a06064",
+      "committed": true,
+      "http": {
+        "url": "https://119.45.50.106/neardesk/updates/stable",
+        "verified_objects": 95
+      },
+      "http_verified": true
+    },
+    "download_url": "https://119.45.50.106/neardesk/downloads/NearDesk-1.5.32-windows-x64-install.exe",
+    "page_verified": true,
+    "first_attempt": "Stable manifest committed; public HTTP verification timed out. Retried identical signed release and sequence; all public objects and page then passed."
+  },
+  "limits": [
+    "Existing versions <= 1.5.30 need one explicit in-app update or installation to obtain automatic-install scheduling.",
+    "Activity-gate integration used a real OS guard held by the observer, not a live remote-control session.",
+    "PC9950 management was unreachable this run; no peer upgrade or two-host automatic acceptance is claimed.",
+    "Native arbitrary plugin hot unloading and first-time migration power-loss acceptance remain outside this change."
+  ],
+  "evidence_directory": "docs/diagnostics/2026-10-15-automatic-install"
+}

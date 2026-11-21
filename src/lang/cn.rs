@@ -801,5 +801,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Ready to connect", "可连接"),
         ("Starting NearDesk...", "NearDesk 正在启动…"),
         ("Connection unavailable, retrying...", "连接暂不可用，正在重试…"),
+        ("Automatically update NearDesk", "自动更新 NearDesk"),
+        ("Download updates and install when no sessions or transfers are active", "自动下载，在没有远控会话或文件传输时安装"),
+        ("Will update when idle", "等待空闲后自动更新"),
     ].iter().cloned().collect();
 }

@@ -1,0 +1,26 @@
+{
+  "status": "diagnosis-incomplete-viewer-refresh-origin-not-observed",
+  "reported_behavior": "Another Windows host connects to DESKTOP-TAO but capacity FPS stays Measuring",
+  "local_version": "1.5.29+32",
+  "server_log": "C:/Windows/ServiceProfiles/LocalService/AppData/Roaming/NearDesk/log/server/NearDesk_rCURRENT.log",
+  "refresh_count": 1748,
+  "first_refresh": "[2026-10-13 07:10:19.161267 +08:00] INFO [src\\server\\video_service.rs:735] switch to refresh",
+  "last_refresh": "[2026-10-13 07:28:00.401241 +08:00] INFO [src\\server\\video_service.rs:735] switch to refresh",
+  "refresh_interval_ms": {
+    "p50": 380,
+    "p95": 464
+  },
+  "source_facts": [
+    "video_service.rs recreates the capture and encoder on OPTION_REFRESH",
+    "Capture::new resets the capacity sample window and generation",
+    "WorkWindow requires six samples in three seconds; estimate requires host and decode capacity",
+    "The existing log does not identify the source of each refresh request"
+  ],
+  "unverified": [
+    "Which transport won connection racing",
+    "Viewer version and decoder or frame-queue logs",
+    "Whether repeated refresh is the sole reason the estimate remains empty"
+  ],
+  "runtime_changed": false,
+  "validation": "Read-only process/version and server-log inspection; no build, installation or performance acceptance performed"
+}

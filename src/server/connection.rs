@@ -2988,7 +2988,7 @@ impl Connection {
         }
         if !self.authorized {
             self.video_ack_required = lr.video_ack_required;
-            // Native Windows KCP/WebRTC clients acknowledge each complete VideoFrame in wire order.
+            // Native Windows KCP/WebRTC/Nearlink clients acknowledge each complete VideoFrame in wire order.
             // Web clients keep their existing receipt semantics and stop-and-wait behavior.
             self.video_receipts = (lr.video_ack_required && lr.my_platform == "Windows")
                 .then(video_receipts::Window::default);

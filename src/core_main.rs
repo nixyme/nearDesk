@@ -53,7 +53,10 @@ fn app_name_from_executable_name() -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
+pub fn core_main() -> Option<Vec<String>> {
+    // Stdio MCP must run before GUI redirection, service bootstrap or elevation.
+    if let Some(code) = crate::agent_bridge::cli() { std::process::exit(code); }
+    // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
     //
     // 为什么需要：Windows 上 `Config::path()` 走 `ProjectDirs`（即 `%APPDATA%\<APP_NAME>`），
     // `APP_DIR` 在 Windows 被忽略；而 APP_NAME 原先只能由**签名定制客户端配置**修改。
@@ -220,6 +223,12 @@ pub fn core_main() -> Option<Vec<String>> {    // 同一台机器上并行运行
         }
     }
     hbb_common::init_log(false, &log_name);
+
+    if (args.is_empty() || args.first().map(String::as_str) == Some("--tray"))
+        && !_is_run_as_system && !_is_elevate
+    {
+        crate::agent_bridge::start_user_host(hbb_common::config::Config::path("agent-host.json"));
+    }
 
     #[cfg(windows)]
     if args.is_empty() || matches!(args.first().map(String::as_str),

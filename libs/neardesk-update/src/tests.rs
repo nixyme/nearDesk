@@ -398,6 +398,7 @@ fn explicit_rollback_preserves_the_download_and_allows_updating_again() {
     assert_eq!(store.active().unwrap().unwrap().sequence, 1);
     assert_eq!(store.staged().unwrap().unwrap().sequence, 2);
     assert!(!store.is_rejected(2).unwrap());
+    assert!(store.automatic_candidate(true, 1).unwrap().is_none());
     assert!(!store.can_rollback().unwrap());
     store.begin_activation(&second).unwrap();
     store.confirm_activation(&second).unwrap();
@@ -562,4 +563,52 @@ fn atomic_state_does_not_replace_a_persistently_locked_file() {
     assert!(atomic_write(&path, b"uncommitted").is_err());
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(fs::read(&path).unwrap(), b"previous");
+}
+
+#[test]
+fn automatic_updates_require_enabled_writer_and_a_newer_complete_release() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    assert!(store.automatic_candidate(true, 0).unwrap().is_none());
+    let release = verified(&manifest(2, b"new"));
+    store.stage(&release, |_| Ok(bytes_reader(b"new"))).unwrap();
+    assert!(store.automatic_candidate(false, 0).unwrap().is_none());
+    assert!(store.automatic_candidate(true, 2).unwrap().is_none());
+    assert!(store.automatic_candidate(true, 3).unwrap().is_none());
+    assert_eq!(store.automatic_candidate(true, 1).unwrap().unwrap().digest, release.digest());
+    let reader = Store::view(&dir.0).unwrap();
+    assert!(reader.automatic_candidate(true, 1).unwrap().is_none());
+    assert!(reader.hold_automatic_updates_through(2).is_err());
+}
+
+#[test]
+fn automatic_rollback_hold_survives_restart_but_allows_a_later_release() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    let release = verified(&manifest(2, b"new"));
+    store.stage(&release, |_| Ok(bytes_reader(b"new"))).unwrap();
+    store.hold_automatic_updates_through(2).unwrap();
+    drop(store);
+    let store = Store::open(&dir.0).unwrap();
+    store.hold_automatic_updates_through(1).unwrap(); // an older request cannot erase the hold
+    assert!(store.automatic_candidate(true, 1).unwrap().is_none());
+    assert!(!store.is_rejected(2).unwrap());
+    store.begin_activation(&release).unwrap(); // explicit re-application remains possible
+    store.confirm_activation(&release).unwrap();
+    let later = verified(&manifest(3, b"later"));
+    store.stage(&later, |_| Ok(bytes_reader(b"later"))).unwrap();
+    assert_eq!(store.automatic_candidate(true, 2).unwrap().unwrap().sequence, 3);
+}
+
+#[test]
+fn failed_activation_and_invalid_hold_never_schedule_an_automatic_retry() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    let release = verified(&manifest(1, b"new"));
+    store.stage(&release, |_| Ok(bytes_reader(b"new"))).unwrap();
+    store.begin_activation(&release).unwrap();
+    store.recover_activation().unwrap();
+    assert!(store.automatic_candidate(true, 0).unwrap().is_none());
+    fs::write(dir.0.join("automatic-hold.json"), b"corrupt").unwrap();
+    assert!(store.automatic_candidate(true, 0).is_err());
 }

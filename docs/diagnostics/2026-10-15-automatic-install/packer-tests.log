@@ -1,0 +1,46 @@
+   Compiling rustdesk-portable-packer v1.5.0 (D:\projects\neardesk\nearDesk\libs\portable)
+warning: unexpected `cfg` condition name: `linux`
+   --> libs\portable\src\bin_reader.rs:238:11
+    |
+238 |     #[cfg(linux)]
+    |           ^^^^^ help: found config with similar value: `target_os = "linux"`
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(linux)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(linux)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unexpected `cfg` condition name: `linux`
+   --> libs\portable\src\main.rs:191:11
+    |
+191 |     #[cfg(linux)]
+    |           ^^^^^ help: found config with similar value: `target_os = "linux"`
+    |
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(linux)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(linux)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: `rustdesk-portable-packer` (bin "rustdesk-portable-packer" test) generated 2 warnings
+    Finished `release` profile [optimized] target(s) in 12.98s
+     Running unittests src\main.rs (D:\projects\neardesk\nearDesk\target\release\deps\rustdesk_portable_packer-53d4909f72715d7a.exe)
+
+running 9 tests
+test bin_reader::tests::distinguishes_an_absent_package_from_a_malformed_one ... ok
+test bin_reader::tests::matches_paths_across_separator_styles ... ok
+test bin_reader::tests::package_entries_win_over_the_generic_payload ... ok
+test bin_reader::tests::parses_the_generate_py_layout ... ok
+test bin_reader::tests::without_a_package_the_stock_payload_is_untouched ... ok
+test bin_reader::tests::package_paths_are_recorded_for_the_dropped_file_sweep ... ok
+test bin_reader::tests::rejects_malformed_blobs ... ok
+test bin_reader::tests::renames_the_stock_executable_to_the_package_name ... ok
+test meta_tests::resolve_within_rejects_paths_that_escape ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

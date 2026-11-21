@@ -1,0 +1,23 @@
+{
+  "installer": {
+    "version": "1.5.32",
+    "sequence": 35,
+    "name": "NearDesk-1.5.32-windows-x64-install.exe",
+    "size": 30053888,
+    "sha256": "2629885ba45a058639397933da1514778527ac9de823215bcb9f82b616eaa881",
+    "manifest_sha256": "33a040f72c5305b58cfc6cf8bdc1f53f5c26e99589e937ce8a0e582c03a06064"
+  },
+  "feed": {
+    "sequence": 35,
+    "uploaded_objects": 0,
+    "manifest_sha256": "33a040f72c5305b58cfc6cf8bdc1f53f5c26e99589e937ce8a0e582c03a06064",
+    "committed": true,
+    "http": {
+      "url": "https://119.45.50.106/neardesk/updates/stable",
+      "verified_objects": 95
+    },
+    "http_verified": true
+  },
+  "download_url": "https://119.45.50.106/neardesk/downloads/NearDesk-1.5.32-windows-x64-install.exe",
+  "page_verified": true
+}

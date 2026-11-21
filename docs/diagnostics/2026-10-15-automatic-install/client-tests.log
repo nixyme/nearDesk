@@ -1,0 +1,489 @@
+warning: constant `MAPPING_REFRESH_INTERVAL` is never used
+  --> D:\projects\neardesk\nearLink\crates\nearlink-engine\src\punch.rs:41:7
+   |
+41 | const MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `nearlink-engine` (lib) generated 1 warning
+warning: direct cast of function item into an integer
+  --> libs\base\src\platform\mod.rs:80:62
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as _);
+   |                                                              ^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+80 |         libc::signal(libc::SIGSEGV, breakdown_signal_handler as *const () as _);
+   |                                                              ++++++++++++
+
+warning: `nearlink-engine` (lib) generated 1 warning (1 duplicate)
+warning: `base` (lib) generated 1 warning (run `cargo fix --lib -p base` to apply 1 suggestion)
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+  --> libs\hwcodec\build.rs:41:9
+   |
+41 |         ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+   |
+41 |         let _ = ["d3d11", "dxgi"].map(|lib| println!("cargo:rustc-link-lib={}", lib));
+   |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> libs\hwcodec\build.rs:310:9
+    |
+310 | /         [
+311 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+312 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+313 | |         ]
+314 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+310 |         let _ = [
+    |         +++++++
+
+warning: unused return value of `array::<impl [T; N]>::map` that must be used
+   --> libs\hwcodec\build.rs:451:9
+    |
+451 | /         [
+452 | |             "kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid",
+453 | |             "comdlg32", "advapi32", "d3d11", "dxgi",
+454 | |         ]
+455 | |         .map(|lib| println!("cargo:rustc-link-lib={}", lib));
+    | |____________________________________________________________^
+    |
+help: use `let _ = ...` to ignore the resulting value
+    |
+451 |         let _ = [
+    |         +++++++
+
+warning: `hwcodec` (build script) generated 3 warnings
+   Compiling hwcodec v0.7.1 (D:\projects\neardesk\nearDesk\libs\hwcodec)
+warning: linker stdout: liblibsodium_sys-ef5c087682e79202.rlib(codecs.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(codecs.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_generichash.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_generichash.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_scalarmult.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_scalarmult.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(secretstream_xchacha20poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(secretstream_xchacha20poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha256.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha256.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(box_curve25519xsalsa20poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(box_curve25519xsalsa20poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_box_easy.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_box_easy.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(stream_chacha20.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(stream_chacha20.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(utils.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(utils.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(verify.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(verify.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(scalarmult_curve25519.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(scalarmult_curve25519.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(onetimeauth_poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(onetimeauth_poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pwhash_argon2id.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pwhash_argon2id.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(stream_salsa20.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(stream_salsa20.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(stream_xsalsa20.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(stream_xsalsa20.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_secretbox_easy.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_secretbox_easy.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(core.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(core.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(hash_sha256_cp.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(hash_sha256_cp.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(hash_sha512_cp.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(hash_sha512_cp.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(sign_ed25519.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(sign_ed25519.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(aead_aes256gcm_aesni.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(aead_aes256gcm_aesni.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha512.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha512.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha512256.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(auth_hmacsha512256.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(randombytes.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(randombytes.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(version.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(version.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_kx.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_kx.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(kdf_blake2b.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(kdf_blake2b.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(aead_chacha20poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(aead_chacha20poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(aead_xchacha20poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(aead_xchacha20poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(keypair.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(keypair.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(sign.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(sign.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(open.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(open.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pwhash_argon2i.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pwhash_argon2i.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(stream_xchacha20.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(stream_xchacha20.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_box_seal.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_box_seal.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(shorthash_siphash24_ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(shorthash_siphash24_ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(generichash_blake2b.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(generichash_blake2b.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(core_hchacha20.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(core_hchacha20.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(core_hsalsa20_ref2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(core_hsalsa20_ref2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(secretbox_xsalsa20poly1305.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(secretbox_xsalsa20poly1305.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_box.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_box.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(chacha20_ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(chacha20_ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(runtime.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(runtime.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(chacha20_dolbeau-avx2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(chacha20_dolbeau-avx2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(chacha20_dolbeau-ssse3.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(chacha20_dolbeau-ssse3.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(x25519_ref10.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(x25519_ref10.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(poly1305_donna.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(poly1305_donna.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(crypto_scrypt-common.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(crypto_scrypt-common.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(scrypt_platform.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(scrypt_platform.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(salsa20_ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(salsa20_ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(salsa20_xmm6int-sse2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(salsa20_xmm6int-sse2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(salsa20_xmm6int-avx2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(salsa20_xmm6int-avx2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2-core.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2-core.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(randombytes_sysrandom.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(randombytes_sysrandom.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(ed25519_ref10.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(ed25519_ref10.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2-encoding.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2-encoding.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256_nosse.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256_nosse.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256_sse.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pwhash_scryptsalsa208sha256_sse.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(core_salsa_ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(core_salsa_ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-avx2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-avx2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-ssse3.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(argon2-fill-block-ssse3.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-long.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-long.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-ref.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-ref.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-ssse3.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-ssse3.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-sse41.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-sse41.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-avx2.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(blake2b-compress-avx2.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样␍
+         liblibsodium_sys-ef5c087682e79202.rlib(pbkdf2-sha256.obj) : warning LNK4099: 未找到 PDB“”(使用“liblibsodium_sys-ef5c087682e79202.rlib(pbkdf2-sha256.obj)”或在“”中寻找)；正在链接对象，如同没有调试信息一样
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `rustdesk` (build script) generated 1 warning
+   Compiling neardesk-update v0.1.0 (D:\projects\neardesk\nearDesk\libs\neardesk-update)
+warning: variable `codecID` should have a snake case name
+ --> libs\hwcodec\src\vram\inner.rs:7:5
+  |
+7 |     codecID: i32,
+  |     ^^^^^^^ help: convert the identifier to snake case: `codec_id`
+  |
+  = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:25:58
+   |
+25 |     unsafe extern "C" fn(device: *mut c_void, luid: i64, dataFormat: i32) -> *mut c_void;
+   |                                                          ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `outLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:36:5
+   |
+36 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:37:5
+   |
+37 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:38:5
+   |
+38 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:39:5
+   |
+39 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:40:5
+   |
+40 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:46:5
+   |
+46 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:47:5
+   |
+47 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:48:5
+   |
+48 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+warning: variable `outLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:52:5
+   |
+52 |     outLuids: *mut i64,
+   |     ^^^^^^^^ help: convert the identifier to snake case: `out_luids`
+
+warning: variable `outVendors` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:53:5
+   |
+53 |     outVendors: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_vendors`
+
+warning: variable `maxDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:54:5
+   |
+54 |     maxDescNum: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `max_desc_num`
+
+warning: variable `outDescNum` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:55:5
+   |
+55 |     outDescNum: *mut i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `out_desc_num`
+
+warning: variable `dataFormat` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:56:5
+   |
+56 |     dataFormat: i32,
+   |     ^^^^^^^^^^ help: convert the identifier to snake case: `data_format`
+
+warning: variable `excludedLuids` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:59:5
+   |
+59 |     excludedLuids: *const i64,
+   |     ^^^^^^^^^^^^^ help: convert the identifier to snake case: `excluded_luids`
+
+warning: variable `excludeFormats` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:60:5
+   |
+60 |     excludeFormats: *const i32,
+   |     ^^^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_formats`
+
+warning: variable `excludeCount` should have a snake case name
+  --> libs\hwcodec\src\vram\inner.rs:61:5
+   |
+61 |     excludeCount: i32,
+   |     ^^^^^^^^^^^^ help: convert the identifier to snake case: `exclude_count`
+
+   Compiling scrap v0.5.0 (D:\projects\neardesk\nearDesk\libs\scrap)
+warning: `hwcodec` (lib) generated 18 warnings
+   Compiling rustdesk v1.5.0 (D:\projects\neardesk\nearDesk)
+warning: unused import: `socket_client`
+  --> src\server.rs:22:5
+   |
+22 |     socket_client,
+   |     ^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `HwRamEncoderConfig` and `HwRamEncoder`
+  --> src\server\video_service.rs:39:22
+   |
+39 | use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
+   |                      ^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `VRamEncoderConfig`
+  --> src\server\video_service.rs:41:32
+   |
+41 | use scrap::vram::{VRamEncoder, VRamEncoderConfig};
+   |                                ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `net::SocketAddr`
+ --> src\common.rs:4:5
+  |
+4 |     net::SocketAddr,
+  |     ^^^^^^^^^^^^^^^
+
+warning: unused import: `is_installed`
+  --> src\common.rs:40:69
+   |
+40 |     ui_interface::{get_api_server as ui_get_api_server, get_option, is_installed, set_option},
+   |                                                                     ^^^^^^^^^^^^
+
+warning: unused import: `bail`
+  --> src\ui_cm_interface.rs:23:16
+   |
+23 |     allow_err, bail,
+   |                ^^^^
+
+warning: unused import: `super::BLOCK_SIZE`
+  --> src\sync\scan.rs:12:5
+   |
+12 | use super::BLOCK_SIZE;
+   |     ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `OnceLock`
+  --> src\sync\wire_client.rs:10:24
+   |
+10 | use std::sync::{Mutex, OnceLock};
+   |                        ^^^^^^^^
+
+warning: use of deprecated function `hbb_common::base64::encode`: Use Engine::encode
+   --> src\hbbs_http\sync.rs:188:52
+    |
+188 |                         hash = hbb_common::base64::encode(&res[..]);
+    |                                                    ^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: unused import: `super`
+  --> src\server\video_qos\tests\robustness.rs:10:5
+   |
+10 | use super::*;
+   |     ^^^^^
+
+warning: variable does not need to be mutable
+   --> src\server\terminal_helper.rs:846:9
+    |
+846 |     let mut input_pipe = open_pipe(input_pipe_name, true)?;
+    |         ----^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src\server\terminal_helper.rs:847:9
+    |
+847 |     let mut output_pipe = open_pipe(output_pipe_name, false)?;
+    |         ----^^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\flutter_ffi.rs:1078:9
+     |
+1078 |     let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
+     |         ----^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src\tray.rs:64:9
+   |
+64 |     let mut event_loop = EventLoopBuilder::new().build();
+   |         ----^^^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: value assigned to `first` is never read
+   --> src\conversation.rs:109:21
+    |
+109 |     let mut first = true;
+    |                     ^^^^ this value is reassigned later and never used
+...
+113 |         first = set.insert(id.to_string());
+    |         ---------------------------------- `first` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+   --> src\conversation.rs:267:13
+    |
+267 |         let a = append(&id, sample(DIR_OUT, KIND_TEXT)).unwrap();
+    |             ^ help: if this is intentional, prefix it with an underscore: `_a`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MOUSE_MOVE_PROTECTION_TIMEOUT` is never used
+   --> src\server\input_service.rs:535:7
+    |
+535 | const MOUSE_MOVE_PROTECTION_TIMEOUT: Duration = Duration::from_millis(1_000);
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MOUSE_ACTIVE_DISTANCE` is never used
+   --> src\server\input_service.rs:537:7
+    |
+537 | const MOUSE_ACTIVE_DISTANCE: i32 = 5;
+    |       ^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `produced_fps` is never read
+   --> src\server\video_qos\tests\sim.rs:283:9
+    |
+272 | pub struct Report {
+    |            ------ field in this struct
+...
+283 |     pub produced_fps: f64,
+    |         ^^^^^^^^^^^^
+    |
+    = note: `Report` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: variant `WebSocket` is never constructed
+    --> src\client.rs:3881:5
+     |
+3867 | pub enum TransportKind {
+     |          ------------- variant in this enum
+...
+3881 |     WebSocket,
+     |     ^^^^^^^^^
+     |
+     = note: `TransportKind` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `idle_counter` is never read
+    --> src\client\io_loop.rs:2578:5
+     |
+2575 | struct FpsControl {
+     |        ---------- field in this struct
+...
+2578 |     idle_counter: usize,
+     |     ^^^^^^^^^^^^
+     |
+     = note: `FpsControl` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `state` is never used
+   --> src\common\ipv6_probe.rs:253:15
+    |
+253 | pub(crate) fn state() -> Ipv6State {
+    |               ^^^^^
+
+warning: type alias `Children` is never used
+  --> src\ui_interface.rs:36:10
+   |
+36 | pub type Children = Arc<Mutex<(bool, HashMap<(String, String), Child>)>>;
+   |          ^^^^^^^^
+
+warning: method `message` is never used
+    --> src\ui_interface.rs:1072:12
+     |
+1071 | impl DeployResult {
+     | ----------------- method in this implementation
+1072 |     pub fn message(&self) -> String {
+     |            ^^^^^^^
+
+warning: function `create_http_client_async_with_url` is never used
+   --> src\hbbs_http\http_client.rs:260:14
+    |
+260 | pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: calls to `std::mem::drop` with a reference instead of an owned value does nothing
+   --> src\server\video_qos.rs:725:17
+    |
+725 |                 drop(user);
+    |                 ^^^^^----^
+    |                      |
+    |                      argument has type `&mut server::video_qos::UserData`
+    |
+    = note: `#[warn(dropping_references)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+    |
+725 -                 drop(user);
+725 +                 let _ = user;
+    |
+
+warning: calls to `std::mem::drop` with a reference instead of an owned value does nothing
+   --> src\server\video_qos.rs:734:9
+    |
+734 |         drop(user);
+    |         ^^^^^----^
+    |              |
+    |              argument has type `&mut server::video_qos::UserData`
+    |
+help: use `let _ = ...` to ignore the expression or result
+    |
+734 -         drop(user);
+734 +         let _ = user;
+    |
+
+warning: `rustdesk` (lib test) generated 27 warnings (run `cargo fix --lib -p rustdesk --tests` to apply 13 suggestions)
+    Finished `release` profile [optimized] target(s) in 6m 22s
+     Running unittests src\lib.rs (target\release\deps\neardesk-9d1fb072b867bfe6.exe)
+
+running 6 tests
+test auto_update::network::tests::download_adapts_to_slow_links_without_reducing_fast_link_limit ... ok
+test auto_update::network::tests::user_action_interrupts_before_the_next_object_request ... ok
+test auto_update::network::tests::conditional_requests_revalidate_signature_expiry_and_preserve_exact_payload ... ok
+test auto_update::network::tests::object_download_rejects_wrong_ranges_ignored_ranges_and_truncated_bodies ... ok
+test auto_update::network::tests::unverified_responses_do_not_poison_cache_and_source_change_drops_validator ... ok
+test auto_update::network::tests::object_download_resumes_at_exact_offset_and_bounds_each_http_request ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 644 filtered out; finished in 0.01s
+

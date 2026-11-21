@@ -136,6 +136,32 @@ impl Store {
         Ok(rejected.is_some_and(|release| release.sequence == sequence))
     }
 
+    /// Automatic activation never undoes a user's rollback. The hold survives restarts,
+    /// applies only through the declined sequence, and does not prevent an explicit update.
+    pub fn hold_automatic_updates_through(&self, sequence: u64) -> Result<()> {
+        self.require_writer()?;
+        let held: u64 = self.read_json("automatic-hold.json")?.unwrap_or(0);
+        self.write_json("automatic-hold.json", &held.max(sequence))
+    }
+
+    /// Only the writer may schedule a newer, complete, non-quarantined release. The caller
+    /// still verifies compatibility, activation capability and the installation activity gate.
+    pub fn automatic_candidate(
+        &self,
+        enabled: bool,
+        running_sequence: u64,
+    ) -> Result<Option<Activation>> {
+        if !enabled || !self.is_writer() {
+            return Ok(None);
+        }
+        let Some(staged) = self.staged()? else { return Ok(None) };
+        let held: u64 = self.read_json("automatic-hold.json")?.unwrap_or(0);
+        if staged.sequence <= running_sequence.max(held) || self.is_rejected(staged.sequence)? {
+            return Ok(None);
+        }
+        Ok(Some(staged))
+    }
+
     pub fn can_rollback(&self) -> Result<bool> {
         let Some(active) = self.active()? else {
             return Ok(false);
@@ -160,6 +186,7 @@ impl Store {
         if self.read_json::<Pending>("pending.json")?.is_some() {
             return Err("an activation is awaiting recovery".into());
         }
+        self.hold_automatic_updates_through(sequence)?;
         let pending = Pending {
             next: active,
             previous: self.previous()?,
