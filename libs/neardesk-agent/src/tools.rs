@@ -1,4 +1,8 @@
-use crate::{files::Landing, transfer, Remote};
+use crate::{
+    files::Landing,
+    release::{self, BuildRequest, ReleaseRuntime, SignRequest, StatusRequest},
+    transfer, Remote,
+};
 use nearlink_fleet::{agent::AgentTools, FleetLink, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -67,6 +71,8 @@ pub(super) struct FileTools {
     peers: BTreeMap<String, Arc<Remote>>,
     root: PathBuf,
     collections: BTreeMap<String, Collection>,
+    release: Option<ReleaseRuntime>,
+    session: String,
 }
 
 impl FileTools {
@@ -74,6 +80,8 @@ impl FileTools {
         peers: BTreeMap<String, Arc<Remote>>,
         root: PathBuf,
         collections: BTreeMap<String, Collection>,
+        release: Option<ReleaseRuntime>,
+        session: String,
     ) -> Result<Self, String> {
         for collection in collections.values() {
             if collection.program.is_empty()
@@ -87,6 +95,8 @@ impl FileTools {
             peers,
             root,
             collections,
+            release,
+            session,
         })
     }
 
@@ -198,7 +208,14 @@ impl FileTools {
             outcomes.push(row);
         }
         let failed = outcomes.len() - succeeded;
-        Ok(json!({
+        let total = outcomes.len();
+        let audited_args = json!({
+            "peers": &args.peers,
+            "release": &release,
+            "timeout_ms": args.timeout_ms,
+        });
+        let release_identity = json!({"name": &release});
+        let mut result = json!({
             "release": release,
             "source": args.release.display().to_string(),
             "files": files.len(),
@@ -206,7 +223,128 @@ impl FileTools {
             "outcomes": outcomes,
             "succeeded": succeeded,
             "failed": failed,
-        }))
+        });
+        let outcome = if failed == 0 {
+            json!({"ok": true})
+        } else {
+            json!({"ok": false, "error": format!("{failed} of {total} peers did not receive the release")})
+        };
+        let peers_outcomes = result["outcomes"].clone();
+        if let Some(audit_error) = self.audit(
+            "push",
+            audited_args,
+            outcome,
+            release_identity,
+            Some(peers_outcomes),
+        ) {
+            result["audit_error"] = json!(audit_error);
+        }
+        Ok(result)
+    }
+
+    fn release_tools(&self) -> Result<&ReleaseRuntime, String> {
+        self.release.as_ref().ok_or_else(|| {
+            "not_configured: release tooling is not configured in this controller".to_owned()
+        })
+    }
+
+    /// Appends one audit line. `None` means the action is not audited because the controller has
+    /// no release tooling at all; a failed append is returned so the caller can surface it.
+    fn audit(
+        &self,
+        action: &str,
+        audited_args: Value,
+        outcome: Value,
+        release_identity: Value,
+        peers_outcomes: Option<Value>,
+    ) -> Option<String> {
+        let tools = self.release.as_ref()?;
+        let record = release::audit_record(
+            &self.session,
+            action,
+            audited_args,
+            outcome,
+            release_identity,
+            peers_outcomes,
+        );
+        release::append_audit(&tools.audit_file, &record).err()
+    }
+
+    fn release_sign(&self, request: SignRequest) -> Result<Value, String> {
+        request.validate()?;
+        let tools = self.release_tools()?;
+        let Some(program) = tools.publish_program.as_deref() else {
+            return Err("not_configured: release.publish_program is not configured".into());
+        };
+        let timeout = release::timeout(request.timeout_ms)?;
+        let argv = release::sign_argv(tools, &request);
+        let audited_args = release::sign_audit_args(tools, &request);
+        let release_identity = release::sign_release(&request);
+        match release::run_json_program(program, &argv, timeout) {
+            Ok(mut output) => {
+                let audit_error = self.audit(
+                    "sign",
+                    audited_args,
+                    json!({"ok": true}),
+                    release::with_digest(release_identity, &output),
+                    None,
+                );
+                if let Some(audit_error) = audit_error {
+                    output["audit_error"] = json!(audit_error);
+                }
+                Ok(output)
+            }
+            Err(error) => {
+                let audit_error = self.audit(
+                    "sign",
+                    audited_args,
+                    json!({"ok": false, "error": &error}),
+                    release_identity,
+                    None,
+                );
+                Err(release::with_audit_error(error, audit_error))
+            }
+        }
+    }
+
+    fn release_build(&self, request: BuildRequest) -> Result<Value, String> {
+        let tools = self.release_tools()?;
+        let Some(program) = tools.build_program.as_deref() else {
+            return Err("not_configured: release.build_program is not configured".into());
+        };
+        let timeout = release::timeout(request.timeout_ms)?;
+        let argv = release::build_argv(tools);
+        let audited_args = release::build_audit_args(tools, request.timeout_ms);
+        match release::run_json_program(program, &argv, timeout) {
+            Ok(mut output) => {
+                let audit_error = self.audit(
+                    "build",
+                    audited_args,
+                    json!({"ok": true}),
+                    release::with_digest(json!({}), &output),
+                    None,
+                );
+                if let Some(audit_error) = audit_error {
+                    output["audit_error"] = json!(audit_error);
+                }
+                Ok(output)
+            }
+            Err(error) => {
+                let audit_error = self.audit(
+                    "build",
+                    audited_args,
+                    json!({"ok": false, "error": &error}),
+                    json!({}),
+                    None,
+                );
+                Err(release::with_audit_error(error, audit_error))
+            }
+        }
+    }
+
+    fn release_status(&self, request: StatusRequest) -> Result<Value, String> {
+        let tools = self.release_tools()?;
+        release::status(&tools.audit_file, &request)
     }
 }
 
@@ -229,13 +367,32 @@ impl AgentTools for FileTools {
             "release":{"type":"string","description":"Absolute path of a local signed release directory; manifest.json and objects/<sha256> are copied byte for byte."},
             "timeout_ms":{"type":"integer","minimum":100,"maximum":600000},
         });
+        let sign = json!({
+            "source":{"type":"string","description":"Local path handed to the publisher unchanged."},
+            "version":{"type":"string"},
+            "sequence":{"type":"integer","minimum":1},
+            "kind":{"type":"string","enum":["host","strategy","wasm-plugin"]},
+            "timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":600000},
+        });
+        let build = json!({
+            "timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":600000},
+        });
+        let status = json!({
+            "limit":{"type":"integer","minimum":1,"maximum":200,"default":20},
+        });
         vec![
             json!({"name":"fleet_download_file","description":"Download a complete binary file/log archive over the authenticated direct stream. Verify SHA-256 and size; interrupted downloads resume from the same destination. Returns the local path for analysis, not file bytes.",
                 "inputSchema":{"type":"object","properties":properties,"required":["peer","path","destination"],"additionalProperties":false}}),
             json!({"name":"fleet_collect_logs","description":"Run one explicitly configured collection command on the laptop, then download and verify its resulting log/archive. If interrupted after collection, resume with fleet_download_file instead of rerunning the command.",
                 "inputSchema":{"type":"object","properties":collection,"required":["peer","collection","destination"],"additionalProperties":false}}),
-            json!({"name":"fleet_push_release","description":"Copy a locally signed release directory (manifest.json + objects/<sha256>) into the updates-incoming inbox of each selected peer over the authenticated direct stream. The receiver verifies every file's SHA-256, refuses a release that is already there, and renames the release into place only after every file arrived. This tool neither signs nor verifies: trust comes from the publisher signature the receiver checks, not from the transfer channel. Returns one row per peer; inspect arrived on each row instead of assuming the whole call succeeded.",
+            json!({"name":"fleet_push_release","description":"Copy a locally signed release directory (manifest.json + objects/<sha256>) into the updates-incoming inbox of each selected peer over the authenticated direct stream. The receiver verifies every file's SHA-256, refuses a release that is already there, and renames the release into place only after every file arrived. This tool neither signs nor verifies: trust comes from the publisher signature the receiver checks, not from the transfer channel. Returns one row per peer; inspect arrived on each row instead of assuming the whole call succeeded. When release tooling is configured, every push is also appended to the local release audit log with the peer matrix; an append failure is reported as audit_error and does not change the push result.",
                 "inputSchema":{"type":"object","properties":push,"required":["peers","release"],"additionalProperties":false}}),
+            json!({"name":"fleet_release_sign","description":"Sign and publish one release component by running the configured local publisher with an argument vector; the agent never reads key material and never builds a shell command line. For kind=host the publisher itself runs the host boundary gate before signing: this tool neither performs nor skips that gate. The publisher's stdout must be exactly one JSON object, which becomes the tool result; a publisher refusal is an error with its stderr tail. A timeout means completion is unknown, so inspect the publication root before retrying. Reports not_configured without release.publish_program.",
+                "inputSchema":{"type":"object","properties":sign,"required":["source","version","sequence","kind"],"additionalProperties":false}}),
+            json!({"name":"fleet_release_build","description":"Build a release with the configured local build program and return its JSON result. timeout_ms is capped at 600000 because that is the MCP call limit, while a full host build normally takes longer: a timeout is reported honestly and the processes the build started may keep running, so inspect before retrying. Reports not_configured without release.build_program.",
+                "inputSchema":{"type":"object","properties":build,"required":[],"additionalProperties":false}}),
+            json!({"name":"fleet_release_status","description":"Read the append-only release audit log, newest record first: session, action, sanitized arguments, outcome, release identity and, for pushes, each peer's result. History is only appended; no tool can rewrite or delete it. Reports not_configured without release tooling.",
+                "inputSchema":{"type":"object","properties":status,"required":[],"additionalProperties":false}}),
         ]
     }
 
@@ -255,6 +412,21 @@ impl AgentTools for FileTools {
                 serde_json::from_value(args.clone())
                     .map_err(|e| e.to_string())
                     .and_then(|args| self.push(args)),
+            ),
+            "fleet_release_sign" => Some(
+                serde_json::from_value(args.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|request| self.release_sign(request)),
+            ),
+            "fleet_release_build" => Some(
+                serde_json::from_value(args.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|request| self.release_build(request)),
+            ),
+            "fleet_release_status" => Some(
+                serde_json::from_value(args.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|request| self.release_status(request)),
             ),
             _ => None,
         }

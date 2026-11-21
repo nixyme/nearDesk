@@ -130,6 +130,7 @@ fn collect_binary_logs_verify_resume_and_enforce_both_machines_roots() {
                 timeout_ms: 5000,
             },
         )]),
+        release: None,
     };
     let agent = settings().build().unwrap();
     let destination = downloads.join("flight.bin");

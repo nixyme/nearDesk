@@ -171,6 +171,7 @@ fn a_pushed_release_arrives_byte_identical_and_is_never_replaced() {
         },
         download_root: desktop.join("downloads").canonicalize().unwrap(),
         collections: BTreeMap::new(),
+        release: None,
     };
     let agent = settings.build().unwrap();
     let inbox = laptop.join("updates-incoming");

@@ -10,6 +10,7 @@ mod bytes_codec;
 pub mod cli;
 mod files;
 mod lock;
+mod release;
 #[allow(dead_code)]
 #[path = "../../hbb_common/src/nearlink_stream.rs"]
 mod reliable;
@@ -36,6 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use release::ReleaseTools;
 pub use tools::Collection;
 type Stream = NearlinkStream<SessionLink>;
 
@@ -70,6 +72,9 @@ pub struct ControllerSettings {
     pub download_root: PathBuf,
     #[serde(default)]
     pub collections: BTreeMap<String, Collection>,
+    /// Optional host-side release tooling; absent means the release tools report not_configured.
+    #[serde(default)]
+    pub release: Option<ReleaseTools>,
 }
 
 impl ControllerSettings {
@@ -83,6 +88,20 @@ impl ControllerSettings {
         }
         if config.download_root.is_relative() {
             config.download_root = parent.join(&config.download_root);
+        }
+        if let Some(release) = config.release.as_mut() {
+            if release.release_root.is_relative() {
+                release.release_root = parent.join(&release.release_root);
+            }
+            let audit = release
+                .audit_file
+                .take()
+                .unwrap_or_else(|| PathBuf::from("release-audit.jsonl"));
+            release.audit_file = Some(if audit.is_relative() {
+                parent.join(audit)
+            } else {
+                audit
+            });
         }
         Ok(config)
     }
@@ -113,7 +132,9 @@ impl ControllerSettings {
             hub.add_peer(name.clone(), peer.clone());
             peers.insert(name, peer);
         }
-        let tools = tools::FileTools::new(peers, root, self.collections)?;
+        let session = release::new_session();
+        let release = self.release.map(ReleaseTools::resolve).transpose()?;
+        let tools = tools::FileTools::new(peers, root, self.collections, release, session)?;
         Ok(Agent::new(hub).with_tools(Arc::new(tools)))
     }
 }

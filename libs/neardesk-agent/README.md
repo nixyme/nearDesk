@@ -154,6 +154,48 @@ NearDesk.exe --agent mcp C:/NearDeskController/agent-controller.json
 其它台的结果。接收端必须已在 `agent-host.json` 中与发送端配对；发布落到对端身份文件所在目录的
 `updates-incoming`（正式客户端就是它的配置目录）。
 
+### 发布工具与审计（任务31 S5）
+
+`agent-controller.json` 可选增加 `release` 段；缺省时三个发布工具仍出现在工具列表里，但调用
+如实返回 `not_configured`：
+
+```json
+{
+  "release": {
+    "publish_program": "C:/NearDeskController/tools/publish.exe",
+    "publish_args": [],
+    "build_program": "C:/NearDeskController/tools/build.exe",
+    "build_args": ["--profile", "host"],
+    "release_root": "C:/NearDeskController/update-root",
+    "audit_file": "C:/NearDeskController/release-audit.jsonl"
+  }
+}
+```
+
+- `publish_program`/`build_program` 必须是本机可执行文件绝对路径；agent 只以 **argv 数组**启动，
+  不拼 shell、不读私钥。`publish_args` 是启动前置参数（例如解释器 + 脚本路径），`build_args`
+  是构建器的完整参数。
+- `release_root` 相对配置文件目录解析且必须已存在；`audit_file` 缺省为
+  `<配置文件目录>/release-audit.jsonl`。
+- `fleet_release_sign {source, version, sequence, kind, timeout_ms?}`：按
+  `[source, version, --sequence N, --kind KIND, --root RELEASE_ROOT]` 调 `publish_program`
+  （参数约定与仓库外 `工具/update-server/publish.py` 的 CLI 对齐），stdout 必须整段是一个
+  JSON 对象并原样返回。`kind` 只接受 `host|strategy|wasm-plugin`；**宿主门禁由发布器在签名前
+  自行执行**，工具既不代跑也不跳过。
+- `fleet_release_build {timeout_ms?}`：按配置参数调 `build_program`，stdout 同样必须是一个
+  JSON 对象。MCP 单次调用上限 600000 ms，完整宿主构建通常超过该上限；超时如实报 `timed out`，
+  不谎报成功。
+- `fleet_release_status {limit?}`：倒序读取审计尾部（默认 20 条，上限 200），返回记录数组与文件路径。
+- 审计：`sign`/`build`/`push` 每次动作追加一行 JSONL（只追加，不重写，也不提供改写/删除工具）：
+  `{session, action, at_unix_ms, args, outcome:{ok, error?}, release:{...}, peers_outcomes?}`。
+  `session` 在 Agent 构建时生成并固定；`args` 是脱敏摘要，路径只保留末尾名字，push 的逐 peer
+  矩阵进 `peers_outcomes`。审计写失败不吞：动作结果 JSON 里给 `audit_error`，动作本身仍返回。
+- 未配置 `release` 时 push 没有审计目标，因此不写审计；配置后 push 也纳入审计。
+- **已知边界（如实）**：本机 `publish.py` 在 `--kind host` 时会先向 stdout 打印
+  `boundary gate: passed`，而工具要求 stdout 整段是一个 JSON 对象，所以 host 发布需经一个只输出
+  JSON 的包装器；`strategy`/`wasm-plugin` 分支只打印 JSON，可直接用 `python.exe` +
+  `publish_args=[publish.py]` 配置。
+
 ## 开发验证
 
 ```bash
