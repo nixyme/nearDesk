@@ -1,3 +1,4 @@
+pub mod agent_face;
 pub mod config;
 pub mod fs;
 pub mod keyboard;

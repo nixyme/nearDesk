@@ -662,6 +662,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
+ "nearlink-mcp",
  "osascript",
  "protobuf",
  "protobuf-codegen",
@@ -5006,6 +5007,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nearlink-fleet"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nearlink-protocol",
+ "nearlink-sdk",
+ "rand 0.8.5",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "nearlink-mcp"
+version = "0.1.0"
+dependencies = [
+ "nearlink-sdk",
+ "nearlink-strategy",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+]
+
+[[package]]
 name = "nearlink-plugin-abi"
 version = "0.1.0"
 dependencies = [
@@ -5017,6 +5041,26 @@ name = "nearlink-protocol"
 version = "0.1.0"
 dependencies = [
  "rand 0.8.5",
+]
+
+[[package]]
+name = "nearlink-sdk"
+version = "0.1.0"
+dependencies = [
+ "nearlink-context",
+ "nearlink-engine",
+ "nearlink-signaling",
+ "nearlink-strategy",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+]
+
+[[package]]
+name = "nearlink-signaling"
+version = "0.1.0"
+dependencies = [
+ "serde 1.0.228",
+ "serde_json 1.0.118",
 ]
 
 [[package]]
