@@ -10,6 +10,7 @@ pub mod activity;
 pub mod coordinator;
 pub mod health;
 mod host;
+mod incoming;
 mod network;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -237,6 +238,9 @@ pub fn start_scheduler() {
                                 }
                             } else if let Err(error) = restore_local() {
                                 log::debug!("local update synchronization deferred: {error}");
+                            }
+                            if let Err(error) = incoming::ingest_ready() {
+                                log::debug!("update inbox scan deferred: {error}");
                             }
                             if let Err(error) = host::refresh_recovery_helper() {
                                 log::debug!("recovery helper refresh deferred: {error}");
