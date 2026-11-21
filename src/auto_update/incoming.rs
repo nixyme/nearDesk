@@ -101,6 +101,16 @@ fn ingest_with(
                 continue;
             }
         };
+        // The same compatibility gate the HTTP source applies. A pushed directory is not a more
+        // privileged source than a fetched one: a build for another host line is refused here, not
+        // adopted and then discovered at activation time.
+        if let Err(error) = arrival.release().compatible_with(super::HOST_VERSION, 1) {
+            let reason = error.to_string();
+            retire(root, &path, REJECTED, &reason)?;
+            deliver(signal_event("blocked", &name, None, &reason));
+            outcome.rejected.push(name);
+            continue;
+        }
         let sequence = arrival.release().manifest().sequence;
         if store
             .active()?
@@ -123,7 +133,11 @@ fn ingest_with(
                 let version = release.manifest().version.clone();
                 super::record_download(&release);
                 retire(root, &path, ACCEPTED, "staged")?;
-                super::refresh_choices(store)?;
+                // Staging already succeeded and is durable; a failure to offer it for activation
+                // must not turn the whole scan (or the arrival) into a failure.
+                if let Err(error) = super::refresh_choices(store) {
+                    log::warn!("staged release is not offered for activation yet: {error}");
+                }
                 super::report("ready", Some(version.clone()), None);
                 deliver(signal_event(
                     "progress",
