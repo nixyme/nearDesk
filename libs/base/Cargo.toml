@@ -19,6 +19,8 @@ hbb_common = { path = "../hbb_common" }
 # The local diagnosis and MCP surface the client starts with itself (task 23); a library, not a
 # second executable, so installing the product still creates exactly one identity.
 nearlink-mcp = { path = "../../../nearLink/crates/nearlink-mcp" }
+# Where a dial attempt's outcome is written so a later diagnosis can read it (task 23 ②).
+nearlink-strategy = { path = "../../../nearLink/crates/nearlink-strategy" }
 protobuf = { version = "3.7", features = ["with-bytes"] }
 # the generated protobuf code refers to `::bytes::Bytes` (tokio_bytes codegen)
 bytes = { version = "1.10", features = ["serde"] }

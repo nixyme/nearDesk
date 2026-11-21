@@ -1,5 +1,6 @@
 pub mod agent_face;
 pub mod config;
+pub mod dial_record;
 pub mod fs;
 pub mod keyboard;
 pub mod platform;

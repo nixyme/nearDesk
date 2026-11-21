@@ -228,6 +228,18 @@ pub fn dial_blocking(
     expected_peer: Option<&[u8]>,
     budget: Duration,
 ) -> ResultType<Link> {
+    let started = std::time::Instant::now();
+    let result = dial_blocking_inner(candidates, identity, expected_peer, budget);
+    base::dial_record::record_dial(candidates, result.is_ok(), started.elapsed());
+    result
+}
+
+fn dial_blocking_inner(
+    candidates: &[SocketAddr],
+    identity: &Identity,
+    expected_peer: Option<&[u8]>,
+    budget: Duration,
+) -> ResultType<Link> {
     if candidates.is_empty() {
         return Err(anyhow!("no nearLink candidate addresses"));
     }
