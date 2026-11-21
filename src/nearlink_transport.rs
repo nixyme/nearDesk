@@ -245,6 +245,11 @@ fn dial_blocking_inner(
     }
     let (tx, rx) = std::sync::mpsc::channel::<ResultType<Link>>();
     let stop = Arc::new(AtomicBool::new(false));
+    // Task 23 ②: the strategy layer's `punch_interval_ms` decides this attempt's probe cadence.
+    // Read here, per attempt, so an adaptation an agent wrote while the product runs applies to the
+    // next dial instead of the next restart.
+    let punch_interval = base::nearlink_policy::punch_interval();
+    log::info!("nearLink: dialling with the strategy layer's punch cadence {punch_interval:?}");
     let mut started = 0;
     for candidate in candidates {
         let socket = match bind_for(candidate) {
@@ -259,8 +264,9 @@ fn dial_blocking_inner(
         let (candidate, identity) = (*candidate, identity.clone());
         let (tx, stop) = (tx.clone(), stop.clone());
         std::thread::spawn(move || {
-            let result = Link::connect(socket, candidate, &identity, budget)
-                .map_err(|e| anyhow!("{candidate}: {e}"));
+            let result =
+                Link::connect_with_cadence(socket, candidate, &identity, budget, punch_interval)
+                    .map_err(|e| anyhow!("{candidate}: {e}"));
             // The winner sets the flag; a loser is not interrupted mid-handshake (the engine has no
             // cancellation, and cutting a socket mid-handshake is exactly the failure its comments
             // warn about), it just runs out its own budget and reports into a channel nobody reads.
@@ -580,5 +586,93 @@ mod tests {
             .expect("recv on caller")
             .expect("payload");
         assert_eq!(got, b"from-accepted");
+    }
+
+    /// Task 23 ②: a tuned `punch_interval_ms` reaches the actual punch, so the rate a peer sees
+    /// changes. The bait socket stands in for a peer that never answers: only the opening probes are
+    /// sent, and how many arrive within a fixed budget is what the interval decides.
+    #[test]
+    fn a_tuned_punch_interval_changes_the_probe_rate_a_peer_sees() {
+        struct EnvGuard {
+            key: &'static str,
+            old: Option<String>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, value: String) -> Self {
+                let old = std::env::var(key).ok();
+                std::env::set_var(key, value);
+                Self { key, old }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.old.take() {
+                    Some(old) => std::env::set_var(self.key, old),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("nearlink-cadence-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let layers = scratch.join("strategy").join("layers");
+        std::fs::create_dir_all(&layers).expect("layers directory");
+        let write_layer = |interval_ms: u64| {
+            let layer = format!(
+                r#"{{"version":1,"rules":[{{"id":"tune","when":{{}},"params":{{"punch_interval_ms":{interval_ms}}},"why":"manual","source":"local_agent"}}]}}"#
+            );
+            std::fs::write(layers.join("10-tune.json"), layer).expect("write the layer");
+        };
+        // Both variables are process-wide; the guard restores whatever the developer's shell had.
+        let _data = EnvGuard::set("NEARLINK_DATA_DIR", scratch.to_string_lossy().into_owned());
+        let free_port = UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("a free local port")
+            .port();
+        let _port = EnvGuard::set("NEARDESK_NEARLINK_PORT", free_port.to_string());
+
+        let bait = UdpSocket::bind("127.0.0.1:0").expect("bait socket");
+        let peer = bait.local_addr().expect("bait address");
+        let budget = Duration::from_millis(500);
+        let mut probes = |punch_interval_ms: u64| -> usize {
+            write_layer(punch_interval_ms);
+            let bait = bait.try_clone().expect("bait clone");
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let counter = std::thread::spawn({
+                let count = count.clone();
+                let stop = stop.clone();
+                move || {
+                    bait.set_read_timeout(Some(Duration::from_millis(20))).ok();
+                    let mut buffer = [0u8; 64];
+                    while !stop.load(Ordering::SeqCst) {
+                        if bait.recv_from(&mut buffer).is_ok() {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            let identity = Identity::generate();
+            assert!(
+                dial_blocking(&[peer], &identity, None, budget).is_err(),
+                "a peer that never answers cannot produce a link"
+            );
+            stop.store(true, Ordering::SeqCst);
+            counter.join().expect("counter thread");
+            count.load(Ordering::SeqCst)
+        };
+
+        let fast = probes(40);
+        // The abandoned dialling thread must release the conventional port before the next attempt
+        // binds it; the remaining probe round plus the read timeout is well inside this.
+        std::thread::sleep(Duration::from_millis(900));
+        let slow = probes(400);
+        drop((_data, _port));
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert!(fast >= 6, "40 ms should send many probes within 500 ms, saw {fast}");
+        assert!(slow <= 3, "400 ms sends at most a couple, saw {slow}");
     }
 }

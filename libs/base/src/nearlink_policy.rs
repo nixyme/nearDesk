@@ -1,0 +1,82 @@
+//! The punch cadence this machine's strategy layer prescribes (task 23 ②).
+//!
+//! The strategy layer can tune `punch_interval_ms`, but until now only the nearlink SDK's own
+//! connection path read it: nearDesk dials the engine directly (`Link::connect`), which has the
+//! built-in interval compiled in. That made the parameter apply to every client except the one the
+//! product ships.
+//!
+//! Read per attempt, never cached. The layer files are the interface an agent or a person edits,
+//! and a cached copy would be a second source of truth for a value whose whole point is to take
+//! effect on the next attempt without a restart.
+
+use std::path::Path;
+use std::time::Duration;
+
+/// The cadence to dial with, resolved against this machine's current network.
+pub fn punch_interval() -> Duration {
+    punch_interval_from(&nearlink_strategy::layers_dir())
+}
+
+/// The resolution itself, with the layers directory passed in. A parameter rather than a hidden
+/// global so a test can point it at a scratch directory instead of moving the process-wide data
+/// directory that the rest of this crate's tests share.
+fn punch_interval_from(layers: &Path) -> Duration {
+    // The same environment the SDK resolves against: this machine's routable addresses, IPv6 not
+    // proven usable (nothing here has measured it), and no carrier guess. A report and the dial
+    // path that disagree here would apply different adaptations to the same machine.
+    let environment = nearlink_strategy::environment(
+        hbb_common::nearlink_engine::outbound_candidates(),
+        false,
+        None,
+    );
+    nearlink_strategy::load_strategy(
+        nearlink_strategy::StrategyParams::default(),
+        layers,
+        &environment,
+        &nearlink_strategy::now_iso8601(),
+    )
+    .params
+    .punch_interval()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("nearlink-policy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the scratch layer directory");
+        dir
+    }
+
+    fn write_layer(dir: &Path, id: &str, interval_ms: u64) {
+        let layer = format!(
+            r#"{{"version":1,"rules":[{{"id":"{id}","when":{{}},"params":{{"punch_interval_ms":{interval_ms}}},"why":"manual","source":"local_agent"}}]}}"#
+        );
+        std::fs::write(dir.join("10-test.json"), layer).expect("write the layer");
+    }
+
+    #[test]
+    fn the_cadence_follows_the_strategy_layer_and_is_read_per_attempt() {
+        let dir = scratch("cadence");
+        assert_eq!(
+            punch_interval_from(&dir),
+            nearlink_strategy::StrategyParams::default().punch_interval(),
+            "with no layers the built-in cadence must come through untouched"
+        );
+
+        write_layer(&dir, "tune-60", 60);
+        assert_eq!(punch_interval_from(&dir), Duration::from_millis(60));
+
+        // Rewriting the layer is what makes the change apply without a restart: the next attempt
+        // reads the file again instead of remembering the previous resolution.
+        write_layer(&dir, "tune-80", 80);
+        assert_eq!(punch_interval_from(&dir), Duration::from_millis(80));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
