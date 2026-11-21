@@ -7,21 +7,25 @@
 mod activity;
 mod disk;
 mod host;
+mod local_source;
 mod manifest;
 mod managed;
 mod plugin;
 mod poll;
+mod push;
 mod store;
 
 pub use activity::{ActivityGate, ActivityGuard, QuiescenceGuard};
 pub use disk::{atomic_write, checked_path, Lease};
 pub use host::{HostInstallation, HostPhase};
+pub use local_source::DirectorySource;
 pub use managed::{HostHealthChallenge, HostHealthReceipt, HostRequest, ManagedHost};
 pub use manifest::{
     sha256, Component, ComponentKind, FileEntry, Manifest, VerifiedRelease, MAX_MANIFEST_BYTES,
 };
 pub use plugin::{EncoderInput, EncoderPolicy, HotGeneration, HotSlot};
 pub use poll::PollPermit;
+pub use push::{mark_arrived, Arrival};
 pub use store::{Activation, Store};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
