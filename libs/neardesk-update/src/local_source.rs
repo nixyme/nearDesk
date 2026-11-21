@@ -239,6 +239,64 @@ mod tests {
         assert!(DirectorySource::from_verified(release, &dir.0).is_err());
     }
 
+    /// Acceptance, not a unit test: it needs a directory signed with the **pinned** key.
+    ///
+    /// Publish one with
+    /// `python 工具/update-server/publish.py <src> 1.5.33 --sequence 7 --kind strategy --root <dir>`
+    /// and point `NEARDESK_SIGNED_RELEASE_DIR` at it. Ignored by default so a checkout without
+    /// the signing key still runs green; `--ignored` runs it where the key exists.
+    #[test]
+    #[ignore = "acceptance: needs a release signed with the pinned key"]
+    fn a_real_signed_release_verifies_with_the_pinned_key_and_stages() {
+        let Some(dir) = std::env::var_os("NEARDESK_SIGNED_RELEASE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let source = DirectorySource::open(&dir, PLATFORM, now)
+            .expect("the published release must verify under the pinned key");
+        let sequence = source.release().manifest().sequence;
+        let version = source.release().manifest().version.clone();
+        let component = source.release().manifest().components[0].id.clone();
+
+        let store_dir = TempDir::new();
+        let store = Store::open(&store_dir.0).expect("writer store");
+        let staged = source.stage_into(&store).expect("stage");
+        assert!(staged.join(&component).join("layer.json").is_file());
+        assert!(sequence > 0 && !version.is_empty());
+
+        // The same release, this time through the push path: a staging copy is renamed into
+        // place and adopted, so S2 and S3 are both exercised against a real signature.
+        let work = TempDir::new();
+        let staging = work.0.join("staging");
+        copy_tree(&dir, &staging).expect("copy");
+        let arrived = work.0.join("arrived");
+        crate::mark_arrived(&staging, &arrived).expect("arrival");
+        let arrival = crate::Arrival::open(&arrived, PLATFORM, now).expect("arrival verifies");
+        let store_dir = TempDir::new();
+        let store = Store::open(&store_dir.0).expect("writer store");
+        let adopted = arrival.adopt(&store).expect("adopt");
+        assert_eq!(adopted.manifest().sequence, sequence);
+        assert_eq!(adopted.manifest().version, version);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_directory_stages_like_a_download() {
         let (dir, source, entry) = release_dir(b"staged payload");
