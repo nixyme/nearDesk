@@ -337,6 +337,11 @@ pub fn accept_blocking(
     };
     let (tx, rx) = std::sync::mpsc::channel::<ResultType<Link>>();
     let stop = Arc::new(AtomicBool::new(false));
+    // The controlled end is half of the punch, so the strategy layer's cadence has to reach this
+    // side too — otherwise the same network is probed at one rate when this machine dials and
+    // another when it is dialled (task 23 ②). Read per attempt, like the dialling side.
+    let punch_interval = base::nearlink_policy::punch_interval();
+    log::info!("nearLink: listening with the strategy layer's punch cadence {punch_interval:?}");
     let mut started = 0;
     for family in families {
         let probe: Vec<SocketAddr> = probe_targets
@@ -364,8 +369,15 @@ pub fn accept_blocking(
                 let stop = stop.clone();
                 move || stop.load(Ordering::SeqCst)
             };
-            let result = Link::accept_with_probe(socket, &identity, budget, &probe, &should_stop)
-                .map_err(|e| anyhow!("listening on the {family} family: {e}"));
+            let result = Link::accept_with_probe_cadence(
+                socket,
+                &identity,
+                budget,
+                &probe,
+                &should_stop,
+                punch_interval,
+            )
+            .map_err(|e| anyhow!("listening on the {family} family: {e}"));
             if result.is_ok() {
                 stop.store(true, Ordering::SeqCst);
             }
