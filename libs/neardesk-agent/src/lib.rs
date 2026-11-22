@@ -41,6 +41,9 @@ pub use release::ReleaseTools;
 pub use tools::Collection;
 type Stream = NearlinkStream<SessionLink>;
 
+/// How long a freshly established link may take to be answered by the peer's agent.
+const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct SessionLink(Session);
 impl PacketLink for SessionLink {
     fn send(&self, bytes: &[u8]) -> Result<(), String> {
@@ -175,6 +178,11 @@ enum Message {
     PutDone {
         release: String,
     },
+    /// Liveness of the file channel itself: answered by the peer's agent when it is serving
+    /// this session, so a caller can tell a usable session from a link that was handshaked and
+    /// dropped before it was installed.
+    Ping,
+    Pong,
     Ready {
         size: u64,
         offset: u64,
@@ -289,10 +297,34 @@ impl Remote {
             let mut stream =
                 NearlinkStream::open(SessionLink(session)).map_err(|e| e.to_string())?;
             stream.set_send_timeout(30_000);
+            let runtime = runtime()?;
+            // A completed handshake says the peer's SDK accepted a link, not that the peer's agent
+            // installed it as the session to serve: a listener releases a link it cannot own, and a
+            // caller reconnecting before the old session's watchdog has retired it is exactly that.
+            // A command sent into such a link is answered by nobody and waits out the whole
+            // deadline, so the link only counts once the other agent answers on it.
+            let ready = runtime.block_on(async {
+                tokio::time::timeout(SESSION_READY_TIMEOUT, async {
+                    send(&mut stream, &Message::Ping).await?;
+                    match receive(&mut stream).await? {
+                        Message::Pong => Ok(()),
+                        Message::Error { message } => Err(message),
+                        _ => Err("unexpected reply to the session handshake".to_owned()),
+                    }
+                })
+                .await
+                .map_err(|_| "peer accepted the link but its agent did not answer".to_owned())?
+            });
+            if let Err(error) = ready {
+                last_error = error;
+                connection.stop();
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             return Ok(PeerSession {
                 stream,
                 connection,
-                runtime: runtime()?,
+                runtime,
             });
         }
         Err(last_error)
@@ -444,6 +476,7 @@ pub fn serve_host(config: HostConfig, stop: &AtomicBool) -> Result<(), String> {
                     Ok(message) => message?,
                 };
                 match message {
+                    Message::Ping => send(&mut stream, &Message::Pong).await?,
                     Message::Call { request } => {
                         let response = if let Some(grants) = grants.clone() {
                             tokio::task::spawn_blocking(move || match grants.backends.dispatch(&request.domain, &request.op, &request.args) {
