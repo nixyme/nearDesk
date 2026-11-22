@@ -191,10 +191,10 @@ NearDesk.exe --agent mcp C:/NearDeskController/agent-controller.json
   `session` 在 Agent 构建时生成并固定；`args` 是脱敏摘要，路径只保留末尾名字，push 的逐 peer
   矩阵进 `peers_outcomes`。审计写失败不吞：动作结果 JSON 里给 `audit_error`，动作本身仍返回。
 - 未配置 `release` 时 push 没有审计目标，因此不写审计；配置后 push 也纳入审计。
-- **已知边界（如实）**：本机 `publish.py` 在 `--kind host` 时会先向 stdout 打印
-  `boundary gate: passed`，而工具要求 stdout 整段是一个 JSON 对象，所以 host 发布需经一个只输出
-  JSON 的包装器；`strategy`/`wasm-plugin` 分支只打印 JSON，可直接用 `python.exe` +
-  `publish_args=[publish.py]` 配置。
+- **发布器 stdout 契约**：工具要求 stdout 整段是一个 JSON 对象。仓库的 `工具/update-server/publish.py`
+  已按该契约输出（`boundary gate: passed` 等进度行走 stderr，stdout 只有最终 JSON），因此
+  `host`/`strategy`/`wasm-plugin` 三种发布都可直接用 `python.exe` + `publish_args=[publish.py]` 配置。
+  换用其它发布器时必须让它保持同样契约：stdout 只放一个 JSON 对象。
 
 ## 开发验证
 
