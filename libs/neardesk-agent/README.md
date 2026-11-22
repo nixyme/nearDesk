@@ -196,6 +196,15 @@ NearDesk.exe --agent mcp C:/NearDeskController/agent-controller.json
   `host`/`strategy`/`wasm-plugin` 三种发布都可直接用 `python.exe` + `publish_args=[publish.py]` 配置。
   换用其它发布器时必须让它保持同样契约：stdout 只放一个 JSON 对象。
 
+### 文件通道会话语义（2026-11-22）
+
+- 一次成功 handshake 只代表对端 SDK 接受了链路，不代表对端 agent 已把它装成正在服务的 session；
+  文件通道因此有 app 级 `Ping`/`Pong`：`Remote::connect` 开流后先 Ping，等对端 agent 应答才返回，
+  否则在 connect deadline 内重拨（此时未发出任何命令，重试安全）。
+- 大文件传输不再被监听端 watchdog 误杀：根因与修复见任务31 的 2026-11-22 进度记录（输家 family 线程
+  曾清掉赢家线程安装的共享 session）；`tests/transfer_stall.rs` 钉住「越过 watchdog 窗口后再传 3 MiB」。
+- 兼容性：`Ping`/`Pong` 是新 wire frame，旧 agent 二进制会把它当非法帧（agent 协议尚无版本兼容承诺）。
+
 ## 开发验证
 
 ```bash
