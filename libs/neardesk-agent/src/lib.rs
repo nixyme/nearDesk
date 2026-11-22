@@ -14,8 +14,10 @@ mod release;
 #[allow(dead_code)]
 #[path = "../../hbb_common/src/nearlink_stream.rs"]
 mod reliable;
+mod rollout;
 mod tools;
 mod transfer;
+mod update_state;
 
 use nearlink_fleet::{
     access::parse_public_key,
@@ -479,9 +481,18 @@ pub fn serve_host(config: HostConfig, stop: &AtomicBool) -> Result<(), String> {
                     Message::Ping => send(&mut stream, &Message::Pong).await?,
                     Message::Call { request } => {
                         let response = if let Some(grants) = grants.clone() {
-                            tokio::task::spawn_blocking(move || match grants.backends.dispatch(&request.domain, &request.op, &request.args) {
-                                Ok(data) => Response::success(data), Err(e) => Response::failure(e),
-                            }).await.map_err(|e| e.to_string())?
+                            if request.domain == "update" {
+                                // Reading this machine's update state is not a grantable fleet
+                                // capability: like a push, it is available to any controller paired
+                                // with this host, and it only reads local files.
+                                let base = identity_dir.clone();
+                                tokio::task::spawn_blocking(move || update_state::respond(&base, &request))
+                                    .await.map_err(|e| e.to_string())?
+                            } else {
+                                tokio::task::spawn_blocking(move || match grants.backends.dispatch(&request.domain, &request.op, &request.args) {
+                                    Ok(data) => Response::success(data), Err(e) => Response::failure(e),
+                                }).await.map_err(|e| e.to_string())?
+                            }
                         } else { Response::error("unauthorized_peer", "controller has no grant on this host") };
                         send(&mut stream, &Message::Reply { response }).await?;
                     }

@@ -1,12 +1,18 @@
 use crate::{
     files::Landing,
     release::{self, BuildRequest, ReleaseRuntime, SignRequest, StatusRequest},
+    rollout::{self, FleetDeployer},
     transfer, Remote,
 };
-use nearlink_fleet::{agent::AgentTools, FleetLink, Request};
+use nearlink_fleet::{agent::AgentTools, CallError, FleetLink, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const MAX_PEERS: usize = 32;
 
@@ -28,6 +34,9 @@ fn command_timeout() -> u64 {
 }
 fn transfer_timeout() -> u64 {
     300_000
+}
+fn state_timeout() -> u64 {
+    30_000
 }
 fn max_bytes() -> u64 {
     4 * 1024 * 1024 * 1024
@@ -63,6 +72,28 @@ struct PushRelease {
     peers: Vec<String>,
     /// Absolute path of a locally signed release directory (manifest.json + objects/<sha256>).
     release: PathBuf,
+    #[serde(default = "transfer_timeout")]
+    timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStateQuery {
+    peers: Vec<String>,
+    #[serde(default = "state_timeout")]
+    timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolloutRequest {
+    peers: Vec<String>,
+    /// Absolute path of a locally signed release directory (manifest.json + objects/<sha256>).
+    release: PathBuf,
+    /// The machine that goes first; defaults to the first entry of peers.
+    canary: Option<String>,
+    /// Groups after the canary, in order; defaults to one wave with every remaining peer.
+    waves: Option<Vec<Vec<String>>>,
     #[serde(default = "transfer_timeout")]
     timeout_ms: u64,
 }
@@ -242,6 +273,143 @@ impl FileTools {
         Ok(result)
     }
 
+    /// Reads each named peer's update state and reports one row per peer.
+    ///
+    /// This is a read-only matrix: a peer that is down, refuses the request, or has no update
+    /// store is a row, not a tool error that would hide the other peers.
+    fn update_state(&self, args: UpdateStateQuery) -> Result<Value, String> {
+        if args.peers.is_empty()
+            || args.peers.len() > MAX_PEERS
+            || args.peers.iter().any(String::is_empty)
+        {
+            return Err(format!(
+                "peers must contain 1..{MAX_PEERS} explicit device names"
+            ));
+        }
+        if !(100..=600_000).contains(&args.timeout_ms) {
+            return Err("timeout_ms must be between 100 and 600000".into());
+        }
+        let timeout = Duration::from_millis(args.timeout_ms);
+        let mut requested: Vec<&String> = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut succeeded = 0usize;
+        for peer in &args.peers {
+            if requested.contains(&peer) {
+                continue;
+            }
+            requested.push(peer);
+            let row = match self.peers.get(peer) {
+                None => json!({"peer": peer, "status": "not_registered", "elapsed_ms": 0}),
+                Some(remote) => {
+                    let started = Instant::now();
+                    let mut row = match remote
+                        .call(&Request::new("update", "state", Value::Null), timeout)
+                    {
+                        Ok(response) if response.ok => {
+                            succeeded += 1;
+                            json!({"peer": peer, "status": "ok",
+                                "state": response.data.unwrap_or(Value::Null)})
+                        }
+                        Ok(response) => json!({"peer": peer, "status": "remote_error",
+                            "error": response.error.map(|error| json!({
+                                "code": error.code, "message": error.message,
+                            })).unwrap_or_else(|| json!({
+                                "code": "internal",
+                                "message": "the peer reported failure without a code",
+                            }))}),
+                        Err(CallError::Timeout) => json!({"peer": peer, "status": "timeout"}),
+                        Err(CallError::Link(detail)) => {
+                            json!({"peer": peer, "status": "unreachable", "detail": detail})
+                        }
+                        Err(CallError::Protocol(detail)) => json!({"peer": peer,
+                            "status": "unreachable", "detail": format!("protocol: {detail}")}),
+                    };
+                    row["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+                    row
+                }
+            };
+            outcomes.push(row);
+        }
+        let failed = outcomes.len() - succeeded;
+        Ok(json!({"outcomes": outcomes, "succeeded": succeeded, "failed": failed}))
+    }
+
+    /// Deploys one release with the fleet's canary/wave policy and returns its report verbatim.
+    ///
+    /// Only parameter and local release-directory errors are tool errors. A machine that cannot
+    /// take the release or does not run it afterwards is a report row, so one bad gate cannot hide
+    /// whether the other machines were reached (they are recorded as not attempted).
+    fn rollout(&self, request: RolloutRequest) -> Result<Value, String> {
+        if request.peers.is_empty()
+            || request.peers.len() > MAX_PEERS
+            || request.peers.iter().any(String::is_empty)
+        {
+            return Err(format!(
+                "peers must contain 1..{MAX_PEERS} explicit device names"
+            ));
+        }
+        if !(100..=600_000).contains(&request.timeout_ms) {
+            return Err("timeout_ms must be between 100 and 600000".into());
+        }
+        let plan = rollout::plan(
+            request.peers.clone(),
+            request.canary.clone(),
+            request.waves.clone(),
+        )?;
+        let (release, files) = transfer::release_files(&request.release)
+            .map_err(|error| format!("release: {error}"))?;
+        let (version, sequence) = rollout::release_identity(&request.release)?;
+        let deployer = Arc::new(FleetDeployer::new(
+            self.peers.clone(),
+            release.clone(),
+            files,
+            version.clone(),
+            sequence,
+            Duration::from_millis(request.timeout_ms),
+        ));
+        let report = rollout::run(&plan, deployer, rollout::ROLLOUT_CONCURRENCY);
+        let mut result = report.to_json();
+        let audited_args = json!({
+            "peers": &request.peers,
+            "release": &release,
+            "canary": &plan.canary,
+            "waves": &plan.waves,
+            "timeout_ms": request.timeout_ms,
+        });
+        let outcome = match report.stopped_at {
+            None => json!({"ok": true}),
+            Some(stage) => json!({
+                "ok": false,
+                "error": format!(
+                    "rollout stopped at {}: {} of {} attempted peer(s) failed",
+                    stage.label(),
+                    report.failed().len(),
+                    report.attempts().len(),
+                ),
+            }),
+        };
+        let peers_outcomes: Vec<Value> = report
+            .attempts()
+            .iter()
+            .map(|attempt| attempt.to_json())
+            .collect();
+        let release_identity = json!({
+            "name": &release,
+            "version": &version,
+            "sequence": sequence,
+        });
+        if let Some(audit_error) = self.audit(
+            "rollout",
+            audited_args,
+            outcome,
+            release_identity,
+            Some(json!(peers_outcomes)),
+        ) {
+            result["audit_error"] = json!(audit_error);
+        }
+        Ok(result)
+    }
+
     fn release_tools(&self) -> Result<&ReleaseRuntime, String> {
         self.release.as_ref().ok_or_else(|| {
             "not_configured: release tooling is not configured in this controller".to_owned()
@@ -367,6 +535,17 @@ impl AgentTools for FileTools {
             "release":{"type":"string","description":"Absolute path of a local signed release directory; manifest.json and objects/<sha256> are copied byte for byte."},
             "timeout_ms":{"type":"integer","minimum":100,"maximum":600000},
         });
+        let update_state = json!({
+            "peers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_PEERS},
+            "timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":30000},
+        });
+        let rollout = json!({
+            "peers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_PEERS},
+            "release":{"type":"string","description":"Absolute path of a local signed release directory; manifest.json and objects/<sha256> are pushed byte for byte."},
+            "canary":{"type":"string","description":"Peer that goes first; defaults to the first entry of peers."},
+            "waves":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"Groups after the canary, in order. Defaults to one wave with every remaining peer; explicit waves must cover each remaining peer exactly once."},
+            "timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":300000,"description":"Per-peer budget for the push and the wait for that machine to report running the release."},
+        });
         let sign = json!({
             "source":{"type":"string","description":"Local path handed to the publisher unchanged."},
             "version":{"type":"string"},
@@ -387,6 +566,10 @@ impl AgentTools for FileTools {
                 "inputSchema":{"type":"object","properties":collection,"required":["peer","collection","destination"],"additionalProperties":false}}),
             json!({"name":"fleet_push_release","description":"Copy a locally signed release directory (manifest.json + objects/<sha256>) into the updates-incoming inbox of each selected peer over the authenticated direct stream. The receiver verifies every file's SHA-256, refuses a release that is already there, and renames the release into place only after every file arrived. This tool neither signs nor verifies: trust comes from the publisher signature the receiver checks, not from the transfer channel. Returns one row per peer; inspect arrived on each row instead of assuming the whole call succeeded. When release tooling is configured, every push is also appended to the local release audit log with the peer matrix; an append failure is reported as audit_error and does not change the push result.",
                 "inputSchema":{"type":"object","properties":push,"required":["peers","release"],"additionalProperties":false}}),
+            json!({"name":"fleet_update_state","description":"Read each selected peer's local update state: whether its update store is present, the active and staged release identity (sequence/digest, plus version when the stored signed manifest can be read), the runtime receipts that name a running release, and the directories waiting in updates-incoming or retired into accepted/rejected. The paths come from files next to that peer's agent identity; a missing store is not_configured and an unreadable file is unknown/null, never a guess. Every peer is a row, including an unknown name; this tool installs and changes nothing.",
+                "inputSchema":{"type":"object","properties":update_state,"required":["peers"],"additionalProperties":false}}),
+            json!({"name":"fleet_rollout","description":"Deploy one local signed release directory with the fleet's staged policy: the canary peer first, then waves in order, stopping at the first machine that does not end up running the release. deploy is the same push into updates-incoming as fleet_push_release; verify asks the machine for its update state and waits within the per-peer budget for a runtime receipt naming the release, because the client switches over asynchronously. Installed-but-not-running is a failure, never a success. Returns the orchestration report JSON directly: completed, stopped_at, attempted/succeeded/failed, not_attempted, and one stage row per group with each peer's installed and running versions or error. Peer failures stay in the report; only argument or local release-directory errors fail the tool. When release tooling is configured, the whole action is appended to the local release audit log (action=rollout) with every peer row.",
+                "inputSchema":{"type":"object","properties":rollout,"required":["peers","release"],"additionalProperties":false}}),
             json!({"name":"fleet_release_sign","description":"Sign and publish one release component by running the configured local publisher with an argument vector; the agent never reads key material and never builds a shell command line. For kind=host the publisher itself runs the host boundary gate before signing: this tool neither performs nor skips that gate. The publisher's stdout must be exactly one JSON object, which becomes the tool result; a publisher refusal is an error with its stderr tail. A timeout means completion is unknown, so inspect the publication root before retrying. Reports not_configured without release.publish_program.",
                 "inputSchema":{"type":"object","properties":sign,"required":["source","version","sequence","kind"],"additionalProperties":false}}),
             json!({"name":"fleet_release_build","description":"Build a release with the configured local build program and return its JSON result. timeout_ms is capped at 600000 because that is the MCP call limit, while a full host build normally takes longer: a timeout is reported honestly and the processes the build started may keep running, so inspect before retrying. Reports not_configured without release.build_program.",
@@ -412,6 +595,16 @@ impl AgentTools for FileTools {
                 serde_json::from_value(args.clone())
                     .map_err(|e| e.to_string())
                     .and_then(|args| self.push(args)),
+            ),
+            "fleet_update_state" => Some(
+                serde_json::from_value(args.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|args| self.update_state(args)),
+            ),
+            "fleet_rollout" => Some(
+                serde_json::from_value(args.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|args| self.rollout(args)),
             ),
             "fleet_release_sign" => Some(
                 serde_json::from_value(args.clone())

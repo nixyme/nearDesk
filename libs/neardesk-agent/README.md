@@ -196,6 +196,103 @@ NearDesk.exe --agent mcp C:/NearDeskController/agent-controller.json
   `host`/`strategy`/`wasm-plugin` 三种发布都可直接用 `python.exe` + `publish_args=[publish.py]` 配置。
   换用其它发布器时必须让它保持同样契约：stdout 只放一个 JSON 对象。
 
+### 逐机更新状态查询（任务31 S5）
+
+`fleet_update_state {peers, timeout_ms?}` 只读查询指定机器**本机**的更新状态，逐机一行；
+未知 peer 是 `not_registered` 行而不是整体错误。数据只来自 peer 身份文件所在目录
+（正式客户端就是它的配置目录，与接收 push 的 `updates-incoming` 同目录）的真实文件，
+读不到就报状态，不猜：
+
+```json
+{"peers":["laptop"], "timeout_ms":30000}
+```
+
+每行 `state`（`status` 为 `ok` 时）：
+
+- `base`：读取所用的目录。
+- `store`：`path`、`status`（`present` / `not_configured`（目录不存在） /
+  `unknown`（有文件读不了））、`active`、`staged`。指针对象为
+  `{sequence, digest, directory, version}`；`version` 只在能从
+  `releases/<sequence>-<digest>/manifest.json` 的 payload 读到且 sequence 对得上时给出
+  （store 只会把验签过的发布存进来，但本读取器**不重新验签**），否则**明确为 null**。
+  `unknown` 时带 `error`。
+- `runtime`：`status`（`present` / `absent` / `unknown`）、`paths`（检查过的目录：
+  store 根与 `updates-runtime`，writer 与 follower 进程写的位置不同）、`receipts`
+  （`runtime-<pid>.json` 运行回执的真实字段：`pid`/`host_version`/`sequence`/
+  `release_version`/`component_version`/`activated_unix`）；解析不了的文件单独进 `error`。
+- `inbox`：`path`、`status`（`present` / `absent` / `unknown`）、
+  `pending`（还在等 worker 扫描的目录名）、`accepted` / `rejected`
+  （已判定的目录名 + `verdict.txt` 内容）。
+
+行状态沿用 fleet 分类：`ok` / `remote_error`（peer 明确拒绝，如旧版 agent 回
+`unsupported_domain`，`error.code` 可分支）/ `unreachable`（链路或截止时间）/
+`timeout` / `not_registered`。该工具不安装、不改动任何东西。
+
+与 push 一样，读取状态只要求该 controller 已与本机配对，不需要 policy 里额外授权
+（`update` 域不是可授权的 fleet 能力，也不会出现在 `Policy` 中）。状态是 **peer 本机文件的自述**：
+被攻破的 peer 可以伪造自己的上报——这与任何远程健康报告一样，本工具提供的是"它说自己怎么样"，
+不是远端证明。
+
+### 分波升级 `fleet_rollout`（任务31 S5）
+
+`fleet_rollout {peers, release, canary?, waves?, timeout_ms?}` 走 `nearlink-fleet` 的 S1
+编排：canary 先行 → 波次按顺序 → 第一道门禁失败即停，后续 peer 记 `not_attempted`。
+返回值**就是** `RolloutReport::to_json()`：
+
+```json
+{"peers":["laptop","desktop","bench"],
+ "release":"C:/NearDeskController/releases/release-1.5.34",
+ "timeout_ms":300000}
+```
+
+- `peers` 必须唯一；`canary` 缺省为 `peers` 第一台；`waves` 缺省为剩余 peer 一波。
+  显式 `waves` 必须按顺序覆盖 canary 之外的**每一台恰好一次**；漏、重、含 canary
+  都会在接触任何机器之前报参数错误。
+- `deploy(peer)` = 复用 `fleet_push_release` 的上传路径把发布目录推进该 peer 的
+  `updates-incoming`。推送前先读一次状态：该发布已在 `pending`/`accepted` 时不重复推送，
+  直接算"已到达"（重跑同一轮不会退化成 deploy 失败）；"已到达"本身**不算**健康，是否成功
+  仍由 verify 决定；状态读不到时仍正常推送。
+- `verify(peer)` = 通过 `update.state` 读该 peer 状态，等待 `runtime` 回执中
+  `sequence` 与 `release_version` 同时等于本次发布；`timeout_ms` 是**每台机器**
+  "上传 + 等待换装确认"的总预算（不是整轮总时长）。客户端异步换装，所以：
+  **装上了但还没跑新版本 → 失败**；等不到回执 → 如实失败，`health_error` 里带最后一次
+  观察到的 store/active/staged/runtime 回执数与 inbox 摘要。`inbox.rejected` 出现该发布时
+  立即失败并带上 `verdict`。
+- verify 的目标 version/sequence 取自本机发布目录 `manifest.json` 的 payload（仅供比对；
+  **不改变信任**：验签仍由收侧钉死公钥完成，工具既不签名也不替代验签）。
+- 返回（`RolloutReport` 原样）：`completed`、`stopped_at`（`canary`/`wave-N`/null）、
+  `attempted`、`succeeded`、`failed`、`not_attempted`、`stages[]`；每个 stage
+  有 `stage`/`passed`/`rows[]`，每 row 有 `peer`/`status`/`elapsed_ms`/
+  `installed`/`running` 或 `deploy_error`/`health_error`。
+- 只有参数错误或**本机**发布目录错误（不存在、无 `manifest.json`、签名 envelope 里没有
+  version/sequence）才是工具错误；peer 不可达、拒收、未换装都进 report 行，不影响其它行。
+- 配置了 `release` 时整轮追加一行审计：`action=rollout`，
+  `args={peers, release(目录名), canary, waves, timeout_ms}`，
+  `outcome={ok, error?}`，`release={name, version, sequence}`，逐 peer 结果进
+  `peers_outcomes`；审计写失败给 `audit_error`，不影响 report。
+
+**已知边界（如实）**：
+
+1. 状态读取只覆盖**每用户配置目录**形态：`<身份目录>/updates`（`Config::path("updates")`）、
+   `<身份目录>/updates-runtime`、`<身份目录>/updates-incoming`。**managed 安装**
+   （安装目录下 `.neardesk-update/` 纳管）的 store 在安装目录里，本工具读不到 ⇒ 报
+   `not_configured`，不去猜、也不伪造；这类安装上的宿主换装无法由本工具验证，
+   `verify` 会如实失败。
+2. 运行回执只由**热组件**（L1 策略/Wasm，`record_runtime` 写 `runtime-<pid>.json`）与
+   持有 store 的 writer 进程写；只有 `active.json`、没有任何运行回执的机器不会被算健康。
+   宿主级换装的权威状态在 managed 安装状态里，本工具不读（同上一条）。
+3. 对端自动更新关闭，或更新 worker 未运行时，发布只留在 `updates-incoming`；`verify`
+   等满预算后失败——这是正确结果，不是工具缺陷。
+4. 运行回执按 `sequence` **且** `release_version` 匹配本次发布：同一 version 换 sequence
+   的旧回执不会被误认为新版本。
+5. 旧版 peer agent 没有 `update` 域，会返回 `unsupported_domain`（行状态
+   `remote_error`）；agent 协议尚无版本兼容承诺，机群升级前需统一 agent 版本。
+6. 状态是 peer 自述（见上）：被攻破的 peer 可以谎报 active/回执。rollout 的门禁可防止
+   "没装就算成功"，但不提供"peer 真的换了代码"的密码学远端证明；发布链的信任仍来自
+   收侧钉死公钥验签（任务31 S2/S3）。
+7. `deploy` 先读一次状态：已到达的发布（重跑同一轮）不再重复推送，直接算"已到达"，
+   随后 verify 才决定是否健康；状态读不到时仍会正常推送。
+
 ### 文件通道会话语义（2026-11-22）
 
 - 一次成功 handshake 只代表对端 SDK 接受了链路，不代表对端 agent 已把它装成正在服务的 session；
