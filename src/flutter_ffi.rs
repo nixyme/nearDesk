@@ -164,6 +164,7 @@ pub fn session_add_sync(
         password,
         is_shared_password,
         conn_token,
+        None,
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.
@@ -265,6 +266,11 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 
 pub fn session_close(session_id: SessionID) {
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(forward) = session.lc.write().unwrap().ssh_forward.as_mut() {
+            forward.active = false;
+            forward.listener.take();
+        }
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -804,6 +810,12 @@ pub fn session_remove_all_empty_dirs(
 pub fn session_cancel_job(session_id: SessionID, act_id: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.cancel_job(act_id);
+    }
+}
+
+pub fn session_pause_job(session_id: SessionID, act_id: i32) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.pause_job(act_id);
     }
 }
 
@@ -1633,6 +1645,7 @@ pub fn main_load_fav_peers() {
                             hostname: d.hostname.clone(),
                             platform: d.platform.clone(),
                         },
+                        options: crate::peer_history::discovered_options(d.ip_mac.keys().map(String::as_str)),
                         ..Default::default()
                     },
                 )
@@ -1914,6 +1927,8 @@ pub fn main_device_name(name: String) {
 }
 
 pub fn main_remove_peer(id: String) {
+    #[cfg(windows)]
+    crate::agent_bridge::ssh_trust::forget_local(&id);
     PeerConfig::remove(&id);
 }
 
@@ -2760,7 +2775,23 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
-    if key == "is-printer-installed" {
+    if key == "workspace-sync-folders" { return crate::sync::workspace::read_sync_folders(); }
+    if key == "local-ssh-profiles" { return crate::agent_bridge::ssh_trust::local_profiles(); }
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    if let Some(args) = key.strip_prefix("contact-ssh-plan:") {
+        return crate::agent_bridge::ssh::query(args);
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    if key == "neardesk-mcp-registration" { return crate::agent_bridge::registration::prepare(); }
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    if let Some(reply) = crate::agent_bridge::diagnostics::query(&key) { return reply; }
+    if let Some(reply) = crate::conversation::lan_chat::query(&key) { return reply; }
+    if let Some(reply) = crate::contact_access::ui_request(&key) { return reply; }
+    if let Some(reply) = crate::conversation::contacts::query(&key) { return reply; }
+    if key == "quick-inbox-directory" {
+        let configured = get_option(base::config::keys::OPTION_QUICK_RECEIVE_DIRECTORY);
+        return if configured.is_empty() { base::fs::get_string(&base::fs::inbox_dir()) } else { configured };
+    } else if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
             return match remote_printer::is_rd_printer_installed(&get_app_name()) {
@@ -2857,6 +2888,17 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "workspace-sync-folders" {
+        if let Err(error) = crate::sync::workspace::write_sync_folders(&_value) {
+            log::warn!("store sync folder records: {error:#}");
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if _key == "neardesk-window-launch-result" {
+        crate::agent_bridge::operations::window_result(&_value);
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
@@ -3008,7 +3050,52 @@ pub fn session_get_common(
     key: String,
     #[allow(unused_variables)] param: String,
 ) -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "prepare-ssh-forward" {
+        let result = (|| -> hbb_common::ResultType<u16> {
+            let (peer, preferred, remote): (String, u16, u16) = serde_json::from_str(&param)?;
+            let session = session_add(&session_id, &peer, false, false, true, false, false,
+                "", false, String::new(), false, None, Some((preferred, remote)))?;
+            let lc = session.lc.read().unwrap();
+            let listener = lc.ssh_forward.as_ref().ok_or_else(|| hbb_common::anyhow::anyhow!("SSH listener unavailable"))?;
+            Ok(listener.local_port)
+        })();
+        return Some(match result {
+            Ok(port) => serde_json::json!({"port": port}),
+            Err(err) => serde_json::json!({"error": err.to_string()}),
+        }.to_string());
+    }
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if key == "ssh-forward-active" {
+            return Some(s.lc.read().unwrap().ssh_forward.as_ref().is_some_and(|f| f.active).to_string());
+        }
+        if key == "pair-contact-password" {
+            let mut handler = s.lc.write().unwrap();
+            let revision = handler.load_config().password_revision().map(str::to_owned);
+            return Some(handler.set_pairing_password(param, revision).to_string());
+        }
+        if key == "terminal-profiles-supported" {
+            return Some(s.supports_terminal_profiles().to_string());
+        }
+        if key == "terminal-open-profile" {
+            return Some(match s.open_profiled_terminal(&param) {
+                Ok(()) => serde_json::json!({"ok":true}),
+                Err(error) => serde_json::json!({"error":error}),
+            }.to_string());
+        }
+        if key == "workspace-sync" {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let progress = std::sync::Arc::new(crate::sync::progress::TransferProgress::default());
+            let sender = s.sender.read().unwrap().clone();
+            if sender.is_none_or(|sender| sender.send(crate::client::Data::SyncWorkspace(param, tx, progress.clone())).is_err()) {
+                return Some(serde_json::json!({"error":"file connection is closed"}).to_string());
+            }
+            return Some(progress.wait(rx, |upload, download, staged, total| {
+                s.push_event_to("workspace_sync_speed", &[("upload", Some(upload)), ("download", Some(download)),
+                    ("staged_bytes", Some(staged)), ("total_bytes", total)], &[&session_id]);
+            }));
+        }
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
         } else {

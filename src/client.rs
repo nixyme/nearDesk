@@ -20,6 +20,7 @@ use std::{
     ops::Deref,
     str::FromStr,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex, RwLock,
     },
@@ -78,7 +79,7 @@ use base::{
 pub use helper::*;
 use scrap::{
     codec::Decoder,
-    record::{Recorder, RecorderContext},
+    record::{AsyncRecorder as Recorder, RecorderContext},
     CodecFormat, ImageFormat, ImageRgb, ImageTexture,
 };
 
@@ -102,6 +103,8 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+mod transfer_rate;
+mod udp_mapping;
 mod ipv6_priority;
 mod connection_status;
 pub mod screenshot;
@@ -352,7 +355,7 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// enabled-but-unavailable transports must not silently enable a disabled TCP transport.
-fn tcp_punch_allowed() -> bool {
+pub(crate) fn tcp_punch_allowed() -> bool {
     crate::get_tcp_punch_enabled()
         || !(crate::get_udp_punch_enabled()
             || crate::get_ipv6_punch_enabled()
@@ -393,6 +396,8 @@ impl Client {
             }
             Ok(x) => {
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
+                interface.get_lch().write().unwrap().ssh_verified_key =
+                    x.0.0.is_secured().then(|| x.0.2.clone()).flatten();
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
                     let direct = x.0 .1;
@@ -429,6 +434,12 @@ impl Client {
             bail!("Incoming only mode");
         }
         crate::connection_policy::require_direct(Config::is_proxy(), interface.is_policy_relay())?;
+        #[cfg(windows)]
+        if !interface.is_force_relay() && interface.get_lch().read().unwrap().other_server.is_none() {
+            if let Some((stream, pin, kind)) = crate::agent_bridge::standby::take(peer).await {
+                return Ok(((stream, true, Some(pin), None, kind), (0, String::new()), false));
+            }
+        }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -494,14 +505,13 @@ impl Client {
         // Shared state for UDP NAT test result
         if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for(&rendezvous_server).await {
-                let udp_port = Arc::new(Mutex::new(0));
-                let up_cloned = udp_port.clone();
+                let (port_tx, port_rx) = tokio::sync::watch::channel(0);
                 let socket_cloned = socket.clone();
                 let func = async move {
-                    allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
+                    allow_err!(test_udp_uat(socket_cloned, addr, port_tx, stop_udp_rx).await);
                 };
                 tokio::spawn(func);
-                (Some(socket), Some(udp_port))
+                (Some(socket), Some(port_rx))
             } else {
                 (None, None)
             }
@@ -536,14 +546,17 @@ impl Client {
             && !interface.is_force_relay()
             && !Config::is_proxy();
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let has_udp = udp.0.is_some();
+        let peer_ipv6_candidate = AtomicBool::new(false);
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
             token.to_owned(),
             conn_type,
             interface.clone(),
-            udp.clone(),
+            udp,
             Some(stop_udp_tx),
+            &peer_ipv6_candidate,
             ipv6,
             webrtc_offerer,
             rendezvous_server.clone(),
@@ -554,7 +567,7 @@ impl Client {
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
         if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer && !prefer_ipv6)
+            || (!has_udp && !has_webrtc_offerer && !prefer_ipv6)
             || !tcp_punch_allowed()
         {
             return fut.await;
@@ -572,6 +585,7 @@ impl Client {
             interface,
             (None, None),
             None,
+            &peer_ipv6_candidate,
             None,
             None,
             rendezvous_server,
@@ -583,7 +597,8 @@ impl Client {
             return ipv6_priority::race_session(
                 vec![preferred_fut, fallback_fut],
                 Self::relay_fallback_delay_ms(),
-                |result| (result.0 .4, result.0 .1),
+                &peer_ipv6_candidate,
+                |result| ipv6_priority::Priority::for_stream(&result.0 .0, result.0 .4, result.0 .1),
             )
             .await;
         }
@@ -597,10 +612,8 @@ impl Client {
             .await;
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        let (connected, _) = select_ok(connect_futures).await?;
+        Ok(connected)
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -662,9 +675,7 @@ impl Client {
     /// udp_port stayed 0, and UDP punch never ran on such networks. The wait still exits the instant the port
     /// arrives, so a genuinely nearby server (LAN hbbs) pays nothing; only UDP-dead networks
     /// wait out the full grace, and only on this round — the pure-TCP fallback round never
-    /// waits. Sized as a ceiling on real-world rendezvous RTTs plus one 20ms retransmit
-    /// (intercontinental ~300ms); paths slower than that lose UDP punch under a proxy, which
-    /// is today's behavior, not a regression.
+    /// waits. A later UDP reply can still update an unanswered first punch request.
     const UDP_NAT_TEST_GRACE: Duration = Duration::from_millis(400);
 
     /// Below this, the measured TCP connect time is not a believable WAN round trip — it was
@@ -803,8 +814,12 @@ impl Client {
         token: String,
         conn_type: ConnType,
         interface: impl Interface,
-        mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<u16>>>),
-        stop_udp_tx: Option<oneshot::Sender<()>>,
+        mut udp: (
+            Option<Arc<UdpSocket>>,
+            Option<tokio::sync::watch::Receiver<u16>>,
+        ),
+        mut stop_udp_tx: Option<oneshot::Sender<()>>,
+        peer_ipv6_candidate: &AtomicBool,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
         webrtc_offerer: Option<WebRTCStream>,
         mut rendezvous_server: String,
@@ -866,8 +881,7 @@ impl Client {
             secure_tcp(&mut socket, &key)
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
-        } else if let Some(udp) = udp.1.as_ref() {
-            let tm = Instant::now();
+        } else if let Some(port) = udp.1.as_mut() {
             // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
             // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
             // handshake, not the server), so fall back to the flat grace; otherwise trust it.
@@ -876,15 +890,8 @@ impl Client {
             } else {
                 rtt / 2
             };
-            loop {
-                let port = *udp.lock().unwrap();
-                if port > 0 {
-                    break;
-                }
-                if tm.elapsed() > udp_nat_wait {
-                    break;
-                }
-                hbb_common::sleep(0.001).await;
+            if *port.borrow_and_update() == 0 {
+                let _ = tokio::time::timeout(udp_nat_wait, port.changed()).await;
             }
         }
         // Pick up a cold-cache probe that finished during the rendezvous/NAT work.
@@ -895,52 +902,34 @@ impl Client {
             && !interface.is_force_relay()
             && !Config::is_proxy()
         {
-            ipv6 = crate::wait_for_ipv6_socket().await;
+            // A cold STUN lookup must not delay the request carrying the IPv4 port or ICE offer.
+            ipv6 = if udp.0.is_some() || webrtc_offerer.is_some() {
+                crate::get_ipv6_socket().await
+            } else {
+                crate::wait_for_ipv6_socket().await
+            };
         }
-        // Stop UDP NAT test task if still running
-        stop_udp_tx.map(|tx| tx.send(()));
-        let mut msg_out = RendezvousMessage::new();
         let mut ipv6 = ipv6
             .take()
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
-        let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
-        let webrtc_sdp_offer = webrtc_offerer
-            .as_ref()
-            .and_then(|g| g.stream())
-            .map(|stream| stream.local_endpoint().to_owned())
-            .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
-        // Every direct transport this round carries, not one of them: a round can carry several
-        // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
-        // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
-        // it is what a round with nothing to punch with can still end as.
-        let mut transports = Vec::new();
+        let udp_nat_port = udp.1.as_mut().map_or(0, |port| *port.borrow_and_update());
         if udp_nat_port > 0 {
-            transports.push(TransportKind::Udp.label());
+            udp.1 = None;
         }
-        if allow_tcp_punch {
-            transports.push(TransportKind::Tcp.label());
-        }
-        if ipv6.1.is_some() {
-            transports.push(TransportKind::Ipv6.label());
-        }
-        if !webrtc_sdp_offer.is_empty() {
-            transports.push(TransportKind::WebRtc.label());
-        }
-        let punch_type = if transports.is_empty() {
-            "Relay".to_owned()
-        } else {
-            transports.join("+")
+        let webrtc_sdp_offer = match webrtc_offerer.as_ref().and_then(|guard| guard.stream()) {
+            Some(stream) => stream.rendezvous_endpoint().await.to_owned(),
+            None => String::new(),
         };
-        msg_out.set_punch_hole_request(PunchHoleRequest {
+        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let mut request = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
             licence_key: key.to_owned(),
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
-            udp_port: udp_nat_port as _,
+            udp_port: i32::from(udp_nat_port),
             force_relay: interface.is_force_relay(),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
@@ -949,7 +938,7 @@ impl Client {
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
             ..Default::default()
-        });
+        };
         let webrtc_session_key = webrtc_offerer
             .as_ref()
             .and_then(|guard| guard.stream())
@@ -958,31 +947,34 @@ impl Client {
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
         'punch_attempts: for i in 1..=3 {
+            if i == 2 {
+                // The initial signal may proceed immediately. Extend mapping discovery only
+                // through its first unanswered round, and preserve a port arriving at the deadline.
+                if let Some(port) = udp.1.take() {
+                    request.udp_port = i32::from(*port.borrow());
+                }
+                drop(stop_udp_tx.take());
+            }
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
-                punch_type,
+                udp_mapping::punch_type(&request, allow_tcp_punch),
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
+            udp_mapping::send_request(&mut socket, &request).await?;
             // below timeout should not bigger than hbbs's connection timeout.
             let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
             loop {
-                let remaining = attempt_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let timeout_ms = remaining
-                    .as_millis()
-                    .clamp(1, u64::MAX as u128) as u64;
                 let Some(msg_in) =
-                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
+                    udp_mapping::next_reply(&mut socket, &mut request, &mut udp.1, attempt_deadline)
+                        .await
                 else {
                     break;
                 };
                 match msg_in.union {
                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+                        drop(stop_udp_tx.take());
                         if ph.socket_addr.is_empty() {
                             if !ph.other_failure.is_empty() {
                                 bail!(ph.other_failure);
@@ -1011,7 +1003,7 @@ impl Client {
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
-                            if udp_nat_port > 0 && ph.is_udp && s.is_some() {
+                            if request.udp_port > 0 && ph.is_udp && s.is_some() {
                                 if let Some(s) = s {
                                     if !crate::common::udp_candidates::needs_candidate_search(peer_addr) {
                                         allow_err!(s.connect(peer_addr).await);
@@ -1019,21 +1011,24 @@ impl Client {
                                     udp.0 = Some(s);
                                 }
                             }
-                            let s = ipv6.0.take();
-                            if !ph.socket_addr_v6.is_empty() && s.is_some() {
+                            if let Some(s) = ipv6.0.take() {
                                 let addr = AddrMangle::decode(&ph.socket_addr_v6);
-                                if addr.port() > 0 {
-                                    if let Some(s) = s {
-                                        allow_err!(s.connect(addr).await);
-                                        ipv6.0 = Some(s);
-                                    }
+                                if addr.is_ipv6() && addr.port() != 0 && s.connect(addr).await.is_ok() {
+                                    peer_ipv6_candidate.store(true, Ordering::Relaxed);
+                                    ipv6.0 = Some(s);
                                 }
                             }
-                            log::info!("{} Hole Punched {} = {}", punch_type, peer, peer_addr);
+                            log::info!(
+                                "{} Hole Punched {} = {}",
+                                udp_mapping::punch_type(&request, allow_tcp_punch),
+                                peer,
+                                peer_addr
+                            );
                             break 'punch_attempts;
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        drop(stop_udp_tx.take());
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
@@ -1041,14 +1036,18 @@ impl Client {
                         );
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
+                        let nearlink = crate::nearlink_transport::mode();
+                        signed_id_pk = rr.pk().into();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
-                            if addr.port() > 0 {
+                            if addr.is_ipv6() && addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
+                                    peer_ipv6_candidate.store(true, Ordering::Relaxed);
+                                    let expected = crate::nearlink_transport::mapped_udp::peer_key(&peer, &signed_id_pk, &key);
                                     connect_futures.push(
                                         async move {
                                             let (conn, kcp, typ) =
-                                                udp_nat_connect(s, TransportKind::Ipv6, CONNECT_TIMEOUT).await?;
+                                                udp_ipv6_connect(s, CONNECT_TIMEOUT, nearlink, expected).await?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1057,10 +1056,9 @@ impl Client {
                             }
                         }
                         let has_ipv6 = !connect_futures.is_empty();
-                        signed_id_pk = rr.pk().into();
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
-                        if !rr.webrtc_sdp_answer.is_empty() {
+                        if nearlink != crate::nearlink_transport::Mode::Only && !rr.webrtc_sdp_answer.is_empty() {
                             if let Some(guard) = webrtc_offerer.take() {
                                 // Run the awaited setup on the guard's borrowed stream so a
                                 // cancellation during these awaits still closes the pc via the
@@ -1134,7 +1132,7 @@ impl Client {
                                 connect_futures.push(webrtc_fut);
                                 ipv6_priority::race(
                                     connect_futures, Self::relay_fallback_delay_ms(),
-                                    |result| (result.2, result.3),
+                                    |result| ipv6_priority::Priority::for_stream(&result.0, result.2, result.3),
                                 )
                                 .await
                             } else {
@@ -1150,7 +1148,7 @@ impl Client {
                         } else if has_ipv6 {
                             ipv6_priority::race(
                                 connect_futures, Self::relay_fallback_delay_ms(),
-                                |result| (result.2, result.3),
+                                |result| ipv6_priority::Priority::for_stream(&result.0, result.2, result.3),
                             )
                             .await
                         } else if connect_futures.is_empty() {
@@ -1283,6 +1281,7 @@ impl Client {
             bail!("Failed to connect via rendezvous server");
         }
         let time_used = start.elapsed().as_millis() as u64;
+        let punch_type = udp_mapping::punch_type(&request, allow_tcp_punch);
         log::info!(
             "{} ms used to {} punch hole, relay_server: {}, {}",
             time_used,
@@ -1401,6 +1400,8 @@ impl Client {
         // "connected the old way" instead of "cannot connect".
         let nearlink = crate::nearlink_transport::mode();
         let nearlink_only = nearlink == crate::nearlink_transport::Mode::Only;
+        let mapped_ipv4 = udp_socket_nat.is_some() && crate::common::udp_candidates::needs_candidate_search(peer);
+        let mut mapped_peer_key = None;
         if nearlink != crate::nearlink_transport::Mode::Off {
             // A policy that exists to hide this machine's address outranks a transport preference:
             // a direct path is precisely what it forbids. Checked here rather than in the transport
@@ -1415,6 +1416,9 @@ impl Client {
                      NEARDESK_TRANSPORT will have no effect on this connection"
                 ),
                 None => {
+                    if mapped_ipv4 || udp_socket_v6.is_some() {
+                        mapped_peer_key = crate::nearlink_transport::mapped_udp::peer_key(peer_id, &signed_id_pk, key);
+                    }
                     let candidates = crate::nearlink_transport::candidates(
                         Some(peer),
                         udp_socket_v6.as_ref().and_then(|s| s.peer_addr().ok()),
@@ -1422,18 +1426,7 @@ impl Client {
                     let budget = crate::nearlink_transport::budget_for(connect_timeout);
                     let expected_pk = signed_id_pk.clone();
                     let fut = async move {
-                        // The engine is blocking, and its socket is a plain `UdpSocket`; the async
-                        // side of this crate must not be the thread that waits on it.
-                        let identity = crate::nearlink_transport::identity()?;
-                        let link = tokio::task::spawn_blocking(move || {
-                            crate::nearlink_transport::dial_blocking(
-                                &candidates,
-                                &identity,
-                                Some(&expected_pk),
-                                budget,
-                            )
-                        })
-                        .await??;
+                        let link = crate::nearlink_transport::dial(candidates, expected_pk, budget).await?;
                         let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
                         Ok((Stream::Nearlink(stream), None, TransportKind::Nearlink, true))
                     }
@@ -1459,12 +1452,12 @@ impl Client {
                 .boxed(),
             );
         }
-        if !nearlink_only {
+        if !nearlink_only || (mapped_ipv4 && mapped_peer_key.is_some()) {
             if let Some(udp_socket_nat) = udp_socket_nat {
                 direct_futures.push(
                     async move {
                         let (conn, kcp, typ) = if crate::common::udp_candidates::needs_candidate_search(peer) {
-                            udp_nat_connect_candidates(udp_socket_nat, peer, connect_timeout).await?
+                            udp_nat_connect_candidates(udp_socket_nat, peer, connect_timeout, nearlink, mapped_peer_key).await?
                         } else {
                             udp_nat_connect(udp_socket_nat, TransportKind::Udp, connect_timeout).await?
                         };
@@ -1474,13 +1467,13 @@ impl Client {
                 );
             }
         }
-        let has_ipv6 = !nearlink_only && udp_socket_v6.is_some();
-        if !nearlink_only {
+        let has_ipv6 = udp_socket_v6.is_some() && (!nearlink_only || mapped_peer_key.is_some());
+        if has_ipv6 {
             if let Some(udp_socket_v6) = udp_socket_v6 {
                 direct_futures.insert(0,
                     async move {
                         let (conn, kcp, typ) =
-                            udp_nat_connect(udp_socket_v6, TransportKind::Ipv6, connect_timeout.max(2000)).await?;
+                            udp_ipv6_connect(udp_socket_v6, connect_timeout.max(2000), nearlink, mapped_peer_key).await?;
                         Ok((conn, kcp, typ, true))
                     }
                     .boxed(),
@@ -1520,7 +1513,7 @@ impl Client {
             }
             ipv6_priority::race(
                 direct_futures, Self::relay_fallback_delay_ms(),
-                |result| (result.2, result.3),
+                |result| ipv6_priority::Priority::for_stream(&result.0, result.2, result.3),
             )
             .await
         } else {
@@ -1647,6 +1640,10 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
+                        #[cfg(windows)]
+                        if crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok() && si.standby_version != 1 {
+                            bail!("peer does not offer standby");
+                        }
                         if let Ok((id, their_pk_b, signed_fp)) = decode_id_pk_dtls(&si.id, &sign_pk) {
                             if id == peer_id {
                                 // WebRTC only: bind the DTLS channel to the verified peer identity.
@@ -1665,6 +1662,8 @@ impl Client {
                                     create_symmetric_key_msg(their_pk_b);
                                 let mut msg_out = Message::new();
                                 msg_out.set_public_key(PublicKey {
+                                    #[cfg(windows)]
+                                    standby_proof: crate::agent_bridge::standby::proof(&si.id, &asymmetric_value, &symmetric_value).into(),
                                     asymmetric_value,
                                     symmetric_value,
                                     ..Default::default()
@@ -1706,6 +1705,9 @@ impl Client {
             None => {
                 bail!("Reset by the peer");
             }
+        }
+        if conn.is_secured() {
+            if let Some(pk) = option_pk.as_ref() { crate::contact_access::remember_verified_peer(peer_id, pk); }
         }
         Ok(option_pk)
     }
@@ -2504,6 +2506,7 @@ pub struct VideoHandler {
     pub rgb: ImageRgb,
     pub texture: ImageTexture,
     recorder: Arc<Mutex<Option<Recorder>>>,
+    desktop_blocks: crate::desktop_blocks::Decoder,
     record: bool,
     _display: usize, // useful for debug
     fail_counter: usize,
@@ -2538,6 +2541,7 @@ impl VideoHandler {
             rgb: ImageRgb::new(rgba_format, crate::get_dst_align_rgba()),
             texture: Default::default(),
             recorder: Default::default(),
+            desktop_blocks: Default::default(),
             record: false,
             _display,
             fail_counter: 0,
@@ -2555,6 +2559,12 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        if let Some(blocks) = crate::desktop_blocks::blocks(&vf) {
+            *pixelbuffer = true;
+            *chroma = Some(Chroma::I444);
+            return self.desktop_blocks.apply(blocks);
+        }
+        self.desktop_blocks.clear();
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
@@ -2619,18 +2629,20 @@ impl VideoHandler {
     }
 
     /// Start or stop screen record.
-    pub fn record_screen(&mut self, start: bool, id: String, display_idx: usize, camera: bool) {
+    pub fn record_screen(&mut self, start: bool, id: String, display_idx: usize, camera: bool,
+        on_error: Arc<dyn Fn(String) + Send + Sync>) {
         self.record = false;
         if start {
-            self.recorder = Recorder::new(RecorderContext {
+            self.recorder = Recorder::with_error_handler(RecorderContext {
                 server: false,
                 id,
                 dir: crate::ui_interface::video_save_directory(false),
                 display_idx,
                 camera,
                 tx: None,
-            })
-            .map_or(Default::default(), |r| Arc::new(Mutex::new(Some(r))));
+            }, on_error.clone())
+            .map_or_else(|error| { on_error(error.to_string()); Default::default() },
+                |r| Arc::new(Mutex::new(Some(r))));
         } else {
             self.recorder = Default::default();
         }
@@ -2702,13 +2714,23 @@ pub struct LoginConfigHandler {
     hash: Hash,
     password: Vec<u8>, // remember password for reconnect
     pub remember: bool,
+    // Consumed only after a successful reply to a password entered in the login UI.
+    pending_password_choice: Option<(bool, Option<String>)>,
+    password_from_profile: bool,
+    // Set only by the contact pairing dialog, and consumed by its next login challenge.
+    pairing_password: Option<(String, Option<String>)>,
     config: PeerConfig,
     pub port_forward: (String, i32),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) ssh_forward: Option<crate::port_forward::SshForward>,
     /// This login's `multiplex`, filled with `port_forward` under the turn
     /// lock. `port_forward_mux` says whether a mapping probes for the tunnel;
     /// one the probe latched to the raw pipe logs in without asking, so an
     /// upgraded peer keeps giving it the raw pipe.
     pub(crate) port_forward_multiplex: bool,
+    pub(crate) ssh_login_key: String,
+    pub(crate) ssh_login: bool,
+    pub(crate) ssh_verified_key: Option<Vec<u8>>,
     /// Set once per window, before its mappings start: every accept's claim
     /// reads it.
     pub(crate) port_forward_mux: bool,
@@ -2825,7 +2847,10 @@ impl LoginConfigHandler {
         self.id = id;
         self.conn_type = conn_type;
         let config = self.load_config();
-        self.remember = !config.password.is_empty();
+        self.remember = crate::peer_history::remember_password(&config);
+        self.pending_password_choice = None;
+        self.password_from_profile = false;
+        self.pairing_password = None;
         self.config = config;
 
         let conn_token = conn_token
@@ -3206,17 +3231,17 @@ impl LoginConfigHandler {
             self.save_config(config);
             return None;
         } else {
-            let is_set = self
+            let is_set = config
                 .options
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
             if is_set {
-                self.config.options.remove(&name);
+                config.options.remove(&name);
             } else {
-                self.config.options.insert(name, "Y".to_owned());
+                config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            self.save_config(config);
             return None;
         }
 
@@ -3311,12 +3336,14 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        Decoder::supported_decodings(
+        let mut decoding = Decoder::supported_decodings(
             Some(&self.id),
             use_texture_render(),
             self.adapter_luid,
             &self.mark_unsupported,
-        )
+        );
+        decoding.desktop_blocks = cfg!(all(windows, feature = "flutter"));
+        decoding
     }
 
     /// Parse the image quality option.
@@ -3532,6 +3559,62 @@ impl LoginConfigHandler {
         };
     }
 
+    pub(crate) fn set_pairing_password(&mut self, password: String, revision: Option<String>) -> bool {
+        if password.is_empty() || self.conn_type != ConnType::DEFAULT_CONN {
+            return false;
+        }
+        self.pairing_password = Some((password, revision));
+        true
+    }
+
+    fn begin_password_challenge(&mut self, saved: PeerConfig, hash: Hash) {
+        self.hash = hash;
+        self.pending_password_choice = None;
+        // A reconnect re-reads remembered credentials. One-time session credentials retain
+        // their existing lifetime even when this contact has no saved password.
+        if self.password_from_profile {
+            self.password.clear();
+            self.password_from_profile = false;
+        }
+        self.remember = crate::peer_history::remember_password(&saved);
+        let pairing = self.pairing_password.take()
+            .filter(|(_, revision)| revision.as_deref() == saved.password_revision());
+        self.config.password = saved.password;
+        if let Some((entered, revision)) = pairing {
+            let mut hasher = Sha256::new();
+            hasher.update(entered.as_bytes());
+            hasher.update(&self.hash.salt);
+            self.password = hasher.finalize().to_vec();
+            self.password_source = PasswordSource::default();
+            self.password_from_profile = false;
+            self.pending_password_choice = Some((true, revision));
+            self.remember = true;
+        }
+    }
+
+    fn discard_unconfirmed_password(&mut self, error: &str) {
+        if matches!(error, LOGIN_MSG_PASSWORD_EMPTY | LOGIN_MSG_PASSWORD_WRONG | LOGIN_MSG_NO_PASSWORD_ACCESS) {
+            self.password.clear();
+            self.password_from_profile = false;
+            self.pending_password_choice = None;
+        }
+    }
+
+    fn confirm_password_choice(&mut self, config: &mut PeerConfig) -> Option<bool> {
+        let (remember, revision) = self.pending_password_choice.take()?;
+        if config.password_revision() != revision.as_deref() {
+            return None;
+        }
+        if self.password.is_empty() || self.password_source.is_shared_ab(&self.password, &self.hash)
+            || self.password_source.is_personal_ab(&self.password) {
+            return None;
+        }
+        crate::peer_history::set_remember_password(config, remember);
+        config.password = if remember { self.password.clone() } else { Vec::new() };
+        self.password_from_profile = remember;
+        Some(remember)
+    }
+
     /// Handle peer info.
     ///
     /// # Arguments
@@ -3550,30 +3633,11 @@ impl LoginConfigHandler {
         };
         let mut config = self.load_config();
         config.info = serde;
-        let password = self.password.clone();
-        let password0 = config.password.clone();
-        let remember = self.remember;
-        let hash = self.hash.clone();
-        if remember {
-            // remember is true: use PeerConfig password or ui login
-            // not sync shared password to recent
-            if !password.is_empty()
-                && password != password0
-                && !self.password_source.is_shared_ab(&password, &hash)
-            {
-                config.password = password.clone();
-                log::debug!("remember password of {}", self.id);
-            }
-        } else {
-            if self.password_source.is_personal_ab(&password) {
-                // sync personal ab password to recent automatically
-                config.password = password.clone();
-                log::debug!("save ab password of {} to recent", self.id);
-            } else if !password0.is_empty() {
-                config.password = Default::default();
-                log::debug!("remove password of {}", self.id);
-            }
-        }
+        crate::peer_history::remember_addresses(&mut config, &pi.platform_additions);
+        let chosen = self.confirm_password_choice(&mut config);
+        #[cfg(windows)]
+        crate::agent_bridge::ssh_trust::remember_pair(
+            &mut config, self.ssh_verified_key.as_deref(), chosen);
         if let Some((_, b, c)) = self.other_server.as_ref() {
             if b != PUBLIC_SERVER {
                 config
@@ -3587,23 +3651,6 @@ impl LoginConfigHandler {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
-        }
-        #[cfg(feature = "flutter")]
-        {
-            // sync connected password to personal ab automatically if it is not shared password
-            if !config.password.is_empty()
-                && !self.password_source.is_shared_ab(&password, &hash)
-                && !self.password_source.is_personal_ab(&password)
-            {
-                let hash = base64::encode(config.password.clone(), base64::Variant::Original);
-                let evt: HashMap<&str, String> = HashMap::from([
-                    ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
-                    ("id", self.id.clone()),
-                    ("hash", hash),
-                ]);
-                let evt = serde_json::ser::to_string(&evt).unwrap_or("".to_owned());
-                crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
-            }
         }
         if config.keyboard_mode.is_empty() {
             if is_keyboard_mode_supported(
@@ -3624,7 +3671,39 @@ impl LoginConfigHandler {
             }
         }
         // no matter if change, for update file time
-        self.save_config(config);
+        let stored_choice = if chosen.is_some() {
+            let accepted = config.store_verified_password(&self.id);
+            self.config = if accepted { config } else { self.load_config() };
+            chosen.filter(|_| accepted)
+        } else {
+            self.save_config(config);
+            None
+        };
+        #[cfg(windows)]
+        if stored_choice == Some(false) {
+            crate::agent_bridge::ssh_trust::forget_local(&self.id);
+        } else {
+            if let Some(key) = crate::agent_bridge::ssh_trust::saved_pin(&self.config) {
+                crate::agent_bridge::ssh_trust::remember_local(self.id.clone(), key, pi.platform.clone(), stored_choice == Some(true));
+            }
+            crate::agent_bridge::ssh_trust::setup_client();
+        }
+        #[cfg(not(feature = "flutter"))]
+        let _ = stored_choice;
+        #[cfg(feature = "flutter")]
+        {
+            // Only propagate a password the user actually chose to save.
+            if stored_choice == Some(true) {
+                let hash = base64::encode(self.config.password.clone(), base64::Variant::Original);
+                let evt: HashMap<&str, String> = HashMap::from([
+                    ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
+                    ("id", self.id.clone()),
+                    ("hash", hash),
+                ]);
+                let evt = serde_json::ser::to_string(&evt).unwrap_or("".to_owned());
+                crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
+            }
+        }
         self.supported_encoding = pi.encoding.clone().unwrap_or_default();
         log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
     }
@@ -3736,6 +3815,8 @@ impl LoginConfigHandler {
             my_name: display_name,
             my_platform,
             video_ack_required: self.video_ack_required,
+            supports_latest_desktop: cfg!(all(windows, feature = "flutter"))
+                && self.conn_type == ConnType::DEFAULT_CONN,
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             version: crate::VERSION.to_string(),
@@ -3765,18 +3846,20 @@ impl LoginConfigHandler {
             _ => {}
         }
 
+        lr.ssh_pair = self.remember && (self.pending_password_choice.is_some()
+            || !self.config.password.is_empty() || crate::agent_bridge::ssh_trust::saved_pin(&self.config).is_some());
+        lr.ssh_login = self.ssh_login;
+        if self.conn_type == ConnType::PORT_FORWARD && self.port_forward_multiplex {
+            lr.ssh_login_key = self.ssh_login_key.clone();
+        }
+        crate::contact_access::sign_login(&mut lr, &self.hash);
         let mut msg_out = Message::new();
         msg_out.set_login_request(lr);
         msg_out
     }
 
     pub fn update_supported_decodings(&self) -> Message {
-        let decoding = scrap::codec::Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture_render(),
-            self.adapter_luid,
-            &self.mark_unsupported,
-        );
+        let decoding = self.get_supported_decoding();
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),
@@ -3904,6 +3987,12 @@ impl TransportKind {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
+pub(crate) enum VideoOutput<'a> {
+    DesktopBlocks(&'a ImageRgb, &'a mut ImageRgb),
+    Pixels(&'a mut ImageRgb),
+    Texture(*mut c_void),
+}
+
 /// Start video thread.
 ///
 /// # Arguments
@@ -3918,7 +4007,7 @@ pub(crate) fn start_video_thread<F, T>(
     receipt_startup: Option<Arc<video_receipts::DecoderStartup>>,
     video_callback: F,
 ) where
-    F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
+    F: 'static + FnMut(usize, VideoOutput<'_>) + Send,
     T: InvokeUiSession,
 {
     let mut video_callback = video_callback;
@@ -3929,6 +4018,10 @@ pub(crate) fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
+        let recording_session = session.clone();
+        let record_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |error| {
+            recording_session.send(Data::RecordingFailed(error));
+        });
         let mut video_handler: Option<VideoHandler> = None;
         #[cfg(all(feature = "flutter", feature = "vram"))]
         let mut texture_recovery = crate::flutter::texture_fallback::Recovery::default();
@@ -3949,7 +4042,8 @@ pub(crate) fn start_video_thread<F, T>(
                             let failed = session.lc.read().unwrap()
                                 .gpu_texture_fallback.contains(display);
                             let recording = video_handler.as_ref().is_some_and(|h| h.record);
-                            if !texture_recovery.prepare(&mut vf, failed, recording) {
+                            if !crate::desktop_blocks::is_frame(&vf)
+                                && !texture_recovery.prepare(&mut vf, failed, recording) {
                                 if texture_recovery.refresh_due(std::time::Instant::now()) {
                                     session.refresh_video(display as _);
                                 }
@@ -3969,7 +4063,7 @@ pub(crate) fn start_video_thread<F, T>(
                             let record_permission = session.lc.read().unwrap().record_permission;
                             let id = session.lc.read().unwrap().id.clone();
                             if record_state && record_permission {
-                                handler.record_screen(true, id, display, is_view_camera);
+                                handler.record_screen(true, id, display, is_view_camera, record_error.clone());
                             }
                             video_handler = Some(handler);
                         }
@@ -3992,6 +4086,8 @@ pub(crate) fn start_video_thread<F, T>(
                             } else {
                                 Vec::new()
                             };
+                            let block_repair = crate::desktop_blocks::blocks(&vf).and_then(|blocks|
+                                crate::desktop_blocks::repair_request(&vf, handler.desktop_blocks.initialized_for(blocks.generation)));
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
                                     // T4: decoding produced pixels.
@@ -4002,12 +4098,17 @@ pub(crate) fn start_video_thread<F, T>(
                                             display as i32,
                                         );
                                     }
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
+                                    let output = if handler.desktop_blocks.active() {
+                                        VideoOutput::DesktopBlocks(
+                                            handler.desktop_blocks.image(),
+                                            &mut handler.rgb,
+                                        )
+                                    } else if pixelbuffer {
+                                        VideoOutput::Pixels(&mut handler.rgb)
+                                    } else {
+                                        VideoOutput::Texture(handler.texture.texture)
+                                    };
+                                    video_callback(display, output);
                                     // T5: the pixels were handed to the UI layer. This is the last
                                     // moment this side can observe: the texture upload lives in a
                                     // third-party Flutter plugin and the UI layer may still defer the
@@ -4050,7 +4151,8 @@ pub(crate) fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
+                                    if let Some(request) = block_repair { session.send(Data::Message(request)); }
+                                    else { session.refresh_video(display as _); }
                                 }
                                 _ => {}
                             }
@@ -4059,8 +4161,8 @@ pub(crate) fn start_video_thread<F, T>(
                         // check invalid decoders
                         let mut should_update_supported = false;
                         if let Some(handler) = video_handler.as_mut() {
-                            if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
+                            if !handler.desktop_blocks.active() && (!handler.decoder.valid()
+                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER)
                             {
                                 let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
@@ -4085,7 +4187,7 @@ pub(crate) fn start_video_thread<F, T>(
                     MediaData::RecordScreen(start) => {
                         let id = session.lc.read().unwrap().id.clone();
                         if let Some(handler) = video_handler.as_mut() {
-                            handler.record_screen(start, id, display, is_view_camera);
+                            handler.record_screen(start, id, display, is_view_camera, record_error.clone());
                         }
                     }
                     _ => {}
@@ -4448,12 +4550,11 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    lc.write().unwrap().discard_unconfirmed_password(err);
     if err == LOGIN_MSG_PASSWORD_EMPTY {
-        lc.write().unwrap().password = Default::default();
         interface.msgbox("input-password", "Password Required", "", "");
         true
     } else if err == LOGIN_MSG_PASSWORD_WRONG {
-        lc.write().unwrap().password = Default::default();
         interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
         true
     } else if err == LOGIN_MSG_2FA_WRONG || err == REQUIRE_2FA {
@@ -4582,7 +4683,11 @@ pub async fn handle_hash(
     interface: &impl Interface,
     peer: &mut Stream,
 ) -> bool {
-    lc.write().unwrap().hash = hash.clone();
+    {
+        let mut handler = lc.write().unwrap();
+        let saved = handler.load_config();
+        handler.begin_password_challenge(saved, hash.clone());
+    }
     // Take care of password application order
 
     // switch_uuid
@@ -4651,9 +4756,11 @@ pub async fn handle_hash(
     }
     // peer config password
     if password.is_empty() {
-        password = lc.read().unwrap().config.password.clone();
+        let mut handler = lc.write().unwrap();
+        password = handler.config.password.clone();
         if !password.is_empty() {
-            lc.write().unwrap().password_source = Default::default();
+            handler.password_source = Default::default();
+            handler.password_from_profile = true;
         }
     }
     // personal ab password
@@ -4772,9 +4879,11 @@ pub async fn handle_login_from_ui(
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
-            password2 = lc.read().unwrap().config.password.clone();
+            let mut handler = lc.write().unwrap();
+            password2 = handler.config.password.clone();
             if !password2.is_empty() {
-                lc.write().unwrap().password_source = Default::default();
+                handler.password_source = Default::default();
+                handler.password_from_profile = true;
             }
         }
         password2
@@ -4784,7 +4893,11 @@ pub async fn handle_login_from_ui(
         hasher.update(password);
         hasher.update(&lc.read().unwrap().hash.salt);
         let res = hasher.finalize();
-        lc.write().unwrap().remember = remember;
+        let mut lc = lc.write().unwrap();
+        lc.remember = remember;
+        lc.pairing_password = None;
+        lc.pending_password_choice = Some((remember, lc.load_config().password_revision().map(str::to_owned)));
+        lc.password_from_profile = false;
         res[..].into()
     };
     lc.write().unwrap().password = hash_password.clone();
@@ -4919,6 +5032,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     VideoQueueReady,
+    SyncWorkspace(String, std::sync::mpsc::SyncSender<String>, Arc<crate::sync::progress::TransferProgress>),
     Close,
     RejectInsecureConnection,
     Login((String, String, String, bool)),
@@ -4931,6 +5045,9 @@ pub enum Data {
     RemoveFile((i32, String, i32, bool)),
     CreateDir((i32, String, bool)),
     CancelJob(i32),
+    /// Stops sending blocks for an in-flight upload without closing it; see
+    /// [`fs::TransferJob::paused`]. Resuming is `ResumeJob`.
+    PauseJob(i32),
     RemovePortForward(i32),
     AddPortForward((i32, String, i32)),
     #[cfg(all(target_os = "windows", not(feature = "flutter")))]
@@ -4940,6 +5057,7 @@ pub enum Data {
     AddJob((i32, JobType, String, String, i32, bool, bool)),
     ResumeJob((i32, bool)),
     RecordScreen(bool),
+    RecordingFailed(String),
     ElevateDirect,
     ElevateWithLogon(String, String),
     NewVoiceCall,
@@ -5129,6 +5247,77 @@ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: b
                 && !text.to_lowercase().contains("restricted")
                 && !text.to_lowercase().contains("incoming only")
                 && !text.to_lowercase().contains("not allowed")))
+}
+
+#[cfg(test)]
+mod saved_peer_password_tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_uses_the_updated_profile_and_preserves_one_time_credentials() {
+        let mut session = LoginConfigHandler::default();
+        let mut saved = PeerConfig::default();
+        saved.password = vec![2; 32];
+        session.password = vec![1; 32];
+        session.password_from_profile = true;
+        session.begin_password_challenge(saved.clone(), Hash::new());
+        assert!(session.password.is_empty());
+        assert_eq!(session.config.password, saved.password);
+        session.password = vec![3; 32]; // explicitly entered for this session only
+        session.begin_password_challenge(PeerConfig::default(), Hash::new());
+        assert_eq!(session.password, vec![3; 32]);
+        assert!(session.config.password.is_empty());
+    }
+
+    #[test]
+    fn a_pairing_password_is_confirmed_once_and_a_failed_pair_preserves_the_old_contact() {
+        let mut session = LoginConfigHandler::default();
+        let mut disk = PeerConfig::default();
+        disk.password = vec![4; 32];
+        assert!(session.set_pairing_password("test-typed-in-dialog".into(), None));
+        session.begin_password_challenge(disk.clone(), Hash::new());
+        assert!(session.pairing_password.is_none());
+        session.discard_unconfirmed_password(LOGIN_MSG_PASSWORD_WRONG);
+        assert_eq!(session.confirm_password_choice(&mut disk), None);
+        assert_eq!(disk.password, vec![4; 32]);
+        assert!(session.set_pairing_password("new-test-password".into(), None));
+        session.begin_password_challenge(disk.clone(), Hash::new());
+        assert_eq!(session.confirm_password_choice(&mut disk), Some(true));
+        assert_eq!(disk.password, Sha256::digest(b"new-test-password").to_vec());
+        assert_eq!(session.confirm_password_choice(&mut disk), None);
+    }
+
+    #[test]
+    fn remote_approval_does_not_confirm_a_password() {
+        let mut session = LoginConfigHandler::default();
+        let mut disk = PeerConfig::default();
+        disk.password = vec![2; 32];
+        session.password = vec![1; 32];
+        session.pending_password_choice = Some((true, None));
+        session.discard_unconfirmed_password(LOGIN_MSG_NO_PASSWORD_ACCESS);
+        assert_eq!(session.confirm_password_choice(&mut disk), None);
+        assert_eq!(disk.password, vec![2; 32]);
+    }
+
+    #[test]
+    fn an_authenticated_background_session_only_updates_the_explicit_password_choice_once() {
+        let mut session = LoginConfigHandler::default();
+        session.password = vec![1; 32];
+        let mut disk = PeerConfig::default();
+        disk.password = vec![2; 32];
+        assert_eq!(session.confirm_password_choice(&mut disk), None);
+        assert_eq!(disk.password, vec![2; 32]);
+        session.pending_password_choice = Some((true, None));
+        assert_eq!(session.confirm_password_choice(&mut disk), Some(true));
+        assert_eq!(disk.password, vec![1; 32]);
+        disk.password = vec![3; 32];
+        assert_eq!(session.confirm_password_choice(&mut disk), None);
+        assert_eq!(disk.password, vec![3; 32]);
+        session.pending_password_choice = Some((false, None));
+        assert_eq!(session.confirm_password_choice(&mut disk), Some(false));
+        assert!(disk.password.is_empty());
+        assert!(!crate::peer_history::remember_password(&disk));
+    }
 }
 
 #[cfg(test)]
@@ -5384,7 +5573,7 @@ pub mod peer_online {
 async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
-    udp_port: Arc<Mutex<u16>>,
+    udp_port: tokio::sync::watch::Sender<u16>,
     mut stop_udp_rx: oneshot::Receiver<()>,
 ) -> ResultType<()> {
     // The punch port must come only from the rendezvous server's TestNatResponse, which
@@ -5440,14 +5629,19 @@ async fn test_udp_uat(
                     last_send_time = Instant::now();
                 }
             }
-            res = udp_socket.recv(&mut buf[..]) => {
+            res = udp_socket.recv_from(&mut buf[..]) => {
                 match res {
-                    Ok(n) => {
+                    Ok((_, source)) if source != server_addr => continue,
+                    Ok((n, _)) => {
                         match RendezvousMessage::parse_from_bytes(&buf[0..n]) {
                             Ok(msg_in) => {
                                 if let Some(rendezvous_message::Union::TestNatResponse(response)) = msg_in.union {
-                                    *udp_port.lock().unwrap() = response.port as u16;
-                                    break;
+                                    if let Ok(port) = u16::try_from(response.port) {
+                                        if port != 0 {
+                                            udp_port.send_replace(port);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -5468,7 +5662,7 @@ async fn test_udp_uat(
         }
     }
 
-    let final_port = *udp_port.lock().unwrap();
+    let final_port = *udp_port.borrow();
     log::debug!(
         "UDP NAT test to {:?} finished: time={:?}, port={}, packets_sent={}, success={}",
         server_addr,
@@ -5501,14 +5695,40 @@ async fn udp_nat_connect(
     Ok((res.1, Some(res.0), typ))
 }
 
+async fn udp_ipv6_connect(
+    socket: Arc<UdpSocket>,
+    ms_timeout: u64,
+    mode: crate::nearlink_transport::Mode,
+    expected: Option<[u8; 32]>,
+) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
+    use crate::nearlink_transport::Mode;
+    if mode != Mode::Off && expected.is_some() {
+        let peer = socket.peer_addr()?;
+        return udp_nat_connect_candidates(socket, peer, ms_timeout, mode, expected).await;
+    }
+    if mode == Mode::Only {
+        bail!("no verified NearLink peer identity for the IPv6 endpoint");
+    }
+    udp_nat_connect(socket, TransportKind::Ipv6, ms_timeout).await
+}
+
 async fn udp_nat_connect_candidates(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
     ms_timeout: u64,
+    mode: crate::nearlink_transport::Mode,
+    expected_key: Option<[u8; 32]>,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
-    crate::common::udp_candidates::punch(socket.clone(), peer, false).await?;
+    use crate::{common::udp_candidates, nearlink_transport::{mapped_udp, Mode}};
+    let mode = if expected_key.is_some() { mode } else { Mode::Off };
+    if let udp_candidates::Transport::Nearlink = udp_candidates::punch(socket.clone(), peer, false, mode).await? {
+        let key = expected_key.ok_or_else(|| anyhow!("missing verified NearLink peer identity"))?;
+        let stream = mapped_udp::connect(socket, key).await?;
+        return Ok((stream, None, TransportKind::Nearlink));
+    }
     let (kcp, stream) = KcpStream::connect(socket, Duration::from_millis(ms_timeout)).await?;
-    Ok((stream, Some(kcp), TransportKind::Udp))
+    let kind = if peer.is_ipv6() { TransportKind::Ipv6 } else { TransportKind::Udp };
+    Ok((stream, Some(kcp), kind))
 }
 
 #[cfg(test)]

@@ -152,6 +152,8 @@ pub const QUICK_INBOX: &str = ":quick-inbox";
 /// Where quick transfers land on this machine: the OS download folder when it names one, the
 /// home directory otherwise. Decided receiver-side on purpose; a sender never sees the result.
 pub fn inbox_dir() -> PathBuf {
+    let configured = Config::get_option(crate::config::keys::OPTION_QUICK_RECEIVE_DIRECTORY);
+    if !configured.is_empty() && Path::new(&configured).is_absolute() { return PathBuf::from(configured); }
     if let Some(d) = dirs_next::download_dir() {
         return d;
     }
@@ -440,6 +442,10 @@ pub struct TransferJob {
     pub is_remote: bool,
     pub is_last_job: bool,
     pub is_resume: bool,
+    /// An upload can be paused between blocks: the open file cursor and the peer's write job
+    /// both stay where they are, so resuming continues at the same byte instead of restarting.
+    #[serde(skip_serializing)]
+    pub paused: bool,
     pub file_num: i32,
     #[serde(skip_serializing)]
     files: Vec<FileEntry>,
@@ -779,6 +785,47 @@ impl TransferJob {
         }
     }
 
+    /// Finish the disk write before reporting success or opening the next file.
+    pub async fn finish_write(&mut self) -> ResultType<()> {
+        if self.r#type == JobType::Printer || self.data_stream.is_none() {
+            return Ok(());
+        }
+        let DataSource::FilePath(base) = &self.data_source else { return Ok(()); };
+        let entry = self.files.get(self.file_num as usize)
+            .ok_or_else(|| anyhow!("Wrong file number"))?;
+        let path = self.resolve_entry_path(base, &entry.name)
+            .ok_or_else(|| anyhow!("Invalid receive path"))?;
+        let path = self.final_path_for_current_file(path);
+        let modified = entry.modified_time;
+        if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+            file.flush().await?;
+            file.sync_all().await?;
+        }
+        // Windows may refuse the final rename while the download handle is open.
+        self.data_stream.take();
+        let download = format!("{}.download", get_string(&path));
+        let digest = format!("{}.digest", get_string(&path));
+        tokio::fs::rename(download, &path).await?;
+        tokio::task::spawn_blocking(move || filetime::set_file_mtime(
+            path, filetime::FileTime::from_unix_time(modified as _, 0))).await??;
+        match tokio::fs::remove_file(digest).await {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    /// The destination actually selected by the receiver, including collision renames.
+    pub fn current_receive_path(&self) -> Option<PathBuf> {
+        if self.data_stream.is_none() || self.file_skipped || self.r#type == JobType::Printer {
+            return None;
+        }
+        let DataSource::FilePath(base) = &self.data_source else { return None; };
+        let entry = self.files.get(self.file_num as usize)?;
+        self.resolve_entry_path(base, &entry.name).map(|path| self.final_path_for_current_file(path))
+    }
+
     /// The completing path for the file being finalized: the deduped name decided at write
     /// start when there was one, the resolved name otherwise.
     fn final_path_for_current_file(&self, resolved: PathBuf) -> PathBuf {
@@ -822,6 +869,19 @@ impl TransferJob {
         if block.id != self.id {
             bail!("Wrong id");
         }
+        if matches!(self.data_source, DataSource::FilePath(_))
+            && (block.file_num < 0 || block.file_num as usize >= self.files.len()) {
+            bail!("Wrong file number");
+        }
+        if block.file_num != self.file_num || self.data_stream.is_none() {
+            if self.r#type == JobType::Printer {
+                if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+                    file.sync_all().await?;
+                }
+            } else {
+                self.finish_write().await?;
+            }
+        }
         match &self.data_source {
             DataSource::FilePath(p) => {
                 let file_num = block.file_num as usize;
@@ -829,10 +889,6 @@ impl TransferJob {
                     bail!("Wrong file number");
                 }
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
-                    self.modify_time();
-                    if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-                        file.sync_all().await?;
-                    }
                     self.file_num = block.file_num;
                     let entry = &self.files[file_num];
                     let (path, digest_path) = if self.r#type == JobType::Printer {
@@ -998,6 +1054,24 @@ impl TransferJob {
             return Ok(Some(digest));
         }
         Ok(None)
+    }
+
+    pub fn read_block_ready(&self) -> bool {
+        !self.paused
+            && self.data_stream.is_some()
+            && (self.r#type != JobType::Generic
+                || !self.enable_overwrite_detection
+                || self.file_confirmed())
+    }
+
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        log::info!("id: {}, paused: {}", self.id, paused);
+        self.paused = paused;
     }
 
     pub async fn read(&mut self) -> ResultType<Option<FileTransferBlock>> {
@@ -1224,7 +1298,7 @@ impl TransferJob {
             };
             if f.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
                 self.data_stream = Some(DataStream::FileStream(f));
-                self.transferred += offset;
+                // The existing prefix advances completion without crossing the connection.
                 self.finished_size += offset;
             }
         }
@@ -1398,7 +1472,7 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
 
 async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.paused {
             continue;
         }
         if let Err(err) = job.init_data_stream(stream).await {
@@ -1414,12 +1488,20 @@ pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
 ) -> ResultType<String> {
+    handle_read_jobs_with_completion(jobs, stream, |_| {}).await
+}
+
+pub async fn handle_read_jobs_with_completion(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut completed: impl FnMut(&TransferJob),
+) -> ResultType<String> {
     init_jobs(jobs, stream).await?;
 
     let mut job_log = Default::default();
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.paused {
             continue;
         }
         match job.read().await {
@@ -1433,6 +1515,7 @@ pub async fn handle_read_jobs(
             }
             Ok(None) => {
                 if job.job_completed() {
+                    completed(job);
                     job_log = serialize_transfer_job(job, true, false, "");
                     finished.push(job.id());
                     match job.job_error() {
@@ -1901,6 +1984,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_block_ready_waits_for_each_files_confirmation() {
+        let dir = TestTempDir::new("confirmed_read");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        for name in ["first.zip", "second.zip"] {
+            std::fs::write(dir.join(name), b"payload").unwrap();
+        }
+        let mut job = TransferJob::new_read(
+            7,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            assert!(!job.read_block_ready());
+            assert!(job.init_data_stream_for_cm().await.unwrap().is_some());
+            assert!(!job.read_block_ready());
+            assert!(job.read().await.unwrap().is_none());
+            job.set_file_confirmed(true);
+            assert!(job.read_block_ready());
+            assert_eq!(job.read().await.unwrap().unwrap().data.as_ref(), b"payload");
+            assert!(job.read_block_ready());
+            assert!(job.read().await.unwrap().unwrap().data.is_empty());
+        }
+        assert!(!job.read_block_ready());
+        assert!(job.init_data_stream_for_cm().await.unwrap().is_none());
+        assert!(!job.read_block_ready());
+    }
+
+    #[tokio::test]
+    async fn paused_read_job_keeps_its_offset_for_resume() {
+        // A paused upload must not restart: the open file cursor is the resume point, and the
+        // peer's write job is still waiting for the very next block.
+        let dir = TestTempDir::new("paused_read");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        let data: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        // A compressed extension keeps `read` from compressing and changing the byte layout.
+        std::fs::write(dir.join("big.zip"), &data).unwrap();
+        let mut job = TransferJob::new_read(
+            7,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(job.init_data_stream_for_cm().await.unwrap().is_none());
+
+        let first = job.read().await.unwrap().expect("first block");
+        assert_eq!(first.data.as_ref(), &data[..128 * 1024]);
+        job.set_paused(true);
+        assert!(!job.read_block_ready());
+        job.set_paused(false);
+        assert!(job.read_block_ready());
+
+        let second = job.read().await.unwrap().expect("second block");
+        assert_eq!(second.data.as_ref(), &data[128 * 1024..256 * 1024]);
+        let rest = job.read().await.unwrap().expect("last block");
+        assert_eq!(rest.data.as_ref(), &data[256 * 1024..]);
+    }
+
+    #[tokio::test]
     async fn quick_transfer_collision_lands_timestamped_not_overwritten() {
         // The DragTo-semantic promise: dropping a file that already exists at the receiver
         // never overwrites and never asks; a second, timestamped copy arrives instead.
@@ -1928,7 +2081,8 @@ mod tests {
         block.file_num = 0;
         block.data = Bytes::from_static(b"new content");
         job.write(block).await.expect("write the block");
-        job.modify_time();
+        let received_path = job.current_receive_path().expect("record actual receive destination");
+        job.finish_write().await.expect("finish received file");
 
         assert_eq!(
             std::fs::read(&existing).expect("original survives"),
@@ -1948,6 +2102,7 @@ mod tests {
             .collect();
         arrivals.sort();
         assert_eq!(arrivals.len(), 1, "one timestamped copy: {arrivals:?}");
+        assert_eq!(received_path, arrivals[0]);
         assert_eq!(
             std::fs::read(&arrivals[0]).expect("read arrival"),
             b"new content"
@@ -1975,11 +2130,39 @@ mod tests {
         block.file_num = 0;
         block.data = Bytes::from_static(b"hello");
         job.write(block).await.expect("write the block");
-        job.modify_time();
+        job.finish_write().await.expect("finish received file");
         assert_eq!(
             std::fs::read(dir.join("fresh.txt")).expect("read arrival"),
             b"hello"
         );
+    }
+
+    #[tokio::test]
+    async fn finalization_reports_destination_errors_and_retains_download() {
+        let dir = TestTempDir::new("finalize_error");
+        let mut job = TransferJob::new_write(9, JobType::Generic, "".into(),
+            DataSource::FilePath(dir.path.clone()), 0, false, false, false);
+        job.set_files(vec![new_file_entry("file.bin")]).unwrap();
+        job.write(FileTransferBlock { id: 9, file_num: 0,
+            data: Bytes::from_static(b"complete bytes"), ..Default::default() }).await.unwrap();
+        std::fs::create_dir(dir.join("file.bin")).unwrap();
+        assert!(job.finish_write().await.is_err());
+        assert_eq!(std::fs::read(dir.join("file.bin.download")).unwrap(), b"complete bytes");
+    }
+
+    #[tokio::test]
+    async fn switching_files_flushes_the_previous_file_before_reusing_the_handle() {
+        let dir = TestTempDir::new("finalize_multi");
+        let mut job = TransferJob::new_write(10, JobType::Generic, "".into(),
+            DataSource::FilePath(dir.path.clone()), 0, false, false, false);
+        job.set_files(vec![new_file_entry("a.bin"), new_file_entry("b.bin")]).unwrap();
+        for number in 0..2 {
+            job.write(FileTransferBlock { id: 10, file_num: number,
+                data: Bytes::from_static(b"payload"), ..Default::default() }).await.unwrap();
+        }
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"payload");
+        job.finish_write().await.unwrap();
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"payload");
     }
 
     #[test]

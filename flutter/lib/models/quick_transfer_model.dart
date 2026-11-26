@@ -1,257 +1,456 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
-
-import 'package:flutter_hbb/models/file_model.dart';
-import 'package:flutter_hbb/models/model.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:path/path.dart' as path;
+import 'file_model.dart';
+import '../common.dart' show readableFileSize;
+import 'workspace_file_dialogs.dart';
+import 'model.dart';
+import 'platform_model.dart';
 import '../generated_bridge.dart';
 
-/// The inbox marker, resolved by the receiving side (Rust, `connection.rs`): a quick transfer
-/// addresses `:quick-inbox/<top-level name>` — the same destination shape a file-manager send
-/// has, with the marker standing in for the directory.
 const String kQuickInbox = ':quick-inbox';
-
-/// Statuses as the history store knows them (mirror of `src/conversation.rs`).
 const String kConvStatusSending = 'sending';
 const String kConvStatusSent = 'sent';
 const String kConvStatusFailed = 'failed';
 const String kConvStatusInterrupted = 'interrupted';
+const String kConvStatusCanceled = 'canceled';
 
-/// Headless drop-to-send: the DragTo interaction, on nearDesk's own session machinery.
-///
-/// One hidden file-transfer [`FFI`] per peer, created on first drop and torn down shortly
-/// after the last job settles. Everything reuses the real session path — authentication,
-/// transport racing (nearlink first), the 128 KiB block protocol, the server-side inbox and
-/// collision-dedup — so "quick" adds no protocol of its own, only the absence of a window.
-///
-/// Progress does not live in the history (it is ephemeral and the conversation window can
-/// read `jobTable` directly); the history only receives the terminal states.
-class QuickTransferManager {
+class QuickTransferItem {
+  final String peer, name, id;
+  final bool folder;
+  String status = '等待连接';
+  String? averageLabel;
+  int finishedBytes = 0;
+  int? totalBytes;
+  bool done = false, failed = false;
+  /// Set while the user holds this transfer: the Rust sender stops between blocks and the
+  /// open file cursor and the peer's write job stay in place, so resuming continues in place.
+  bool paused = false;
+  /// Set when the user cancels: the item keeps its "已取消" result even if a late job event
+  /// still arrives for the job being torn down.
+  bool canceled = false;
+  /// The Rust transfer job backing this item once it leaves the queue.
+  int? jobId;
+  QuickTransferItem(this.peer, this.name, this.id, this.folder);
+}
+
+/// Native Explorer/Finder drops use the existing authenticated file-transfer session.
+/// The receiver resolves the inbox marker using its own settings.
+class QuickTransferManager extends ChangeNotifier {
   QuickTransferManager._();
-
-  static final QuickTransferManager instance = QuickTransferManager._();
-
+  static final instance = QuickTransferManager._();
   final Map<String, _QuickSendSession> _sessions = {};
+  final _items = <QuickTransferItem>[];
+  ValueChanged<String>? onTransferEnded;
+  List<QuickTransferItem> get items => List.unmodifiable(_items);
+  void changed() => notifyListeners();
+  void _add(QuickTransferItem item) {
+    _items.insert(0, item);
+    while (_items.length > 100 && _items.last.done) {
+      _items.removeLast();
+    }
+    changed();
+  }
 
-  /// Sends files/folders to [peer], writing one history entry per item first, then driving
-  /// them over the (possibly new) hidden session.
   Future<void> sendPaths(String peer, List<String> paths) async {
     if (peer.isEmpty || paths.isEmpty) return;
-    final session = _sessions[peer] ?? _newSession(peer);
+    final session =
+        _sessions.putIfAbsent(peer, () => _QuickSendSession(peer, this));
     await session.enqueue(paths);
   }
 
-  /// Sends one line of text over the same hidden session (Misc.chat_message; the server
-  /// dispatches it generically and records the receiving side's history itself).
+  /// Pauses an active send or resumes a paused one; queued items pause before they start.
+  void togglePause(QuickTransferItem item) {
+    if (item.done) return;
+    _sessions[item.peer]?.togglePause(item);
+  }
+
+  /// Cancels a queued or running send. A running job is torn down on both sides through the
+  /// existing transfer-cancel message, so the peer also removes its partial file.
+  void cancel(QuickTransferItem item) {
+    if (item.done) return;
+    _sessions[item.peer]?.cancel(item);
+  }
+
+  /// Applies one of the conversation window's transfer actions. Returns false when the item
+  /// no longer exists (its owner window may have closed or the send already finished).
+  bool control(String action, String peer, String entry) {
+    QuickTransferItem? item;
+    for (final candidate in _items) {
+      if (candidate.peer == peer && candidate.id == entry) {
+        item = candidate;
+        break;
+      }
+    }
+    if (item == null || item.done) return false;
+    final session = _sessions[peer];
+    if (session == null) return false;
+    if (action == 'pause-transfer') {
+      if (!item.paused) session.togglePause(item);
+    } else if (action == 'resume-transfer') {
+      if (item.paused) session.togglePause(item);
+    } else if (action == 'cancel-transfer') {
+      session.cancel(item);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
   Future<void> sendText(String peer, String text) async {
     if (peer.isEmpty || text.isEmpty) return;
-    final session = _sessions[peer] ?? _newSession(peer);
-    await session.sendText(text);
+    final reply = jsonDecode(await bind.mainGetCommon(
+        key: 'lan-chat-send:${jsonEncode({'peer': peer, 'text': text})}')) as Map;
+    if (reply['error'] != null) throw StateError(reply['error'].toString());
+    if (reply['available'] == true) return;
+    // Off-LAN conversations retain their authenticated session path. Discovery alone
+    // cannot fall through into a file-transfer login or request remote approval.
+    if (!await bind.mainPeerHasPassword(id: peer)) {
+      throw StateError('此主机不在当前局域网，远程操作需要先验证连接码和密码');
+    }
+    final session =
+        _sessions.putIfAbsent(peer, () => _QuickSendSession(peer, this));
+    session.sendText(text);
   }
 
-  _QuickSendSession _newSession(String peer) {
-    final s = _QuickSendSession(peer);
-    _sessions[peer] = s;
-    return s;
-  }
-
-  void _remove(String peer) {
-    _sessions.remove(peer);
+  void _remove(_QuickSendSession session) {
+    if (identical(_sessions[session.peer], session)) {
+      _sessions.remove(session.peer);
+    }
   }
 }
 
 class _PendingDrop {
   final String path;
-  final String historyId;
-  final bool isDir;
-  _PendingDrop(this.path, this.historyId, this.isDir);
+  final QuickTransferItem item;
+  final int size;
+  final finished = Completer<void>();
+  _PendingDrop(this.path, this.item, this.size);
 }
 
 class _QuickSendSession {
   final String peer;
+  final QuickTransferManager owner;
   late final FFI _ffi;
-  final Map<int, String> _jobToHistory = {};
+  final Map<int, _PendingDrop> _jobs = {};
   final List<_PendingDrop> _queue = [];
-  final List<(String, String)> _textQueue = []; // (text, history id)
-  bool _started = false;
-  bool _sent = false;
-  Timer? _idleClose;
-  Timer? _connectDeadline;
+  final List<(String, String)> _texts = [];
+  bool _started = false, _ready = false, _flushing = false, _closed = false;
+  Timer? _idle, _deadline, _watchdog;
+  DateTime _lastProgress = DateTime.now();
+  int _lastBytes = -1;
+  _PendingDrop? _preparing;
   Worker? _readyWorker;
-  int _nextJobId = 1;
+  StreamSubscription<List<JobProgress>>? _jobSubscription;
+  _QuickSendSession(this.peer, this.owner);
 
-  _QuickSendSession(this.peer);
-
-  Future<void> sendText(String text) async {
-    _idleClose?.cancel();
-    _startIfNeeded();
-    final rec = bind.mainConversationAppend(
-        peer: peer,
-        entry: ConversationEntry(
-          id: '',
-          ts: 0,
-          dir: 'out',
-          kind: 'text',
-          text: text,
-          items: [],
-          size: 0,
-          status: kConvStatusSending,
-        ));
-    if (!_sent) {
-      _textQueue.add((text, rec.id));
-    } else {
-      await _doSendText(text, rec.id);
-    }
-    _armConnectDeadline();
-  }
-
-  Future<void> _doSendText(String text, String historyId) async {
-    await bind.sessionSendChat(sessionId: _ffi.sessionId, text: text);
-    bind.mainConversationSetStatus(
-        peer: peer, entryId: historyId, status: kConvStatusSent);
-  }
+  String _history(String kind, String name, int size, {String text = ''}) =>
+      bind
+          .mainConversationAppend(
+              peer: peer,
+              entry: ConversationEntry(
+                  id: '',
+                  ts: 0,
+                  dir: 'out',
+                  kind: kind,
+                  text: text,
+                  items: name.isEmpty ? [] : [name],
+                  size: size,
+                  status: kConvStatusSending))
+          .id;
 
   Future<void> enqueue(List<String> paths) async {
-    _idleClose?.cancel();
-    _startIfNeeded();
-    for (final p in paths) {
-      final f = File(p);
-      final d = Directory(p);
-      final isDir = !f.existsSync() && d.existsSync();
-      if (!isDir && !f.existsSync()) continue;
-      final size = isDir ? 0 : f.lengthSync();
-      final name = p.split(Platform.pathSeparator).last;
-      final rec = bind.mainConversationAppend(
-          peer: peer,
-          entry: ConversationEntry(
-            id: '',
-            ts: 0,
-            dir: 'out',
-            kind: isDir ? 'folder' : 'file',
-            text: '',
-            items: [name],
-            size: size,
-            status: kConvStatusSending,
-          ));
-      _queue.add(_PendingDrop(p, rec.id, isDir));
+    _idle?.cancel();
+    for (final input in paths) {
+      final local = path.normalize(input);
+      final stat = await FileStat.stat(local);
+      if (_closed) throw StateError('文件连接已关闭，请重新拖入');
+      final folder = stat.type == FileSystemEntityType.directory;
+      final item = QuickTransferItem(
+          peer,
+          path.basename(local),
+          _history(folder ? 'folder' : 'file', path.basename(local),
+              folder || stat.size < 0 ? 0 : stat.size),
+          folder)
+        ..totalBytes = !folder && stat.size >= 0 ? stat.size : null;
+      owner._add(item);
+      if (stat.type != FileSystemEntityType.file && !folder) {
+        _finish(item, '文件不存在、无法访问或不支持此类型',
+            conversation: kConvStatusFailed);
+        continue;
+      }
+      _queue.add(_PendingDrop(local, item, folder ? 0 : stat.size));
     }
-    _flushIfReady();
-    _armConnectDeadline();
+    if (_queue.isNotEmpty) {
+      _start();
+      _flush();
+    } else if (!_started) {
+      owner._remove(this);
+    }
   }
 
-  void _startIfNeeded() {
+  void sendText(String text) {
+    _idle?.cancel();
+    _texts.add((text, _history('text', '', 0, text: text)));
+    _start();
+    _flush();
+  }
+
+  /// Holds or releases this item. A queued item is simply skipped until it is resumed; a running
+  /// Rust job stops between blocks and continues from the same file offset when released.
+  void togglePause(QuickTransferItem item) {
+    if (item.done) return;
+    if (item.paused) {
+      item
+        ..paused = false
+        ..status = '发送中';
+      final jobId = item.jobId;
+      if (jobId != null) {
+        bind.sessionResumeJob(
+            sessionId: _ffi.sessionId, actId: jobId, isRemote: false);
+      }
+      // The pause may itself have exceeded the stall watchdog's window.
+      _lastProgress = DateTime.now();
+      _flush();
+    } else {
+      item
+        ..paused = true
+        ..status = '传输已暂停';
+      final jobId = item.jobId;
+      if (jobId != null) {
+        bind.sessionPauseJob(sessionId: _ffi.sessionId, actId: jobId);
+      }
+    }
+    owner.changed();
+  }
+
+  /// Cancels this item and, for a running job, tells the peer to drop its partial file too.
+  void cancel(QuickTransferItem item) {
+    if (item.done) return;
+    item
+      ..canceled = true
+      ..paused = false;
+    _queue.removeWhere((drop) => identical(drop.item, item));
+    final jobId = item.jobId;
+    if (jobId != null) {
+      final drop = _jobs.remove(jobId);
+      _ffi.fileModel.jobController.jobTable
+          .removeWhere((job) => job.id == jobId);
+      bind.sessionCancelJob(sessionId: _ffi.sessionId, actId: jobId);
+      if (drop != null && !drop.finished.isCompleted) drop.finished.complete();
+    }
+    final preparing = _preparing;
+    if (preparing != null &&
+        identical(preparing.item, item) &&
+        !preparing.finished.isCompleted) {
+      preparing.finished.complete();
+    }
+    _finish(item, '已取消', conversation: kConvStatusCanceled);
+    _scheduleClose();
+  }
+
+  void _start() {
     if (_started) return;
     _started = true;
     _ffi = FFI(null);
     Get.put<FFI>(_ffi, tag: 'quick_$peer');
-    _ffi.start(peer, isFileTransfer: true);
-    // The session is ready to carry files once peer_info has arrived; jobTable then carries
-    // every job's terminal state back to the history.
-    _readyWorker = ever(_ffi.ffiModel.pi.isSet, (v) {
-      if (v == true) {
-        _sent = true;
-        _connectDeadline?.cancel();
-        _flushIfReady();
+    _readyWorker = ever(_ffi.ffiModel.pi.isSet, (ready) {
+      if (ready == true && !_closed) {
+        _ready = true;
+        _deadline?.cancel();
+        _flush();
       }
     });
-    _ffi.fileModel.jobController.jobTable.listen(_onJobs);
+    _jobSubscription = _ffi.fileModel.jobController.jobTable.listen(_onJobs);
+    _ffi.fileTaskMessage = WorkspaceFileDialogs(_ffi, peer, _failAll).handle;
+    _ffi.start(peer, isFileTransfer: true);
+    _deadline = Timer(const Duration(seconds: 45), () {
+      if (!_ready) _failAll('连接超时，请确认对方在线并允许文件访问');
+    });
+    _watchdog = Timer.periodic(const Duration(seconds: 15), (_) {
+      // A user-held transfer is expected to make no progress; only a running one can stall.
+      if (_jobs.values.any((drop) => !drop.item.paused) &&
+          DateTime.now().difference(_lastProgress) >
+              const Duration(minutes: 5)) {
+        _failAll('传输长时间无进展，请检查连接后重新发送');
+      }
+    });
   }
 
-  void _flushIfReady() {
-    if (!_sent) return;
-    final texts = List<(String, String)>.from(_textQueue);
-    _textQueue.clear();
-    for (final (text, historyId) in texts) {
-      _doSendText(text, historyId);
-    }
-    if (_queue.isEmpty) return;
-    final drops = List<_PendingDrop>.from(_queue);
-    _queue.clear();
-    for (final d in drops) {
-      final name = d.path.split(Platform.pathSeparator).last;
-      final jobId = _nextJobId++;
-      _jobToHistory[jobId] = d.historyId;
-      bind.sessionSendFiles(
-        sessionId: _ffi.sessionId,
-        actId: jobId,
-        path: d.path,
-        to: '$kQuickInbox/$name',
-        fileNum: 0,
-        includeHidden: true,
-        isRemote: false,
-        isDir: d.isDir,
-      );
+  Future<void> _flush() async {
+    if (!_ready || _flushing || _closed) return;
+    _flushing = true;
+    try {
+      while (_texts.isNotEmpty && !_closed) {
+        final (text, id) = _texts.removeAt(0);
+        try {
+          await bind.sessionSendChat(sessionId: _ffi.sessionId, text: text);
+          bind.mainConversationSetStatus(
+              peer: peer, entryId: id, status: kConvStatusSent);
+        } catch (_) {
+          bind.mainConversationSetStatus(
+              peer: peer, entryId: id, status: kConvStatusFailed);
+        }
+      }
+      while (!_closed) {
+        final index = _queue.indexWhere((drop) => !drop.item.paused);
+        if (index < 0) break;
+        final drop = _queue.removeAt(index);
+        _preparing = drop;
+        try {
+          drop.item.status = '准备发送';
+          owner.changed();
+          if (drop.item.folder) {
+            // Materialize directories as well, including a completely empty dropped folder.
+            final reply = await bind.sessionGetCommon(
+                sessionId: _ffi.sessionId,
+                key: 'workspace-sync',
+                param: jsonEncode({
+                  'operation': 'inbox_directories',
+                  'local_root': drop.path
+                }));
+            if (reply == null || reply.isEmpty) {
+              throw StateError('对方未支持文件夹拖放，请更新双方 NearDesk');
+            }
+            final result = jsonDecode(reply) as Map;
+            if (result['error'] != null) throw StateError(result['error']);
+          }
+          if (_closed || drop.item.done) {
+            if (!drop.item.done) {
+              _finish(drop.item, '传输已中断', conversation: kConvStatusFailed);
+            }
+            if (!drop.finished.isCompleted) drop.finished.complete();
+            continue;
+          }
+          final entry = Entry()
+            ..path = drop.path
+            ..name = drop.item.name
+            ..size = drop.size
+            ..entryType = drop.item.folder ? 0 : 4;
+          final jobId =
+              _ffi.fileModel.jobController.addTransferJob(entry, false);
+          drop.item.jobId = jobId;
+          _jobs[jobId] = drop;
+          _lastProgress = DateTime.now();
+          await bind.sessionSendFiles(
+              sessionId: _ffi.sessionId,
+              actId: jobId,
+              path: drop.path,
+              to: '$kQuickInbox/${drop.item.name}',
+              fileNum: 0,
+              includeHidden: true,
+              isRemote: false,
+              isDir: drop.item.folder);
+          // The user may have paused while the job was still being prepared.
+          if (drop.item.paused && !drop.item.done) {
+            bind.sessionPauseJob(sessionId: _ffi.sessionId, actId: jobId);
+          }
+          await drop.finished.future;
+        } catch (e) {
+          _jobs.removeWhere((_, pending) => identical(pending, drop));
+          _finish(drop.item, '发送失败：$e', conversation: kConvStatusFailed);
+        } finally {
+          _preparing = null;
+        }
+      }
+    } finally {
+      _flushing = false;
+      _scheduleClose();
     }
   }
 
   void _onJobs(List<JobProgress> jobs) {
-    if (jobs.isEmpty && _sent && _queue.isEmpty) {
-      _scheduleIdleClose();
-      return;
-    }
-    var active = false;
+    var bytes = 0;
     for (final job in jobs) {
-      final historyId = _jobToHistory[job.id];
-      if (historyId == null) continue;
-      switch (job.state) {
-        case JobState.done:
-          bind.mainConversationSetStatus(
-              peer: peer, entryId: historyId, status: kConvStatusSent);
-          _jobToHistory.remove(job.id);
-          break;
-        case JobState.error:
-          bind.mainConversationSetStatus(
-              peer: peer, entryId: historyId, status: kConvStatusFailed);
-          _jobToHistory.remove(job.id);
-          break;
-        case JobState.inProgress:
-        case JobState.paused:
-        case JobState.none:
-          active = true;
-          break;
+      bytes += job.finishedSize;
+      final drop = _jobs[job.id];
+      if (drop == null) continue;
+      drop.item.finishedBytes = job.finishedSize;
+      if (job.totalSize > 0) drop.item.totalBytes = job.totalSize;
+      if (job.state == JobState.done || job.state == JobState.error) {
+        final failed = job.state == JobState.error || job.err.isNotEmpty;
+        drop.item.averageLabel = failed ? null : job.averageLabel;
+        final sent = ['已发送到对方接收目录', if (job.averageLabel != null) job.averageLabel!].join(' · ');
+        _finish(drop.item, failed ? '发送失败：${job.err}' : sent,
+            conversation: failed ? kConvStatusFailed : kConvStatusSent);
+        _jobs.remove(job.id);
+        if (!drop.finished.isCompleted) drop.finished.complete();
+      } else if (drop.item.paused) {
+        drop.item.status = '传输已暂停';
+      } else {
+        drop.item.status =
+            job.state == JobState.paused ? '传输已暂停' :
+                '${job.totalSize > 0 && job.finishedSize >= job.totalSize ? "等待对方完成接收" : "发送中"} · ${readableFileSize(job.speed)}/s';
       }
     }
-    if (!active && _queue.isEmpty && _jobToHistory.isEmpty) {
-      _scheduleIdleClose();
+    if (_lastBytes != bytes) {
+      _lastBytes = bytes;
+      _lastProgress = DateTime.now();
     }
+    owner.changed();
+    _scheduleClose();
   }
 
-  /// If the session never becomes ready (wrong password, peer offline), the entries the user
-  /// saw appear as "sending" must not stay that way forever.
-  void _armConnectDeadline() {
-    _connectDeadline?.cancel();
-    _connectDeadline = Timer(const Duration(seconds: 45), () {
-      if (!_sent) {
-        for (final d in _queue) {
-          bind.mainConversationSetStatus(
-              peer: peer, entryId: d.historyId, status: kConvStatusFailed);
-        }
-        _queue.clear();
-        _scheduleIdleClose();
-      }
-    });
+  void _finish(QuickTransferItem item, String status,
+      {String conversation = kConvStatusSent}) {
+    if (item.done) return;
+    item
+      ..done = true
+      ..failed = conversation == kConvStatusFailed
+      ..status = status;
+    final saved = bind.mainConversationSetStatus(
+        peer: peer, entryId: item.id, status: conversation);
+    if (!saved) debugPrint('Could not persist the attachment transfer result');
+    owner.changed();
+    owner.onTransferEnded?.call(peer);
   }
 
-  void _scheduleIdleClose() {
-    _idleClose?.cancel();
-    _idleClose = Timer(const Duration(seconds: 8), _teardown);
+  void _failAll(String error) {
+    for (final drop in [
+      ..._queue,
+      ..._jobs.values,
+      if (_preparing != null) _preparing!
+    ]) {
+      _finish(drop.item, error, conversation: kConvStatusFailed);
+      if (!drop.finished.isCompleted) drop.finished.complete();
+    }
+    for (final (_, id) in _texts) {
+      bind.mainConversationSetStatus(
+          peer: peer, entryId: id, status: kConvStatusFailed);
+    }
+    _queue.clear();
+    _jobs.clear();
+    _texts.clear();
+    _teardown();
+  }
+
+  void _scheduleClose() {
+    if (_closed ||
+        _flushing ||
+        _queue.isNotEmpty ||
+        _texts.isNotEmpty ||
+        _jobs.isNotEmpty) return;
+    _idle?.cancel();
+    _idle = Timer(const Duration(seconds: 8), _teardown);
   }
 
   Future<void> _teardown() async {
+    if (_closed) return;
+    _closed = true;
+    owner._remove(this);
     _readyWorker?.dispose();
-    _readyWorker = null;
-    _connectDeadline?.cancel();
-    _idleClose?.cancel();
-    QuickTransferManager.instance._remove(peer);
-    try {
-      _ffi.close();
-      Get.delete<FFI>(tag: 'quick_$peer');
-    } catch (e) {
-      debugPrint('QuickTransfer teardown for $peer: $e');
+    _deadline?.cancel();
+    _idle?.cancel();
+    _watchdog?.cancel();
+    await _jobSubscription?.cancel();
+    if (_started) {
+      _ffi.dialogManager.dismissAll();
+      await _ffi.fileModel.close();
+      await _ffi.close();
+      await Get.delete<FFI>(tag: 'quick_$peer');
     }
   }
 }
-
-void debugPrint(String s) => print('[QuickTransfer] $s');

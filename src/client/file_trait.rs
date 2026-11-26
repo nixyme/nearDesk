@@ -52,6 +52,10 @@ pub trait FileManager: Interface {
         self.send(Data::CancelJob(id));
     }
 
+    fn pause_job(&self, id: i32) {
+        self.send(Data::PauseJob(id));
+    }
+
     fn read_empty_dirs(&self, path: String, include_hidden: bool) {
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();

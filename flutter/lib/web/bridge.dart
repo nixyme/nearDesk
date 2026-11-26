@@ -623,6 +623,11 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['cancel_job', actId]));
   }
 
+  Future<void> sessionPauseJob(
+      {required UuidValue sessionId, required int actId, dynamic hint}) {
+    throw UnimplementedError("sessionPauseJob");
+  }
+
   Future<void> sessionCreateDir(
       {required UuidValue sessionId,
       required int actId,
