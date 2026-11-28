@@ -1,5 +1,5 @@
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index efe6330..5a45913 100644
+index efe6330..6e5beb3 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -1,3 +1,6 @@
@@ -9,15 +9,26 @@ index efe6330..5a45913 100644
  use crate::common::*;
  use crate::peer::*;
  use hbb_common::{
-@@ -82,6 +85,7 @@ struct Inner {
+@@ -47,7 +50,9 @@ enum Data {
+     RelayServers(RelayServers),
+ }
+
+-const REG_TIMEOUT: i32 = 30_000;
++fn registration_is_online(age: Duration) -> bool {
++    age < Duration::from_secs(30)
++}
+ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+ enum Sink {
+@@ -82,6 +87,7 @@ struct Inner {
  #[derive(Clone)]
  pub struct RendezvousServer {
      tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
-+    direct_routes: Arc<Mutex<HashMap<SocketAddr, DirectRoute>>>,
++    direct_routes: Arc<Mutex<HashMap<SocketAddr, Arc<DirectRoute>>>>,
      pm: PeerMap,
      tx: Sender,
      relay_servers: Arc<RelayServers>,
-@@ -129,6 +133,7 @@ impl RendezvousServer {
+@@ -129,6 +135,7 @@ impl RendezvousServer {
          };
          let mut rs = Self {
              tcp_punch: Arc::new(Mutex::new(HashMap::new())),
@@ -25,7 +36,7 @@ index efe6330..5a45913 100644
              pm,
              tx: tx.clone(),
              relay_servers: Default::default(),
-@@ -323,6 +328,11 @@ impl RendezvousServer {
+@@ -323,6 +330,11 @@ impl RendezvousServer {
      ) -> ResultType<()> {
          if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
              match msg_in.union {
@@ -37,7 +48,7 @@ index efe6330..5a45913 100644
                  Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                      // B registered
                      if !rp.id.is_empty() {
-@@ -498,6 +508,10 @@ impl RendezvousServer {
+@@ -498,6 +510,10 @@ impl RendezvousServer {
                      allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                      return true;
                  }
@@ -48,7 +59,7 @@ index efe6330..5a45913 100644
                  Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
                      // there maybe several attempt, so sink can be none
                      if let Some(sink) = sink.take() {
-@@ -632,13 +646,21 @@ impl RendezvousServer {
+@@ -632,13 +648,21 @@ impl RendezvousServer {
              socket_addr: AddrMangle::encode(addr).into(),
              pk: self.get_pk(&phs.version, phs.id).await,
              relay_server: phs.relay_server.clone(),
@@ -71,7 +82,7 @@ index efe6330..5a45913 100644
              socket.send(&msg_out, addr_a).await?;
          } else {
              self.send_to_tcp(msg_out, addr_a).await;
-@@ -666,11 +688,16 @@ impl RendezvousServer {
+@@ -666,11 +690,16 @@ impl RendezvousServer {
              socket_addr: la.local_addr.clone(),
              pk: self.get_pk(&la.version, la.id).await,
              relay_server: la.relay_server,
@@ -89,18 +100,46 @@ index efe6330..5a45913 100644
              socket.send(&msg_out, addr_a).await?;
          } else {
              self.send_to_tcp(msg_out, addr_a).await;
-@@ -716,6 +743,10 @@ impl RendezvousServer {
+@@ -703,11 +732,11 @@ impl RendezvousServer {
+         // because punch hole won't work if in the same intranet,
+         // all routers will drop such self-connections.
+         if let Some(peer) = self.pm.get(&id).await {
+-            let (elapsed, peer_addr) = {
++            let (elapsed, peer_addr, peer_pk) = {
+                 let r = peer.read().await;
+-                (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
++                (r.last_reg_time.elapsed(), r.socket_addr, r.pk.clone())
+             };
+-            if elapsed >= REG_TIMEOUT {
++            if !registration_is_online(elapsed) {
+                 let mut msg_out = RendezvousMessage::new();
+                 msg_out.set_punch_hole_response(PunchHoleResponse {
+                     failure: punch_hole_response::Failure::OFFLINE.into(),
+@@ -716,6 +745,12 @@ impl RendezvousServer {
                  return Ok((msg_out, None));
              }
              
-+            if !ph.webrtc_sdp_offer.is_empty() && !ws {
-+                self.register_direct_route(addr, &id, peer_addr, &ph.webrtc_sdp_offer).await;
++            let offer_key = if ws { None } else { direct_signaling::offer_key(&ph.webrtc_sdp_offer) };
++            let has_direct_offer = offer_key.is_some();
++            if let Some(session_key) = offer_key {
++                self.register_direct_route(addr, &id, peer, peer_pk, session_key).await;
 +            }
 +
              // record punch hole request (from addr -> peer id/peer_addr)
              {
                  let from_ip = try_into_v4(addr).ip().to_string();
-@@ -762,6 +793,7 @@ impl RendezvousServer {
+@@ -752,7 +787,9 @@ impl RendezvousServer {
+                     }
+                 });
+             let socket_addr = AddrMangle::encode(addr).into();
+-            if same_intranet {
++            // FetchLocalAddr only describes a TCP path. It cannot carry a mapped UDP port or ICE offer.
++            let udp_port = u16::try_from(ph.udp_port).unwrap_or_default();
++            if same_intranet && !has_direct_offer && udp_port == 0 {
+                 log::debug!(
+                     "Fetch local addr {:?} {:?} request from {:?}",
+                     id,
+@@ -762,6 +799,7 @@ impl RendezvousServer {
                  msg_out.set_fetch_local_addr(FetchLocalAddr {
                      socket_addr,
                      relay_server,
@@ -108,11 +147,11 @@ index efe6330..5a45913 100644
                      ..Default::default()
                  });
              } else {
-@@ -775,6 +807,11 @@ impl RendezvousServer {
+@@ -775,6 +813,11 @@ impl RendezvousServer {
                      socket_addr,
                      nat_type: ph.nat_type,
                      relay_server,
-+                    udp_port: ph.udp_port,
++                    udp_port: i32::from(udp_port),
 +                    force_relay: ph.force_relay,
 +                    upnp_port: ph.upnp_port,
 +                    socket_addr_v6: ph.socket_addr_v6,
@@ -120,7 +159,21 @@ index efe6330..5a45913 100644
                      ..Default::default()
                  });
              }
-@@ -820,6 +857,7 @@ impl RendezvousServer {
+@@ -798,11 +841,11 @@ impl RendezvousServer {
+         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
+         for (i, peer_id) in peers.iter().enumerate() {
+             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i32;
++                let elapsed = peer.read().await.last_reg_time.elapsed();
+                 // bytes index from left to right
+                 let states_idx = i / 8;
+                 let bit_idx = 7 - i % 8;
+-                if elapsed < REG_TIMEOUT {
++                if registration_is_online(elapsed) {
+                     states[states_idx] |= 0x01 << bit_idx;
+                 }
+             }
+@@ -820,6 +863,7 @@ impl RendezvousServer {
  
      #[inline]
      async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
@@ -128,7 +181,7 @@ index efe6330..5a45913 100644
          let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
          tokio::spawn(async move {
              Self::send_to_sink(&mut tcp, msg).await;
-@@ -848,6 +886,7 @@ impl RendezvousServer {
+@@ -848,6 +892,7 @@ impl RendezvousServer {
          msg: RendezvousMessage,
          addr: SocketAddr,
      ) -> ResultType<()> {
@@ -136,7 +189,7 @@ index efe6330..5a45913 100644
          let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
          Self::send_to_sink(&mut sink, msg).await;
          Ok(())
-@@ -1198,6 +1237,7 @@ impl RendezvousServer {
+@@ -1198,6 +1243,7 @@ impl RendezvousServer {
          }
          if sink.is_none() {
              self.tcp_punch.lock().await.remove(&try_into_v4(addr));

@@ -1,4 +1,6 @@
-use crate::{bail, bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
+mod dial;
+
+use crate::{bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
 use anyhow::Context as AnyhowCtx;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
@@ -86,33 +88,14 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
-        // Prefer IPv6 when both families resolve (the OS order is often
-        // v4-first); the loop itself is the fallback: a failed v6 attempt
-        // falls through to v4, so "v6 if available, v4 otherwise".
-        let mut addrs: Vec<_> = lookup_host(&remote_addr).await?.collect();
-        addrs.sort_by_key(|a| !a.is_ipv6());
-        for remote_addr in addrs {
-            let local = if let Some(addr) = local_addr {
-                addr
-            } else {
-                crate::config::Config::get_any_listen_addr(remote_addr.is_ipv4())
-            };
-            if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) =
-                    super::timeout(ms_timeout, socket.connect(remote_addr)).await
-                {
-                    stream.set_nodelay(true).ok();
-                    let addr = stream.local_addr()?;
-                    return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                        addr,
-                        None,
-                        0,
-                    ));
-                }
-            }
-        }
-        bail!(format!("Failed to connect to {remote_addr}"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms_timeout);
+        let unavailable = || anyhow::anyhow!("Failed to connect to {remote_addr}");
+        let addresses = tokio::time::timeout_at(deadline, lookup_host(&remote_addr))
+            .await.map_err(|_| unavailable())??.collect();
+        let stream = dial::connect(addresses, local_addr, deadline).await.ok_or_else(unavailable)?;
+        stream.set_nodelay(true).ok();
+        let addr = stream.local_addr()?;
+        Ok(Self::from(stream, addr))
     }
 
     pub async fn connect<'t, T>(

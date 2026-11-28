@@ -7,14 +7,15 @@ const MAX_CANDIDATES: usize = 256;
 
 pub(super) struct DirectRoute {
     peer_id: String,
-    peer_addr: SocketAddr,
+    peer: LockPeer,
+    peer_pk: Bytes,
     session_key: String,
     created: Instant,
-    remaining: usize,
+    remaining: AtomicUsize,
     sender: mpsc::Sender<RendezvousMessage>,
 }
 
-fn offer_key(endpoint: &str) -> Option<String> {
+pub(super) fn offer_key(endpoint: &str) -> Option<String> {
     if endpoint.len() > 16 * 1024 { return None; }
     let raw = base64::decode(endpoint.strip_prefix("webrtc://")?).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
@@ -25,8 +26,14 @@ fn offer_key(endpoint: &str) -> Option<String> {
 }
 
 impl DirectRoute {
-    fn admit(&mut self, source: SocketAddr, controller: SocketAddr, ice: &IceCandidate) -> bool {
-        if self.created.elapsed() >= ROUTE_TTL || self.remaining == 0
+    async fn registered_addr(&self) -> Option<SocketAddr> {
+        let peer = self.peer.read().await;
+        (peer.pk == self.peer_pk && registration_is_online(peer.last_reg_time.elapsed()))
+            .then(|| try_into_v4(peer.socket_addr))
+    }
+
+    fn admit(&self, source: SocketAddr, controller: SocketAddr, peer_addr: SocketAddr, ice: &IceCandidate) -> bool {
+        if self.created.elapsed() >= ROUTE_TTL
             || ice.session_key != self.session_key || ice.candidate.len() > 2048
             || ice.candidate.is_empty() {
             return false;
@@ -34,31 +41,30 @@ impl DirectRoute {
         let authorized = if ice.socket_addr.is_empty() {
             source == controller && ice.id == self.peer_id
         } else {
-            ice.id.is_empty() && source.ip() == self.peer_addr.ip()
+            ice.id.is_empty() && source.ip() == peer_addr.ip()
                 && AddrMangle::decode(&ice.socket_addr) == controller
         };
-        if authorized { self.remaining -= 1; }
-        authorized
+        authorized && self.remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
     }
 }
 
 impl RendezvousServer {
     pub(super) async fn register_direct_route(&mut self, controller: SocketAddr, peer_id: &str,
-        peer_addr: SocketAddr, offer: &str) {
-        let Some(session_key) = offer_key(offer) else { return; };
+        peer: LockPeer, peer_pk: Bytes, session_key: String) {
         let controller = try_into_v4(controller);
+        let Some(sink) = self.tcp_punch.lock().await.remove(&controller) else { return; };
         let mut routes = self.direct_routes.lock().await;
         routes.retain(|_, route| route.created.elapsed() < ROUTE_TTL);
-        if routes.len() >= MAX_ROUTES || routes.contains_key(&controller) { return; }
-        drop(routes);
-        let Some(sink) = self.tcp_punch.lock().await.remove(&controller) else { return; };
+        if routes.len() >= MAX_ROUTES || routes.contains_key(&controller) {
+            drop(routes);
+            self.tcp_punch.lock().await.entry(controller).or_insert(sink);
+            return;
+        }
         let (sender, mut receiver) = mpsc::channel(32);
-        let mut routes = self.direct_routes.lock().await;
-        if routes.len() >= MAX_ROUTES || routes.contains_key(&controller) { return; }
-        routes.insert(controller, DirectRoute {
-            peer_id: peer_id.to_owned(), peer_addr: try_into_v4(peer_addr), session_key,
-            created: Instant::now(), remaining: MAX_CANDIDATES, sender,
-        });
+        routes.insert(controller, Arc::new(DirectRoute {
+            peer_id: peer_id.to_owned(), peer, peer_pk, session_key,
+            created: Instant::now(), remaining: MAX_CANDIDATES.into(), sender,
+        }));
         drop(routes);
         tokio::spawn(async move {
             let mut sink = Some(sink);
@@ -85,16 +91,16 @@ impl RendezvousServer {
         let source = try_into_v4(source);
         let to_controller = !ice.socket_addr.is_empty();
         let controller = if to_controller { AddrMangle::decode(&ice.socket_addr) } else { source };
-        let mut routes = self.direct_routes.lock().await;
-        let Some(route) = routes.get_mut(&controller) else { return; };
-        if !route.admit(source, controller, &ice) { return; }
-        let peer_addr = route.peer_addr;
-        let sender = route.sender.clone();
-        drop(routes);
+        let route = self.direct_routes.lock().await.get(&controller).cloned();
+        let Some(route) = route else { return; };
+        // A network change can move the registered socket while this offer is in flight.
+        // Follow the same device's live registration, including changes of address family.
+        let Some(peer_addr) = route.registered_addr().await else { return; };
+        if !route.admit(source, controller, peer_addr, &ice) { return; }
         let mut message = RendezvousMessage::new();
         message.set_ice_candidate(ice);
         if to_controller {
-            if let Err(error) = sender.try_send(message) {
+            if let Err(error) = route.sender.try_send(message) {
                 log::debug!("direct ICE queue unavailable: {}", error);
             }
         } else if let Err(error) = self.tx.send(Data::Msg(message.into(), peer_addr)) {
@@ -108,8 +114,10 @@ mod tests {
     use super::*;
     fn addr(port: u16) -> SocketAddr { SocketAddr::from(([127, 0, 0, 1], port)) }
     fn route() -> DirectRoute {
-        DirectRoute { peer_id: "peer".into(), peer_addr: addr(2000), session_key: "sha-256 abc".into(),
-            created: Instant::now(), remaining: 2, sender: mpsc::channel(2).0 }
+        let peer_pk = Bytes::from_static(b"test-device-key");
+        let peer = Peer { socket_addr: addr(2000), pk: peer_pk.clone(), last_reg_time: Instant::now(), ..Default::default() };
+        DirectRoute { peer_id: "peer".into(), peer: Arc::new(tokio::sync::RwLock::new(peer)), peer_pk,
+            session_key: "sha-256 abc".into(), created: Instant::now(), remaining: 2.into(), sender: mpsc::channel(2).0 }
     }
     fn candidate() -> IceCandidate {
         IceCandidate { id: "peer".into(), session_key: "sha-256 abc".into(),
@@ -124,31 +132,53 @@ mod tests {
     }
     #[test]
     fn controller_must_match_connection_peer_and_session() {
-        let mut route = route(); let mut ice = candidate();
-        assert!(!route.admit(addr(1001), addr(1000), &ice));
-        ice.id = "unrelated".into(); assert!(!route.admit(addr(1000), addr(1000), &ice));
+        let route = route(); let mut ice = candidate();
+        assert!(!route.admit(addr(1001), addr(1000), addr(2000), &ice));
+        ice.id = "unrelated".into(); assert!(!route.admit(addr(1000), addr(1000), addr(2000), &ice));
         ice.id = "peer".into(); ice.session_key = "wrong".into();
-        assert!(!route.admit(addr(1000), addr(1000), &ice));
+        assert!(!route.admit(addr(1000), addr(1000), addr(2000), &ice));
         ice.session_key = "sha-256 abc".into();
-        assert!(route.admit(addr(1000), addr(1000), &ice));
+        assert!(route.admit(addr(1000), addr(1000), addr(2000), &ice));
     }
     #[test]
     fn responder_must_match_registered_peer_ip_and_return_route() {
-        let mut route = route(); let mut ice = candidate(); ice.id.clear();
+        let route = route(); let mut ice = candidate(); ice.id.clear();
         ice.socket_addr = AddrMangle::encode(addr(1000)).into();
-        assert!(!route.admit(SocketAddr::from(([127,0,0,2],2001)), addr(1000), &ice));
-        assert!(!route.admit(addr(2001), addr(1001), &ice));
-        assert!(route.admit(addr(2001), addr(1000), &ice));
+        assert!(!route.admit(SocketAddr::from(([127,0,0,2],2001)), addr(1000), addr(2000), &ice));
+        assert!(!route.admit(addr(2001), addr(1001), addr(2000), &ice));
+        assert!(route.admit(addr(2001), addr(1000), addr(2000), &ice));
     }
     #[test]
     fn expired_oversized_and_exhausted_routes_reject_candidates() {
         let mut route = route(); let mut ice = candidate();
-        ice.candidate = "x".repeat(2049); assert!(!route.admit(addr(1000), addr(1000), &ice));
+        ice.candidate = "x".repeat(2049); assert!(!route.admit(addr(1000), addr(1000), addr(2000), &ice));
         ice = candidate();
-        assert!(route.admit(addr(1000), addr(1000), &ice));
-        assert!(route.admit(addr(1000), addr(1000), &ice));
-        assert!(!route.admit(addr(1000), addr(1000), &ice));
-        route.remaining = 1; route.created -= ROUTE_TTL;
-        assert!(!route.admit(addr(1000), addr(1000), &ice));
+        assert!(route.admit(addr(1000), addr(1000), addr(2000), &ice));
+        assert!(route.admit(addr(1000), addr(1000), addr(2000), &ice));
+        assert!(!route.admit(addr(1000), addr(1000), addr(2000), &ice));
+        route.remaining = 1.into(); route.created -= ROUTE_TTL;
+        assert!(!route.admit(addr(1000), addr(1000), addr(2000), &ice));
+    }
+    #[test]
+    fn registration_stays_offline_after_weeks_without_a_heartbeat() {
+        assert!(registration_is_online(Duration::from_millis(29_999)));
+        for age in [Duration::from_secs(30), Duration::from_secs(25 * 86400), Duration::from_secs(75 * 86400)] {
+            assert!(!registration_is_online(age));
+        }
+    }
+    #[tokio::test]
+    async fn a_route_tracks_the_registered_device_until_its_key_changes_or_it_goes_offline() {
+        let route = route();
+        assert_eq!(route.registered_addr().await, Some(addr(2000)));
+        route.peer.write().await.socket_addr = addr(33000);
+        assert_eq!(route.registered_addr().await, Some(addr(33000)));
+        route.peer.write().await.last_reg_time = get_expired_time();
+        assert_eq!(route.registered_addr().await, None);
+        {
+            let mut peer = route.peer.write().await;
+            peer.last_reg_time = Instant::now();
+            peer.pk = Bytes::from_static(b"new-device-key");
+        }
+        assert_eq!(route.registered_addr().await, None);
     }
 }
