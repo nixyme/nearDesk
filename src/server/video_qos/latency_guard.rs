@@ -9,6 +9,19 @@ const MAX_STEPS: u8 = 4;
 
 // Ordered desktop pictures stay on the wire until the decoder receives them.
 // Only timely receipts for actual picture data demonstrate headroom for a higher rate.
+//
+// A receipt measures the whole send-to-decoder-handoff path: the network round trip
+// plus whatever the receiver needs before it can take the picture (transport handoff,
+// queue admission, decoder wake-up). Comparing it with the QoS path RTT therefore
+// counts a constant receiver cost as congestion. On a fast link the excess then never
+// falls under the clean threshold, the learned rate never climbs, and every jitter
+// spike ratchets it down — a permanently soft picture on an idle wire. Track the
+// handoff's own floor instead, with the same follow-down/learn-up rule as the delay
+// probe: a clean receipt is one at (or within 5 ms of) the best handoff this session
+// recently achieved, and growth above that floor is the queue signal.
+//
+// An idle gap does not shrink the proved rate. The path did not become slower while
+// the screen was still, and receipts still brake the next real picture if it did.
 #[derive(Debug, Clone)]
 pub(super) struct DesktopDelivery {
     limit: f32,
@@ -16,11 +29,20 @@ pub(super) struct DesktopDelivery {
     clean_since: Option<Instant>,
     clean_pictures: u32,
     last_brake: Option<Instant>,
+    /// Minimum send-to-decoder-handoff time, the receiver-side baseline.
+    handoff: RttCalculator,
 }
 
 impl Default for DesktopDelivery {
     fn default() -> Self {
-        Self { limit: BR_SPEED, last_picture: None, clean_since: None, clean_pictures: 0, last_brake: None }
+        Self {
+            limit: BR_SPEED,
+            last_picture: None,
+            clean_since: None,
+            clean_pictures: 0,
+            last_brake: None,
+            handoff: Default::default(),
+        }
     }
 }
 
@@ -29,22 +51,25 @@ impl DesktopDelivery {
         self.last_picture.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2))
     }
 
-    fn cap(&self, now: Instant) -> f32 {
-        if self.idle(now) { self.limit.min(BR_SPEED) } else { self.limit }
+    fn cap(&self) -> f32 {
+        self.limit
     }
 
-    fn observe(&mut self, now: Instant, bytes: usize, elapsed: Duration, path_ms: Option<u32>, applied: f32) {
+    fn observe(&mut self, now: Instant, bytes: usize, elapsed: Duration, applied: f32) {
         if bytes < 1024 {
             return;
         }
         if self.idle(now) {
-            self.limit = self.limit.min(BR_SPEED);
+            // A gap ends the current evidence episode. Steps must not be earned from
+            // samples on both sides of it, but the rate the path proved is kept.
             self.clean_since = None;
             self.clean_pictures = 0;
         }
         self.last_picture = Some(now);
-        let Some(path_ms) = path_ms else { return; };
-        let extra = elapsed.saturating_sub(Duration::from_millis(path_ms.into()));
+        let handoff_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+        self.handoff.update(handoff_ms);
+        let baseline = self.handoff.get_rtt().unwrap_or(handoff_ms);
+        let extra = Duration::from_millis(handoff_ms.saturating_sub(baseline) as u64);
         if extra <= Duration::from_millis(5) {
             self.clean_pictures = self.clean_pictures.saturating_add(1);
             let since = *self.clean_since.get_or_insert(now);
@@ -144,14 +169,13 @@ impl VideoQoS {
         let now = self.now();
         let Some(user) = self.users.get_mut(&id) else { return; };
         if let Some(delivery) = user.desktop_delivery.as_mut() {
-            delivery.observe(now, bytes, elapsed, user.delay.rtt_calculator.get_rtt(), self.last_ratio);
+            delivery.observe(now, bytes, elapsed, self.last_ratio);
         }
     }
 
     pub fn live_desktop_quality(&self, requested: f32) -> f32 {
-        let now = self.now();
         self.users.values().filter_map(|user| user.desktop_delivery.as_ref())
-            .fold(requested, |quality, delivery| quality.min(delivery.cap(now)))
+            .fold(requested, |quality, delivery| quality.min(delivery.cap()))
     }
 
     pub(super) fn qf_guard_stall(&mut self, id: i32, elapsed: u128) {
@@ -190,25 +214,61 @@ mod tests {
         let mut delivery = DesktopDelivery::default();
         let mut now = start;
         for _ in 0..100 {
-            delivery.observe(now, 40, Duration::from_millis(24), Some(24), 8.0);
+            delivery.observe(now, 40, Duration::from_millis(24), 8.0);
             now += Duration::from_millis(20);
         }
-        assert_eq!(delivery.cap(now), BR_SPEED);
+        assert_eq!(delivery.cap(), BR_SPEED);
         for _ in 0..180 {
-            delivery.observe(now, 8192, Duration::from_millis(26), Some(24), BR_SPEED);
+            delivery.observe(now, 8192, Duration::from_millis(26), BR_SPEED);
             now += Duration::from_millis(20);
         }
-        assert_eq!(delivery.cap(now), BR_SPEED * BOOST_STEP);
+        assert_eq!(delivery.cap(), BR_SPEED * BOOST_STEP);
         for _ in 0..80 {
-            let applied = delivery.cap(now);
-            delivery.observe(now, 8192, Duration::from_millis(25), Some(24), applied);
+            let applied = delivery.cap();
+            delivery.observe(now, 8192, Duration::from_millis(25), applied);
             now += Duration::from_millis(20);
         }
-        assert!(delivery.cap(now) > BR_SPEED * BOOST_STEP);
+        assert!(delivery.cap() > BR_SPEED * BOOST_STEP);
+        let proved = delivery.cap();
         let idle = now + Duration::from_secs(3);
-        assert_eq!(delivery.cap(idle), BR_SPEED);
-        delivery.observe(idle, 8192, Duration::from_millis(68), Some(24), BR_SPEED);
-        assert!(delivery.cap(idle) < BR_SPEED);
+        assert_eq!(delivery.cap(), proved, "an idle gap keeps the proved rate");
+        delivery.observe(idle, 8192, Duration::from_millis(68), BR_SPEED);
+        assert!(delivery.cap() < BR_SPEED);
+    }
+
+    // A receiver that costs a constant 15 ms per picture (transport handoff,
+    // decoder wake-up) is not a congested path. The old comparison against the
+    // QoS path RTT saw that cost as excess and never let the rate climb.
+    #[test]
+    fn a_constant_handoff_cost_does_not_block_the_quality_climb() {
+        let start = Instant::now();
+        let mut delivery = DesktopDelivery::default();
+        let mut now = start;
+        for _ in 0..300 {
+            delivery.observe(now, 8192, Duration::from_millis(37), delivery.cap());
+            now += Duration::from_millis(20);
+        }
+        assert!(delivery.cap() > BR_SPEED * BOOST_STEP);
+    }
+
+    // A real backlog raises the handoff time above the session's achieved floor,
+    // and must still brake the rate even though the floor is learned locally.
+    #[test]
+    fn queue_growth_above_the_handoff_floor_still_brakes() {
+        let start = Instant::now();
+        let mut delivery = DesktopDelivery::default();
+        let mut now = start;
+        for _ in 0..80 {
+            delivery.observe(now, 8192, Duration::from_millis(6), delivery.cap());
+            now += Duration::from_millis(20);
+        }
+        let proved = delivery.cap();
+        assert!(proved > BR_SPEED);
+        for _ in 0..40 {
+            delivery.observe(now, 8192, Duration::from_millis(45), delivery.cap());
+            now += Duration::from_millis(20);
+        }
+        assert!(delivery.cap() < proved);
     }
 
     #[test]
