@@ -64,6 +64,16 @@ impl VideoQoS {
             self.adaptive_ceiling()
         } else {
             scrap::performance::STATIC_QUALITY
+        };
+        // An explicit lower or custom image quality is the user's ceiling. The upward
+        // probe already refuses it; the still-picture repair must not climb past the
+        // chosen rate either, or choosing Low to save bandwidth would still spend the
+        // full probe ceiling. The static floor itself still applies.
+        let ceiling = match self.explicit_quality() {
+            Some(quality) if quality != scrap::codec::Quality::Best => {
+                ceiling.min(quality.ratio().max(floor))
+            }
+            _ => ceiling,
         }
         .max(floor);
         let now = self.now();

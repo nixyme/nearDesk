@@ -166,6 +166,22 @@ fn a_still_screen_is_repaired_to_the_static_floor_even_without_spare_compute() {
 }
 
 #[test]
+fn an_explicit_lower_quality_caps_the_static_repair_at_its_floor() {
+    // Choosing Low (or any explicit setting other than Best) is a bandwidth cap.
+    // The probe refuses it, and the still-picture repair must not climb toward the
+    // probe ceiling; the static floor itself still applies.
+    let mut qos = session();
+    qos.store_bitrate(12_545);
+    qos.user_image_quality(1, ImageQuality::Low.value());
+    feed(&mut qos, 1, 10);
+    let base = qos.ratio();
+    let target = qos
+        .qf_static_quality("fast", base)
+        .expect("the static floor still applies to an explicit choice");
+    assert_eq!(target, scrap::performance::STATIC_QUALITY);
+}
+
+#[test]
 fn static_repair_climbs_toward_the_probe_ceiling_with_spare_compute() {
     let mut qos = session();
     qos.store_bitrate(12_545);
