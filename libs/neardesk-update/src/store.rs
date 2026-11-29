@@ -202,16 +202,23 @@ impl Store {
     /// that exact release is allowed; substituting different bytes at the same sequence is not.
     fn observe(&self, release: &VerifiedRelease) -> Result<()> {
         let identity = Activation::of(release);
-        let seen: Option<Activation> = self.read_json("seen.json")?;
-        if let Some(seen) = seen {
-            seen.validate()?;
-            if identity.sequence < seen.sequence
-                || (identity.sequence == seen.sequence && identity != seen)
-            {
-                return Err("release replay or sequence equivocation rejected".into());
-            }
+        if !self.permits(identity.sequence, &identity.digest)? {
+            return Err("release replay or sequence equivocation rejected".into());
         }
         self.write_json("seen.json", &identity)
+    }
+
+    /// Whether an arrival can still pass `observe`. Read-only views use this to retire an inbox
+    /// push that the writer would reject forever as a replay or as equivocation.
+    pub fn advances_seen(&self, release: &VerifiedRelease) -> Result<bool> {
+        self.permits(release.manifest().sequence, release.digest())
+    }
+
+    fn permits(&self, sequence: u64, digest: &str) -> Result<bool> {
+        let seen: Option<Activation> = self.read_json("seen.json")?;
+        let Some(seen) = seen else { return Ok(true) };
+        seen.validate()?;
+        Ok(sequence > seen.sequence || (sequence == seen.sequence && digest == seen.digest))
     }
 
     pub fn stage<F>(&self, release: &VerifiedRelease, mut fetch: F) -> Result<PathBuf>
@@ -485,6 +492,36 @@ impl Store {
             }
             if !objects.contains(name.as_ref()) {
                 fs::remove_file(entry.path())?;
+            }
+        }
+        // A transfer below the highest observed sequence can never stage: observe() would
+        // reject it as a replay, so no further chunks are coming. Unreadable scratch is left
+        // alone instead of being mistaken for durable state.
+        let transfers = checked_path(&self.root, "incoming-ipc")?;
+        if transfers.is_dir() {
+            for entry in fs::read_dir(&transfers)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !crate::manifest::valid_hash(&name) || !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Ok(bytes) =
+                    read_bounded(&entry.path().join("manifest.json"), crate::MAX_MANIFEST_BYTES)
+                else {
+                    continue;
+                };
+                let Ok(envelope) =
+                    serde_json::from_slice::<crate::manifest::Envelope>(&bytes)
+                else {
+                    continue;
+                };
+                let Ok(transfer) = serde_json::from_str::<crate::Manifest>(&envelope.payload)
+                else {
+                    continue;
+                };
+                if !self.permits(transfer.sequence, &name)? {
+                    fs::remove_dir_all(entry.path())?;
+                }
             }
         }
         Ok(())

@@ -652,3 +652,38 @@ fn prune_keeps_a_generation_pinned_by_the_caller() {
     assert!(!dir.0.join("releases").join(superseded.directory_name()).exists());
     assert!(!dir.0.join("objects").join(sha256(b"discarded")).exists());
 }
+
+#[test]
+fn read_only_views_can_retire_replayed_sequences_before_forwarding() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    let staged = verified(&manifest(2, b"same"));
+    store.stage(&staged, |_| Ok(bytes_reader(b"same"))).unwrap();
+    let view = Store::view(&dir.0).unwrap();
+    assert!(view.advances_seen(&staged).unwrap());
+    assert!(!view.advances_seen(&verified(&manifest(1, b"older"))).unwrap());
+    assert!(!view.advances_seen(&verified(&manifest(2, b"different"))).unwrap());
+    assert!(view.advances_seen(&verified(&manifest(3, b"newer"))).unwrap());
+}
+
+#[test]
+fn prune_removes_transfer_directories_below_the_observed_sequence() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    store.stage(&verified(&manifest(2, b"staged")), |_| Ok(bytes_reader(b"staged"))).unwrap();
+    let write_transfer = |name: &str, sequence: u64| {
+        let transfer = dir.0.join("incoming-ipc").join(name);
+        fs::create_dir_all(&transfer).unwrap();
+        let envelope = serde_json::json!({
+            "payload": serde_json::to_string(&manifest(sequence, b"payload")).unwrap(),
+            "signature": "",
+        });
+        fs::write(transfer.join("manifest.json"), serde_json::to_vec(&envelope).unwrap()).unwrap();
+        transfer
+    };
+    let stale = write_transfer(&sha256(b"stale"), 1);
+    let current = write_transfer(&sha256(b"current"), 3);
+    store.prune(&BTreeSet::new()).unwrap();
+    assert!(!stale.exists());
+    assert!(current.exists());
+}

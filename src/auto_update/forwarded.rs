@@ -67,6 +67,14 @@ pub(super) fn ingest(
             if store.is_rejected(arrival.release().manifest().sequence)? {
                 return Err("release is quarantined on this machine".into());
             }
+            // A sequence this store already passed can never stage. Retiring it here stops the
+            // whole IPC transfer from being retried on every local cadence.
+            if !store.advances_seen(arrival.release())? {
+                return Err(
+                    "release is older than or conflicts with this machine's observed sequence"
+                        .into(),
+                );
+            }
             Ok(arrival)
         });
         let arrival = match arrival {
