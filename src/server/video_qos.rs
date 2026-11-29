@@ -95,6 +95,9 @@ const BOOST_CEILING_KBPS: f32 = 40_000.0;
 const BOOST_STEP: f32 = 1.25;
 /// Clean delay samples required per upward step.
 const BOOST_GOOD_SAMPLES: u32 = 3;
+/// A sample only counts toward an upward step while the excess over the path's
+/// own baseline is this small. A path that already queues is not spare capacity.
+const BOOST_CLEAN_EXCESS_MS: u32 = 40;
 /// Absolute cap on the probe multiplier; the bitrate ceiling still applies.
 const BOOST_MAX: f32 = 8.0;
 
@@ -609,11 +612,12 @@ impl VideoQoS {
         if self.quality_first {
             let explicit = self.explicit_quality();
             let base = explicit.map_or(BR_BEST, |quality| quality.ratio().max(BR_BEST));
-            // The upward probe runs only for the default quality on a real encoder
-            // (the reported bitrate is what makes the ceiling meaningful). An
-            // explicit setting is never overridden, and the policy stays
-            // deterministic until the first encoder exists.
-            let probe = if explicit.is_none() && self.bitrate_store > 0 {
+            // The upward probe runs for the default quality and for explicit Best on
+            // a real encoder (the reported bitrate is what makes the ceiling
+            // meaningful). A lower or custom setting is never overridden, and the
+            // policy stays deterministic until the first encoder exists.
+            let probe_allowed = explicit.is_none_or(|quality| quality == Quality::Best);
+            let probe = if probe_allowed && self.bitrate_store > 0 {
                 self.boost
             } else {
                 1.0
@@ -832,11 +836,21 @@ impl VideoQoS {
             log::info!("quality valve recovered to step {}", self.valve_steps);
         }
         // Upward probe: a clean path earns one step per BOOST_GOOD_SAMPLES samples,
-        // up to the bitrate ceiling. It runs only for the default quality once a real
-        // encoder's bitrate is known, while the valve is open; any excess resets it,
-        // so a capable path uses its bandwidth while a queueing one returns to the
-        // base before the picture gets later.
-        if self.valve_steps == 0 && self.bitrate_store > 0 && self.explicit_quality().is_none() {
+        // up to the bitrate ceiling. It runs for the default quality and for an
+        // explicit Best — "Best" asks for the best picture, so a link with spare
+        // capacity should spend it rather than pin the ratio at BR_BEST. A lower or
+        // custom choice is a real cap and is never probed. Only clean samples count:
+        // an existing queue must not be mistaken for headroom. Any larger excess
+        // resets the probe, and the delivery receipts below still bound the rate
+        // that a path can actually carry.
+        let probe_allowed = self
+            .explicit_quality()
+            .is_none_or(|quality| quality == Quality::Best);
+        if self.valve_steps == 0
+            && self.bitrate_store > 0
+            && probe_allowed
+            && excess < BOOST_CLEAN_EXCESS_MS
+        {
             self.boost_good = self.boost_good.saturating_add(1);
             if self.boost_good >= BOOST_GOOD_SAMPLES {
                 self.boost_good = 0;

@@ -166,3 +166,58 @@ fn input_remains_live_during_encoder_work_and_across_viewers() {
     activity.note();
     assert!(busy.input_active());
 }
+
+#[test]
+fn explicit_best_spends_a_clean_links_headroom_but_a_chosen_cap_does_not() {
+    // The client sends Best by default. On a fast LAN that choice should let the
+    // picture use the spare bandwidth instead of pinning it at BR_BEST; a lower
+    // or custom choice is a real ceiling and must never be probed.
+    let mut qos = VideoQoS::quality_first();
+    qos.on_connection_open(1);
+    qos.user_image_quality(1, ImageQuality::Best.value());
+    qos.store_bitrate(12_545);
+    let start = qos.ratio();
+    assert_eq!(start, BR_BEST);
+    for _ in 0..30 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 10);
+    }
+    assert!(
+        qos.ratio() > start,
+        "Best must use clean-link headroom, got {}",
+        qos.ratio()
+    );
+
+    // A custom ratio pins the result even on the same clean path.
+    qos.user_image_quality(1, 200 << 8);
+    let pinned = qos.ratio();
+    for _ in 0..30 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 10);
+    }
+    assert_eq!(qos.ratio(), pinned);
+}
+
+#[test]
+fn an_already_queueing_path_earns_no_upward_step() {
+    let mut qos = VideoQoS::quality_first();
+    qos.on_connection_open(1);
+    qos.user_image_quality(1, ImageQuality::Best.value());
+    // Learn the path's floor while no encoder exists, so the probe is off.
+    for _ in 0..20 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+    }
+    qos.store_bitrate(12_545);
+    let start = qos.ratio();
+    for _ in 0..30 {
+        qos.advance_ms(1000);
+        // A stable 100 ms excess over the learned baseline is a queue, not headroom.
+        qos.user_network_delay(1, 120);
+    }
+    assert!(
+        qos.ratio() <= start,
+        "a queueing path must not be probed upward, got {}",
+        qos.ratio()
+    );
+}
