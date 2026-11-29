@@ -1456,6 +1456,9 @@ impl Client {
                     // The peer's own LAN address, announced on its last authenticated login, is
                     // the shortest path when a route exists. Race it beside the public answer.
                     let peer_lan = candidates::announced_private_addresses(peer_id);
+                    if !peer_lan.is_empty() {
+                        log::info!("nearLink: racing announced LAN candidates {peer_lan:?}");
+                    }
                     let candidates = crate::nearlink_transport::candidates(
                         peer_usable.then_some(peer),
                         peer_v6,
