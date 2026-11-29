@@ -1,10 +1,39 @@
 //! Desktop/file-window lifecycle receipts, independent of OS window handles and MCP processes.
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::{Mutex, OnceLock}, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{atomic::{AtomicUsize, Ordering}, Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Receipts are diagnostic: a query returns at most 100 rows and scans at most 4096 files, so
+/// keeping the newest few thousand is enough. Without a cap the directory grows by one file per
+/// session start, which is about ten thousand a day on a host that runs folder sync rounds.
+const MAX_RECORDS: usize = 5000;
+const PRUNE_EVERY: usize = 256;
+static WRITES: AtomicUsize = AtomicUsize::new(0);
 
 static RECORDS: OnceLock<Mutex<BTreeMap<String, Value>>> = OnceLock::new();
 fn records() -> &'static Mutex<BTreeMap<String, Value>> { RECORDS.get_or_init(Default::default) }
 fn directory() -> PathBuf { hbb_common::config::Config::path("agent-ui-operations") }
+
+fn prune(root: &Path, keep: usize) {
+    let entries = match fs::read_dir(root) { Ok(entries) => entries, Err(_) => return };
+    let mut receipts: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    if receipts.len() <= keep { return; }
+    receipts.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, path) in &receipts[keep..] {
+        if let Err(error) = fs::remove_file(path) {
+            hbb_common::log::warn!("NearDesk operation receipt retention: {error}");
+        }
+    }
+}
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|v|v.as_millis() as u64).unwrap_or(0) }
 fn instance() -> &'static str {
     static INSTANCE: OnceLock<String> = OnceLock::new();
@@ -39,6 +68,11 @@ pub(crate) fn requested(id: &str, peer: &str, kind: &str) {
         "requested_at_ms":now(),"updated_at_ms":now(),"connection_attempt":0,"automatic_action_retry":false});
     warning(save(id, &record, true));
     rows.insert(id.into(), record);
+    let writes = WRITES.fetch_add(1, Ordering::Relaxed) + 1;
+    drop(rows);
+    if writes == 1 || writes % PRUNE_EVERY == 0 {
+        prune(&directory(), MAX_RECORDS);
+    }
 }
 #[cfg(windows)]
 pub(crate) fn begin_window_launch(peer: &str, command: &str) -> Result<String, String> {
@@ -241,5 +275,23 @@ mod tests {
         transition(&mut r,"closed",&json!({}));
         assert_eq!(r["state"],"closed");
         assert_eq!(r["verified"],false);
+    }
+    #[test]
+    fn only_the_newest_receipts_survive_retention() {
+        let root = std::env::temp_dir().join(format!("neardesk-operation-retention-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..4 {
+            fs::write(root.join(format!("{index}.json")), b"{}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        prune(&root, 2);
+        let mut names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["2.json", "3.json"]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

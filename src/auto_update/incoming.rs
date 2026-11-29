@@ -185,6 +185,14 @@ pub(super) fn retire(root: &Path, path: &Path, verdict: &str, reason: &str) -> c
         destination = bucket.join(format!("{name}-{suffix}"));
     }
     fs::rename(path, &destination)?;
+    // The verdict is evidence, not a second copy of the release: the store holds the objects,
+    // while a bucket that kept them would retain one full tree per judged push.
+    let objects = destination.join("objects");
+    if objects.is_dir() {
+        if let Err(error) = fs::remove_dir_all(&objects) {
+            log::warn!("retired update payload not removed: {error}");
+        }
+    }
     fs::write(destination.join("verdict.txt"), reason)?;
     Ok(())
 }
@@ -271,8 +279,9 @@ mod tests {
         let store = scratch.store();
         let inbox = scratch.inbox();
         let push = inbox.join("bogus");
-        fs::create_dir_all(&push).expect("pushed directory");
+        fs::create_dir_all(push.join("objects")).expect("pushed directory");
         fs::write(push.join("manifest.json"), b"{not json}").expect("bad manifest");
+        fs::write(push.join("objects/payload"), b"bulk").expect("pushed payload");
 
         let mut events = Vec::new();
         let outcome = ingest_with(&inbox, &store, &mut |event| events.push(event))
@@ -284,6 +293,7 @@ mod tests {
         let retired = inbox.join(REJECTED).join("bogus");
         assert!(retired.is_dir(), "the verdict bucket keeps what arrived");
         assert!(retired.join("verdict.txt").is_file(), "the verdict says why");
+        assert!(!retired.join("objects").exists(), "the payload stays only in the store");
         assert!(
             store.staged().expect("staged").is_none(),
             "an unverified directory must never reach the store"

@@ -644,6 +644,11 @@ fn committed_generation_keeps_only_its_own_transaction_material() {
         .transaction_path(&second, "backup", "NearDesk.exe")
         .unwrap()
         .exists());
+    assert!(!fixture
+        .host
+        .transaction_path(&second, "candidate", "NearDesk.exe")
+        .unwrap()
+        .exists());
     // The retained backup is still the rollback material for the committed generation.
     fixture
         .host

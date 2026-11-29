@@ -228,6 +228,12 @@ impl HostInstallation {
             }
             fs::remove_dir_all(entry.path())?;
         }
+        // Activation only reads the final installed files and rollback reads `backup`, so the
+        // candidate payload of a committed or recovered transaction is dead weight.
+        let candidate = checked_path(&self.state, &format!("transactions/{keep}/candidate"))?;
+        if candidate.is_dir() {
+            fs::remove_dir_all(candidate)?;
+        }
         Ok(())
     }
 
