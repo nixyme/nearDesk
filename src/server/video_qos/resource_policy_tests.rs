@@ -182,15 +182,38 @@ fn an_explicit_lower_quality_caps_the_static_repair_at_its_floor() {
 }
 
 #[test]
-fn static_repair_climbs_toward_the_probe_ceiling_with_spare_compute() {
+fn a_still_screen_cannot_earn_upward_probe_steps() {
+    // Refresh frames of a still picture are tiny; a clean delay over them says
+    // nothing about the capacity that a moving picture needs.
     let mut qos = session();
     qos.store_bitrate(12_545);
-    feed(&mut qos, 1, 10);
-    let floor = scrap::performance::STATIC_QUALITY;
-    let ceiling = qos.adaptive_ceiling();
+    qos.qf_report_cadence(16, 30);
+    for _ in 0..12 {
+        qos.user_network_delay(1, 10);
+    }
+    assert_eq!(
+        qos.ratio(),
+        BR_BEST,
+        "a still screen must not raise the motion rate"
+    );
+}
+
+#[test]
+fn a_moving_screen_lets_the_static_repair_spend_its_proven_rate() {
+    let mut qos = session();
+    qos.store_bitrate(12_545);
+    for _ in 0..12 {
+        qos.qf_report_cadence(60, 0);
+        qos.user_network_delay(1, 10);
+    }
+    let proven = qos.ratio();
+    assert!(proven > BR_BEST, "a moving clean path probes upward: {proven}");
     let target = qos
-        .qf_static_quality("fast", BR_BEST)
+        .qf_static_quality("fast", proven)
         .expect("a clean path must repair a still picture");
-    assert!(target > floor, "spare compute must raise the repair, got {target}");
-    assert!(target <= ceiling, "repair exceeded the probe ceiling: {target}");
+    assert!(
+        target <= proven + f32::EPSILON,
+        "the repair exceeded the motion-proven rate: target {target}, proven {proven}"
+    );
+    assert!(target >= scrap::performance::STATIC_QUALITY);
 }

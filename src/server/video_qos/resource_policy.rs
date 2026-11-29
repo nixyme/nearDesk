@@ -60,8 +60,12 @@ impl VideoQoS {
         let floor = base
             .max(scrap::performance::STATIC_QUALITY)
             .max(quality);
+        // The still-picture repair may spend what a moving picture has already
+        // proven: the QoS rate (probe included) is what the path carried with real
+        // frames. A theoretical probe ceiling would let a still screen claim
+        // capacity that motion has not tested, trading the frame floor for pixels.
         let ceiling = if self.bitrate_store > 0 {
-            self.adaptive_ceiling()
+            base
         } else {
             scrap::performance::STATIC_QUALITY
         };

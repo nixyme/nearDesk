@@ -501,6 +501,10 @@ pub struct VideoQoS {
     boost: f32,
     /// Consecutive clean samples since the last upward step.
     boost_good: u32,
+    /// Capture idle ticks in the last reported second. A still screen keeps the
+    /// capture loop idle, so its clean delay samples say nothing about the
+    /// capacity a moving screen needs.
+    last_idle_ticks: usize,
     /// The ratio most recently handed to the encoder, used to recover the base
     /// bitrate from the encoder's reported bitrate.
     last_ratio: f32,
@@ -528,6 +532,7 @@ impl Default for VideoQoS {
             bitrate_store: 0,
             boost: 1.0,
             boost_good: 0,
+            last_idle_ticks: 0,
             last_ratio: BR_BEST,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
@@ -780,6 +785,7 @@ impl VideoQoS {
         if !self.quality_first {
             return;
         }
+        self.last_idle_ticks = idle_ticks;
         if sends > 0 && sends < self.policy.floor_fps && idle_ticks == 0 {
             self.cadence_short = self.cadence_short.saturating_add(1);
             if self.cadence_short >= CADENCE_CONFIRM {
@@ -849,12 +855,18 @@ impl VideoQoS {
         // an existing queue must not be mistaken for headroom. Any larger excess
         // resets the probe, and the delivery receipts below still bound the rate
         // that a path can actually carry.
+        //
+        // A still screen must not earn steps either: its refresh frames are tiny,
+        // so a clean delay proves nothing about the capacity that motion needs.
+        // The probe is evidence about spare capacity for a changing picture, and a
+        // static repair that climbed on it would spend the motion frame budget.
         let probe_allowed = self
             .explicit_quality()
             .is_none_or(|quality| quality == Quality::Best);
         if self.valve_steps == 0
             && self.bitrate_store > 0
             && probe_allowed
+            && self.last_idle_ticks == 0
             && excess < BOOST_CLEAN_EXCESS_MS
         {
             self.boost_good = self.boost_good.saturating_add(1);
