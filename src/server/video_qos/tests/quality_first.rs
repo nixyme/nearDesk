@@ -221,3 +221,24 @@ fn an_already_queueing_path_earns_no_upward_step() {
         qos.ratio()
     );
 }
+
+#[test]
+fn a_high_resolution_clean_link_can_use_more_than_the_1080p_ceiling() {
+    // A 4K hardware encoder at ratio 1.5 reports about 57 Mbps. The 1080p-1440p
+    // 40 Mbps ceiling would pin it below 2.0; the same clarity target needs more bits
+    // at 4K, so the ceiling scales with the base rate while the receipts stay the gate.
+    let mut qos = VideoQoS::quality_first();
+    qos.on_connection_open(1);
+    qos.user_image_quality(1, ImageQuality::Best.value());
+    qos.store_bitrate(57_000);
+    for _ in 0..30 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 10);
+    }
+    let ratio = qos.ratio();
+    assert!(
+        ratio > 2.0,
+        "a 4K clean link must be allowed past the 1080p ceiling, got {ratio}"
+    );
+    assert!(ratio <= 4.0 + f32::EPSILON, "probe exceeded its base multiple: {ratio}");
+}

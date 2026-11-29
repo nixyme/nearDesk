@@ -87,10 +87,15 @@ const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
 const MAX_BR_MULTIPLE: f32 = 1.0;
 
-/// The highest video bitrate the upward probe will ask for. Desktop content is
-/// visually lossless around this rate for 1080p-1440p; pushing higher only builds
-/// queues, which costs the latency this probe exists to protect.
-const BOOST_CEILING_KBPS: f32 = 40_000.0;
+/// The lowest upward-probe ceiling. Desktop content is visually lossless around this
+/// rate for 1080p-1440p. A high-resolution desktop needs proportionally more bits for
+/// the same clarity, and a clean link has them, so the ceiling also scales with the
+/// encoder's base bitrate. A slow path is still bounded by the delivery receipts rather
+/// than by this number.
+const BOOST_CEILING_MIN_KBPS: f32 = 40_000.0;
+/// The multiple of the encoder's base bitrate the probe may ask for at most. Kept below
+/// `BR_MAX`; how much of it a path actually carries is the delivery receipts' decision.
+const BOOST_CEILING_BASE_MULTIPLE: f32 = 4.0;
 /// Multiplicative step of the upward probe.
 const BOOST_STEP: f32 = 1.25;
 /// Clean delay samples required per upward step.
@@ -648,7 +653,8 @@ impl VideoQoS {
         if base_bitrate <= 0.0 {
             return BOOST_MAX;
         }
-        (BOOST_CEILING_KBPS / base_bitrate).max(BR_BEST)
+        let ceiling = BOOST_CEILING_MIN_KBPS.max(base_bitrate * BOOST_CEILING_BASE_MULTIPLE);
+        (ceiling / base_bitrate).max(BR_BEST)
     }
 
     // Check if any user is in recording mode
