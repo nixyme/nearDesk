@@ -2223,7 +2223,7 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
-        if cfg!(windows) && conn_type == 0 && self.video_receipts.is_some() && !self.inner.supports_latest_desktop {
+        if cfg!(windows) && conn_type == 0 && self.video_receipts.is_some() {
             video_service::VIDEO_QOS.lock().unwrap().enable_desktop_receipts(self.inner.id());
         }
         self.session_last_recv_time = SESSIONS

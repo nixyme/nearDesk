@@ -648,14 +648,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     let live_desktop = vs.source.is_monitor() && !client_record && !record_incoming;
-    if live_desktop {
-        quality = video_qos.live_desktop_quality(quality);
-    }
     drop(video_qos);
     let can_use_latest = cfg!(all(windows, feature = "flutter")) && vs.source.is_monitor()
         && display_idx < crate::desktop_blocks::MAX_DISPLAYS && !client_record && !record_incoming
+        && resource_policy::supports_latest_encoding(Encoder::negotiated_codec())
         && sp.get_option(OPTION_PREDICTIVE_CODEC) != Some(format!("{:?}", Encoder::negotiated_codec()));
     let latest_desktop = can_use_latest && sp.all_support_latest_desktop();
+    if live_desktop && !latest_desktop {
+        quality = VIDEO_QOS.lock().unwrap().live_desktop_quality(quality);
+    }
     let keyframe_interval = if latest_desktop {
         Some(1)
     } else if client_record || record_incoming {
@@ -899,6 +900,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         };
         let mut capture_idle = false;
         let capacity_start = Instant::now();
+        crate::video_instrument::tap(crate::video_instrument::Stage::CaptureStarted, ms, display_idx as i32);
         let captured = if watch_damage {
             c.frame_with_damage(capture_timeout)
         } else {
@@ -1133,6 +1135,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
                 capture_idle = true;
+                crate::video_instrument::tap(crate::video_instrument::Stage::CaptureIdle, ms, display_idx as i32);
                 idle_ticks += 1;
                 #[cfg(windows)]
                 if !c.is_gdi() && capture_fallback.first_frame_expired(Instant::now()) {
@@ -1254,6 +1257,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
+        crate::video_instrument::tap(crate::video_instrument::Stage::PacingStarted, ms, display_idx as i32);
         let mut fetched_conn_ids = HashSet::new();
         let wait_for_viewer = !latest_desktop && block_encoder.is_none();
         if !wait_for_viewer {
@@ -1271,6 +1275,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 break;
             }
         }
+        crate::video_instrument::tap(crate::video_instrument::Stage::PacingFinished, ms, display_idx as i32);
         #[cfg(windows)]
         if let Some(capacity) = &capacity {
             capacity.poll(capture_idle, (quality.to_bits(), c.is_gdi(), spf));
@@ -2055,7 +2060,7 @@ fn check_qos(
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
     let mut requested_quality = video_qos.qf_quality_for_display(name);
-    if state.live_desktop {
+    if state.live_desktop && state.latest_desktop.is_none() {
         requested_quality = video_qos.live_desktop_quality(requested_quality);
     }
     let requested_quality = state.window_motion.quality(Instant::now(), requested_quality);

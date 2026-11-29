@@ -65,6 +65,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Which moment in the pipeline a record describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// Host: capture is about to wait for a changed desktop image.
+    CaptureStarted,
+    /// Host: capture returned without a changed image.
+    CaptureIdle,
+    /// Host: waiting for the current picture to release capture credit.
+    PacingStarted,
+    /// Host: capture credit is available (or the bounded wait expired).
+    PacingFinished,
     /// Host: a changed frame was captured.
     Captured,
     /// Host: encoding finished; the frame's `pts` is assigned here.
@@ -83,6 +91,10 @@ impl Stage {
     /// The tag written to the log, matching the task document's vocabulary.
     pub fn tag(self) -> &'static str {
         match self {
+            Self::CaptureStarted => "C0",
+            Self::CaptureIdle => "CI",
+            Self::PacingStarted => "W0",
+            Self::PacingFinished => "W1",
             Self::Captured => "T0",
             Self::Encoded => "T1",
             Self::Sent => "T2",

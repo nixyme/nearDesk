@@ -189,6 +189,13 @@ const ACK_REFRESH: Duration = Duration::from_millis(30);
 /// At most three probes of the oldest single-datagram message before normal timeout recovery.
 const MAX_SMALL_PROBES: u8 = 3;
 
+// Tiny receipts/input can be the only message able to reopen the opposite video
+// window. One spaced copy avoids a full recovery RTT if that last datagram is lost.
+// The size and per-tick limits keep picture/file payloads out of this policy.
+const EARLY_COPY_BYTES: usize = 64;
+const EARLY_COPY_DELAY: Duration = Duration::from_millis(3);
+const EARLY_COPIES_PER_TICK: usize = 2;
+
 /// Distinct later chunks needed to distinguish a missing frame from brief reordering.
 const HEAD_GAP_THRESHOLD: usize = 3;
 /// A missing frame has not advertised its size. Ask for its first eight chunks using
@@ -287,7 +294,7 @@ impl<L: PacketLink> NearlinkStream<L> {
             let _guard = reader_guard;
             let reader_cancel = &_guard.0;
             let mut reasm = Reassembler::new();
-            let mut last_ack = Instant::now();
+            let mut ack_timer = AckTimer::new(Instant::now());
             let (mut acks_out, mut last_trace) = (0u64, Instant::now());
             while !reader_cancel.is_cancelled() {
                 if trace && last_trace.elapsed() >= Duration::from_millis(300) {
@@ -303,27 +310,36 @@ impl<L: PacketLink> NearlinkStream<L> {
                         acks_out
                     );
                 }
-                match reader_link.recv(READ_SLICE) {
+                // Incoming ACKs are not receive-side progress. Check repair deadlines
+                // even on a busy duplex link, and do not round a 5 ms gap to a read slice.
+                let now = Instant::now();
+                if let Some(reason) = ack_timer.due(now, reasm.in_progress()) {
+                    let _ = reader_link.send(&reasm.ack_packet(reason));
+                    ack_timer.sent(Instant::now());
+                    acks_out += 1;
+                }
+                match reader_link.recv(ack_timer.read_timeout(Instant::now(), reasm.in_progress())) {
                     Ok(Some(datagram)) => {
                         reader_progress.fetch_add(1, Ordering::Relaxed);
                         match Segment::parse(&datagram) {
                             Some(Segment::Data { frame, idx, count, payload }) => {
+                                ack_timer.last_data = Instant::now();
                                 let outcome = reasm.feed(frame, idx, count, payload.to_vec());
+                                ack_timer.pending |= outcome.gap || outcome.dup;
                                 // A completed frame's ACK is sent unconditionally, limiter be
                                 // damned: it is the one ACK that releases the sender's window,
                                 // and in a burst the last chunk can land inside the limiter's
                                 // 5 ms shadow — skipping it there wedged both sides forever
                                 // (observed: sender pinned at MIN_CWND re-sending frame 0 on
                                 // every RTO, receiver silently discarding the duplicates).
-                                // Gap NACKs and duplicate answers stay rate-limited; they
-                                // repeat while the condition persists, so deferring them is
-                                // harmless in a way deferring a completion never is.
+                                // Rate-limited gaps and duplicates retain their deadline,
+                                // even if no more data arrives after this packet.
                                 if outcome.completed
                                     || ((outcome.gap || outcome.dup)
-                                        && last_ack.elapsed() >= ACK_MIN_INTERVAL)
+                                        && ack_timer.last_ack.elapsed() >= ACK_MIN_INTERVAL)
                                 {
                                     let _ = reader_link.send(&reasm.ack_packet(AckReason::Arrival));
-                                    last_ack = Instant::now();
+                                    ack_timer.sent(Instant::now());
                                     acks_out += 1;
                                 }
                                 // Completed frames go to the session in order.
@@ -342,7 +358,7 @@ impl<L: PacketLink> NearlinkStream<L> {
                             }
                             Some(Segment::AckRequest) => {
                                 let _ = reader_link.send(&reasm.ack_packet(AckReason::Refresh));
-                                last_ack = Instant::now();
+                                ack_timer.sent(Instant::now());
                                 acks_out += 1;
                             }
                             None => {
@@ -351,15 +367,7 @@ impl<L: PacketLink> NearlinkStream<L> {
                             }
                         }
                     }
-                    Ok(None) => {
-                        // Nothing arrived in this slice. A frame that has been stalled still
-                        // deserves its NACK refreshed — that is what asks for its chunks back.
-                        if reasm.in_progress() && last_ack.elapsed() >= ACK_REFRESH {
-                            let _ = reader_link.send(&reasm.ack_packet(AckReason::Refresh));
-                            last_ack = Instant::now();
-                            acks_out += 1;
-                        }
-                    }
+                    Ok(None) => {}
                     Err(error) => {
                         // The engine reports timeouts as Ok(None); only a real socket error
                         // reaches here. Ending the stream silently would leave the session's
@@ -604,6 +612,45 @@ enum AckReason {
     Refresh,
 }
 
+// Receive-side repair timers must depend on data progress, not socket silence.
+// ACK traffic can stay continuous while a missing picture tail blocks delivery.
+struct AckTimer {
+    last_ack: Instant,
+    last_data: Instant,
+    pending: bool,
+}
+
+impl AckTimer {
+    fn new(now: Instant) -> Self {
+        Self { last_ack: now, last_data: now, pending: false }
+    }
+
+    fn next(&self, in_progress: bool) -> Option<(Instant, AckReason)> {
+        if self.pending {
+            Some((self.last_ack + ACK_MIN_INTERVAL, AckReason::Arrival))
+        } else if in_progress {
+            Some((self.last_ack.max(self.last_data) + ACK_REFRESH, AckReason::Refresh))
+        } else {
+            None
+        }
+    }
+
+    fn due(&self, now: Instant, in_progress: bool) -> Option<AckReason> {
+        self.next(in_progress).and_then(|(deadline, reason)| (now >= deadline).then_some(reason))
+    }
+
+    fn read_timeout(&self, now: Instant, in_progress: bool) -> Duration {
+        self.next(in_progress).map_or(READ_SLICE,
+            // Socket read timeouts reject zero; the deadline may pass between checks.
+            |(deadline, _)| deadline.saturating_duration_since(now).clamp(Duration::from_millis(1), READ_SLICE))
+    }
+
+    fn sent(&mut self, now: Instant) {
+        self.last_ack = now;
+        self.pending = false;
+    }
+}
+
 struct PartialFrame {
     chunks: Vec<Option<Vec<u8>>>,
     observed_end: u16,
@@ -818,6 +865,8 @@ struct FlightFrame {
     // A second unanswered timeout must still recover with a cumulative-only peer.
     timeout_probe_sent: bool,
     small_probes: u8,
+    early_copy_sent: bool,
+    desktop_probe_sent: bool,
     // Fragment indices from one receiver report, in transmission order.
     repair: VecDeque<u16>,
     retransmitted: bool,
@@ -865,12 +914,12 @@ impl<L: PacketLink> Sender<L> {
 
     fn run(mut self, mut rx: mpsc::Receiver<ToSender>) {
         let trace = std::env::var("ND_STREAM_TRACE").is_ok();
-        let (mut firsts, mut retxs, mut acks_in, mut last_trace) = (0u64, 0u64, 0u64, Instant::now());
+        let (mut firsts, mut copies, mut retxs, mut acks_in, mut last_trace) = (0u64, 0u64, 0u64, 0u64, Instant::now());
         while !self.cancel.is_cancelled() {
             if trace && last_trace.elapsed() >= Duration::from_millis(300) {
                 last_trace = Instant::now();
                 eprintln!(
-                    "tx: flight={} front={:?} unacked={} cwnd={} rto={:?} next_id={} firsts={} retxs={} acks_in={}",
+                    "tx: flight={} front={:?} unacked={} cwnd={} rto={:?} next_id={} firsts={} copies={} retxs={} acks_in={}",
                     self.flight.len(),
                     self.flight.front().map(|f| (f.id, f.chunks, f.next_chunk)),
                     self.unacked,
@@ -878,6 +927,7 @@ impl<L: PacketLink> Sender<L> {
                     self.rto,
                     self.next_id,
                     firsts,
+                    copies,
                     retxs,
                     acks_in
                 );
@@ -907,6 +957,7 @@ impl<L: PacketLink> Sender<L> {
             retxs += self.pace_large_repairs() as u64;
             let sent = self.pace();
             firsts += sent as u64;
+            copies += self.pace_small_copies(Instant::now()) as u64;
             retxs += self.check_rto() as u64;
             if !self.flight.is_empty() || sent > 0 {
                 std::thread::sleep(SENDER_TICK);
@@ -930,6 +981,8 @@ impl<L: PacketLink> Sender<L> {
                     last_bitmap_retx: now - RETRANSMIT_MIN_INTERVAL,
                     timeout_probe_sent: false,
                     small_probes: 0,
+                    early_copy_sent: false,
+                    desktop_probe_sent: false,
                     repair: VecDeque::new(),
                     retransmitted: false,
                 });
@@ -992,8 +1045,33 @@ impl<L: PacketLink> Sender<L> {
         sent
     }
 
-    /// On a large stalled frame, ask for the receiver's bitmap before retrying its body.
-    /// A second unanswered timeout schedules all transmitted fragments for paced recovery.
+    fn pace_small_copies(&mut self, now: Instant) -> usize {
+        let mut sent = 0;
+        for frame in &mut self.flight {
+            if self.cancel.is_cancelled() || sent == EARLY_COPIES_PER_TICK { break; }
+            if frame.chunks != 1 || frame.next_chunk != 1
+                || frame.frame.data.len() > EARLY_COPY_BYTES
+                || frame.early_copy_sent || frame.retransmitted
+            {
+                continue;
+            }
+            let age = now.saturating_duration_since(frame.last_activity);
+            if age < EARLY_COPY_DELAY || age >= self.rto { continue; }
+            if send_segment(&*self.link, frame.id, 0, 1, &frame.frame.data) {
+                frame.early_copy_sent = true;
+                sent += 1;
+                // The same frame ID gives exactly-once delivery and releases the
+                // original budget once. Preserve first-send time and the RTO:
+                // an ACK of this early copy is a conservative RTT upper bound,
+                // unlike late probes whose delay grows with the recovery timer.
+            }
+        }
+        sent
+    }
+
+    /// Probe a stalled desktop head/tail after two measured round trips. If the probe
+    /// is also lost, the original timeout still schedules paced body recovery.
+    /// Bulk traffic retains its bitmap-first timeout and second-timeout fallback.
     fn check_rto(&mut self) -> usize {
         let now = Instant::now();
         let desktop = self.desktop_pacing.load(Ordering::Relaxed);
@@ -1035,6 +1113,27 @@ impl<L: PacketLink> Sender<L> {
                     }
                 }
                 f.last_activity = now;
+            } else if i == 0 && desktop && f.chunks > 1 && f.next_chunk == f.chunks
+                && !f.desktop_probe_sent
+                && probe_after.is_some_and(|delay| delay < rto && age >= delay)
+            {
+                // A wholly missing picture has no receiver-side repair timer. A lost
+                // tail can likewise hold the last capture credit. Recover their edges
+                // without waiting four RTTs just to ask for a bitmap, then another
+                // timeout if that request is lost. At most two datagrams once per frame;
+                // do not probe a body still being paced or restart its original deadline.
+                for idx in [0, f.chunks - 1] {
+                    if self.cancel.is_cancelled() { return retransmitted + probe_sent; }
+                    if send_segment(&*link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
+                        probe_sent += 1;
+                    }
+                }
+                request_ack = true;
+                f.desktop_probe_sent = true;
+                f.timeout_probe_sent = true;
+                f.retransmitted = true;
+                // A bitmap arriving in reply must remain eligible immediately: these
+                // edge probes are not a repair of the receiver's reported holes.
             } else if i == 0 && f.chunks == 1 && f.small_probes < MAX_SMALL_PROBES
                 && probe_after.is_some_and(|delay| {
                     let since_send = if f.small_probes == 0 {
@@ -1056,8 +1155,10 @@ impl<L: PacketLink> Sender<L> {
                 }
             }
         }
+        if request_ack && !self.cancel.is_cancelled() {
+            let _ = self.link.send(&[KIND_ACK_REQUEST]);
+        }
         if retransmitted > 0 {
-            if request_ack { let _ = self.link.send(&[KIND_ACK_REQUEST]); }
             self.rto = (self.rto * 2).min(RTO_CEILING);
             // The one congestion signal this protocol acts on: the cumulative ack stopped
             // advancing for a full RTO. Scattered chunk loss never reaches here — the bitmap
@@ -1082,7 +1183,8 @@ impl<L: PacketLink> Sender<L> {
                 let f = self.flight.pop_front().unwrap();
                 let sent_bytes = ((f.next_chunk as usize) * SEND_CHUNK).min(f.frame.data.len());
                 self.unacked = self.unacked.saturating_sub(sent_bytes);
-                // A cumulative jump or a repair cannot identify one first transmission.
+                // A cumulative jump or a timeout/bitmap repair cannot time one frame.
+                // An early tiny copy still bounds RTT from its original transmission.
                 sample = (!advanced && f.chunks == 1 && f.next_chunk == 1 && !f.retransmitted)
                     .then(|| now.duration_since(f.last_activity));
                 advanced = true;

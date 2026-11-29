@@ -647,6 +647,87 @@ async fn a_single_packet_probe_uses_clean_acks_and_preserves_bulk_recovery() {
 }
 
 #[tokio::test]
+async fn a_wholly_lost_desktop_picture_recovers_before_the_full_timeout() {
+    let (link, peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    sender.desktop_pacing.store(true, Ordering::Relaxed);
+    sender.small_ack_rtt = Some(Duration::from_millis(20));
+    sender.rto = clamp_rto(Some(20));
+    let payload = pattern(SEND_CHUNK * 5 - 7);
+    let budget = SendBudget::new(payload.len(), 1);
+    sender.handle(ToSender::Frame(budget.reserve(payload.len() as u32).await.frame(Bytes::from(payload.clone()))));
+    assert_eq!(sender.pace(), 5);
+    // Lose every original datagram: there is no partial frame at the receiver
+    // from which its idle repair timer could discover a missing picture.
+    for _ in 0..5 { peer.recv(Duration::from_secs(1)).unwrap().unwrap(); }
+    let original = Instant::now() - Duration::from_millis(45);
+    sender.flight[0].last_activity = original;
+    let state = (sender.rto, sender.cwnd, sender.unacked);
+    assert_eq!(sender.check_rto(), 2);
+    assert_eq!(sender.check_rto(), 0, "only one bounded edge probe per picture");
+    assert_eq!(sender.flight[0].last_activity, original, "the fallback deadline must not slide");
+    assert_eq!((sender.rto, sender.cwnd, sender.unacked), state);
+
+    let mut receiver = Reassembler::new();
+    for expected in [0, 4] {
+        let packet = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+        let Some(Segment::Data { frame, idx, count, payload }) = Segment::parse(&packet) else { panic!("expected edge probe") };
+        assert_eq!((frame, idx, count), (0, expected, 5));
+        receiver.feed(frame, idx, count, payload.to_vec());
+    }
+    let packet = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+    assert!(matches!(Segment::parse(&packet), Some(Segment::AckRequest)));
+    let packet = receiver.ack_packet(AckReason::Refresh);
+    let Some(Segment::Ack { cum, entries }) = Segment::parse(&packet) else { panic!("expected repair map") };
+    assert_eq!(entries, vec![(0, vec![0x70])]);
+    sender.on_ack(cum, entries);
+    assert_eq!(sender.pace_large_repairs(), 3, "the probe must not rate-limit the reply's holes");
+    for _ in 0..3 {
+        let packet = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+        let Some(Segment::Data { frame, idx, count, payload }) = Segment::parse(&packet) else { panic!("expected repair") };
+        receiver.feed(frame, idx, count, payload.to_vec());
+    }
+    assert_eq!(receiver.next_delivered().unwrap().as_ref(), payload.as_slice());
+    sender.on_ack(1, Vec::new());
+    assert_eq!(sender.unacked, 0);
+    assert_eq!(sender.check_rto(), 0);
+}
+
+#[tokio::test]
+async fn desktop_probes_keep_pacing_and_recover_when_the_probe_is_also_lost() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    sender.desktop_pacing.store(true, Ordering::Relaxed);
+    let chunks = DESKTOP_PACING_BURST + 1;
+    let size = SEND_CHUNK * chunks;
+    let budget = SendBudget::new(size * 2, 2);
+    for _ in 0..2 {
+        sender.handle(ToSender::Frame(budget.reserve(size as u32).await.frame(Bytes::from(vec![1; size]))));
+    }
+    sender.small_ack_rtt = Some(Duration::from_millis(20));
+    sender.rto = clamp_rto(Some(20));
+    assert_eq!(sender.pace(), DESKTOP_PACING_BURST);
+    sender.flight[0].last_activity = Instant::now() - Duration::from_millis(45);
+    assert_eq!(sender.check_rto(), 0, "do not duplicate a still-paced body");
+    while sender.pace() > 0 {}
+    for frame in &mut sender.flight { frame.last_activity = Instant::now() - Duration::from_millis(45); }
+    sender.small_ack_rtt = None;
+    assert_eq!(sender.check_rto(), 0, "unknown RTT must not cause speculative probes");
+    sender.small_ack_rtt = Some(Duration::from_millis(20));
+    assert_eq!(sender.check_rto(), 2);
+    assert!(!sender.flight[1].desktop_probe_sent, "only the oldest frame is probed");
+    sender.flight[0].last_activity = Instant::now() - sender.rto - Duration::from_millis(1);
+    assert_eq!(sender.check_rto(), 0);
+    assert!(sender.flight[0].repair.iter().copied().eq(0..chunks as u16), "a lost probe cannot add another full timeout");
+    assert_eq!(sender.pace_large_repairs(), REPAIR_CHUNKS_PER_TICK);
+    sender.cancel.cancel();
+    assert_eq!(sender.pace_large_repairs(), 0);
+    assert_eq!(sender.check_rto(), 0);
+    sender.on_ack(2, Vec::new());
+    assert_eq!(sender.unacked, 0);
+}
+
+#[tokio::test]
 async fn a_small_receipt_recovers_when_its_first_probe_is_lost() {
     let (link, peer) = loopback_link();
     let mut stream = NearlinkStream::open(link).unwrap();
@@ -662,11 +743,17 @@ async fn a_small_receipt_recovers_when_its_first_probe_is_lost() {
     ) -> Duration {
         stream.send_bytes(Bytes::from_static(message)).await.unwrap();
         let started = Instant::now();
-        for copy in 0..=drop_copies {
+        let mut copy = 0;
+        loop {
             let packet = peer.recv(Duration::from_secs(3)).unwrap().expect("receipt arrived");
             let Some(Segment::Data { frame, idx: 0, count: 1, payload }) = Segment::parse(&packet) else {
                 panic!("expected a one-datagram receipt");
             };
+            if id_before(frame, received.next_id) {
+                // An early copy of the previous message may arrive after its ACK.
+                peer.send(&received.ack_packet(AckReason::Arrival)).unwrap();
+                continue;
+            }
             assert_eq!(frame, received.next_id);
             assert_eq!(payload, message);
             if copy == drop_copies {
@@ -675,7 +762,9 @@ async fn a_small_receipt_recovers_when_its_first_probe_is_lost() {
                     std::thread::sleep(Duration::from_millis(12));
                 }
                 peer.send(&received.ack_packet(AckReason::Arrival)).unwrap();
+                break;
             }
+            copy += 1;
         }
         started.elapsed()
     }
@@ -735,4 +824,128 @@ async fn a_large_frame_recovers_when_the_peer_only_sends_cumulative_acks() {
     assert_eq!(retried, usize::from(chunks));
     sender.on_ack(1, Vec::new());
     assert_eq!(sender.unacked, 0);
+}
+
+#[tokio::test]
+async fn a_lost_tail_is_requested_while_reverse_acks_keep_arriving() {
+    let (link, peer) = loopback_link();
+    let mut stream = NearlinkStream::open(link).unwrap();
+    stream.set_raw();
+    let peer = Arc::new(peer);
+    assert!(send_segment(&*peer, 0, 0, 2, b"first"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let peer = peer.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(350);
+            // Reverse-direction acknowledgements carry no progress for the lost tail.
+            let ack = [KIND_ACK, 0, 0, 0, 0, 0, 0];
+            while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                peer.send(&ack).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let response = peer.recv(Duration::from_millis(180)).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    let response = response.expect("reverse ACK traffic must not starve the tail repair timer");
+    assert!(matches!(Segment::parse(&response), Some(Segment::Ack { cum: 0, entries })
+        if entries == vec![(0, vec![0x40])]));
+    assert!(send_segment(&*peer, 0, 1, 2, b"last"));
+    assert_eq!(&stream.next_timeout(1_000).await.unwrap().unwrap()[..], b"firstlast");
+}
+
+#[test]
+fn a_deferred_gap_keeps_its_deadline_without_requesting_an_unsent_tail() {
+    let start = Instant::now();
+    let mut timer = AckTimer::new(start);
+    let mut receiver = Reassembler::new();
+    receiver.feed(0, 0, 4, b"a".to_vec());
+    let gap = receiver.feed(0, 2, 4, b"c".to_vec());
+    timer.last_data = start + Duration::from_millis(2);
+    timer.pending = gap.gap;
+    assert!(timer.due(timer.last_data, true).is_none());
+    assert_eq!(timer.read_timeout(timer.last_data, true), Duration::from_millis(3));
+    let deadline = start + ACK_MIN_INTERVAL;
+    let reason = timer.due(deadline, true).expect("deferred gap has its own timer");
+    assert_eq!(timer.read_timeout(deadline + Duration::from_millis(1), true), Duration::from_millis(1));
+    assert!(matches!(Segment::parse(&receiver.ack_packet(reason)), Some(Segment::Ack { entries, .. })
+        if entries == vec![(0, vec![0x40])]), "only the observed hole needs repair");
+    timer.sent(deadline);
+
+    // New data keeps the still-in-flight tail out of idle repair; reverse ACKs do not.
+    timer.last_data = start + Duration::from_millis(20);
+    assert!(timer.due(start + ACK_REFRESH + ACK_MIN_INTERVAL, true).is_none());
+    let deadline = timer.last_data + ACK_REFRESH;
+    let reason = timer.due(deadline, true).expect("stalled tail eventually gets a refresh");
+    assert!(matches!(Segment::parse(&receiver.ack_packet(reason)), Some(Segment::Ack { entries, .. })
+        if entries == vec![(0, vec![0x50])]));
+    timer.sent(deadline);
+    assert!(timer.due(deadline + ACK_REFRESH, false).is_none());
+    assert_eq!(timer.read_timeout(deadline + ACK_REFRESH, false), READ_SLICE);
+}
+
+#[tokio::test]
+async fn a_tiny_receipt_gets_one_spaced_copy_without_spending_more_credit() {
+    use futures::FutureExt;
+    let (link, peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let payload = Bytes::from_static(b"receipt");
+    let budget = SendBudget::new(payload.len(), 1);
+    let frame = budget.reserve(payload.len() as u32).await.frame(payload.clone());
+    sender.handle(ToSender::Frame(frame));
+    assert_eq!(sender.pace(), 1);
+    let first = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+    let sent_at = sender.flight[0].last_activity;
+    let rto = sender.rto;
+    let cwnd = sender.cwnd;
+    assert_eq!(sender.pace_small_copies(sent_at + EARLY_COPY_DELAY - Duration::from_millis(1)), 0);
+    assert_eq!(sender.pace_small_copies(sent_at + EARLY_COPY_DELAY), 1);
+    let second = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+    assert_eq!(first, second, "the same frame ID, not another application receipt");
+    assert_eq!(sender.flight[0].last_activity, sent_at, "the RTO must not be postponed");
+    assert_eq!((sender.unacked, sender.rto, sender.cwnd), (payload.len(), rto, cwnd));
+    assert!(budget.reserve(1).now_or_never().is_none());
+    assert_eq!(sender.pace_small_copies(sent_at + EARLY_COPY_DELAY * 2), 0);
+
+    let mut received = Reassembler::new();
+    for (index, packet) in [&second, &first].into_iter().enumerate() {
+        let Some(Segment::Data { frame, idx, count, payload }) = Segment::parse(packet) else { panic!("expected data") };
+        assert_eq!(received.feed(frame, idx, count, payload.to_vec()).completed, index == 0);
+    }
+    assert_eq!(received.next_id, 1, "one delivery even if the first packet arrives late");
+    assert_eq!(received.delivered.len(), 1);
+    sender.on_ack(1, vec![]);
+    sender.on_ack(1, vec![]);
+    assert_eq!(sender.unacked, 0);
+    assert_eq!(sender.pace_small_copies(Instant::now()), 0);
+    assert!(sender.small_ack_rtt.is_some(), "early copies must not starve path timing");
+    assert!(budget.reserve(payload.len() as u32).now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn early_copies_are_size_bounded_paced_and_cancelled_by_ack_or_close() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let budget = SendBudget::new(4 * SEND_CHUNK, 6);
+    for size in [EARLY_COPY_BYTES, EARLY_COPY_BYTES, EARLY_COPY_BYTES, EARLY_COPY_BYTES,
+                 EARLY_COPY_BYTES + 1, SEND_CHUNK + 1] {
+        let frame = budget.reserve(size as u32).await.frame(Bytes::from(vec![0; size]));
+        sender.handle(ToSender::Frame(frame));
+    }
+    // No copy before the original was transmitted, even if it waited in the queue.
+    assert_eq!(sender.pace_small_copies(Instant::now() + EARLY_COPY_DELAY), 0);
+    assert_eq!(sender.pace(), 7);
+    let now = Instant::now() + EARLY_COPY_DELAY;
+    sender.on_ack(1, vec![]); // Already received: do not duplicate it.
+    assert_eq!(sender.pace_small_copies(now), EARLY_COPIES_PER_TICK);
+    assert_eq!(sender.pace_small_copies(now), 1);
+    assert_eq!(sender.pace_small_copies(now), 0);
+    assert!(!sender.flight[3].early_copy_sent, "ordinary single-datagram payload is excluded");
+    assert!(!sender.flight[4].early_copy_sent, "fragmented payload is excluded");
+    sender.flight[0].early_copy_sent = false;
+    sender.cancel.cancel();
+    assert_eq!(sender.pace_small_copies(now), 0);
 }

@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn supports_latest_encoding(codec: CodecFormat) -> bool {
+    // Full-screen H.26x keyframes amplify 4K traffic. Once queued, even a latest
+    // picture must finish on the reliable stream; prediction plus receipts bounds it.
+    matches!(codec, CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1)
+}
+
 #[derive(Default)]
 pub(super) struct WindowMotion {
     #[cfg(any(windows, test))]
@@ -134,7 +140,9 @@ pub(super) fn plan_static_encode(
         && matches!(action, StaticAction::Refresh) {
         let mut qos = VIDEO_QOS.lock().unwrap();
         qos.qf_static_quality(&sp.name(), quality).map(|target| {
-            if state.live_desktop { qos.live_desktop_quality(target) } else { target }
+            if state.live_desktop && state.latest_desktop.is_none() {
+                qos.live_desktop_quality(target)
+            } else { target }
         })
     } else {
         None

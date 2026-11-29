@@ -8,6 +8,56 @@ use hbb_common::{
 };
 use scrap::{GoogleImage, VpxDecoder, VpxDecoderConfig};
 
+#[test]
+fn h26x_desktop_preserves_predictions_and_receipts_on_fresh_and_reused_links() {
+    use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+
+    for codec in [CodecFormat::H264, CodecFormat::H265] {
+        for peer_latest in [true, false] {
+            let service = GenericService::new("h26x-delivery-test".into(), false);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut sub = ConnInner::new(1, None, Some(tx));
+            sub.supports_latest_desktop = peer_latest;
+            service.on_subscribe(sub);
+            let latest = resource_policy::supports_latest_encoding(codec)
+                && service.all_support_latest_desktop();
+            assert!(!latest, "link reuse must not change H.26x encoding mode");
+            let mut qos = VideoQoS::quality_first();
+            qos.on_connection_open(1);
+            qos.enable_desktop_receipts(1);
+            assert_eq!(qos.live_desktop_quality(8.0), scrap::codec::BR_SPEED);
+
+            // A keyframe followed by dependent pictures must stay ordered even
+            // when the peer can replace independent pictures from another codec.
+            for pts in 0..3 {
+                let packets = EncodedVideoFrames {
+                    frames: vec![EncodedVideoFrame {
+                        pts,
+                        key: pts == 0,
+                        data: vec![1; 2048].into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let mut frame = VideoFrame::new();
+                frame.latest_desktop = latest;
+                if codec == CodecFormat::H264 { frame.set_h264s(packets); }
+                else { frame.set_h265s(packets); }
+                let mut message = Message::new();
+                message.set_video_frame(frame);
+                service.send_video_frame(message);
+            }
+            for pts in 0..3 {
+                let item = rx.try_recv().unwrap();
+                assert!(item.needs_receipt());
+                let (_, message) = item.take();
+                assert_eq!(crate::video_instrument::message_frame_pts(&message), vec![pts]);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn latest_desktop_drag_finishes_on_the_last_pixels_without_viewer_receipts() {
     // Leave the peer's stream reader stopped through five sends, then stall its decoder
