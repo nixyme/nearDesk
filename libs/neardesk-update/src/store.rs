@@ -4,6 +4,7 @@ use crate::{
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -423,6 +424,70 @@ impl Store {
         }
         fs::remove_file(checked_path(&self.root, "pending.json")?)?;
         Ok(true)
+    }
+
+    /// Downloaded generations are retained only while a durable reference can still activate
+    /// or recover them: the published pointers plus `pinned`, which carries references this
+    /// store cannot see, such as the installation journal or a queued host request. Every
+    /// object is resolved before the first deletion, so an unreadable retained manifest
+    /// cannot leave a half-pruned cache. The caller holds the writer lease: no stage or
+    /// activation can be in flight, and an interrupted download keeps its `.part` prefix.
+    pub fn prune(&self, pinned: &BTreeSet<String>) -> Result<()> {
+        self.require_writer()?;
+        let mut keep = pinned.clone();
+        for activation in [self.active()?, self.staged()?, self.previous()?]
+            .into_iter()
+            .flatten()
+        {
+            keep.insert(activation.digest);
+        }
+        if let Some(pending) = self.read_json::<Pending>("pending.json")? {
+            pending.next.validate()?;
+            keep.insert(pending.next.digest);
+            if let Some(previous) = pending.previous {
+                previous.validate()?;
+                keep.insert(previous.digest);
+            }
+        }
+        let mut retained = Vec::new();
+        let mut superseded = Vec::new();
+        for entry in fs::read_dir(checked_path(&self.root, "releases")?)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((_, digest)) = name.split_once('-') else { continue };
+            if !entry.file_type()?.is_dir() || !crate::manifest::valid_hash(digest) {
+                continue;
+            }
+            if keep.contains(digest) {
+                retained.push(entry.path());
+            } else {
+                superseded.push(entry.path());
+            }
+        }
+        let mut objects = BTreeSet::new();
+        for release in &retained {
+            let bytes = read_bounded(&release.join("manifest.json"), crate::MAX_MANIFEST_BYTES)?;
+            let envelope: crate::manifest::Envelope = serde_json::from_slice(&bytes)?;
+            let manifest: crate::Manifest = serde_json::from_str(&envelope.payload)?;
+            for component in &manifest.components {
+                objects.extend(component.files.iter().map(|file| file.sha256.clone()));
+            }
+        }
+        for release in superseded {
+            fs::remove_dir_all(release)?;
+        }
+        for entry in fs::read_dir(checked_path(&self.root, "objects")?)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || !crate::manifest::valid_hash(name.as_ref()) {
+                continue;
+            }
+            if !objects.contains(name.as_ref()) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn read_manifest(&self, activation: &Activation) -> Result<Vec<u8>> {

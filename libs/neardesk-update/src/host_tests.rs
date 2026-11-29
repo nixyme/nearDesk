@@ -598,3 +598,63 @@ fn peer_export_contains_only_signed_objects_and_refuses_expired_or_changed_insta
     assert!(fixture.host.export_committed(&other, digest, 1).is_err());
     assert!(!other.join(release.directory_name()).join("manifest.json").exists());
 }
+
+#[test]
+fn committed_generation_keeps_only_its_own_transaction_material() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    let (first, stage) = fixture.release(1, &[("NearDesk.exe", b"one")]);
+    fixture
+        .host
+        .prepare(&guard, &first, &stage, "1.5.0", 1)
+        .unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, first.digest())
+        .unwrap();
+
+    let (second, stage) = fixture.release(2, &[("NearDesk.exe", b"two")]);
+    fixture
+        .host
+        .prepare(&guard, &second, &stage, "1.5.0", 1)
+        .unwrap();
+    // An uncommitted transaction still needs its predecessor's material intact.
+    fixture.host.prune_superseded_transactions().unwrap();
+    assert!(fixture
+        .host
+        .transaction_path(&first, "backup", "NearDesk.exe")
+        .unwrap()
+        .exists());
+    fixture.host.apply(&guard).unwrap();
+    fixture
+        .host
+        .confirm_started(&guard, second.digest())
+        .unwrap();
+
+    fixture.host.prune_superseded_transactions().unwrap();
+    assert!(!fixture
+        .host
+        .activity_directory()
+        .join("transactions")
+        .join(first.directory_name())
+        .exists());
+    assert!(fixture
+        .host
+        .transaction_path(&second, "backup", "NearDesk.exe")
+        .unwrap()
+        .exists());
+    // The retained backup is still the rollback material for the committed generation.
+    fixture
+        .host
+        .rollback_committed(&guard, second.digest())
+        .unwrap();
+    assert_eq!(
+        fixture.host.phase().unwrap(),
+        Some(HostPhase::RolledBack)
+    );
+    assert_eq!(
+        fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
+        b"one"
+    );
+}

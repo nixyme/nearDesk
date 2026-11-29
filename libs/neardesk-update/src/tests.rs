@@ -2,7 +2,7 @@ use super::*;
 use crate::manifest::Envelope;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Cursor,
     path::PathBuf,
@@ -450,6 +450,7 @@ fn read_only_processes_follow_publication_without_acquiring_write_access() {
         .is_err());
     assert!(reader.confirm_activation(&release).is_err());
     assert!(reader.recover_activation().is_err());
+    assert!(reader.prune(&BTreeSet::new()).is_err());
     assert!(reader.reject_active(1).is_err());
     assert!(reader.rollback_active(1).is_err());
     assert_eq!(fs::read(dir.0.join("pending.json")).unwrap(), before);
@@ -611,4 +612,43 @@ fn failed_activation_and_invalid_hold_never_schedule_an_automatic_retry() {
     assert!(store.automatic_candidate(true, 0).unwrap().is_none());
     fs::write(dir.0.join("automatic-hold.json"), b"corrupt").unwrap();
     assert!(store.automatic_candidate(true, 0).is_err());
+}
+
+#[test]
+fn prune_retains_reachable_generations_and_their_objects() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    let active = verified(&manifest(1, b"one"));
+    let superseded = verified(&manifest(2, b"two"));
+    let staged = verified(&manifest(3, b"three"));
+    store.stage(&active, |_| Ok(bytes_reader(b"one"))).unwrap();
+    store.begin_activation(&active).unwrap();
+    store.confirm_activation(&active).unwrap();
+    store.stage(&superseded, |_| Ok(bytes_reader(b"two"))).unwrap();
+    store.stage(&staged, |_| Ok(bytes_reader(b"three"))).unwrap();
+    store.prune(&BTreeSet::new()).unwrap();
+    assert!(dir.0.join("releases").join(active.directory_name()).exists());
+    assert!(!dir.0.join("releases").join(superseded.directory_name()).exists());
+    assert!(dir.0.join("releases").join(staged.directory_name()).exists());
+    assert!(dir.0.join("objects").join(sha256(b"one")).exists());
+    assert!(!dir.0.join("objects").join(sha256(b"two")).exists());
+    assert!(dir.0.join("objects").join(sha256(b"three")).exists());
+    store.verify_release_files(&active).unwrap();
+    store.verify_release_files(&staged).unwrap();
+}
+
+#[test]
+fn prune_keeps_a_generation_pinned_by_the_caller() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).unwrap();
+    let pinned = verified(&manifest(1, b"pinned"));
+    let superseded = verified(&manifest(2, b"discarded"));
+    store.stage(&pinned, |_| Ok(bytes_reader(b"pinned"))).unwrap();
+    store.stage(&superseded, |_| Ok(bytes_reader(b"discarded"))).unwrap();
+    store.stage(&verified(&manifest(3, b"staged")), |_| Ok(bytes_reader(b"staged"))).unwrap();
+    store.prune(&BTreeSet::from([pinned.digest().to_owned()])).unwrap();
+    assert!(dir.0.join("releases").join(pinned.directory_name()).exists());
+    assert!(dir.0.join("objects").join(sha256(b"pinned")).exists());
+    assert!(!dir.0.join("releases").join(superseded.directory_name()).exists());
+    assert!(!dir.0.join("objects").join(sha256(b"discarded")).exists());
 }

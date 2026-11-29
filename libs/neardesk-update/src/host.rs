@@ -188,6 +188,49 @@ impl HostInstallation {
             .map(|_| journal.original_version))
     }
 
+    /// Digests whose downloaded release directories must survive store pruning: the installed
+    /// generation and the rollback target. The journal carries their signed envelopes, so the
+    /// download store cannot derive these references itself.
+    pub fn pinned_releases(&self) -> Result<BTreeSet<String>> {
+        let Some(journal) = self.journal()? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut pinned = BTreeSet::new();
+        pinned.insert(self.release(&journal.envelope)?.digest().to_owned());
+        if let Some(previous) = &journal.previous_envelope {
+            pinned.insert(self.release(previous)?.digest().to_owned());
+        }
+        Ok(pinned)
+    }
+
+    /// A committed or recovered journal owns exactly one transaction directory: the release
+    /// it records. Its `backup` subtree is the rollback material, while every earlier
+    /// transaction was superseded when that release became the journal's. The caller holds
+    /// the request lease, so no prepare can be adding another transaction.
+    pub fn prune_superseded_transactions(&self) -> Result<()> {
+        let Some(journal) = self.journal()? else {
+            return Ok(());
+        };
+        if !matches!(journal.phase, HostPhase::Committed | HostPhase::RolledBack) {
+            return Ok(());
+        }
+        let keep = self.release(&journal.envelope)?.directory_name();
+        let transactions = checked_path(&self.state, "transactions")?;
+        if !transactions.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&transactions)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((_, digest)) = name.split_once('-') else { continue };
+            if name == keep || !entry.file_type()?.is_dir() || !crate::manifest::valid_hash(digest) {
+                continue;
+            }
+            fs::remove_dir_all(entry.path())?;
+        }
+        Ok(())
+    }
+
     pub fn rollback_committed(&self, guard: &QuiescenceGuard, digest: &str) -> Result<()> {
         self.guard(guard)?;
         let mut journal = self.journal()?.ok_or("no installed host release")?;

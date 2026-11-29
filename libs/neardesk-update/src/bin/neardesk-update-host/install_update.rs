@@ -4,7 +4,7 @@ use std::{fs, path::Path, thread::sleep, time::{Duration, Instant}};
 
 const INSTALL_LEASE_WAIT: Duration = Duration::from_secs(5);
 
-fn share_conflict(error: &neardesk_update::Error) -> bool {
+pub(super) fn share_conflict(error: &neardesk_update::Error) -> bool {
     error.downcast_ref::<std::io::Error>()
         .is_some_and(|error| matches!(error.raw_os_error(), Some(32 | 33)))
 }
