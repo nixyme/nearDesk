@@ -6,41 +6,62 @@ use hbb_common::{
         self,
         time::{self, Duration, Instant},
     },
-    ResultType,
+    ResultType, Stream,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const DIRECT_IPV6_GRACE: Duration = Duration::from_millis(100);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Priority {
+pub(super) enum Priority {
     Relay,
     Direct,
     Ipv6,
 }
 
-// The first attempt owns IPv6 (or the request that negotiates it). Fallbacks
-// run concurrently but cannot cancel that attempt just because they are faster.
+impl Priority {
+    pub(super) fn for_stream(stream: &Stream, kind: TransportKind, direct: bool) -> Self {
+        let nearlink_ipv6 = matches!(stream, Stream::Nearlink(link) if link.metrics().is_ipv6);
+        Self::for_path(kind, direct, nearlink_ipv6)
+    }
+
+    fn for_path(kind: TransportKind, direct: bool, nearlink_ipv6: bool) -> Self {
+        if !direct {
+            Self::Relay
+        } else if kind == TransportKind::Ipv6 || (kind == TransportKind::Nearlink && nearlink_ipv6) {
+            Self::Ipv6
+        } else {
+            Self::Direct
+        }
+    }
+}
+
+// The first attempt has the routed IPv6 peer candidate. Give it a short head start
+// once another direct transport is ready, or the full handshake budget if it is alone.
 pub(super) async fn race<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (TransportKind, bool),
+    transport: impl Fn(&T) -> Priority,
 ) -> ResultType<T> {
-    race_inner(attempts, relay_wait_ms, transport, false).await
+    race_inner(attempts, relay_wait_ms, transport, None).await
 }
 
 pub(super) async fn race_session<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (TransportKind, bool),
+    peer_ipv6_candidate: &AtomicBool,
+    transport: impl Fn(&T) -> Priority,
 ) -> ResultType<T> {
-    race_inner(attempts, relay_wait_ms, transport, true).await
+    race_inner(attempts, relay_wait_ms, transport, Some(peer_ipv6_candidate)).await
 }
 
 async fn race_inner<'a, T: 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
-    transport: impl Fn(&T) -> (TransportKind, bool),
-    negotiating: bool,
+    transport: impl Fn(&T) -> Priority,
+    negotiating: Option<&AtomicBool>,
 ) -> ResultType<T> {
     let mut pending = attempts
         .into_iter()
@@ -50,7 +71,7 @@ async fn race_inner<'a, T: 'a>(
             // The outer request also owns DNS, rendezvous, candidate discovery and
             // identity verification. Its fallback grace starts when an alternative
             // is actually ready; the inner peer handshake owns the two-second limit.
-            let result = if preferred && !negotiating {
+            let result = if preferred && negotiating.is_none() {
                 time::timeout(VERIFY_TIMEOUT, attempt)
                     .await
                     .unwrap_or_else(|_| Err(anyhow!("IPv6 connection verification timed out")))
@@ -63,7 +84,7 @@ async fn race_inner<'a, T: 'a>(
     let mut preferred_pending = true;
     let mut held: Option<(T, Priority)> = None;
     let mut relay_deadline: Option<Instant> = None;
-    let mut session_deadline: Option<Instant> = None;
+    let mut preferred_deadline: Option<Instant> = None;
     let mut last_error = anyhow!("No connection candidates");
     loop {
         if pending.is_empty() {
@@ -86,12 +107,18 @@ async fn race_inner<'a, T: 'a>(
                 if preferred { preferred_pending = false; }
                 match result {
                     Ok(result) => {
-                        let (kind, direct) = transport(&result);
-                        let priority = if kind == TransportKind::Ipv6 && direct { Priority::Ipv6 }
-                            else if direct { Priority::Direct } else { Priority::Relay };
+                        let priority = transport(&result);
                         if priority == Priority::Ipv6 { return Ok(result); }
-                        if negotiating && !preferred && session_deadline.is_none() {
-                            session_deadline = Some(Instant::now() + VERIFY_TIMEOUT.max(Duration::from_millis(relay_wait_ms)));
+                        if preferred_pending && priority == Priority::Direct {
+                            // An outer TCP session is already authenticated. Only a peer IPv6
+                            // endpoint learned in this dial can justify delaying its handoff.
+                            if negotiating.is_some_and(|peer| !peer.load(Ordering::Relaxed)) {
+                                return Ok(result);
+                            }
+                            let until = Instant::now() + DIRECT_IPV6_GRACE;
+                            preferred_deadline = Some(preferred_deadline.map_or(until, |old| old.min(until)));
+                        } else if negotiating.is_some() && !preferred && preferred_deadline.is_none() {
+                            preferred_deadline = Some(Instant::now() + VERIFY_TIMEOUT.max(Duration::from_millis(relay_wait_ms)));
                         }
                         if held.as_ref().is_none_or(|(_, rank)| priority > *rank) {
                             held = Some((result, priority));
@@ -104,11 +131,11 @@ async fn race_inner<'a, T: 'a>(
                 }
             }
             _ = async {
-                match session_deadline {
+                match preferred_deadline {
                     Some(until) => time::sleep_until(until).await,
                     None => std::future::pending().await,
                 }
-            }, if negotiating && preferred_pending => {
+            }, if preferred_pending && preferred_deadline.is_some() => {
                 if let Some((result, _)) = held.take() { return Ok(result); }
             }
             _ = async {
@@ -132,6 +159,9 @@ mod tests {
         Arc,
     };
     type Result = (TransportKind, bool);
+    fn priority(&(kind, direct): &Result) -> Priority {
+        Priority::for_path(kind, direct, false)
+    }
     fn ok(ms: u64, kind: TransportKind, direct: bool) -> BoxFuture<'static, ResultType<Result>> {
         async move {
             time::sleep(Duration::from_millis(ms)).await;
@@ -147,18 +177,33 @@ mod tests {
         .boxed()
     }
     async fn choose(attempts: Vec<BoxFuture<'static, ResultType<Result>>>) -> ResultType<Result> {
-        race(attempts, 2500, |result| *result).await
+        race(attempts, 2500, priority).await
     }
     #[tokio::test(start_paused = true)]
-    async fn ipv6_beats_ipv4_even_when_its_handshake_is_much_slower() {
+    async fn a_ready_nearlink_ipv6_wins_both_races_with_its_original_transport_label() {
+        for negotiating in [false, true] {
+            for ipv6 in [false, true] {
+                let start = Instant::now();
+                let peer = AtomicBool::new(true);
+                let result = race_inner(
+                    vec![ok(800, TransportKind::Ipv6, true), ok(10, TransportKind::Nearlink, true)],
+                    2500,
+                    |&(kind, direct)| Priority::for_path(kind, direct, ipv6),
+                    negotiating.then_some(&peer),
+                ).await.unwrap();
+                assert_eq!(result.0, TransportKind::Nearlink);
+                assert_eq!(start.elapsed(), Duration::from_millis(if ipv6 { 10 } else { 110 }));
+            }
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn verified_ipv4_waits_at_most_one_short_grace_for_ipv6() {
         for ms in [100, 400, 900, 1900] {
-            assert_eq!(
-                choose(vec![ok(ms, TransportKind::Ipv6, true), ok(10, TransportKind::Tcp, true)])
-                    .await
-                    .unwrap()
-                    .0,
-                TransportKind::Ipv6
-            );
+            let start = Instant::now();
+            let winner = choose(vec![ok(ms, TransportKind::Ipv6, true), ok(10, TransportKind::Tcp, true)])
+                .await.unwrap().0;
+            assert_eq!(winner, if ms <= 110 { TransportKind::Ipv6 } else { TransportKind::Tcp });
+            assert_eq!(start.elapsed(), Duration::from_millis(ms.min(110)));
         }
     }
     #[tokio::test(start_paused = true)]
@@ -171,8 +216,7 @@ mod tests {
                 .0,
             TransportKind::Udp
         );
-        assert!(start.elapsed() >= VERIFY_TIMEOUT);
-        assert!(start.elapsed() <= VERIFY_TIMEOUT + Duration::from_millis(1));
+        assert_eq!(start.elapsed(), Duration::from_millis(10) + DIRECT_IPV6_GRACE);
     }
     #[tokio::test(start_paused = true)]
     async fn ipv6_failure_releases_direct_fallback_without_waiting_for_other_attempts() {
@@ -283,7 +327,7 @@ mod tests {
         let result = race(
             vec![ok(900, TransportKind::Ipv6, true), ok(5, TransportKind::Relay, false)],
             0,
-            |result| *result,
+            priority,
         )
         .await
         .unwrap();
@@ -305,7 +349,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_signaling_does_not_cancel_the_only_working_connection() {
         let result = race_session(
-            vec![ok(4000, TransportKind::Ipv6, true), fail(20)], 2500, |result| *result,
+            vec![ok(4000, TransportKind::Ipv6, true), fail(20)], 2500, &AtomicBool::new(false), priority,
         ).await.unwrap();
         assert_eq!(result, (TransportKind::Ipv6, true));
     }
@@ -314,7 +358,7 @@ mod tests {
     async fn session_grace_starts_when_fallback_is_ready_not_before_signaling() {
         let result = race_session(
             vec![ok(3500, TransportKind::Ipv6, true), ok(2000, TransportKind::Relay, false)],
-            2500, |result| *result,
+            2500, &AtomicBool::new(true), priority,
         ).await.unwrap();
         assert_eq!(result, (TransportKind::Ipv6, true));
     }
@@ -324,17 +368,28 @@ mod tests {
         let start = Instant::now();
         let result = race_session(
             vec![std::future::pending().boxed(), ok(20, TransportKind::Tcp, true)],
-            2500, |result| *result,
+            2500, &AtomicBool::new(true), priority,
         ).await.unwrap();
         assert_eq!(result, (TransportKind::Tcp, true));
-        assert_eq!(start.elapsed(), Duration::from_millis(2520));
+        assert_eq!(start.elapsed(), Duration::from_millis(20) + DIRECT_IPV6_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_peer_ipv6_returns_authenticated_ipv4_immediately() {
+        let start = Instant::now();
+        let result = race_session(
+            vec![ok(1900, TransportKind::Ipv6, true), ok(10, TransportKind::Tcp, true)],
+            2500, &AtomicBool::new(false), priority,
+        ).await.unwrap();
+        assert_eq!(result, (TransportKind::Tcp, true));
+        assert_eq!(start.elapsed(), Duration::from_millis(10));
     }
 
     #[tokio::test(start_paused = true)]
     async fn primary_failure_releases_session_fallback_immediately() {
         let start = Instant::now();
         let result = race_session(
-            vec![fail(40), ok(10, TransportKind::Tcp, true)], 2500, |result| *result,
+            vec![fail(40), ok(10, TransportKind::Tcp, true)], 2500, &AtomicBool::new(true), priority,
         ).await.unwrap();
         assert_eq!(result, (TransportKind::Tcp, true));
         assert_eq!(start.elapsed(), Duration::from_millis(40));

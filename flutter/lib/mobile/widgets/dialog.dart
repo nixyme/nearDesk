@@ -27,7 +27,7 @@ void setTemporaryPasswordLengthDialog(
         length = newValue;
       });
       bind.mainSetOption(key: "temporary-password-length", value: newValue);
-      bind.mainUpdateTemporaryPassword();
+      // The selected length applies when the user next refreshes the password.
       Future.delayed(Duration(milliseconds: 200), () {
         close();
         _showSuccess();

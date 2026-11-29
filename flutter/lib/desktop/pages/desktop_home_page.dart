@@ -1,3 +1,4 @@
+import '../../models/contact_workspace_bridge.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
@@ -24,6 +25,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
+import 'workspace_shell.dart';
+import 'workspace_local_access.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -59,6 +62,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget build(BuildContext context) {
     super.build(context);
     final isIncomingOnly = bind.isIncomingOnly();
+    if (kEnableWorkspaceShell && !isIncomingOnly) {
+      return WorkspaceShell(localAccessBuilder: _buildWorkspaceLocalAccess);
+    }
     return _buildBlock(
         child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -73,6 +79,39 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget _buildBlock({required Widget child}) {
     return buildRemoteBlock(
         block: _block, mask: true, use: canBeBlocked, child: child);
+  }
+
+  Widget _buildWorkspaceLocalAccess(BuildContext context) {
+    void openSettings(SettingsTabKey page) {
+      Navigator.of(context).pop();
+      DesktopSettingPage.switch2page(page);
+    }
+    return AnimatedBuilder(
+      animation: gFFI.serverModel,
+      builder: (context, _) {
+        final model = gFFI.serverModel;
+        final outgoingOnly = bind.isOutgoingOnly();
+        return WorkspaceLocalAccessView(
+          id: model.serverId,
+          password: model.serverPasswd,
+          acceptsConnections: !outgoingOnly,
+          oneTimePassword: model.approveMode != 'click' &&
+              model.verificationMethod != kUsePermanentPassword,
+          refreshPassword: () async { await bind.mainUpdateTemporaryPassword(); },
+          onSecurity: DesktopSettingPage.tabKeys.contains(SettingsTabKey.safety)
+              ? () => openSettings(SettingsTabKey.safety) : null,
+          onTerminals: isWindows && DesktopSettingPage.tabKeys.contains(SettingsTabKey.localAccess)
+              ? () => openSettings(SettingsTabKey.localAccess) : null,
+          onNetwork: DesktopSettingPage.tabKeys.contains(SettingsTabKey.network)
+              ? () => openSettings(SettingsTabKey.network) : null,
+          notices: Column(children: [
+            if (!outgoingOnly) buildPresetPasswordWarning(),
+            Obx(() => buildHelpCards(stateGlobal.updateUrl.value)),
+          ]),
+          status: const OnlineStatusWidget(),
+        );
+      },
+    );
   }
 
   Widget buildLeftPane(BuildContext context) {
@@ -196,7 +235,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         children: [
           Container(
             width: 2,
-            decoration: const BoxDecoration(color: MyTheme.accent),
+            decoration: BoxDecoration(color: Theme.of(context).colorScheme.primary),
           ).marginOnly(top: 5),
           Expanded(
             child: Padding(
@@ -303,7 +342,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           Container(
             width: 2,
             height: 52,
-            decoration: BoxDecoration(color: MyTheme.accent),
+            decoration: BoxDecoration(color: Theme.of(context).colorScheme.primary),
           ),
           Expanded(
             child: Padding(
@@ -445,7 +484,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
       return buildInstallCard(
           "Status",
-          "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
+          "${translate("new-version-of-{$appDisplayName}-tip")} (${bind.mainGetNewVersion()}).",
           btnText,
           onPressed,
           closeButton: true,
@@ -595,6 +634,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           isCardClosed = true;
         });
       }
+    }
+
+    if (kEnableWorkspaceShell && !bind.isIncomingOnly()) {
+      return WorkspaceAccessNotice(
+        title: translate(title), content: translate(content),
+        actionLabel: translate(btnText), onAction: onPressed,
+        onClose: closeButton == true ? closeCard : null,
+        helpLabel: help == null ? null : translate(help),
+        onHelp: help == null || link == null ? null : () => launchUrl(Uri.parse(link)),
+      );
     }
 
     return Stack(
@@ -772,9 +821,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     }
 
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+      if (call.method == contactWorkspaceMethod) {
+        return ContactWorkspaceBridge.dispatch(call.arguments);
+      }
       if (!isChattyMethod(call.method)) {
         debugPrint(
-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+          "[Main] call ${call.method} from window $fromWindowId");
       }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
@@ -793,6 +845,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await connectMainDesktop(
           call.arguments['id'],
           isFileTransfer: call.arguments['isFileTransfer'],
+          remoteFolder: call.arguments['remoteFolder'],
           isViewCamera: call.arguments['isViewCamera'],
           isTerminal: call.arguments['isTerminal'],
           isTcpTunneling: call.arguments['isTcpTunneling'],
@@ -957,7 +1010,7 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.key, color: MyTheme.accent),
+          Icon(Icons.key, color: Theme.of(context).colorScheme.primary),
           Text(translate("Set Password")).paddingOnly(left: 10),
         ],
       ),

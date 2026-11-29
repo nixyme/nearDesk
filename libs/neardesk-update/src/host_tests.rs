@@ -33,6 +33,38 @@ fn bootstrap_preflight_rejects_recovery_paths_and_pending_health_blocks_admissio
     assert!(fixture.host.enter_operation().is_ok());
 }
 
+#[test]
+fn queued_update_drains_existing_sessions_and_their_suboperations() {
+    let fixture = Fixture::new();
+    let gate = ActivityGate::open(fixture.host.activity_directory()).unwrap();
+    let request = fixture.host.activity_directory().join("request.json");
+    let session = fixture.host.enter_session().unwrap();
+    fs::write(&request, b"queued").unwrap();
+    assert!(fixture.host.enter_session().is_err());
+    let write = fixture.host.enter_operation().unwrap();
+    drop(session);
+    assert!(gate.quiesce().is_err());
+    drop(write);
+    let maintenance = gate.quiesce().unwrap();
+    assert!(fixture.host.enter_operation().is_err());
+    fs::remove_file(request).unwrap();
+    assert!(fixture.host.enter_session().is_err());
+    drop(maintenance);
+    assert!(fixture.host.enter_session().is_ok());
+}
+
+#[test]
+fn install_preflight_checks_helper_and_all_signed_files() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("installed");
+    let (release, _) = fixture.release(1, &[("NearDesk.exe", b"baseline"), ("neardesk-update-host.exe", b"helper")]);
+    assert!(HostInstallation::verify_files(&root, &release).is_err());
+    fs::write(root.join("neardesk-update-host.exe"), b"helper").unwrap();
+    HostInstallation::verify_files(&root, &release).unwrap();
+    fs::write(root.join("neardesk-update-host.exe"), b"change").unwrap();
+    assert!(HostInstallation::verify_files(&root, &release).is_err());
+}
+
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -96,11 +128,7 @@ impl Fixture {
                     .collect(),
             }],
         };
-        let payload = serde_json::to_string(&manifest).unwrap();
-        let envelope = serde_json::to_vec(&serde_json::json!({"signature": crate::manifest::encode_hex(self.key.sign(payload.as_bytes()).as_ref()), "payload": payload})).unwrap();
-        let release =
-            VerifiedRelease::verify_with_key(&envelope, &self.host.public_key, "windows-x86_64", 1)
-                .unwrap();
+        let release = self.sign_release(&manifest);
         let store = Store::open(&self.root.join(if sequence == 0 {
             "bootstrap"
         } else {
@@ -114,6 +142,13 @@ impl Fixture {
             })
             .unwrap();
         (release, stage)
+    }
+
+    fn sign_release(&self, manifest: &Manifest) -> VerifiedRelease {
+        let payload = serde_json::to_string(manifest).unwrap();
+        let envelope = serde_json::to_vec(&serde_json::json!({"signature": crate::manifest::encode_hex(self.key.sign(payload.as_bytes()).as_ref()), "payload": payload})).unwrap();
+        VerifiedRelease::verify_with_key(&envelope, &self.host.public_key, "windows-x86_64", 1)
+            .unwrap()
     }
 
     fn guard(&self) -> QuiescenceGuard {
@@ -148,6 +183,29 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn verified_update_prepares_during_a_session_and_replaces_only_after_stop() {
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    let gate = ActivityGate::open(state).unwrap();
+    let session = host.enter_session().unwrap();
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"new")]);
+    let previous = fs::read(host.root.join("NearDesk.exe")).unwrap();
+    let wrong = Lease::acquire(&fixture.root.join("other.lock")).unwrap();
+    assert!(host.prepare_requested(&wrong, &release, &stage, "1.5.0", 1).is_err());
+    let owner = Lease::acquire(&state.join("request.lock")).unwrap();
+    host.prepare_requested(&owner, &release, &stage, "1.5.0", 1).unwrap();
+    assert_eq!(host.phase().unwrap(), Some(HostPhase::Prepared));
+    assert_eq!(fs::read(host.root.join("NearDesk.exe")).unwrap(), previous);
+    assert!(gate.quiesce().is_err());
+    drop(session);
+    let exclusive = gate.quiesce().unwrap();
+    host.apply(&exclusive).unwrap();
+    assert_eq!(fs::read(host.root.join("NearDesk.exe")).unwrap(), b"new");
 }
 
 #[test]
@@ -253,6 +311,38 @@ fn interrupted_partial_replacement_and_failed_startup_restore_the_complete_previ
         b"original exe"
     );
     assert!(!fixture.host.root.join("extra.dll").exists());
+}
+
+#[test]
+fn automatic_rollback_blocks_the_failed_sequence_before_admission_including_old_journals() {
+    let fixture = Fixture::new();
+    let guard = fixture.guard();
+    let (failed, stage) = fixture.release_version(128, "1.5.123", &[("NearDesk.exe", b"payload")], None);
+    let mut alternate = failed.manifest().clone();
+    alternate.components[0].files[0].sha256 = sha256(b"changed package");
+    let alternate = fixture.sign_release(&alternate);
+    assert_ne!(failed.digest(), alternate.digest());
+    assert!(!fixture.host.quarantines_candidate(&failed).unwrap());
+    fixture.host.prepare(&guard, &failed, &stage, "1.5.0", 1).unwrap();
+    fixture.host.apply(&guard).unwrap();
+    assert!(fixture.host.recover(&guard).unwrap());
+
+    // Existing journals may predate the manual_rollback flag.
+    let file = fixture.host.activity_directory().join("host.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("manual_rollback");
+    fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+
+    for release in [&failed, &alternate] {
+        assert!(fixture.host.quarantines_candidate(release).unwrap());
+        assert!(fixture.host.prepare(&guard, release, &stage, "1.5.0", 1).is_err());
+    }
+    let (newer, stage) = fixture.release_version(129, "1.5.124", &[("NearDesk.exe", b"new payload")], None);
+    assert!(!fixture.host.quarantines_candidate(&newer).unwrap());
+    fixture.host.prepare(&guard, &newer, &stage, "1.5.0", 1).unwrap();
+    fixture.host.apply(&guard).unwrap();
+    fixture.host.confirm_started(&guard, newer.digest()).unwrap();
+    assert_eq!(fixture.host.installed_version().unwrap(), "1.5.124");
 }
 
 #[test]
@@ -452,6 +542,10 @@ fn explicit_host_rollback_can_update_again_but_must_respect_the_security_floor()
         b"baseline"
     );
     assert!(!fixture.host.can_rollback().unwrap());
+    assert!(!fixture.host.quarantines_candidate(&release).unwrap());
+    let mut changed = release.manifest().clone();
+    changed.components[0].files[0].sha256 = sha256(b"another package at the same sequence");
+    assert!(fixture.host.quarantines_candidate(&fixture.sign_release(&changed)).unwrap());
     fixture
         .host
         .prepare(&guard, &release, &stage, "1.5.0", 1)
@@ -481,4 +575,26 @@ fn explicit_host_rollback_can_update_again_but_must_respect_the_security_floor()
         fs::read(fixture.host.root.join("NearDesk.exe")).unwrap(),
         b"two"
     );
+}
+
+#[test]
+fn peer_export_contains_only_signed_objects_and_refuses_expired_or_changed_installs() {
+    let fixture = Fixture::new();
+    let _guard = fixture.guard();
+    let release = fixture.host.installed_release().unwrap().unwrap();
+    let digest = release.digest();
+    fs::write(fixture.host.root.join("user-data.txt"), b"private").unwrap();
+    let export = fixture.host.export_committed(&fixture.root, digest, 1).unwrap();
+    assert_eq!(fs::read(export.join("manifest.json")).unwrap(), release.bytes());
+    let objects: Vec<_> = fs::read_dir(export.join("objects")).unwrap().collect();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(fs::read(export.join("objects").join(sha256(b"baseline"))).unwrap(), b"baseline");
+    assert!(!export.join("user-data.txt").exists());
+    assert!(fixture.host.export_committed(&fixture.root, "different", 1).is_err());
+    assert!(fixture.host.export_committed(&fixture.root, digest, release.manifest().expires_unix).is_err());
+    let other = fixture.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(fixture.host.root.join("NearDesk.exe"), b"modified").unwrap();
+    assert!(fixture.host.export_committed(&other, digest, 1).is_err());
+    assert!(!other.join(release.directory_name()).join("manifest.json").exists());
 }

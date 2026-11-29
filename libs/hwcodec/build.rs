@@ -4,8 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Cargo can reuse this build-script executable across checkouts sharing a target directory.
+fn package_directory() -> PathBuf {
+    PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("missing Cargo package directory"))
+}
+
 fn main() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = package_directory();
     let externals_dir = manifest_dir.join("externals");
     let cpp_dir = manifest_dir.join("cpp");
     println!("cargo:rerun-if-changed=src");
@@ -22,7 +27,7 @@ fn main() {
 }
 
 fn build_common(builder: &mut Build) {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = package_directory();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     let common_dir = manifest_dir.join("cpp").join("common");
     bindgen::builder()
@@ -53,7 +58,7 @@ fn build_common(builder: &mut Build) {
     }
     #[cfg(target_os = "linux")]
     {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let externals_dir = manifest_dir.join("externals");
         // ffnvcodec
         let ffnvcodec_path = externals_dir
@@ -207,7 +212,7 @@ mod ffmpeg {
     }
 
     fn ffmpeg_ffi() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let ffmpeg_ram_dir = manifest_dir.join("cpp").join("common");
         let ffi_header = ffmpeg_ram_dir
             .join("ffmpeg_ffi.h")
@@ -223,7 +228,7 @@ mod ffmpeg {
     }
 
     fn build_ffmpeg_ram(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let ffmpeg_ram_dir = manifest_dir.join("cpp").join("ffmpeg_ram");
         let ffi_header = ffmpeg_ram_dir
             .join("ffmpeg_ram_ffi.h")
@@ -244,7 +249,7 @@ mod ffmpeg {
 
     #[cfg(feature = "vram")]
     fn build_ffmpeg_vram(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let ffmpeg_ram_dir = manifest_dir.join("cpp").join("ffmpeg_vram");
         let ffi_header = ffmpeg_ram_dir
             .join("ffmpeg_vram_ffi.h")
@@ -264,7 +269,7 @@ mod ffmpeg {
     }
 
     fn build_mux(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let mux_dir = manifest_dir.join("cpp").join("mux");
         let mux_header = mux_dir.join("mux_ffi.h").to_string_lossy().to_string();
         bindgen::builder()
@@ -290,7 +295,7 @@ mod sdk {
     }
 
     fn build_nv(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let externals_dir = manifest_dir.join("externals");
         let common_dir = manifest_dir.join("common");
         let nv_dir = manifest_dir.join("cpp").join("nv");
@@ -357,7 +362,7 @@ mod sdk {
     }
 
     fn build_amf(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let externals_dir = manifest_dir.join("externals");
         let amf_dir = manifest_dir.join("cpp").join("amf");
         println!("cargo:rerun-if-changed=src");
@@ -399,7 +404,7 @@ mod sdk {
     }
 
     fn build_mfx(builder: &mut Build) {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = package_directory();
         let externals_dir = manifest_dir.join("externals");
         let mfx_dir = manifest_dir.join("cpp").join("mfx");
         println!("cargo:rerun-if-changed=src");

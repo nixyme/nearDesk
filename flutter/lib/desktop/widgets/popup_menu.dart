@@ -100,6 +100,10 @@ class MenuConfig {
   final double? boxWidth;
   final Color commonColor;
 
+  Color iconColor(BuildContext context) => commonColor == CustomPopupMenuTheme.commonColor
+      ? Theme.of(context).colorScheme.secondary
+      : commonColor;
+
   const MenuConfig(
       {required this.commonColor,
       this.height = kMinInteractiveDimension,
@@ -247,7 +251,7 @@ class MenuEntryRadios<T> extends MenuEntryBase<T> {
                             icon: Icon(
                               Icons.check,
                               color: (opt.enabled ?? true.obs).isTrue
-                                  ? conf.commonColor
+                                  ? conf.iconColor(context)
                                   : Colors.grey,
                             ))
                         : const SizedBox.shrink()),
@@ -362,7 +366,7 @@ class MenuEntrySubRadios<T> extends MenuEntryBase<T> {
                                 onPressed: () {},
                                 icon: Icon(
                                   Icons.check,
-                                  color: conf.commonColor,
+                                  color: conf.iconColor(context),
                                 ))
                             : const SizedBox.shrink())),
                   )),
@@ -406,7 +410,7 @@ class MenuEntrySubRadios<T> extends MenuEntryBase<T> {
             alignment: Alignment.centerRight,
             child: Icon(
               Icons.keyboard_arrow_right,
-              color: conf.commonColor,
+              color: conf.iconColor(context),
             ),
           ))
         ]),
@@ -680,7 +684,7 @@ class MenuEntrySubMenu<T> extends MenuEntryBase<T> {
             alignment: Alignment.centerRight,
             child: Obx(() => Icon(
                   Icons.keyboard_arrow_right,
-                  color: super.enabled!.value ? conf.commonColor : Colors.grey,
+                  color: super.enabled!.value ? conf.iconColor(context) : Colors.grey,
                 )),
           ))
         ]),

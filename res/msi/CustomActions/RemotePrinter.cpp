@@ -522,8 +522,7 @@ namespace RemotePrinter
 
         deletePrinter(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the printer\n");
-        uninstallDriver(RD_PRINTER_DRIVER_NAME);
-        WcaLog(LOGMSG_STANDARD, "Uninstalled the printer driver\n");
+        // The driver is shared by separately installed branded printer queues.
         checkDeleteLocalPort(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the local port\n");
     }

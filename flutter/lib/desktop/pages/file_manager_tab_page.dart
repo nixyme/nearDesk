@@ -53,6 +53,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
         page: FileManagerPage(
           key: ValueKey(params['id']),
           id: params['id'],
+          remoteFolder: params['remoteFolder'],
           password: params['password'],
           isSharedPassword: params['isSharedPassword'],
           tabController: tabController,
@@ -67,12 +68,19 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
 
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
       debugPrint(
-          "[FileTransfer] call ${call.method} with args ${call.arguments} from window $fromWindowId to ${windowId()}");
+          "[FileTransfer] call ${call.method} from window $fromWindowId to ${windowId()}");
       // for simplify, just replace connectionId
       if (call.method == kWindowEventNewFileTransfer) {
         final args = jsonDecode(call.arguments);
         final id = args['id'];
         windowOnTop(windowId());
+        final remoteFolder = args['remoteFolder'] as String?;
+        if (remoteFolder != null && tabController.jumpToByKey(id)) {
+          final page =
+              tabController.state.value.selectedTabInfo.page as FileManagerPage;
+          page.openRemoteFolder(remoteFolder);
+          return true;
+        }
         tabController.add(TabInfo(
             key: id,
             label: id,
@@ -90,12 +98,17 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
             page: FileManagerPage(
               key: ValueKey(id),
               id: id,
+              remoteFolder: remoteFolder,
               password: args['password'],
               isSharedPassword: args['isSharedPassword'],
               tabController: tabController,
               forceRelay: args['forceRelay'],
               connToken: args['connToken'],
             )));
+      } else if (call.method == kWindowEventActiveSession) {
+        if (!tabController.jumpToByKey(call.arguments as String)) return false;
+        windowOnTop(windowId());
+        return true;
       } else if (call.method == "onDestroy") {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {
@@ -115,7 +128,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           controller: tabController,
           onWindowCloseButton: handleWindowCloseButton,
           tail: const AddButton(),
-          selectedBorderColor: MyTheme.accent,
+          selectedBorderColor: Theme.of(context).colorScheme.primary,
           labelGetter: DesktopTab.tablabelGetter,
         ));
     final tabWidget = isLinux

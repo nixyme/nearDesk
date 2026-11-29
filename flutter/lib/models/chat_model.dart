@@ -12,13 +12,10 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
-import 'package:window_manager/window_manager.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
-import '../consts.dart';
 import '../common.dart';
 import '../common/widgets/overlay.dart';
-import '../main.dart';
 import 'model.dart';
 
 class MessageKey {
@@ -59,8 +56,6 @@ class ChatModel with ChangeNotifier {
   OverlayEntry? chatIconOverlayEntry;
   OverlayEntry? chatWindowOverlayEntry;
 
-  bool isConnManager = false;
-
   RxBool isWindowFocus = true.obs;
   BlockableOverlayState _blockableOverlayState = BlockableOverlayState();
   final Rx<VoiceCallStatus> _voiceCallStatus = Rx(VoiceCallStatus.notStarted);
@@ -92,13 +87,10 @@ class ChatModel with ChangeNotifier {
   late final Map<MessageKey, MessageBody> _messages = {};
 
   MessageKey _currentKey = MessageKey('', -2); // -2 is invalid value
-  late bool _isShowCMSidePage = false;
 
   Map<MessageKey, MessageBody> get messages => _messages;
 
   MessageKey get currentKey => _currentKey;
-
-  bool get isShowCMSidePage => _isShowCMSidePage;
 
   void setOverlayState(BlockableOverlayState blockableOverlayState) {
     _blockableOverlayState = blockableOverlayState;
@@ -261,14 +253,8 @@ class ChatModel with ChangeNotifier {
 
   showChatPage(MessageKey key) async {
     if (isDesktop) {
-      if (isConnManager) {
-        if (!_isShowCMSidePage) {
-          await toggleCMChatPage(key);
-        }
-      } else {
-        if (_isChatOverlayHide()) {
-          await toggleChatOverlay();
-        }
+      if (_isChatOverlayHide()) {
+        await toggleChatOverlay();
       }
     } else {
       if (key.connId == clientModeID) {
@@ -277,45 +263,6 @@ class ChatModel with ChangeNotifier {
         }
       }
     }
-  }
-
-  toggleCMChatPage(MessageKey key) async {
-    if (gFFI.chatModel.currentKey != key) {
-      gFFI.chatModel.changeCurrentKey(key);
-    }
-    await toggleCMSidePage();
-  }
-
-  toggleCMFilePage() async {
-    await toggleCMSidePage();
-  }
-
-  var _togglingCMSidePage = false; // protect order for await
-  toggleCMSidePage() async {
-    if (_togglingCMSidePage) return false;
-    _togglingCMSidePage = true;
-    if (_isShowCMSidePage) {
-      _isShowCMSidePage = !_isShowCMSidePage;
-      notifyListeners();
-      await windowManager.show();
-      await windowManager.setSizeAlignment(
-          kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-    } else {
-      final currentSelectedTab =
-          gFFI.serverModel.tabController.state.value.selectedTabInfo;
-      final client = parent.target?.serverModel.clients.firstWhereOrNull(
-          (client) => client.id.toString() == currentSelectedTab.key);
-      if (client != null) {
-        client.unreadChatMessageCount.value = 0;
-      }
-      requestChatInputFocus();
-      await windowManager.show();
-      await windowManager.setSizeAlignment(
-          kConnectionManagerWindowSizeOpenChat, Alignment.topRight);
-      _isShowCMSidePage = !_isShowCMSidePage;
-      notifyListeners();
-    }
-    _togglingCMSidePage = false;
   }
 
   changeCurrentKey(MessageKey key) {
@@ -351,9 +298,6 @@ class ChatModel with ChangeNotifier {
       return;
     }
     if (text.isEmpty) return;
-    if (desktopType == DesktopType.cm) {
-      await showCmWindow();
-    }
     String? peerId;
     if (id == clientModeID) {
       peerId = session.id;
@@ -373,8 +317,11 @@ class ChatModel with ChangeNotifier {
     if (!isDesktop && chatIconOverlayEntry == null) {
       showChatIconOverlay();
     }
-    // show chat page
-    await showChatPage(messagekey);
+    // A remote session window opens its chat overlay on a new message. Chat for
+    // an incoming session waits in the main window's session panel instead.
+    if (id == clientModeID || !isDesktop) {
+      await showChatPage(messagekey);
+    }
     late final ChatUser chatUser;
     if (id == clientModeID) {
       chatUser = ChatUser(
@@ -412,14 +359,10 @@ class ChatModel with ChangeNotifier {
         return;
       }
       if (isDesktop) {
-        windowOnTop(null);
-        // disable auto jumpTo other tab when hasFocus, and mark unread message
-        final currentSelectedTab =
-            session.serverModel.tabController.state.value.selectedTabInfo;
-        if (currentSelectedTab.key != id.toString() && inputNode.hasFocus) {
+        // Count the message unless that session's chat is the one on screen.
+        // The session panel shows the unread count and opens the chat.
+        if (_currentKey.connId != id) {
           client.unreadChatMessageCount.value += 1;
-        } else {
-          parent.target?.serverModel.jumpTo(id);
         }
       } else {
         if (HomePage.homeKey.currentState?.isChatPageCurrentTab != true ||
@@ -539,12 +482,6 @@ class ChatModel with ChangeNotifier {
       // We can always invoke "on_voice_call_closed"
       // no matter if the `_voiceCallStatus` was `VoiceCallStatus.notStarted` or not.
       parent.target?.invokeMethod("on_voice_call_closed");
-    }
-  }
-
-  void onVoiceCallIncoming() {
-    if (isConnManager) {
-      _voiceCallStatus.value = VoiceCallStatus.incoming;
     }
   }
 

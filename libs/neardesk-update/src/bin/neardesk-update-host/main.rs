@@ -9,13 +9,22 @@ mod installation;
 #[cfg(windows)]
 mod install_update;
 #[cfg(windows)]
+mod startup_health;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
 fn main() {
     if let Err(error) = run() {
         eprintln!("host update: {error}");
-        std::process::exit(1);
+        let code = if error.is::<install_update::StillPending>() {
+            neardesk_update::INSTALL_UPDATE_PENDING
+        } else if error.is::<neardesk_update::InstallUpdateBusy>() {
+            neardesk_update::InstallUpdateBusy::EXIT_CODE
+        } else {
+            1
+        };
+        std::process::exit(code);
     }
 }
 
@@ -27,16 +36,15 @@ fn main() {
 
 #[cfg(windows)]
 use neardesk_update::{
-    atomic_write, checked_path, sha256, ActivityGate, HostHealthChallenge, HostHealthReceipt,
-    HostInstallation, HostPhase, HostRequest, Lease, ManagedHost, Result, Store, VerifiedRelease,
+    atomic_write, checked_path, sha256, ActivityGate, HostHealthChallenge,
+    HostInstallation, HostPhase, HostRequest, Lease, ManagedHost, QuiescenceGuard, Result, Store, VerifiedRelease,
 };
 #[cfg(windows)]
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    thread::sleep,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(windows)]
@@ -54,6 +62,49 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err("update control record exceeds size limit".into());
     }
     Ok(bytes)
+}
+
+// All callers hold request.lock. Receipts are diagnostic only and cannot authorize any operation.
+#[cfg(windows)]
+fn first_failure(state: &Path, digest: &str, failure: Option<&str>) -> Result<Option<String>> {
+    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid signed release digest for failure receipt".into());
+    }
+    let path = checked_path(state, &format!("first-error-{digest}.json"))?;
+    match read(&path, 8192) {
+        Ok(bytes) => {
+            let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if record["digest"] != digest { return Err("first failure receipt has a different digest".into()); }
+            return Ok(Some(record["error"].as_str().ok_or("missing first failure detail")?.to_owned()));
+        }
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => (),
+        Err(e) => return Err(e),
+    }
+    if let Some(message) = failure {
+        let message: String = message.chars().take(320).collect();
+        let record = serde_json::json!({"digest": digest, "error": message, "completed_unix": now()?});
+        atomic_write(&path, &serde_json::to_vec(&record)?)?;
+        return Ok(Some(message));
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn failure_message(first: Option<&str>, current: Option<&str>, recovery: Option<&str>, diagnostic: Option<&str>) -> Option<String> {
+    let mut details = Vec::new();
+    if let Some(cause) = first.or(current) {
+        details.push(cause.chars().take(320).collect::<String>());
+    }
+    if let Some(latest) = current.filter(|c| first.is_some_and(|f| !c.starts_with(f))) {
+        details.push(format!("latest attempt: {}", latest.chars().take(320).collect::<String>()));
+    }
+    if let Some(recovery) = recovery {
+        details.push(format!("recovery: {}", recovery.chars().take(320).collect::<String>()));
+    }
+    if let Some(diagnostic) = diagnostic {
+        details.push(diagnostic.chars().take(320).collect::<String>());
+    }
+    (!details.is_empty()).then(|| details.join("; "))
 }
 
 #[cfg(windows)]
@@ -76,61 +127,6 @@ fn challenge(state: &Path, digest: &str) -> Result<HostHealthChallenge> {
 }
 
 #[cfg(windows)]
-fn wait_healthy(
-    root: &Path,
-    state: &Path,
-    config: &ManagedHost,
-    service: &windows::Service,
-    challenge: &HostHealthChallenge,
-    expected_version: &str,
-) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let mut seen: Option<(u32, u64, Instant)> = None;
-    while Instant::now() < deadline {
-        if service.running()? {
-            for process in windows::processes(&root.join(&config.executable))? {
-                let path = checked_path(state, &format!("health-{}.json", process.pid))?;
-                let bytes = match read(&path, 4096) {
-                    Ok(bytes) => bytes,
-                    Err(error) if !path.exists() => {
-                        let _ = error;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let receipt: HostHealthReceipt = serde_json::from_slice(&bytes)?;
-                if receipt.nonce != challenge.nonce
-                    || receipt.release_digest != challenge.release_digest
-                    || receipt.host_version != expected_version
-                    || receipt.pid != process.pid
-                    || !process.alive()
-                    || !process.loaded(&root.join(&config.library))?
-                {
-                    continue;
-                }
-                let time = now()?;
-                if receipt.ready_unix > time || time.saturating_sub(receipt.ready_unix) > 10 {
-                    continue;
-                }
-                match seen {
-                    Some((pid, first, since))
-                        if pid == process.pid
-                            && receipt.ready_unix > first
-                            && since.elapsed() >= Duration::from_secs(5) =>
-                    {
-                        return Ok(())
-                    }
-                    Some((pid, _, _)) if pid == process.pid => (),
-                    _ => seen = Some((process.pid, receipt.ready_unix, Instant::now())),
-                }
-            }
-        }
-        sleep(Duration::from_millis(200));
-    }
-    Err("new host did not provide a sustained startup heartbeat with the expected library".into())
-}
-
-#[cfg(windows)]
 fn restart(
     root: &Path,
     host: &HostInstallation,
@@ -139,21 +135,27 @@ fn restart(
     release: &VerifiedRelease,
     sessions: &BTreeSet<u32>,
 ) -> Result<()> {
-    let challenge = challenge(host.activity_directory(), release.digest())?;
-    service.start()?;
-    wait_healthy(
+    let challenge = challenge(host.activity_directory(), release.digest())
+        .map_err(|e| format!("write startup health challenge: {e}"))?;
+    service.start().map_err(|e| format!("start Windows service: {e}"))?;
+    startup_health::wait(
         root,
         host.activity_directory(),
         config,
         service,
         &challenge,
         &release.manifest().components[0].version,
-    )?;
+    ).map_err(|e| format!("verify running server and library: {e}"))?;
     let sessions = if sessions.is_empty() {
-        windows::processes(&root.join(&config.executable))?
-            .iter()
-            .filter_map(|process| (process.session != 0).then_some(process.session))
-            .collect()
+        match windows::processes(&root.join(&config.executable)) {
+            Ok(processes) => processes.iter()
+                .filter_map(|p| (p.session != 0).then_some(p.session)).collect(),
+            Err(e) => {
+                // The service already passed its health check. Tray discovery is best effort.
+                eprintln!("discover tray sessions: {e}");
+                BTreeSet::new()
+            }
+        }
     } else {
         sessions.clone()
     };
@@ -223,6 +225,12 @@ fn run() -> Result<()> {
     let config = ManagedHost::read(&directory)?;
     let host = HostInstallation::open(&root, "windows-x86_64")?;
     let state = host.activity_directory();
+    if action == "--run" && config.service.eq_ignore_ascii_case("NearDesk")
+        && !windows::current_process_is_system()? {
+        // Older installed clients may still spawn this helper with an interactive token.
+        // The registered SYSTEM task owns all production transactions, including recovery.
+        return neardesk_update::start_recovery_task();
+    }
     if action == "--run" {
         lifecycle::maintain(&root, &host, &config)?;
     }
@@ -264,7 +272,7 @@ fn run() -> Result<()> {
     if action != "--run" {
         return Err("unsupported host updater command".into());
     }
-    let _owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
+    let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
     let request_path = checked_path(state, "request.json")?;
     let request_bytes = if request_path.exists() {
         Some(read(&request_path, 4096)?)
@@ -283,58 +291,71 @@ fn run() -> Result<()> {
     let request_digest = pending_request.as_ref().map(|request| match request {
         HostRequest::Apply { digest } | HostRequest::Rollback { digest } => digest.clone(),
     });
-    // A concurrent download or another user's operation is a deferral, not a failed release.
-    // Acquire these leases before entering the consuming transaction below so the request is
-    // retained for the independently registered recovery task to retry.
+    let applying = matches!(pending_request, Some(HostRequest::Apply { .. })) && !recovering;
+    let gate = ActivityGate::open(state)?;
+    let exclusive = || install_update::wait_for_lease("host activity", Duration::from_secs(8), || gate.quiesce());
+    let mut guard = None;
+    if !applying {
+        match exclusive() {
+            Ok(lease) => guard = Some(lease),
+            Err(error) if error.is::<neardesk_update::InstallUpdateBusy>() => {
+                if let Some(digest) = &request_digest {
+                    let receipt = serde_json::json!({"state":"waiting-idle","digest":digest,"error":null});
+                    atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut prepared_store =
-        if matches!(pending_request, Some(HostRequest::Apply { .. })) && !recovering {
-            Some(Store::open(&checked_path(state, "downloads")?)?)
+        if applying {
+            let downloads = checked_path(state, "downloads")?;
+            Some(install_update::wait_for_lease("download store", Duration::from_secs(5), || Store::open(&downloads))?)
         } else {
             None
         };
-    let guard = ActivityGate::open(state)?.quiesce()?;
     let executable = root.join(&config.executable);
+    let stop = || windows::stop_processes(&service, &executable)
+        .map_err(|e| format!("stop managed service and processes: {e}"));
+    let restore = |guard: &QuiescenceGuard| -> Result<()> {
+        let sessions = stop()?;
+        host.recover(guard).map_err(|e| format!("restore signed baseline files: {e}"))?;
+        let restored = host.installed_release()?.ok_or("recovered host has no verified baseline")?;
+        restart(&root, &host, &config, &service, &restored, &sessions)
+            .map_err(|e| format!("restart restored baseline: {e}").into())
+    };
+    let mut verified_digest = if recovering {
+        host.release_state()?.map(|(_, r)| r.digest().to_owned())
+    } else {
+        None
+    };
     let result: Result<&str> = (|| {
         if recovering {
-            let sessions = windows::stop_processes(&service, &executable)?;
-            host.recover(&guard)?;
-            let restored = host
-                .installed_release()?
-                .ok_or("recovered host has no verified baseline")?;
-            restart(&root, &host, &config, &service, &restored, &sessions)?;
+            restore(guard.as_ref().ok_or("missing recovery guard")?)?;
             return Ok("recovered");
         }
         let Some(request) = pending_request else {
-            host.cancel_prepared(&guard)?;
+            host.cancel_prepared(guard.as_ref().ok_or("missing cancellation guard")?)?;
             service.start()?;
             return Ok("cancelled");
         };
         match request {
             HostRequest::Apply { digest } => {
-                if host
-                    .installed_release()?
-                    .as_ref()
-                    .is_some_and(|installed| installed.digest() == digest)
-                {
-                    return Ok("applied");
-                }
                 let store = prepared_store
                     .take()
                     .ok_or("download store was not acquired")?;
-                let staged = store
-                    .staged()?
-                    .ok_or("requested host release is not downloaded")?;
-                if staged.digest != digest {
-                    return Err(
-                        "requested host version is no longer the downloaded candidate".into(),
-                    );
+                let installed = host.installed_release()?.ok_or("host update has no installed baseline")?;
+                if installed.digest() == digest && store.automatic_candidate(true, installed.manifest().sequence)?.is_none() {
+                    return Ok("applied");
                 }
-                let release = VerifiedRelease::verify(
-                    &store.read_manifest(&staged)?,
-                    "windows-x86_64",
-                    now()?,
-                )?;
-                let root_staged = store.verify_staged(&release)?;
+                let installed_version = &installed.manifest().components[0].version;
+                let release = install_update::select_downloaded_host(&store, &digest, &neardesk_update::PUBLIC_KEY,
+                    now()?, matches!(phase, Some(HostPhase::Committed | HostPhase::RolledBack)), installed_version)?;
+                if installed.digest() == release.digest() { return Ok("applied"); }
+                verified_digest = Some(release.digest().to_owned());
+                let root_staged = store.verify_release_files(&release)
+                    .map_err(|e| format!("verify downloaded host files: {e}"))?;
                 let files = &release.manifest().components;
                 if files.len() != 1
                     || !files[0]
@@ -350,19 +371,30 @@ fn run() -> Result<()> {
                         "host release does not contain the managed executable and library".into(),
                     );
                 }
-                host.prepare(
-                    &guard,
+                if release.digest() != digest {
+                    if host.quarantines_candidate(&release)? {
+                        return Err("newer download was quarantined on this installation".into());
+                    }
+                    atomic_write(&request_path, &serde_json::to_vec(&HostRequest::Apply { digest: release.digest().into() })?)?;
+                }
+                host.prepare_requested(
+                    &owner,
                     &release,
                     &root_staged,
-                    &host.installed_version()?,
+                    installed_version,
                     now()?,
-                )?;
+                ).map_err(|e| format!("prepare signed host transaction: {e}"))?;
                 drop(store);
-                let sessions = windows::stop_processes(&service, &executable)?;
-                host.apply(&guard).map_err(|error| format!("replace host files: {error}"))?;
+                let receipt = serde_json::json!({"state":"installing","digest":release.digest(),"error":null});
+                atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
+                // request.json prevents new sessions. Closing the installed processes releases
+                // the leases held by existing desktops, transfers and unattended background work.
+                let sessions = stop()?;
+                let exclusive = guard.insert(exclusive()?);
+                host.apply(exclusive).map_err(|error| format!("replace host files: {error}"))?;
                 restart(&root, &host, &config, &service, &release, &sessions)
                     .map_err(|error| format!("confirm host startup: {error}"))?;
-                host.confirm_started(&guard, release.digest())
+                host.confirm_started(exclusive, release.digest())
                     .map_err(|error| format!("commit healthy host: {error}"))?;
                 Ok("applied")
             }
@@ -376,8 +408,10 @@ fn run() -> Result<()> {
                 if current.digest() != digest {
                     return Err("host version changed before rollback".into());
                 }
-                let sessions = windows::stop_processes(&service, &executable)?;
-                host.rollback_committed(&guard, &digest)?;
+                verified_digest = Some(digest.clone());
+                let sessions = stop()?;
+                host.rollback_committed(guard.as_ref().ok_or("missing rollback guard")?, &digest)
+                    .map_err(|e| format!("restore manually selected baseline: {e}"))?;
                 let restored = host
                     .installed_release()?
                     .ok_or("rollback has no verified host baseline")?;
@@ -386,31 +420,82 @@ fn run() -> Result<()> {
             }
         }
     })();
-    if result.is_err()
-        && matches!(
-            host.phase()?,
-            Some(HostPhase::Applying | HostPhase::AwaitingHealth)
-        )
-    {
-        let sessions = windows::stop_processes(&service, &executable)?;
-        host.recover(&guard)?;
-        let restored = host
-            .installed_release()?
-            .ok_or("recovery has no verified host baseline")?;
-        restart(&root, &host, &config, &service, &restored, &sessions)?;
-    } else if result.is_err() && host.phase()? == Some(HostPhase::Prepared) {
-        host.cancel_prepared(&guard)?;
-        service.start()?;
+    drop(prepared_store);
+    let digest = verified_digest.as_deref().or(request_digest.as_deref());
+    let mut first = None;
+    let mut recovery_error = None;
+    let mut retain_request = false;
+    let mut diagnostic_error = None;
+    if let Some(digest) = verified_digest.as_deref() {
+        // This write precedes rollback. A crash or a rejected retry cannot erase the first cause.
+        let failure = result.as_ref().err().map(ToString::to_string);
+        match first_failure(state, digest, failure.as_deref()) {
+            Ok(reason) => first = reason,
+            Err(e) => diagnostic_error = Some(format!("save first failure: {e}")),
+        }
     }
-    let receipt = serde_json::json!({"state": result.as_ref().copied().unwrap_or("failed"),
-        "error": result.as_ref().err().map(|error| error.to_string()),
-        "digest": request_digest, "completed_unix": now()?});
-    atomic_write(
-        &checked_path(state, "result.json")?,
-        &serde_json::to_vec(&receipt)?,
-    )?;
-    if request_bytes.is_some() {
-        fs::remove_file(request_path)?;
+    if result.is_err() {
+        let repair = (|| -> Result<()> {
+            match host.phase()? {
+                Some(HostPhase::Applying | HostPhase::AwaitingHealth) if !recovering => {
+                    restore(guard.as_ref().ok_or("missing recovery guard")?)?;
+                }
+                Some(HostPhase::Prepared) => {
+                    // A failed stop (or a remaining external lock) leaves the baseline intact.
+                    // Bring its service back even if cancellation has to be retried.
+                    let cancel = (|| -> Result<()> {
+                        let guard = match guard.as_ref() {
+                            Some(held) => held,
+                            None => &exclusive()?,
+                        };
+                        host.cancel_prepared(guard)
+                    })();
+                    let start = service.start();
+                    cancel.map_err(|e| format!("cancel prepared host: {e}"))?;
+                    start.map_err(|e| format!("restart unchanged service: {e}"))?;
+                }
+                _ => (),
+            }
+            Ok(())
+        })();
+        if let Err(e) = repair {
+            retain_request = true;
+            recovery_error = Some(e.to_string());
+        } else if recovering {
+            // An interrupted transaction's recovery failed. Preserve its request for the task.
+            retain_request = true;
+        }
+    }
+    if let Some(digest) = verified_digest.as_deref() {
+        // The restored application may predate journal-aware quarantine. Its durable
+        // download policy must also recognize the release that automatically rolled back.
+        let hold = (|| -> Result<()> {
+            if let Some((HostPhase::RolledBack, candidate)) = host.release_state()? {
+                if candidate.digest() == digest && host.quarantines_candidate(&candidate)? {
+                    Store::open(&checked_path(state, "downloads")?)?
+                        .hold_automatic_updates_through(candidate.manifest().sequence)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = hold {
+            retain_request = true;
+            recovery_error.get_or_insert_with(|| format!("record automatic-update quarantine: {e}"));
+        }
+    }
+    let current_error = result.as_ref().err().map(ToString::to_string);
+    let error = failure_message(first.as_deref(), current_error.as_deref(), recovery_error.as_deref(), diagnostic_error.as_deref());
+    let outcome = if recovery_error.is_some() { "failed" } else { result.as_ref().copied().unwrap_or("failed") };
+    let receipt = serde_json::json!({"state": outcome,
+        "error": if matches!(outcome, "failed" | "recovered") { error.as_deref() } else { None },
+        "digest": digest, "completed_unix": now()?});
+    let publish = (|| -> Result<()> {
+        atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
+        if request_bytes.is_some() && !retain_request { fs::remove_file(request_path)?; }
+        Ok(())
+    })();
+    if let Err(e) = publish {
+        return Err(format!("{}publish update outcome: {e}", error.as_ref().map(|s| format!("{s}; ")).unwrap_or_default()).into());
     }
     println!("{receipt}");
     if result.is_ok() {
@@ -418,5 +503,37 @@ fn run() -> Result<()> {
             eprintln!("installation maintenance deferred: {error}");
         }
     }
-    result.map(|_| ())
+    if result.is_err() || recovery_error.is_some() {
+        return Err(error.unwrap_or_else(|| "host update failed".to_string()).into());
+    }
+    Ok(())
+}
+
+
+#[cfg(all(test, windows))]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn original_failure_is_durable_across_recovery_errors_and_quarantined_retries() {
+        let dir = std::env::temp_dir().join(format!("neardesk-first-error-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let digest = sha256(b"release with a failed startup");
+        let cause = "stop managed service and processes: Access denied (os error 5)";
+        assert_eq!(first_failure(&dir, &digest, None).unwrap(), None);
+        assert_eq!(first_failure(&dir, &digest, Some(cause)).unwrap().as_deref(), Some(cause));
+        let path = dir.join(format!("first-error-{digest}.json"));
+        let bytes = fs::read(&path).unwrap();
+        let retry = "prepare signed host transaction: quarantined retry";
+        let first = first_failure(&dir, &digest, Some(retry)).unwrap().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let combined = failure_message(Some(&first), Some(retry), Some("service could not restart"), None).unwrap();
+        assert!(combined.starts_with(cause));
+        assert!(combined.contains(retry));
+        assert!(combined.contains("service could not restart"));
+        assert_eq!(first_failure(&dir, &sha256(b"next release"), None).unwrap(), None);
+        assert!(first_failure(&dir, "../escape", Some("failure")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

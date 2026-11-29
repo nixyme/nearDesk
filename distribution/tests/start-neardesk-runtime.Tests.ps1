@@ -5,7 +5,7 @@ $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in @('Assert-PlainPath', 'Assert-Inventory', 'Get-Sha256Text', 'Get-PackageInventory', 'Get-InstalledExecutable', 'Remove-OldInstallation')) {
+foreach ($name in @('Assert-PlainPath', 'Assert-Inventory', 'Get-Sha256Text', 'Get-PackageInventory', 'Get-InstalledExecutable', 'Open-Setup')) {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
     if (!$definition) { throw "Missing launcher function: $name" }
     . ([ScriptBlock]::Create($definition.Extent.Text))
@@ -110,32 +110,21 @@ try {
     $script:FixtureService = [pscustomobject]@{PathName=('"' + $installedExe + '" --service --extra')}
     Assert-Throws { Get-InstalledExecutable } 'unexpected command line'
 
-    # Replacing the installation is simulated: the real uninstaller must never
-    # run from a test. A successful uninstall terminates every NearDesk.exe
-    # process, including its own, so the mock reports the taskkill exit code and
-    # an installation that is already gone.
-    $script:UninstallExitCode = 1
-    $script:UninstallStarted = $null
+    $script:Launch = $null
     function Start-Process {
-        param($FilePath, $ArgumentList, [switch]$PassThru)
-        $script:UninstallStarted = [pscustomobject]@{FilePath=$FilePath;ArgumentList=$ArgumentList}
-        $process = [pscustomobject]@{ExitCode=$script:UninstallExitCode}
-        $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
+        param($FilePath, $ArgumentList, $WorkingDirectory, [switch]$PassThru)
+        $script:Launch = @($FilePath, $ArgumentList, $WorkingDirectory)
+        $process = [pscustomobject]@{Id=42}
+        $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
         return $process
     }
-    function Test-Path {
-        param($LiteralPath, $PathType)
-        return $PathType -eq 'Leaf' -and $LiteralPath -eq $installedExe
-    }
-    $script:FixtureService = $null
-    Remove-OldInstallation $installedExe
-    Assert-Equal $installedExe $script:UninstallStarted.FilePath 'uninstaller executable'
-    Assert-Equal '--uninstall' $script:UninstallStarted.ArgumentList 'uninstaller argument'
-    $script:Passed++
-    $script:UninstallExitCode = 0
-    Assert-Throws { Remove-OldInstallation $installedExe } 'did not uninstall'
+    Assert-Equal 42 (Open-Setup $package) 'setup pid'
+    Assert-Equal (Join-Path $package 'NearDesk.exe') $script:Launch[0] 'candidate executable'
+    Assert-Equal '--install' $script:Launch[1] 'setup argument'
+    Assert-Equal $package $script:Launch[2] 'setup working directory'
+    Assert-Equal 'fixture exe' ([IO.File]::ReadAllText($installedExe)) 'installed executable preserved'
 
-    [pscustomobject]@{passed=$script:Passed;failed=0;scope='setup-only launch, signed package inventory and old-installation removal; no real services or processes changed'} | ConvertTo-Json -Compress
+    [pscustomobject]@{passed=$script:Passed;failed=0;scope='signed inventory and setup-only launch with mocked service and process'} | ConvertTo-Json -Compress
 } finally {
     [IO.Directory]::Delete($root, $true)
 }

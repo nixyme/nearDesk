@@ -1,47 +1,38 @@
-# arg 1:  the new package version
-#pre_install() {
-#}
+# Legacy Arch packages created the desktop entries outside pacman's manifest.
+# Keep them there to allow upgrades without an unowned-file conflict.
+desktop_entries() {
+    for name in rustdesk.desktop rustdesk-link.desktop; do
+        src=/usr/share/rustdesk/files/$name
+        dst=/usr/share/applications/$name
+        case "$1" in
+            install)
+                if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then install -Dm 644 "$src" "$dst"; fi ;;
+            remove)
+                if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then rm -f "$dst"; fi ;;
+        esac
+    done
+}
 
-# arg 1:  the new package version
+pre_upgrade() { desktop_entries remove; }
+
 post_install() {
-	# do something here
-	cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-	cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-	cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
-	systemctl daemon-reload
-	systemctl enable rustdesk
-	systemctl start rustdesk
-	update-desktop-database
+    desktop_entries install
+    /usr/share/rustdesk/files/linux-service-lifecycle install pacman || return 1
+    update-desktop-database
 }
 
-# arg 1:  the new package version
-# arg 2:  the old package version
-pre_upgrade() {
-    systemctl stop rustdesk || true
-}
-
-# arg 1:  the new package version
-# arg 2:  the old package version
 post_upgrade() {
-	cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-	cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-	cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
-	systemctl daemon-reload
-	systemctl enable rustdesk
-	systemctl start rustdesk
-	update-desktop-database
+    desktop_entries install
+    /usr/share/rustdesk/files/linux-service-lifecycle upgrade pacman || return 1
+    update-desktop-database
 }
 
-# arg 1:  the old package version
 pre_remove() {
-	systemctl stop rustdesk || true
-	systemctl disable rustdesk || true
-	rm /etc/systemd/system/rustdesk.service || true
+    desktop_entries remove
+    /usr/share/rustdesk/files/linux-service-lifecycle remove pacman
 }
 
-# arg 1:  the old package version
 post_remove() {
-	rm /usr/share/applications/rustdesk.desktop || true
-	rm /usr/share/applications/rustdesk-link.desktop || true
-	update-desktop-database
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
+    update-desktop-database
 }

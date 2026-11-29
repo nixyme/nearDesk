@@ -524,17 +524,22 @@ impl Capturer {
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
+        self.frame_with_damage(timeout, false).map(|(frame, _)| frame)
+    }
+
+    pub fn frame_with_damage(&mut self, timeout: UINT, measure: bool) -> io::Result<(Frame<'_>, crate::DesktopDamage)> {
         self.capture_wait = self.is_gdi().then_some(std::time::Duration::ZERO);
         if self.output_texture {
-            Ok(Frame::Texture(self.get_texture(timeout)?))
+            let (texture, damage) = self.get_texture(timeout, measure)?;
+            Ok((Frame::Texture(texture), damage))
         } else {
             let width = self.width;
             let height = self.height;
-            Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
+            Ok((Frame::PixelBuffer(PixelBuffer::with_BGRA(
                 self.get_pixelbuffer(timeout)?,
                 width,
                 height,
-            )))
+            )), crate::DesktopDamage::Other))
         }
     }
 
@@ -601,7 +606,31 @@ impl Capturer {
         }
     }
 
-    fn get_texture(&mut self, timeout: UINT) -> io::Result<(*mut c_void, usize)> {
+    // Only read compositor metadata while its acquired frame is held. A failed
+    // or oversized metadata query still returns the captured texture normally.
+    unsafe fn desktop_damage(&self) -> crate::DesktopDamage {
+        let large = |r: &RECT| {
+            let width = (i64::from(r.right) - i64::from(r.left)).max(0) as u64;
+            let height = (i64::from(r.bottom) - i64::from(r.top)).max(0) as u64;
+            width * height >= (self.width as u64 * self.height as u64).div_ceil(3)
+        };
+        let mut bytes = 0;
+        let mut moved: [DXGI_OUTDUPL_MOVE_RECT; 64] = mem::zeroed();
+        if (*self.duplication.0).GetFrameMoveRects(mem::size_of_val(&moved) as _, moved.as_mut_ptr(), &mut bytes) == S_OK {
+            let count = (bytes as usize / mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moved.len());
+            if moved[..count].iter().any(|m| large(&m.DestinationRect)) {
+                return crate::DesktopDamage::LargeMove;
+            }
+        }
+        let mut dirty: [RECT; 64] = mem::zeroed();
+        if (*self.duplication.0).GetFrameDirtyRects(mem::size_of_val(&dirty) as _, dirty.as_mut_ptr(), &mut bytes) == S_OK {
+            let count = (bytes as usize / mem::size_of::<RECT>()).min(dirty.len());
+            if dirty[..count].iter().any(large) { return crate::DesktopDamage::LargeRedraw; }
+        }
+        crate::DesktopDamage::Other
+    }
+
+    fn get_texture(&mut self, timeout: UINT, measure: bool) -> io::Result<((*mut c_void, usize), crate::DesktopDamage)> {
         unsafe {
             if self.duplication.0.is_null() {
                 return Err(std::io::ErrorKind::AddrNotAvailable.into());
@@ -713,7 +742,12 @@ impl Capturer {
                     }
                 }
             }
-            Ok((final_texture, rotation))
+            let damage = if measure && info.TotalMetadataBufferSize != 0 {
+                self.desktop_damage()
+            } else {
+                crate::DesktopDamage::Other
+            };
+            Ok(((final_texture, rotation), damage))
         }
     }
 

@@ -107,10 +107,21 @@ pub fn goto_install() {
 pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
     #[cfg(windows)]
     std::thread::spawn(move || {
-        allow_err!(crate::platform::windows::install_me(
-            &_options, _path, _silent, _debug
-        ));
-        std::process::exit(0);
+        use crate::platform::windows::InstallOutcome;
+        let code = match crate::platform::windows::install_me(&_options, _path, _silent, _debug) {
+            Ok(InstallOutcome::Installed) => 0,
+            Ok(InstallOutcome::Queued) => {
+                let text = crate::client::translate("Will update when idle".to_owned());
+                if !_silent { crate::platform::message_box(&text); }
+                neardesk_update::INSTALL_UPDATE_PENDING
+            }
+            Err(error) => {
+                log::error!("Installation failed: {error}");
+                if !_silent { crate::platform::message_box(&error.to_string()); }
+                1
+            }
+        };
+        std::process::exit(code);
     });
 }
 
@@ -295,7 +306,10 @@ pub fn peer_has_password(id: String) -> bool {
 pub fn forget_password(id: String) {
     let mut c = PeerConfig::load(&id);
     c.password.clear();
-    c.store(&id);
+    crate::peer_history::set_remember_password(&mut c, false);
+    c.store_password_choice(&id);
+    #[cfg(windows)]
+    crate::agent_bridge::ssh_trust::forget_local(&id);
 }
 
 #[inline]
@@ -325,13 +339,21 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
+    if name == "remember-password" && value == "N" {
+        return forget_password(id);
+    }
+    let preference_changed = name == "remember-password";
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
         c.options.remove(&name);
     } else {
         c.options.insert(name, value);
     }
-    c.store(&id);
+    if preference_changed {
+        c.store_remember_preference(&id);
+    } else {
+        c.store(&id);
+    }
 }
 
 #[inline]
@@ -792,6 +814,7 @@ pub fn discover() {
 pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
     use hbb_common::sodiumoxide::base64;
     HashMap::<&str, String>::from_iter([
+        ("ip", crate::peer_history::stored_addresses(&id, &p)),
         ("id", id),
         ("username", p.info.username.clone()),
         ("hostname", p.info.hostname.clone()),
@@ -819,6 +842,7 @@ pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
         .iter()
         .map(|peer| {
             HashMap::<&str, String>::from_iter([
+                ("ip", crate::peer_history::discovered_addresses(peer.ip_mac.keys().map(String::as_str))),
                 ("id", peer.id.clone()),
                 ("username", peer.username.clone()),
                 ("hostname", peer.hostname.clone()),
@@ -1350,6 +1374,7 @@ pub fn get_login_device_info_json() -> String {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc::Data>) {
+    crate::conversation::contacts::receive_queries::start();
     #[cfg(not(feature = "flutter"))]
     let mut key_confirmed = false;
     let mut rx = rx;
@@ -1358,7 +1383,6 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
     let mut video_conn_count = 0;
     #[cfg(not(feature = "flutter"))]
     let mut id = "".to_owned();
-    let is_cm = crate::common::is_cm();
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
@@ -1369,9 +1393,6 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                         match res {
                             Err(err) => {
                                 log::error!("ipc connection closed: {}", err);
-                                if is_cm {
-                                    crate::ui_cm_interface::quit_cm();
-                                }
                                 break;
                             }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -1,3 +1,20 @@
+# NearDesk（比邻）
+
+NearDesk 将安装客户端的电脑接入同一个开发工作空间。中心保留权威源码、构建环境和主要 AI；
+现场客户端让中心访问该环境中的设备、文件、进程与日志。远程桌面、文件传输、目录同步、
+Agent 操作和协作是围绕同一开发闭环组织的工具箱。
+
+- [当前架构、实现状态与审查结论](ARCHITECTURE.md)
+- [本机/远端统一工具、硬件任务与能力查询](libs/neardesk-agent/DEVELOPMENT.md)
+- [可信升级与点对点插件分发](libs/neardesk-update/README.md)
+- [传输边界](TRANSPORTS.md) · [Windows 安装交付](distribution/README.md)
+
+安装、配对与授权、驱动/工具准备是不同步骤；当前不宣称安装后即自动支持所有硬件。
+执行端无需 AI 或源码仓库。近端和远端能力受相同授权约束，连接失败与任务结果未知如实报告。
+
+<details>
+<summary>上游 RustDesk 参考文档（保留署名、构建资料及许可证信息）</summary>
+
 > **nearDesk 维护入口**：[架构与边界](ARCHITECTURE.md) ·
 > [2026-10-08 架构审查](docs/architecture-review-2026-10-08.md) ·
 > [工作区约束与构建](../AGENTS.md) · [任务队列](../任务/任务00-索引.md)。
@@ -186,3 +203,5 @@ Please ensure that you run these commands from the root of the RustDesk reposito
 
 ![TCP Tunneling](https://github.com/rustdesk/rustdesk/assets/28412477/78e8708f-e87e-4570-8373-1360033ea6c5)
 
+
+</details>

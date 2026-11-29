@@ -13,7 +13,6 @@ class CmFileModel {
   final currentJobTable = RxList<CmFileLog>();
   final _jobTables = HashMap<int, RxList<CmFileLog>>.fromEntries([]);
   Stopwatch stopwatch = Stopwatch();
-  int _lastElapsed = 0;
 
   CmFileModel(this.parent);
 
@@ -42,16 +41,12 @@ class CmFileModel {
     try {
       dynamic d = jsonDecode(log);
       if (!stopwatch.isRunning) stopwatch.start();
-      bool calcSpeed = stopwatch.elapsedMilliseconds - _lastElapsed >= 1000;
-      if (calcSpeed) {
-        _lastElapsed = stopwatch.elapsedMilliseconds;
-      }
       if (d is List<dynamic>) {
         for (var l in d) {
-          _dealOneJob(l, calcSpeed);
+          _dealOneJob(l, stopwatch.elapsedMilliseconds);
         }
       } else {
-        _dealOneJob(d, calcSpeed);
+        _dealOneJob(d, stopwatch.elapsedMilliseconds);
       }
       currentJobTable.refresh();
     } catch (e) {
@@ -59,50 +54,19 @@ class CmFileModel {
     }
   }
 
-  _dealOneJob(dynamic l, bool calcSpeed) {
+  _dealOneJob(dynamic l, int elapsedMilliseconds) {
     final data = TransferJobSerdeData.fromJson(l);
-    var jobTable = _jobTables[data.connId];
-    if (jobTable == null) {
-      debugPrint("jobTable should not be null");
+    final table = _jobTables.putIfAbsent(data.connId, () => RxList<CmFileLog>());
+    final existing = table.firstWhereOrNull((e) => e.id == data.id);
+    if (existing != null) {
+      existing.updateTransfer(data, elapsedMilliseconds);
+      table.refresh();
       return;
     }
-    CmFileLog? job = jobTable.firstWhereOrNull((e) => e.id == data.id);
-    if (job == null) {
-      job = CmFileLog();
-      jobTable.add(job);
-      _addUnread(data.connId);
-    }
-    job.id = data.id;
-    job.action =
-        data.isRemote ? CmFileAction.remoteToLocal : CmFileAction.localToRemote;
-    job.fileName = data.path;
-    job.totalSize = data.totalSize;
-    job.finishedSize = data.finishedSize;
-    if (job.finishedSize > data.totalSize) {
-      job.finishedSize = data.totalSize;
-    }
-
-    if (job.finishedSize > 0) {
-      if (job.finishedSize < job.totalSize) {
-        job.state = JobState.inProgress;
-      } else {
-        job.state = JobState.done;
-      }
-    }
-    if (data.done) {
-      job.state = JobState.done;
-    } else if (data.cancel || data.error == 'skipped') {
-      job.state = JobState.done;
-      job.err = 'skipped';
-    } else if (data.error.isNotEmpty) {
-      job.state = JobState.error;
-      job.err = data.error;
-    }
-    if (calcSpeed) {
-      job.speed = (data.transferred - job.lastTransferredSize) * 1.0;
-      job.lastTransferredSize = data.transferred;
-    }
-    jobTable.refresh();
+    final job = CmFileLog(sampleTime: elapsedMilliseconds, initialBytes: data.transferred);
+    job.updateTransfer(data, elapsedMilliseconds);
+    table.add(job);
+    _addUnread(data.connId);
   }
 
   _onFileRemove(dynamic log) {
@@ -139,18 +103,13 @@ class CmFileModel {
         ..fileName = data.path
         ..action = CmFileAction.remove
         ..state = JobState.done);
-      final currentSelectedTab =
-          gFFI.serverModel.tabController.state.value.selectedTabInfo;
-      if (!(gFFI.chatModel.isShowCMSidePage &&
-          currentSelectedTab.key == data.connId.toString())) {
-        // Wrong number if unreadCount changes during deletion, which rarely happens
-        RxInt? rx = client?.unreadChatMessageCount;
-        if (rx != null) {
-          if (rx.value >= removeUnreadCount) {
-            rx.value -= removeUnreadCount;
-          }
-          rx.value += 1;
+      // Wrong number if unreadCount changes during deletion, which rarely happens
+      RxInt? rx = client?.unreadChatMessageCount;
+      if (rx != null) {
+        if (rx.value >= removeUnreadCount) {
+          rx.value -= removeUnreadCount;
         }
+        rx.value += 1;
       }
       jobTable.refresh();
     } catch (e) {
@@ -202,14 +161,10 @@ class CmFileModel {
   }
 
   _addUnread(int connId) {
-    Client? client =
-        gFFI.serverModel.clients.firstWhereOrNull((e) => e.id == connId);
-    final currentSelectedTab =
-        gFFI.serverModel.tabController.state.value.selectedTabInfo;
-    if (!(gFFI.chatModel.isShowCMSidePage &&
-        currentSelectedTab.key == connId.toString())) {
-      client?.unreadChatMessageCount.value += 1;
-    }
+    final ffi = parent.target;
+    if (ffi == null) return;
+    final client = ffi.serverModel.clients.firstWhereOrNull((e) => e.id == connId);
+    client?.unreadChatMessageCount.value++;
   }
 }
 
@@ -231,7 +186,44 @@ class CmFileLog {
   CmFileAction action = CmFileAction.none;
   var fileName = "";
   var err = "";
-  int lastTransferredSize = 0;
+  int lastTransferredSize;
+  int _lastSampleTime;
+  CmFileLog({int sampleTime = 0, int initialBytes = 0})
+      : _lastSampleTime = sampleTime, lastTransferredSize = initialBytes;
+
+  void updateTransfer(TransferJobSerdeData data, int elapsedMilliseconds) {
+    // Snapshots may already be queued when a terminal result arrives.
+    if (state == JobState.done || state == JobState.error) return;
+    id = data.id;
+    action = data.isRemote
+        ? CmFileAction.remoteToLocal
+        : CmFileAction.localToRemote;
+    fileName = data.path;
+    totalSize = data.totalSize;
+    finishedSize = data.finishedSize.clamp(0, data.totalSize);
+    state = JobState.inProgress;
+    if (data.cancel || data.error == 'skipped') {
+      state = JobState.done;
+      err = 'skipped';
+    } else if (data.error.isNotEmpty) {
+      state = JobState.error;
+      err = data.error;
+    } else if (data.done) {
+      state = JobState.done;
+      finishedSize = totalSize;
+    }
+    if (state != JobState.inProgress) {
+      speed = 0;
+      return;
+    }
+    final elapsed = elapsedMilliseconds - _lastSampleTime;
+    if (elapsed >= 1000) {
+      speed = (data.transferred - lastTransferredSize).clamp(0, data.transferred) *
+          1000.0 / elapsed;
+      lastTransferredSize = data.transferred;
+      _lastSampleTime = elapsedMilliseconds;
+    }
+  }
 
   String display() {
     if (state == JobState.done && err == "skipped") {

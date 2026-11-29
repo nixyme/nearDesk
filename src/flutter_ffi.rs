@@ -13,6 +13,7 @@ use crate::{
 };
 use flutter_rust_bridge::{StreamSink, SyncReturn};
 use hbb_common::{
+    anyhow,
     config::{self, LocalConfig, PeerConfig, PeerInfoSerde},
     lazy_static, log,
     rendezvous_proto::ConnType,
@@ -2517,8 +2518,14 @@ pub fn install_run_without_install() {
     run_without_install();
 }
 
-pub fn install_install_me(options: String, path: String) {
-    install_me(options, path, false, false);
+pub fn install_install_me(options: String, path: String) -> anyhow::Result<i32> {
+    #[cfg(windows)]
+    return crate::platform::windows::install_me(&options, path, false, false).map(|state| state as i32);
+    #[cfg(not(windows))]
+    {
+        let _ = (options, path);
+        anyhow::bail!("Installation is available only on Windows")
+    }
 }
 
 pub fn install_install_path() -> SyncReturn<String> {
@@ -2775,8 +2782,30 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    if let Some(root) = key.strip_prefix("sync-volume-space:") {
+        return crate::sync::volume::query(root);
+    }
+    #[cfg(windows)]
+    if key == "contact-release-enabled" {
+        return if crate::auto_update::contact_release_enabled() { "Y" } else { "N" }.into();
+    }
+    #[cfg(windows)]
+    if key == "workspace-sync-update-pending" {
+        return if crate::auto_update::activity::maintenance_requested().unwrap_or(true) { "Y" } else { "N" }.into();
+    }
+    if let Some(id) = key.strip_prefix("workspace-sync-has-credential:") {
+        return if crate::client::has_background_file_credential(id) { "Y" } else { "N" }.into();
+    }
+    if let Some(request) = key.strip_prefix("workspace-sync-access:") {
+        return crate::sync::access::query(request);
+    }
     if key == "workspace-sync-folders" { return crate::sync::workspace::read_sync_folders(); }
+    if let Some(id) = key.strip_prefix("workspace-sync-resident:") {
+        return if crate::sync::workspace::has_active_folders(id) { "Y" } else { "N" }.into();
+    }
     if key == "local-ssh-profiles" { return crate::agent_bridge::ssh_trust::local_profiles(); }
+    if key == "local-ssh-status" { return crate::agent_bridge::ssh_trust::local_status(); }
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     if let Some(args) = key.strip_prefix("contact-ssh-plan:") {
         return crate::agent_bridge::ssh::query(args);
@@ -2887,17 +2916,21 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     SyncReturn(main_get_common(key))
 }
 
-pub fn main_set_common(_key: String, _value: String) {
+pub fn main_set_common(_key: String, _value: String) -> anyhow::Result<()> {
+    if let Some(edit) = _key.strip_prefix("workspace-sync-edit:") {
+        let (revision, id) = edit.split_once(':').ok_or_else(|| anyhow::anyhow!("invalid folder edit"))?;
+        return crate::sync::workspace::write_sync_folder_edit(id, revision.parse()?, &_value);
+    }
+    if _key == "workspace-sync-import" {
+        return crate::sync::workspace::import_legacy_sync_folders(&_value);
+    }
     if _key == "workspace-sync-folders" {
-        if let Err(error) = crate::sync::workspace::write_sync_folders(&_value) {
-            log::warn!("store sync folder records: {error:#}");
-        }
-        return;
+        return crate::sync::workspace::write_sync_folders(&_value);
     }
     #[cfg(windows)]
     if _key == "neardesk-window-launch-result" {
         crate::agent_bridge::operations::window_result(&_value);
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
@@ -2958,42 +2991,11 @@ pub fn main_set_common(_key: String, _value: String) {
                 serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
             );
         } else if _key == "update-me" {
-            if let Some(new_version_file) = get_download_file_from_url(&_value) {
-                log::debug!(
-                    "New version file is downloaded, update begin, {:?}",
-                    new_version_file.to_str()
-                );
-                if let Some(f) = new_version_file.to_str() {
-                    // 1.4.0 does not support "--update"
-                    // But we can assume that the new version supports it.
+            let file = get_download_file_from_url(&_value)
+                .ok_or_else(|| anyhow::anyhow!("Invalid update download URL"))?;
+            let path = file.to_str().ok_or_else(|| anyhow::anyhow!("Invalid update file path"))?;
+            crate::platform::update_to(path)?;
 
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    match crate::platform::update_to(f) {
-                        Ok(_) => {
-                            log::info!("Update process is launched successfully!");
-                        }
-                        Err(e) => {
-                            log::error!("Failed to update to new version, {}", e);
-                            fs::remove_file(f).ok();
-                        }
-                    }
-                }
-            }
-        } else if _key == "extract-update-dmg" {
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(new_version_file) = get_download_file_from_url(&_value) {
-                    if let Some(f) = new_version_file.to_str() {
-                        crate::platform::macos::extract_update_dmg(f);
-                    } else {
-                        // unreachable!()
-                        log::error!("Failed to get the new version file path");
-                    }
-                } else {
-                    // unreachable!()
-                    log::error!("Failed to get the new version file from url: {}", _value);
-                }
-            }
         }
     }
 
@@ -3024,6 +3026,17 @@ pub fn main_set_common(_key: String, _value: String) {
                 serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
             );
         });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod folder_save_tests {
+    #[test]
+    fn folder_save_returns_storage_errors_to_flutter() {
+        let oversized = " ".repeat(1024 * 1024 + 1);
+        let result = super::main_set_common("workspace-sync-folders".to_owned(), oversized);
+        assert!(result.is_err());
     }
 }
 
@@ -3083,6 +3096,15 @@ pub fn session_get_common(
                 Ok(()) => serde_json::json!({"ok":true}),
                 Err(error) => serde_json::json!({"error":error}),
             }.to_string());
+        }
+        #[cfg(windows)]
+        if key == "contact-release-pull" {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let sender = s.sender.read().unwrap().clone();
+            if sender.is_some_and(|sender| sender.send(crate::client::Data::ContactRelease(tx)).is_ok()) {
+                return rx.recv().ok();
+            }
+            return Some(serde_json::json!({"state":"retry","error":"file connection is closed"}).to_string());
         }
         if key == "workspace-sync" {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);

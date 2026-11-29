@@ -25,19 +25,25 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import '../../common/desk_tokens.dart';
+import '../../common/app_branding.dart';
+import '../widgets/tabbar_widget.dart' show DesktopTabController;
+import 'workspace_preferences.dart';
+import 'workspace_local_access.dart';
+import 'workspace_files_panel.dart';
+import 'local_ssh_profiles.dart';
+import 'contact_access_panel.dart';
+import 'workspace_data.dart';
+import '../widgets/mcp_registration.dart';
 
-const double _kTabWidth = 200;
-const double _kTabHeight = 42;
-const double _kCardFixedWidth = 540;
-const double _kCardLeftMargin = 15;
+const double _kCardFixedWidth = 840;
+const double _kCardLeftMargin = 24;
 const double _kContentHMargin = 15;
 const double _kContentHSubMargin = _kContentHMargin + 33;
 const double _kCheckBoxLeftMargin = 10;
 const double _kRadioLeftMargin = 10;
 const double _kListViewBottomMargin = 15;
-const double _kTitleFontSize = 20;
-const double _kContentFontSize = 15;
-const Color _accentColor = MyTheme.accent;
+const double _kContentFontSize = 13;
 const String _kSettingPageControllerTag = 'settingPageController';
 const String _kSettingPageTabKeyTag = 'settingPageTabKey';
 
@@ -50,6 +56,8 @@ class _TabInfo {
 }
 
 enum SettingsTabKey {
+  localAccess,
+  receive,
   general,
   safety,
   network,
@@ -62,6 +70,10 @@ enum SettingsTabKey {
 class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
   static final List<SettingsTabKey> tabKeys = [
+    if (!isWeb && !bind.isOutgoingOnly() && !bind.isDisableSettings() &&
+        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y') SettingsTabKey.localAccess,
+    if (!isWeb && !bind.isDisableSettings() &&
+        bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y') SettingsTabKey.receive,
     if (bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y')
       SettingsTabKey.general,
     if (!isWeb &&
@@ -185,6 +197,12 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final List<_TabInfo> settingTabs = <_TabInfo>[];
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.localAccess:
+          settingTabs.add(_TabInfo(tab, '本机访问', Icons.laptop_outlined, Icons.laptop));
+          break;
+        case SettingsTabKey.receive:
+          settingTabs.add(_TabInfo(tab, '文件接收', Icons.folder_open_outlined, Icons.folder));
+          break;
         case SettingsTabKey.general:
           settingTabs.add(_TabInfo(
               tab, 'General', Icons.settings_outlined, Icons.settings));
@@ -222,6 +240,12 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final children = List<Widget>.empty(growable: true);
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.localAccess:
+          children.add(const _LocalAccessSettings());
+          break;
+        case SettingsTabKey.receive:
+          children.add(const FileReceiveSettings(embedded: true));
+          break;
         case SettingsTabKey.general:
           children.add(const _General());
           break;
@@ -248,7 +272,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     return children;
   }
 
-  Widget _buildBlock({required List<Widget> children}) {
+  Widget _buildBlock({required Widget child}) {
     // check both mouseMoveTime and videoConnCount
     return Obx(() {
       final videoConnBlock =
@@ -259,7 +283,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           mask: false,
           use: canBeBlocked,
           child: preventMouseKeyBuilder(
-            child: Row(children: children),
+            child: child,
             block: videoConnBlock,
           ),
         ),
@@ -274,125 +298,71 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
-      body: _buildBlock(
-        children: <Widget>[
-          SizedBox(
-            width: _kTabWidth,
-            child: Column(
-              children: [
-                _header(context),
-                Flexible(child: _listView(tabs: _settingTabs())),
-              ],
-            ),
-          ),
-          const VerticalDivider(width: 1),
-          Expanded(
-            child: Container(
-              color: Theme.of(context).scaffoldBackgroundColor,
-              child: PageView(
-                controller: controller,
-                physics: NeverScrollableScrollPhysics(),
-                children: _children(),
-              ),
-            ),
-          )
-        ],
-      ),
-    );
+    final tabs = _settingTabs();
+    const descriptions = {
+      SettingsTabKey.localAccess: '管理其他电脑访问本机的方式与终端。',
+      SettingsTabKey.receive: '管理这台电脑接收文件的位置。',
+      SettingsTabKey.general: '外观、语言与本机使用偏好。',
+      SettingsTabKey.safety: '管理连接验证与访问本机的权限。',
+      SettingsTabKey.network: '管理本机连接方式、服务器与网络选项。',
+      SettingsTabKey.display: '设置远程会话默认的画面与交互方式。',
+      SettingsTabKey.account: '管理当前账号与登录状态。',
+      SettingsTabKey.printer: '管理远程打印与本机打印任务。',
+      SettingsTabKey.about: '查看 $nearDeskDisplayName 版本、更新与许可信息。',
+    };
+    return WorkspacePreferencesTheme(child: _buildBlock(child: Obx(() =>
+      WorkspaceSettingsView(
+        sections: tabs.map((tab) => WorkspaceSettingsSection(
+          id: tab.key.name, label: translate(tab.label),
+          description: descriptions[tab.key]!, icon: tab.unselected)).toList(),
+        selected: DesktopSettingPage.tabKeys.indexOf(selectedTab.value),
+        onSelect: (index) {
+          controller.jumpToPage(index);
+          selectedTab.value = DesktopSettingPage.tabKeys[index];
+        },
+        onBack: () {
+          if (isWeb) {
+            if (Navigator.canPop(context)) Navigator.pop(context);
+          } else {
+            Get.find<DesktopTabController>().jumpToByKey(kTabLabelHomePage);
+          }
+        },
+        child: PageView(controller: controller,
+          physics: const NeverScrollableScrollPhysics(), children: _children()),
+      ))));
   }
 
-  Widget _header(BuildContext context) {
-    final settingsText = Text(
-      translate('Settings'),
-      textAlign: TextAlign.left,
-      style: const TextStyle(
-        color: _accentColor,
-        fontSize: _kTitleFontSize,
-        fontWeight: FontWeight.w400,
-      ),
-    );
-    return Row(
-      children: [
-        if (isWeb)
-          IconButton(
-            onPressed: () {
-              if (Navigator.canPop(context)) {
-                Navigator.pop(context);
-              }
-            },
-            icon: Icon(Icons.arrow_back),
-          ).marginOnly(left: 5),
-        if (isWeb)
-          SizedBox(
-            height: 62,
-            child: Align(
-              alignment: Alignment.center,
-              child: settingsText,
-            ),
-          ).marginOnly(left: 20),
-        if (!isWeb)
-          SizedBox(
-            height: 62,
-            child: settingsText,
-          ).marginOnly(left: 20, top: 10),
-        const Spacer(),
-      ],
-    );
-  }
-
-  Widget _listView({required List<_TabInfo> tabs}) {
-    final scrollController = ScrollController();
-    return ListView(
-      controller: scrollController,
-      children: tabs.map((tab) => _listItem(tab: tab)).toList(),
-    );
-  }
-
-  Widget _listItem({required _TabInfo tab}) {
-    return Obx(() {
-      bool selected = tab.key == selectedTab.value;
-      return SizedBox(
-        width: _kTabWidth,
-        height: _kTabHeight,
-        child: InkWell(
-          onTap: () {
-            if (selectedTab.value != tab.key) {
-              int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
-              if (index == -1) {
-                return;
-              }
-              controller.jumpToPage(index);
-            }
-            selectedTab.value = tab.key;
-          },
-          child: Row(children: [
-            Container(
-              width: 4,
-              height: _kTabHeight * 0.7,
-              color: selected ? _accentColor : null,
-            ),
-            Icon(
-              selected ? tab.selected : tab.unselected,
-              color: selected ? _accentColor : null,
-              size: 20,
-            ).marginOnly(left: 13, right: 10),
-            Text(
-              translate(tab.label),
-              style: TextStyle(
-                  color: selected ? _accentColor : null,
-                  fontWeight: FontWeight.w400,
-                  fontSize: _kContentFontSize),
-            ),
-          ]),
-        ),
-      );
-    });
-  }
 }
 
 //#region pages
+
+class _LocalAccessSettings extends StatelessWidget {
+  const _LocalAccessSettings();
+
+  @override
+  Widget build(BuildContext context) {
+    final model = gFFI.serverModel, recent = gFFI.recentPeersModel;
+    return ListView(padding: const EdgeInsets.all(24), children: [
+      AnimatedBuilder(animation: model, builder: (_, __) => WorkspaceLocalAccessView(
+        id: model.serverId, password: model.serverPasswd, acceptsConnections: true,
+        oneTimePassword: model.approveMode != 'click' && model.verificationMethod != kUsePermanentPassword,
+        refreshPassword: () async { await bind.mainUpdateTemporaryPassword(); },
+        notices: const SizedBox.shrink(), status: const SizedBox.shrink(),
+        onSecurity: () => DesktopSettingPage.switch2page(SettingsTabKey.safety))),
+      AnimatedBuilder(animation: recent, builder: (_, __) => ExpansionTile(
+        tilePadding: EdgeInsets.zero, title: const Text('允许谁访问本机'),
+        children: [
+          if (recent.peers.isEmpty) const ListTile(title: Text('暂无已知电脑')),
+          for (final peer in recent.peers) ListTile(
+              title: Text(peer.displayName), subtitle: Text(peer.id),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showContactAccessDialog(context, WorkspaceHost(
+                  id: peer.id, name: peer.displayName, platform: peer.platform))),
+        ])),
+      if (isWindows) ...[const SizedBox(height: 20), const LocalSshProfiles()],
+    ]);
+  }
+}
 
 class _General extends StatefulWidget {
   const _General({Key? key}) : super(key: key);
@@ -414,6 +384,7 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb && !(isWindows && appName == 'NearDesk')) service(),
+        if (!isWeb) const McpRegistrationCard(),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -1384,8 +1355,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             if (usePassword && !isChangePermanentPasswordDisabled())
               _SubButton('Set permanent password', setPasswordDialog,
                   permEnabled && !locked),
-            // if (usePassword)
-            //   hide_cm(!locked).marginOnly(left: _kContentHSubMargin - 6),
             if (usePassword) radios[2],
           ]);
         })));
@@ -1603,46 +1572,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     ).marginOnly(left: _kCheckBoxLeftMargin);
   }
 
-  Widget hide_cm(bool enabled) {
-    return ChangeNotifierProvider.value(
-        value: gFFI.serverModel,
-        child: Consumer<ServerModel>(builder: (context, model, child) {
-          final enableHideCm = model.approveMode == 'password' &&
-              model.verificationMethod == kUsePermanentPassword;
-          onHideCmChanged(bool? b) {
-            if (b != null) {
-              bind.mainSetOption(
-                  key: 'allow-hide-cm', value: bool2option('allow-hide-cm', b));
-            }
-          }
-
-          return Tooltip(
-              message: enableHideCm ? "" : translate('hide_cm_tip'),
-              child: GestureDetector(
-                onTap:
-                    enableHideCm ? () => onHideCmChanged(!model.hideCm) : null,
-                child: Row(
-                  children: [
-                    Checkbox(
-                            value: model.hideCm,
-                            onChanged: enabled && enableHideCm
-                                ? onHideCmChanged
-                                : null)
-                        .marginOnly(right: 5),
-                    Expanded(
-                      child: Text(
-                        translate('Hide connection management window'),
-                        style: TextStyle(
-                            color: disabledTextColor(
-                                context, enabled && enableHideCm)),
-                      ),
-                    ),
-                  ],
-                ),
-              ));
-        }));
-  }
-
   List<Widget> autoDisconnect(BuildContext context) {
     TextEditingController controller = TextEditingController();
     update(bool v) => setState(() {});
@@ -1823,7 +1752,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
             );
 
       return ListTile(
-        leading: Icon(icon, color: _accentColor),
+        leading: Icon(icon, color: DeskPalette.of(context).accent),
         title: titleWidget,
         enabled: !locked,
         onTap: onTap,
@@ -2535,7 +2464,7 @@ class _AboutState extends State<_About> {
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: translate('About RustDesk').replaceAll(appName, appDisplayName), children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2573,7 +2502,8 @@ class _AboutState extends State<_About> {
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
               Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                decoration: BoxDecoration(color: DeskTokens.rail,
+                    borderRadius: BorderRadius.circular(10)),
                 padding:
                     const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
                 child: SelectionArea(
@@ -2616,35 +2546,9 @@ Widget _Card(
     {required String title,
     required List<Widget> children,
     List<Widget>? title_suffix}) {
-  return Row(
-    children: [
-      Flexible(
-        child: SizedBox(
-          width: _kCardFixedWidth,
-          child: Card(
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                        child: Text(
-                      translate(title),
-                      textAlign: TextAlign.start,
-                      style: const TextStyle(
-                        fontSize: _kTitleFontSize,
-                      ),
-                    )),
-                    ...?title_suffix
-                  ],
-                ).marginOnly(left: _kContentHMargin, top: 10, bottom: 10),
-                ...children
-                    .map((e) => e.marginOnly(top: 4, right: _kContentHMargin)),
-              ],
-            ).marginOnly(bottom: 10),
-          ).marginOnly(left: _kCardLeftMargin, top: 15),
-        ),
-      ),
-    ],
+  return WorkspaceSettingsCard(
+    title: translate(title), actions: title_suffix ?? const [],
+    children: children.map((child) => child.marginOnly(top: 4, right: _kContentHMargin)).toList(),
   );
 }
 

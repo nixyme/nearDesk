@@ -3,8 +3,7 @@ use neardesk_update::{
     atomic_write, checked_path, ActivityGate, ComponentKind, HostInstallation, ManagedHost, Result,
     Store, VerifiedRelease,
 };
-use ring::digest::{Context, SHA256};
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 
 pub fn verify(
     root: &Path,
@@ -53,35 +52,7 @@ pub fn verify(
 }
 
 pub(super) fn verify_installed(root: &Path, release: &VerifiedRelease) -> Result<()> {
-    for entry in &release.manifest().components[0].files {
-        let path = checked_path(root, &entry.path)?;
-        let file = fs::File::open(path)?;
-        if file.metadata()?.len() != entry.size {
-            return Err("baseline artifact size mismatch".into());
-        }
-        let mut file = file.take(entry.size + 1);
-        let mut hash = Context::new(&SHA256);
-        let mut length = 0u64;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            length += count as u64;
-            hash.update(&buffer[..count]);
-        }
-        let digest: String = hash
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if length != entry.size || digest != entry.sha256 {
-            return Err("baseline artifact hash mismatch".into());
-        }
-    }
-    Ok(())
+    HostInstallation::verify_files(root, release)
 }
 
 pub fn enroll(root: &Path, release: &VerifiedRelease, config: &ManagedHost) -> Result<()> {

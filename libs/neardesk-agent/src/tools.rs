@@ -4,6 +4,10 @@ use crate::{
     rollout::{self, FleetDeployer},
     transfer, Remote,
 };
+#[path = "fleet_view.rs"]
+mod view;
+#[path = "file_operations.rs"]
+mod operations;
 use nearlink_fleet::{agent::AgentTools, CallError, FleetLink, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -56,6 +60,17 @@ struct Download {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Upload {
+    operation_id: Option<String>,
+    peer: String,
+    source: PathBuf,
+    destination: String,
+    #[serde(default = "transfer_timeout")]
+    timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Collect {
     peer: String,
     collection: String,
@@ -104,6 +119,7 @@ pub(super) struct FileTools {
     collections: BTreeMap<String, Collection>,
     release: Option<ReleaseRuntime>,
     session: String,
+    local: Option<crate::host_tools::Local>,
 }
 
 impl FileTools {
@@ -128,7 +144,43 @@ impl FileTools {
             collections,
             release,
             session,
+            local: None,
         })
+    }
+
+    pub(crate) fn with_local(mut self, local: Option<crate::host_tools::Local>) -> Self {
+        self.local = local;
+        self
+    }
+
+    fn session_download(&self, args: crate::host_tools::Download) -> Result<Value, String> {
+        let identity = self.hosts().resolve(&args.peer).map_err(|e| e.to_string())?.identity();
+        let peer = args.peer.clone();
+        let id = args.request_id.clone();
+        crate::host_tools::download(args, &self.root, &identity, |offset,budget| {
+            if budget < 100 { return Err("session download timed out; retry to resume".into()); }
+            self.development("session_poll", &json!({"peer":peer,"request_id":id,"stdout_offset":offset,"max_bytes":32768,"timeout_ms":budget.min(60000)}))
+        })
+    }
+
+    fn upload(&self, args: Upload) -> Result<Value, String> {
+        operations::upload(self, args)
+    }
+
+    fn development(&self, op: &str, args: &Value) -> Result<Value, String> {
+        let mut args = args.as_object().ok_or("arguments must be an object")?.clone();
+        let peer = args.remove("peer").and_then(|v| v.as_str().map(str::to_owned)).ok_or("peer is required")?;
+        let timeout = match args.remove("timeout_ms") {
+            Some(value) => value.as_u64().filter(|ms| (100..=60_000).contains(ms)).ok_or("timeout_ms must be 100..60000")?,
+            None => 30_000,
+        };
+        self.hosts().resolve(&peer).map_err(|e| e.to_string())?
+            .call(op, Value::Object(args), Duration::from_millis(timeout))
+            .map_err(|e| e.to_string())
+    }
+
+    fn hosts(&self) -> crate::endpoints::Hosts<'_> {
+        crate::endpoints::Hosts::new(&self.peers, self.local.as_ref())
     }
 
     fn download(&self, args: Download) -> Result<Value, String> {
@@ -358,13 +410,14 @@ impl FileTools {
         )?;
         let (release, files) = transfer::release_files(&request.release)
             .map_err(|error| format!("release: {error}"))?;
-        let (version, sequence) = rollout::release_identity(&request.release)?;
+        let (version, sequence, digest) = rollout::release_identity(&request.release)?;
         let deployer = Arc::new(FleetDeployer::new(
             self.peers.clone(),
             release.clone(),
             files,
             version.clone(),
             sequence,
+            digest,
             Duration::from_millis(request.timeout_ms),
         ));
         let report = rollout::run(&plan, deployer, rollout::ROLLOUT_CONCURRENCY);
@@ -559,16 +612,24 @@ impl AgentTools for FileTools {
         let status = json!({
             "limit":{"type":"integer","minimum":1,"maximum":200,"default":20},
         });
-        vec![
+        let mut definitions = vec![
+            json!({"name":"fleet_upload_file","description":"Upload to the peer's granted upload_roots with a durable operation_id. Supply a stable ID before dispatch; repeat queries the original receipt without resending. Inspect state and verified. A definite rejection returns an MCP error with a failed receipt and operation_id. Only completed confirms the destination, bytes and SHA-256. A lost final reply is completion_unknown, never success. Query fleet_operation_status after reconnecting. Uploading never executes or flashes the file.",
+                "inputSchema":{"type":"object","properties":{"peer":{"type":"string"},"source":{"type":"string"},"destination":{"type":"string"},"operation_id":{"type":"string","description":"Caller-selected durable ID; reused IDs never replay the upload."},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000}},"required":["peer","source","destination"],"additionalProperties":false}}),
+            json!({"name":"fleet_workflows","description":"List this controller's host-configured board or optional AI workflows and writable artifact directories. Ordinary remote exec and log collection do not require remote AI.",
+                "inputSchema":{"type":"object","properties":{"peer":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":60000}},"required":["peer"],"additionalProperties":false}}),
+            json!({"name":"fleet_submit_task","description":"Start one host-authorized workflow, which may access a board or delegate to an optional remote AI worker. Returns a durable task ID immediately. Repeating the same request_id and inputs returns the existing task without executing again, including after a disconnect. Mutating workflows require expected readback values keyed by JSON pointer; only a matching separate verify command sets verified=true. Inspect fleet_task_status until completed, verification_failed or completion_unknown; never infer success from accepted.",
+                "inputSchema":{"type":"object","properties":{"peer":{"type":"string"},"request_id":{"type":"string"},"workflow":{"type":"string"},"inputs":{"type":"object"},"expected":{"type":"object","description":"JSON pointer to expected value, e.g. /firmware_sha256 or /parameters/gain."},"timeout_ms":{"type":"integer","minimum":100,"maximum":60000}},"required":["peer","request_id","workflow"],"additionalProperties":false}}),
+            json!({"name":"fleet_task_status","description":"Read a durable remote task's state, output and independent readback. verified=true requires exact expected values. A task interrupted by executor restart is completion_unknown and is never automatically rerun.",
+                "inputSchema":{"type":"object","properties":{"peer":{"type":"string"},"request_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":60000}},"required":["peer","request_id"],"additionalProperties":false}}),
             json!({"name":"fleet_download_file","description":"Download a complete binary file/log archive over the authenticated direct stream. Verify SHA-256 and size; interrupted downloads resume from the same destination. Returns the local path for analysis, not file bytes.",
                 "inputSchema":{"type":"object","properties":properties,"required":["peer","path","destination"],"additionalProperties":false}}),
             json!({"name":"fleet_collect_logs","description":"Run one explicitly configured collection command on the laptop, then download and verify its resulting log/archive. If interrupted after collection, resume with fleet_download_file instead of rerunning the command.",
                 "inputSchema":{"type":"object","properties":collection,"required":["peer","collection","destination"],"additionalProperties":false}}),
             json!({"name":"fleet_push_release","description":"Copy a locally signed release directory (manifest.json + objects/<sha256>) into the updates-incoming inbox of each selected peer over the authenticated direct stream. The receiver verifies every file's SHA-256, refuses a release that is already there, and renames the release into place only after every file arrived. This tool neither signs nor verifies: trust comes from the publisher signature the receiver checks, not from the transfer channel. Returns one row per peer; inspect arrived on each row instead of assuming the whole call succeeded. When release tooling is configured, every push is also appended to the local release audit log with the peer matrix; an append failure is reported as audit_error and does not change the push result.",
                 "inputSchema":{"type":"object","properties":push,"required":["peers","release"],"additionalProperties":false}}),
-            json!({"name":"fleet_update_state","description":"Read each selected peer's local update state: whether its update store is present, the active and staged release identity (sequence/digest, plus version when the stored signed manifest can be read), the runtime receipts that name a running release, and the directories waiting in updates-incoming or retired into accepted/rejected. The paths come from files next to that peer's agent identity; a missing store is not_configured and an unreadable file is unknown/null, never a guess. Every peer is a row, including an unknown name; this tool installs and changes nothing.",
+            json!({"name":"fleet_update_state","description":"Read each selected peer's local update state: whether its update store is present, the active and staged release identity (sequence/digest, plus version when the stored signed manifest can be read), the runtime receipts that name a running release, and the directories waiting in updates-incoming or retired into accepted/rejected. The client supplies its update directory; a standalone host uses the directory next to its identity. live/fresh fields distinguish current process receipts from historical files; a missing store is not_configured and an unreadable file is unknown/null, never a guess. Every peer is a row, including an unknown name; this tool installs and changes nothing.",
                 "inputSchema":{"type":"object","properties":update_state,"required":["peers"],"additionalProperties":false}}),
-            json!({"name":"fleet_rollout","description":"Deploy one local signed release directory with the fleet's staged policy: the canary peer first, then waves in order, stopping at the first machine that does not end up running the release. deploy is the same push into updates-incoming as fleet_push_release; verify asks the machine for its update state and waits within the per-peer budget for a runtime receipt naming the release, because the client switches over asynchronously. Installed-but-not-running is a failure, never a success. Returns the orchestration report JSON directly: completed, stopped_at, attempted/succeeded/failed, not_attempted, and one stage row per group with each peer's installed and running versions or error. Peer failures stay in the report; only argument or local release-directory errors fail the tool. When release tooling is configured, the whole action is appended to the local release audit log (action=rollout) with every peer row.",
+            json!({"name":"fleet_rollout","description":"Deploy one local signed release directory with the fleet's staged policy: the canary peer first, then waves in order, stopping at the first machine that does not end up running the release. deploy is the same push into updates-incoming as fleet_push_release; verify asks the machine for its update state and waits within the per-peer budget for a fresh receipt from a live process naming the exact version, sequence and digest, because the client switches over asynchronously. Installed-but-not-running is a failure, never a success. Returns the orchestration report JSON directly: completed, stopped_at, attempted/succeeded/failed, not_attempted, and one stage row per group with each peer's installed and running versions or error. Peer failures stay in the report; only argument or local release-directory errors fail the tool. When release tooling is configured, the whole action is appended to the local release audit log (action=rollout) with every peer row.",
                 "inputSchema":{"type":"object","properties":rollout,"required":["peers","release"],"additionalProperties":false}}),
             json!({"name":"fleet_release_sign","description":"Sign and publish one release component by running the configured local publisher with an argument vector; the agent never reads key material and never builds a shell command line. For kind=host the publisher itself runs the host boundary gate before signing: this tool neither performs nor skips that gate. The publisher's stdout must be exactly one JSON object, which becomes the tool result; a publisher refusal is an error with its stderr tail. A timeout means completion is unknown, so inspect the publication root before retrying. Reports not_configured without release.publish_program.",
                 "inputSchema":{"type":"object","properties":sign,"required":["source","version","sequence","kind"],"additionalProperties":false}}),
@@ -576,11 +637,26 @@ impl AgentTools for FileTools {
                 "inputSchema":{"type":"object","properties":build,"required":[],"additionalProperties":false}}),
             json!({"name":"fleet_release_status","description":"Read the append-only release audit log, newest record first: session, action, sanitized arguments, outcome, release identity and, for pushes, each peer's result. History is only appended; no tool can rewrite or delete it. Reports not_configured without release tooling.",
                 "inputSchema":{"type":"object","properties":status,"required":[],"additionalProperties":false}}),
-        ]
+        ];
+        definitions.extend(crate::embedded::definitions());
+        definitions.push(crate::host_tools::download_definition());
+        definitions.extend(view::definitions());
+        definitions.extend(operations::definitions());
+        definitions
     }
 
     fn call(&self, name: &str, args: &Value) -> Option<Result<Value, String>> {
+        if let Some(op) = crate::embedded::operation(name) { return Some(self.development(op, args)); }
         match name {
+            "fleet_operation_status" => Some(operations::status(self, args)),
+            "fleet_preflight" => Some(view::preflight(self, args)),
+            "fleet_hosts" => Some(view::hosts(self, args)),
+            "fleet_observe" => Some(view::observe(self, args)),
+            "fleet_session_download" => Some(serde_json::from_value(args.clone()).map_err(|e| e.to_string()).and_then(|args|self.session_download(args))),
+            "fleet_upload_file" => Some(serde_json::from_value(args.clone()).map_err(|e| e.to_string()).and_then(|args| self.upload(args))),
+            "fleet_workflows" => Some(self.development("workflows", args)),
+            "fleet_submit_task" => Some(self.development("submit", args)),
+            "fleet_task_status" => Some(self.development("status", args)),
             "fleet_download_file" => Some(
                 serde_json::from_value(args.clone())
                     .map_err(|e| e.to_string())

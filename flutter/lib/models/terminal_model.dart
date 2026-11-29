@@ -1,18 +1,25 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard;
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/generated_bridge.dart'
+    if (dart.library.html) 'package:flutter_hbb/web/bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/main.dart';
 import 'package:xterm/xterm.dart';
 
+import 'contact_ssh.dart';
+import 'contact_ssh_fallback.dart';
 import 'input_modifier_utils.dart';
 import 'model.dart';
 import 'platform_model.dart';
 import 'rustdesk_terminal.dart';
 import 'terminal_copy_shortcut.dart';
 import 'terminal_mouse_handler.dart';
+import 'terminal_launch_profile.dart';
 
 bool canConfigureTerminalClipboardPermission({
   required bool settingsDisabled,
@@ -43,15 +50,42 @@ TerminalClipboardWritePermission terminalClipboardWritePermission(
   return TerminalClipboardWritePermission.denied;
 }
 
+enum _TerminalPhase { opening, open, inactive, ended }
+
 class TerminalModel with ChangeNotifier {
   final String id; // peer id
   final FFI parent;
   final int terminalId;
+  final TerminalLaunchProfile? launchProfile;
+  Future<void>? _openRequest;
+  @protected
+  RustdeskImpl get terminalBindings => bind;
+  final _contactFallback = ContactSshFallback();
+
+  void finishContactFallback() => _contactFallback.finish();
+
+  Future<bool> tryContactFallback(Map<String, dynamic> evt) async {
+    if (_disposed || launchProfile?.contactFallback != true || !_contactFallback.take(evt)) return false;
+    try {
+      final target = bind.mainGetPeerOptionSync(id: id, key: 'ssh-wsl-service') == 'wsl-sshd'
+          ? 'wsl-sshd' : 'wsl';
+      await launchContactSsh(id, target, 'tailscale', stillOpen: () => !_disposed && !_contactFallback.cancelled);
+      if (_contactFallback.cancelled) return false;
+      if (!_disposed) {
+        parent.dialogManager.dismissAll();
+        _writeToTerminal('NearDesk 连接失败，已打开 Tailscale SSH 终端。请在新窗口查看登录结果。\r\n');
+      }
+      return true;
+    } catch (error) {
+      if (!_disposed) _writeToTerminal('Tailscale SSH：$error\r\n');
+      return false;
+    }
+  }
   late final Terminal terminal;
   late final TerminalController terminalController;
 
-  bool _terminalOpened = false;
-  bool get terminalOpened => _terminalOpened;
+  _TerminalPhase _phase = _TerminalPhase.opening;
+  bool get terminalOpened => _phase == _TerminalPhase.open;
 
   bool _disposed = false;
 
@@ -68,7 +102,20 @@ class TerminalModel with ChangeNotifier {
   /// Callback to clear Alt lock after a key is pressed (one-shot mode).
   void Function()? clearAltLock;
 
-  final _inputBuffer = <String>[];
+  final _inputBuffer = Queue<FutureOr<String?>>();
+  Future<void>? _inputDrain;
+  Completer<String?>? _cancelClipboardWait;
+  int _inputGeneration = 0;
+
+  bool get _acceptsInput =>
+      !_disposed && (_phase == _TerminalPhase.opening || terminalOpened);
+
+  void _discardInput() {
+    ++_inputGeneration;
+    _inputBuffer.clear();
+    _cancelClipboardWait?.complete(null);
+    _cancelClipboardWait = null;
+  }
 
   /// Exposes buffered input only for lifecycle regression tests.
   @visibleForTesting
@@ -83,6 +130,8 @@ class TerminalModel with ChangeNotifier {
   // View ready state: true when terminal has valid dimensions, safe to write
   bool _terminalViewReady = false;
   bool _markViewReadyScheduled = false;
+  final _decodedOutput = StringBuffer();
+  ByteConversionSink? _outputDecoder;
   bool _suppressTerminalOutput = false;
   bool _suppressNextTerminalDataOutput = false;
 
@@ -98,7 +147,7 @@ class TerminalModel with ChangeNotifier {
   Future<void> _handleInput(String data) async {
     // xterm can complete asynchronous input after the Flutter page has gone
     // away. Stop before reading or clearing widget-owned modifier state.
-    if (_disposed) return;
+    if (!_acceptsInput) return;
 
     // Soft keyboards (notably iOS) emit '\n' when Enter is pressed, while a
     // real keyboard's Enter sends '\r'. Some Android keyboards also emit '\n'.
@@ -140,29 +189,47 @@ class TerminalModel with ChangeNotifier {
   /// Sends an already prepared payload without applying keyboard semantics.
   /// Both normal input and paste use this transport path after their source-
   /// specific preprocessing has completed.
-  Future<void> _sendInputPayload(String data) async {
-    // Clipboard reads and native sends may complete after the terminal page has
-    // closed. Never send or re-buffer input once this model is disposed.
-    if (_disposed) return;
-
-    if (_terminalOpened) {
-      // Send user input to remote terminal
-      try {
-        await bind.sessionSendTerminalInput(
-          sessionId: parent.sessionId,
-          terminalId: terminalId,
-          data: data,
-        );
-      } catch (e) {
-        debugPrint('[TerminalModel] Error sending terminal input: $e');
-      }
-    } else {
-      debugPrint('[TerminalModel] Terminal not opened yet, buffering input');
-      _inputBuffer.add(data);
-    }
+  Future<void> _sendInputPayload(FutureOr<String?> data) async {
+    if (!_acceptsInput) return;
+    _inputBuffer.addLast(data);
+    if (terminalOpened) await _flushInput();
   }
 
-  TerminalModel(this.parent, [this.terminalId = 0]) : id = parent.id {
+  Future<void> _flushInput() {
+    // New typing must queue behind type-ahead even while a native send is pending.
+    return _inputDrain ??= Future.microtask(() async {
+      try {
+        while (!_disposed && terminalOpened && _inputBuffer.isNotEmpty) {
+          final payload = _inputBuffer.removeFirst();
+          final String? data;
+          if (payload is Future<String?>) {
+            final generation = _inputGeneration;
+            final cancelled = _cancelClipboardWait = Completer<String?>();
+            data = await Future.any([payload, cancelled.future]);
+            _cancelClipboardWait = null;
+            if (generation != _inputGeneration) continue;
+          } else {
+            data = payload as String?;
+          }
+          if (data == null) continue;
+          try {
+            await terminalBindings.sessionSendTerminalInput(
+              sessionId: parent.sessionId,
+              terminalId: terminalId,
+              data: data,
+            );
+          } catch (e) {
+            debugPrint('[TerminalModel] Error sending terminal input: $e');
+          }
+        }
+      } finally {
+        _inputDrain = null;
+      }
+    });
+  }
+
+  TerminalModel(this.parent, [this.terminalId = 0, this.launchProfile])
+      : id = parent.id {
     terminal = RustDeskTerminal(
       maxLines: 10000,
       onClipboardWrite: writeTerminalClipboard,
@@ -200,7 +267,7 @@ class TerminalModel with ChangeNotifier {
           _scheduleMarkViewReady();
         }
 
-        if (_terminalOpened) {
+        if (terminalOpened) {
           // Notify remote terminal of resize
           try {
             await bind.sessionResizeTerminal(
@@ -220,98 +287,158 @@ class TerminalModel with ChangeNotifier {
     };
   }
 
+  void onReconnecting() {
+    if (_disposed || _phase == _TerminalPhase.ended) return;
+    _openRequest = null;
+    _discardInput();
+    _phase = _TerminalPhase.inactive;
+    notifyListeners();
+  }
+
   void onReady() {
+    finishContactFallback();
     parent.dialogManager.dismissAll();
 
     // Fire and forget - don't block onReady. If the transport reconnects while
     // this model is still open, re-send OpenTerminal so the remote service marks
     // the persistent session active again and resumes output streaming.
-    openTerminal(force: _terminalOpened).catchError((e) {
+    openTerminal(force: terminalOpened).catchError((e) {
       debugPrint('[TerminalModel] Error opening terminal: $e');
     });
   }
 
   Future<void> openTerminal({bool force = false}) async {
-    if (_terminalOpened && !force) return;
-    // Request the remote side to open a terminal with default shell
-    // The remote side will decide which shell to use based on its OS
-
-    // Get terminal dimensions, ensuring they are valid
-    int rows = 24;
-    int cols = 80;
-
-    if (terminal.viewHeight > 0) {
-      rows = terminal.viewHeight;
-    }
-    if (terminal.viewWidth > 0) {
-      cols = terminal.viewWidth;
-    }
-
-    debugPrint(
-        '[TerminalModel] Opening terminal $terminalId, sessionId: ${parent.sessionId}, size: ${cols}x$rows');
+    if (_disposed ||
+        _phase == _TerminalPhase.ended ||
+        (terminalOpened && !force)) return;
+    if (terminalOpened) _discardInput();
+    _phase = _TerminalPhase.opening;
+    final request = _requestOpen();
+    _openRequest = request;
     try {
-      await bind
-          .sessionOpenTerminal(
-        sessionId: parent.sessionId,
-        terminalId: terminalId,
-        rows: rows,
-        cols: cols,
-      )
-          .timeout(
-        const Duration(seconds: 5),
-        onTimeout: () {
-          throw TimeoutException(
-              'sessionOpenTerminal timed out after 5 seconds');
-        },
-      );
-      debugPrint('[TerminalModel] sessionOpenTerminal called successfully');
+      await request;
     } catch (e) {
+      if (_disposed || _openRequest != request || _phase != _TerminalPhase.opening) return;
+      _phase = _TerminalPhase.inactive;
+      _discardInput();
       debugPrint('[TerminalModel] Error calling sessionOpenTerminal: $e');
-      // Optionally show error to user
       if (e is TimeoutException) {
         _writeToTerminal('Failed to open terminal: Connection timeout\r\n');
+      } else {
+        _writeToTerminal('Failed to open ${launchProfile?.label ?? 'terminal'}: $e\r\n');
       }
     }
+  }
+
+  Future<void> _requestOpen() async {
+    final rows = terminal.viewHeight > 0 ? terminal.viewHeight : 24;
+    final cols = terminal.viewWidth > 0 ? terminal.viewWidth : 80;
+    debugPrint(
+        '[TerminalModel] Opening terminal $terminalId, sessionId: ${parent.sessionId}, size: ${cols}x$rows');
+    if (launchProfile != null) {
+      final raw = await terminalBindings.sessionGetCommon(
+        sessionId: parent.sessionId,
+        key: 'terminal-open-profile',
+        param: jsonEncode({
+          'terminal_id': terminalId,
+          'rows': rows,
+          'cols': cols,
+          'profile': launchProfile!.toJson(),
+        }),
+      ).timeout(const Duration(seconds: 5));
+      final result = raw == null ? null : jsonDecode(raw);
+      if (result is! Map || result['ok'] != true) {
+        throw StateError(result is Map
+            ? (result['error']?.toString() ?? 'Unable to open terminal')
+            : 'Terminal connection is unavailable');
+      }
+      return;
+    }
+    await terminalBindings.sessionOpenTerminal(
+      sessionId: parent.sessionId,
+      terminalId: terminalId,
+      rows: rows,
+      cols: cols,
+    ).timeout(const Duration(seconds: 5));
   }
 
   Future<void> sendVirtualKey(String data) async {
     return _handleInput(data);
   }
 
-  Future<void> pasteText(String data) async {
-    final payload = prepareTerminalInputPayload(
-      data,
-      source: TerminalInputSource.paste,
-      isMobileOrWebMobile: false,
-      bracketedPasteMode: terminal.bracketedPasteMode,
-      ctrlLocked: false,
-      altLocked: false,
-    );
-    return _sendInputPayload(payload);
+  String _pastePayload(String text) => prepareTerminalInputPayload(
+        text,
+        source: TerminalInputSource.paste,
+        isMobileOrWebMobile: false,
+        bracketedPasteMode: terminal.bracketedPasteMode,
+        ctrlLocked: false,
+        altLocked: false,
+      );
+
+  Future<void> pasteText(String text) => _sendInputPayload(_pastePayload(text));
+
+  Future<String?> _readClipboardPayload() async {
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      return text == null ? null : _pastePayload(text);
+    } catch (e) {
+      debugPrint('[TerminalModel] Error reading clipboard: $e');
+      return null;
+    }
+  }
+
+  Map<ShortcutActivator, Intent> get keyboardShortcuts {
+    final shortcuts = platformTerminalShortcuts() ?? defaultTerminalShortcuts;
+    return {
+      for (final entry in shortcuts.entries)
+        entry.key: entry.value is PasteTextIntent
+            ? VoidCallbackIntent(pasteClipboardAndClearSelection)
+            : entry.value,
+    };
+  }
+
+  Future<void> pasteClipboardAndClearSelection() async {
+    if (await pasteFromClipboard()) terminalController.clearSelection();
+  }
+
+  Future<bool> pasteFromClipboard() async {
+    if (!_acceptsInput) return false;
+    final generation = _inputGeneration;
+    // Reserve the paste's place before reading the clipboard so Enter cannot
+    // overtake it. Reconnecting releases the queue even if the read is pending.
+    final payload = _readClipboardPayload();
+    final sent = _sendInputPayload(payload);
+    final text = await payload;
+    await sent;
+    return text != null && generation == _inputGeneration;
   }
 
   Future<void> closeTerminal() async {
-    if (_terminalOpened) {
-      try {
-        await bind
-            .sessionCloseTerminal(
+    if (_disposed || _phase == _TerminalPhase.ended) return;
+    final opening = _phase == _TerminalPhase.opening ? _openRequest : null;
+    final shouldCloseRemote = terminalOpened || opening != null;
+    _phase = _TerminalPhase.ended;
+    _discardInput();
+    notifyListeners();
+    if (!shouldCloseRemote) return;
+
+    // Keep the window close bounded, while ordering a pending open before close.
+    try {
+      await (() async {
+        if (opening != null) {
+          try {
+            await opening;
+          } catch (_) {
+            // A timeout can still leave a terminal running on the peer.
+          }
+        }
+        await terminalBindings.sessionCloseTerminal(
           sessionId: parent.sessionId,
           terminalId: terminalId,
-        )
-            .timeout(
-          const Duration(seconds: 3),
-          onTimeout: () {
-            throw TimeoutException(
-                'sessionCloseTerminal timed out after 3 seconds');
-          },
         );
-        debugPrint('[TerminalModel] sessionCloseTerminal called successfully');
-      } catch (e) {
-        debugPrint('[TerminalModel] Error calling sessionCloseTerminal: $e');
-        // Continue with cleanup even if close fails
-      }
-      _terminalOpened = false;
-      notifyListeners();
+      })().timeout(const Duration(seconds: 3));
+    } catch (e) {
+      debugPrint('[TerminalModel] Error calling sessionCloseTerminal: $e');
     }
   }
 
@@ -392,6 +519,7 @@ class TerminalModel with ChangeNotifier {
   }
 
   void handleTerminalResponse(Map<String, dynamic> evt) {
+    if (_disposed) return;
     final String? type = evt['type'];
     final int evtTerminalId = getTerminalIdFromEvt(evt);
 
@@ -419,6 +547,8 @@ class TerminalModel with ChangeNotifier {
   }
 
   void _handleTerminalOpened(Map<String, dynamic> evt) {
+    if (_phase == _TerminalPhase.ended || _phase == _TerminalPhase.inactive) return;
+    _finishOutputDecoding();
     final bool success = getSuccessFromEvt(evt);
     final String message = evt['message']?.toString() ?? '';
     final String? serviceId = evt['service_id']?.toString();
@@ -427,7 +557,7 @@ class TerminalModel with ChangeNotifier {
         '[TerminalModel] Terminal opened response: success=$success, message=$message, service_id=$serviceId');
 
     if (success) {
-      _terminalOpened = true;
+      _phase = _TerminalPhase.open;
 
       // On reconnect, the server may replay recent output. That replay can include
       // terminal queries like DSR/DA; xterm answers them through onOutput as
@@ -445,13 +575,8 @@ class TerminalModel with ChangeNotifier {
         _scheduleMarkViewReady();
       }
 
-      // Process any buffered input
-      _processBufferedInputAsync().then((_) {
-        notifyListeners();
-      }).catchError((e) {
-        debugPrint('[TerminalModel] Error processing buffered input: $e');
-        notifyListeners();
-      });
+      unawaited(_flushInput());
+      notifyListeners();
 
       final persistentSessions =
           (evt['persistent_sessions'] as List<dynamic>? ?? [])
@@ -468,24 +593,10 @@ class TerminalModel with ChangeNotifier {
             }));
       }
     } else {
+      _phase = _TerminalPhase.inactive;
+      _discardInput();
+      notifyListeners();
       _writeToTerminal('Failed to open terminal: $message\r\n');
-    }
-  }
-
-  Future<void> _processBufferedInputAsync() async {
-    final buffer = List<String>.from(_inputBuffer);
-    _inputBuffer.clear();
-
-    for (final data in buffer) {
-      try {
-        await bind.sessionSendTerminalInput(
-          sessionId: parent.sessionId,
-          terminalId: terminalId,
-          data: data,
-        );
-      } catch (e) {
-        debugPrint('[TerminalModel] Error sending buffered input: $e');
-      }
     }
   }
 
@@ -496,29 +607,44 @@ class TerminalModel with ChangeNotifier {
       final suppressTerminalOutput = _suppressNextTerminalDataOutput;
       _suppressNextTerminalDataOutput = false;
       try {
-        String text = '';
+        final List<int> bytes;
         if (data is String) {
-          // Try to decode as base64 first
           try {
-            final bytes = base64Decode(data);
-            text = utf8.decode(bytes, allowMalformed: true);
-          } catch (e) {
-            // If base64 decode fails, treat as plain text
-            text = data;
+            bytes = base64Decode(data);
+          } on FormatException {
+            _finishOutputDecoding();
+            _writeToTerminal(data, suppressTerminalOutput: suppressTerminalOutput);
+            return;
           }
         } else if (data is List) {
-          // Handle if data comes as byte array
-          text = utf8.decode(List<int>.from(data), allowMalformed: true);
+          bytes = data.cast<int>();
         } else {
           debugPrint('[TerminalModel] Unknown data type: ${data.runtimeType}');
           return;
         }
 
-        _writeToTerminal(text, suppressTerminalOutput: suppressTerminalOutput);
+        // A PTY read can end in the middle of a UTF-8 character.
+        final decoder = _outputDecoder ??=
+            StringConversionSink.fromStringSink(_decodedOutput).asUtf8Sink(true);
+        decoder.add(bytes);
+        _writeDecodedOutput(suppressTerminalOutput: suppressTerminalOutput);
       } catch (e) {
         debugPrint('[TerminalModel] Failed to process terminal data: $e');
       }
     }
+  }
+
+  void _writeDecodedOutput({bool suppressTerminalOutput = false}) {
+    if (_decodedOutput.isEmpty) return;
+    final text = _decodedOutput.toString();
+    _decodedOutput.clear();
+    _writeToTerminal(text, suppressTerminalOutput: suppressTerminalOutput);
+  }
+
+  void _finishOutputDecoding() {
+    _outputDecoder?.close();
+    _outputDecoder = null;
+    _writeDecodedOutput();
   }
 
   /// Write text to terminal, buffering if the view is not yet ready.
@@ -613,11 +739,15 @@ class TerminalModel with ChangeNotifier {
   }
 
   void _handleTerminalClosed(Map<String, dynamic> evt) {
+    _finishOutputDecoding();
     final int exitCode = getExitCodeFromEvt(evt);
     _writeToTerminal('\r\nTerminal closed with exit code: $exitCode\r\n');
-    _terminalOpened = false;
+    // Keep profile exits visible for reading, and respect an explicit tab close.
+    if (_phase != _TerminalPhase.ended) {
+      _phase = launchProfile == null ? _TerminalPhase.inactive : _TerminalPhase.ended;
+    }
+    _discardInput();
     notifyListeners();
-    // Auto-close the tab/page
     onClosed?.call();
   }
 
@@ -641,7 +771,7 @@ class TerminalModel with ChangeNotifier {
     onClipboardWriteBlocked = null;
     onClipboardWriteSucceeded = null;
     // Clear buffers to free memory
-    _inputBuffer.clear();
+    _discardInput();
     _pendingOutputChunks.clear();
     _pendingOutputSuppressFlags.clear();
     _pendingOutputSize = 0;

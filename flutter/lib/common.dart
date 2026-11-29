@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -17,6 +16,8 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:flutter_hbb/utils/desktop_lifecycle.dart';
+import 'package:flutter_hbb/models/quick_transfer_model.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -30,6 +31,8 @@ import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
 import 'common/widgets/overlay.dart';
+import 'common/app_branding.dart';
+import 'common/desk_tokens.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
@@ -40,6 +43,7 @@ import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'models/model.dart';
 import 'models/platform_model.dart';
+import 'models/session_reconnect.dart';
 
 import 'package:flutter_hbb/native/win32.dart'
     if (dart.library.html) 'package:flutter_hbb/web/win32.dart';
@@ -81,13 +85,7 @@ DesktopType? desktopType;
 // Tolerance used for floating-point position comparisons to avoid precision errors.
 const double _kPositionEpsilon = 1e-6;
 
-bool get isMainDesktopWindow =>
-    desktopType == DesktopType.main || desktopType == DesktopType.cm;
-
-/// Check if the app is running with single view mode.
-bool isSingleViewApp() {
-  return desktopType == DesktopType.cm;
-}
+bool get isMainDesktopWindow => desktopType == DesktopType.main;
 
 /// * debug or test only, DO NOT enable in release build
 bool isTest = false;
@@ -106,7 +104,6 @@ enum DesktopType {
   fileTransfer,
   viewCamera,
   terminal,
-  cm,
   portForward,
 }
 
@@ -369,7 +366,22 @@ class MyTheme {
     }),
   );
 
-  static ThemeData lightTheme = ThemeData(
+  static ThemeData _platformTheme(ThemeData base, ColorThemeExtension colors, TabbarTheme tabs) {
+    if (!isDesktop) return base.copyWith(extensions: [colors, tabs]);
+    final p = DeskPalette(base.brightness == Brightness.dark);
+    return DeskTokens.theme(base.copyWith(extensions: [
+      colors.copyWith(border: p.border, border2: p.outline, border3: p.border,
+          highlight: p.hover, drag_indicator: p.muted, divider: p.border,
+          errorBannerBg: base.brightness == Brightness.dark ? const Color(0xFF462C29) : const Color(0xFFFAE9E5)),
+      tabs.copyWith(selectedTabIconColor: p.accent, unSelectedTabIconColor: p.muted,
+          selectedTextColor: p.text, unSelectedTextColor: p.muted,
+          selectedIconColor: p.text, unSelectedIconColor: p.muted,
+          dividerColor: p.border, hoverColor: p.hover, closeHoverColor: p.hover,
+          selectedTabBackgroundColor: p.surface),
+    ]));
+  }
+
+  static final ThemeData lightTheme = _platformTheme(ThemeData(
     // https://stackoverflow.com/questions/77537315/after-upgrading-to-flutter-3-16-the-app-bar-background-color-button-size-and
     useMaterial3: false,
     brightness: Brightness.light,
@@ -462,13 +474,8 @@ class MyTheme {
                   : Colors.transparent),
           borderRadius: BorderRadius.all(Radius.circular(8.0)),
         )),
-  ).copyWith(
-    extensions: <ThemeExtension<dynamic>>[
-      ColorThemeExtension.light,
-      TabbarTheme.light,
-    ],
-  );
-  static ThemeData darkTheme = ThemeData(
+  ), ColorThemeExtension.light, TabbarTheme.light);
+  static final ThemeData darkTheme = _platformTheme(ThemeData(
     useMaterial3: false,
     brightness: Brightness.dark,
     hoverColor: Color.fromARGB(255, 45, 46, 53),
@@ -569,12 +576,7 @@ class MyTheme {
       side: BorderSide(color: Colors.white24),
       borderRadius: BorderRadius.all(Radius.circular(8.0)),
     )),
-  ).copyWith(
-    extensions: <ThemeExtension<dynamic>>[
-      ColorThemeExtension.dark,
-      TabbarTheme.dark,
-    ],
-  );
+  ), ColorThemeExtension.dark, TabbarTheme.dark);
 
   static ThemeMode getThemeModePreference() {
     return themeModeFromString(bind.mainGetLocalOption(key: kCommConfKeyTheme));
@@ -1382,7 +1384,9 @@ Widget msgboxContent(String type, String title, String text) {
               translate(title),
               style: TextStyle(fontSize: 21),
             ).marginOnly(bottom: 10),
-            createDialogContent(translateText(text)),
+            createDialogContent(isTransientDirectConnectionError(type, title, text)
+                ? translate('Failed to make direct connection to remote desktop')
+                : translateText(text)),
           ],
         ),
       ),
@@ -2196,7 +2200,7 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
+    debugPrint("initial link received: ${initialLink?.isNotEmpty == true}");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2223,7 +2227,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
+    debugPrint("URI received, handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2285,6 +2289,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   String? id;
   String? password;
   String? switchUuid;
+  String? operationId;
   bool? forceRelay;
   for (int i = 0; i < args.length; i++) {
     switch (args[i]) {
@@ -2329,6 +2334,9 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         password = args[i + 1];
         i++;
         break;
+      case '--neardesk-operation-id':
+        if (i + 1 < args.length) operationId = args[++i];
+        break;
       case '--switch_uuid':
         switchUuid = args[i + 1];
         i++;
@@ -2341,19 +2349,33 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
     }
   }
   if (type != null && id != null) {
+    Future<void> openWindow(String command, Future<MultiWindowCallResult> Function() open) async {
+      if (!isWindows || operationId == null) {
+        await open();
+        return;
+      }
+      final receipt = <String, dynamic>{'operation_id': operationId, 'peer': id, 'command': command};
+      try {
+        final result = await open();
+        receipt['state'] = result.windowId == kInvalidWindowId
+            ? 'launch_failed' : (result.created ? 'window_created' : 'window_reused');
+        receipt['window_id'] = result.windowId;
+      } catch (_) {
+        receipt['state'] = 'launch_failed';
+      }
+      await bind.mainSetCommon(key: 'neardesk-window-launch-result', value: jsonEncode(receipt));
+    }
     switch (type) {
       case UriLinkType.remoteDesktop:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newRemoteDesktop(id!,
-              password: password,
-              switchUuid: switchUuid,
-              forceRelay: forceRelay);
+          return openWindow('connect', () => rustDeskWinManager.newRemoteDesktop(id!,
+              password: password, switchUuid: switchUuid, forceRelay: forceRelay));
         });
         break;
       case UriLinkType.fileTransfer:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newFileTransfer(id!,
-              password: password, forceRelay: forceRelay);
+          return openWindow('file-transfer', () => rustDeskWinManager.newFileTransfer(id!,
+              password: password, forceRelay: forceRelay));
         });
         break;
       case UriLinkType.viewCamera:
@@ -2376,8 +2398,8 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         break;
       case UriLinkType.terminal:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newTerminal(id!,
-              password: password, forceRelay: forceRelay);
+          return openWindow('terminal', () => rustDeskWinManager.newTerminal(id!,
+              password: password, forceRelay: forceRelay));
         });
         break;
     }
@@ -2511,6 +2533,8 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     args.add(command);
     args.add(id);
     var param = queryParameters;
+    final operationId = param["operation_id"];
+    if (operationId != null) args.addAll(['--neardesk-operation-id', operationId]);
     String? password = param["password"];
     if (password != null) args.addAll(['--password', password]);
     String? switch_uuid = param["switch_uuid"];
@@ -2531,9 +2555,11 @@ connectMainDesktop(String id,
     bool? forceRelay,
     String? password,
     String? connToken,
+    String? remoteFolder,
     bool? isSharedPassword}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
+        remoteFolder: remoteFolder,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
@@ -2578,7 +2604,8 @@ connect(BuildContext context, String id,
     bool forceRelay = false,
     String? password,
     String? connToken,
-    bool? isSharedPassword}) async {
+    bool? isSharedPassword,
+    String? remoteFolder}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2604,6 +2631,7 @@ connect(BuildContext context, String id,
       await connectMainDesktop(
         id,
         isFileTransfer: isFileTransfer,
+        remoteFolder: remoteFolder,
         isViewCamera: isViewCamera,
         isTerminal: isTerminal,
         isTcpTunneling: isTcpTunneling,
@@ -2616,6 +2644,7 @@ connect(BuildContext context, String id,
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
         'id': id,
         'isFileTransfer': isFileTransfer,
+        if (remoteFolder != null) 'remoteFolder': remoteFolder,
         'isViewCamera': isViewCamera,
         'isTerminal': isTerminal,
         'isTcpTunneling': isTcpTunneling,
@@ -2825,48 +2854,49 @@ bool isRunningInPortableMode() {
   return bool.hasEnvironment(kEnvPortableExecutable);
 }
 
-/// Window status callback
-Future<void> onActiveWindowChanged() async {
-  print(
-      "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
-  if (rustDeskWinManager.getActiveWindows().isEmpty) {
-    // close all sub windows
-    try {
-      if (isLinux) {
-        await Future.wait([
-          saveWindowPosition(WindowType.Main),
-          rustDeskWinManager.closeAllSubWindows()
-        ]);
-      } else {
-        await rustDeskWinManager.closeAllSubWindows();
-      }
-    } catch (err) {
-      debugPrintStack(label: "$err");
-    } finally {
-      debugPrint("Start closing RustDesk...");
-      await windowManager.setPreventClose(false);
-      await windowManager.close();
-      if (isMacOS) {
-        // If we call without delay, `flutter/macos/Runner/MainFlutterWindow.swift` can handle the "terminate" event.
-        // But the app will not close.
-        //
-        // No idea why we need to delay here, `terminate()` itself is also an async function.
-        //
-        // A quick workaround, use `Timer.periodic` to avoid the app not closing.
-        // Because `await windowManager.close()` and `RdPlatformChannel.instance.terminate()`
-        // may not work since `Flutter 3.24.4`, see the following logs.
-        // A delay will allow the app to close.
-        //
-        //```
-        // embedder.cc (2725): 'FlutterPlatformMessageCreateResponseHandle' returned 'kInvalidArguments'. Engine handle was invalid.
-        // 2024-11-11 11:41:11.546 RustDesk[90272:2567686] Failed to create a FlutterPlatformMessageResponseHandle (2)
-        // embedder.cc (2672): 'FlutterEngineSendPlatformMessage' returned 'kInvalidArguments'. Invalid engine handle.
-        // 2024-11-11 11:41:11.565 RustDesk[90272:2567686] Failed to send message to Flutter engine on channel 'flutter/lifecycle' (2).
-        // ```
-        periodic_immediate(
-            Duration(milliseconds: 30), RdPlatformChannel.instance.terminate);
+final desktopLifecycle = DesktopLifecycle(
+  hasWindows: () => rustDeskWinManager.getActiveWindows().isNotEmpty,
+  keepResident: () async {
+    if (!isWindows) return false;
+    // Incoming connection approvals and the file inbox live in the main process.
+    if (bind.mainIsInstalled() && !bind.isOutgoingOnly() &&
+        bind.mainGetOptionSync(key: 'stop-service') != 'Y') return true;
+    return folderSyncKeepsAppResident();
+  },
+  hasBackgroundWork: () => isWindows &&
+      (QuickTransferManager.instance.hasSessions ||
+          gFFI.serverModel.clients.any((client) => !client.disconnected)),
+  closeChildren: () async {
+    if (isLinux) {
+      try {
+        await saveWindowPosition(WindowType.Main);
+      } catch (e) {
+        debugPrint('Failed to save the main window position: $e');
       }
     }
+    await rustDeskWinManager.closeAllSubWindows();
+  },
+  closeMain: () async {
+    if (isWindows) await QuickTransferManager.instance.shutdown();
+    await windowManager.setPreventClose(false);
+    await windowManager.close();
+    if (isMacOS) {
+      // macOS may ignore termination during the window-close callback.
+      periodic_immediate(
+          const Duration(milliseconds: 30), RdPlatformChannel.instance.terminate);
+    }
+  },
+);
+
+Future<void> onActiveWindowChanged() => desktopLifecycle.windowsChanged();
+
+Future<bool> folderSyncKeepsAppResident() async {
+  try {
+    final id = gFFI.serverModel.deviceId;
+    return await bind.mainGetCommon(key: 'workspace-sync-resident:$id') != 'N';
+  } catch (_) {
+    // A temporary configuration read failure must not interrupt scheduled work.
+    return true;
   }
 }
 
@@ -3021,7 +3051,7 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = appDisplayName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
@@ -3031,6 +3061,8 @@ String getWindowName({WindowType? overrideType}) {
       return "View Camera - $name";
     case WindowType.PortForward:
       return "Port Forward - $name";
+    case WindowType.Ssh:
+      return "SSH / WSL - $name";
     case WindowType.RemoteDesktop:
       return "Remote Desktop - $name";
     default:
@@ -4195,6 +4227,8 @@ List<String> getPrinterNames() {
     return [];
   }
 }
+
+String get appDisplayName => displayNameForApp(appName);
 
 String _appName = '';
 String get appName {

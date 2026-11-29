@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum Command {
     Status,
     Check,
+    Import { request: neardesk_update::IpcPush },
     Apply { digest: String },
     Rollback { digest: String },
     Reject { sequence: u64, reason: String },
@@ -19,7 +20,8 @@ pub fn is_follower() -> Result<bool> {
 }
 
 /// This is invoked only after the main Windows IPC channel has authenticated the calling
-/// executable and interactive user. It enqueues work; it never blocks that listener on disk.
+/// executable and interactive user. Import runs on a blocking worker; other commands
+/// retain the existing enqueue-only listener path.
 pub fn accept(command: Command) -> std::result::Result<String, String> {
     if !super::owns_product()
         || !crate::is_server()
@@ -32,6 +34,7 @@ pub fn accept(command: Command) -> std::result::Result<String, String> {
     let message = match command {
         Command::Status => return Ok(super::status_json()),
         Command::Check => super::Message::Check,
+        Command::Import { request } => return super::forwarded::accept(request),
         Command::Apply { digest } => super::Message::Apply(validate_digest(digest)?),
         Command::Rollback { digest } => super::Message::Rollback(validate_digest(digest)?),
         Command::Reject { sequence, reason } => {

@@ -7,11 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# Development-package entry point. Every launch opens NearDesk setup. An existing
-# installation is uninstalled first, because the managed update transaction
-# refuses the same or an older development build. The uninstaller deliberately
-# leaves %APPDATA%\NearDesk untouched, so the reinstall keeps user settings,
-# identity and peers.
+# Open verified setup. The installer owns upgrade checks and any changes to the installed copy.
 
 function Assert-PlainPath([string]$Path) {
     $part = [IO.Path]::GetFullPath($Path)
@@ -115,37 +111,9 @@ function Get-InstalledExecutable {
     return $serviceExe
 }
 
-function Remove-OldInstallation([string]$Executable) {
-    # Uninstall through the installed build's own entry point: it stops and
-    # deletes the service, removes the installation directory, URI and firewall
-    # registrations, shortcuts and the update recovery task in one transaction.
-    # No step of it touches %APPDATA%\NearDesk.
-    if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) {
-        throw "The installed NearDesk executable is missing: $Executable"
-    }
-    $directory = [IO.Path]::GetDirectoryName($Executable)
-    $uninstall = Start-Process -FilePath $Executable -ArgumentList '--uninstall' -PassThru
-    $uninstall.WaitForExit()
-    # A successful uninstall terminates every NearDesk.exe process, including
-    # this uninstaller, so it never exits on its own. Exit code 0 therefore means
-    # the elevation prompt was declined or the uninstaller refused before
-    # removing anything: never install over a surviving installation.
-    if ($uninstall.ExitCode -eq 0) {
-        throw 'The installed NearDesk did not uninstall. Accept the Windows elevation prompt and run Start-NearDesk.cmd again.'
-    }
-    # The elevated script continues after killing the uninstaller, so wait for
-    # the installation to actually disappear before opening setup.
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ($true) {
-        $service = Get-CimInstance Win32_Service -Filter "Name='NearDesk'" -ErrorAction Stop
-        if ($null -eq $service -and !(Test-Path -LiteralPath $directory) -and !(Test-Path -LiteralPath $Executable)) {
-            return
-        }
-        if ([DateTime]::UtcNow -ge $deadline) {
-            throw "The installed NearDesk at '$directory' could not be removed. Close NearDesk, accept the elevation prompt and run Start-NearDesk.cmd again."
-        }
-        Start-Sleep -Milliseconds 500
-    }
+function Open-Setup([string]$Runtime) {
+    $process = Start-Process -FilePath (Join-Path $Runtime 'NearDesk.exe') -ArgumentList '--install' -WorkingDirectory $Runtime -PassThru
+    try { return $process.Id } finally { $process.Dispose() }
 }
 
 function Assert-InstallBundle([string]$Runtime) {
@@ -227,22 +195,9 @@ try {
     }
     if (!$PrepareOnly) {
         $installed = Get-InstalledExecutable
-        if ($null -ne $installed) {
-            [Console]::WriteLine("Removing the installed NearDesk at '$([IO.Path]::GetDirectoryName($installed))'. User settings in %APPDATA%\NearDesk are kept.")
-            Remove-OldInstallation $installed
-            $result.uninstalled = $true
-        }
-        $executable = Join-Path $runtime 'NearDesk.exe'
-        $start = New-Object Diagnostics.ProcessStartInfo
-        $start.FileName = $executable
-        $start.Arguments = '--install'
-        $start.WorkingDirectory = $runtime
-        $start.UseShellExecute = $false
-        [Console]::WriteLine('Opening NearDesk setup. Accept installation to install this build.')
-        $process = [Diagnostics.Process]::Start($start)
-        $result.pid = $process.Id
+        if ($null -ne $installed) { $result.action = 'update' }
+        $result.pid = Open-Setup $runtime
         $result.launched = $true
-        $process.Dispose()
     }
     [pscustomobject]$result | ConvertTo-Json -Compress
 } catch {

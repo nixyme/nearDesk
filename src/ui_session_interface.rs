@@ -101,13 +101,28 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    #[cfg(feature = "flutter")]
+    pub(crate) file_view_events: Option<Box<crate::flutter::file_views::ReadyEvents>>,
 }
 
 impl ConnectionRoundState {
     pub fn new_round(&mut self) -> u32 {
         self.round += 1;
         self.state = ConnectionState::Connecting;
+        #[cfg(feature = "flutter")]
+        { self.file_view_events = None; }
         self.round
+    }
+
+    #[cfg(feature = "flutter")]
+    pub(crate) fn start_idle_file_round(&mut self) -> Option<u32> {
+        (self.round == 0 || matches!(self.state, ConnectionState::Disconnected))
+            .then(|| self.new_round())
+    }
+
+    #[cfg(feature = "flutter")]
+    pub(crate) fn accepts_file_events(&self, round: u32) -> bool {
+        self.round == round && self.is_connected()
     }
 
     pub fn set_connected(&mut self) {
@@ -127,6 +142,8 @@ impl ConnectionRoundState {
             false
         } else {
             self.state = ConnectionState::Disconnected;
+            #[cfg(feature = "flutter")]
+            { self.file_view_events = None; }
             true
         }
     }
@@ -141,6 +158,8 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            #[cfg(feature = "flutter")]
+            file_view_events: None,
         }
     }
 }
@@ -778,6 +797,25 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     // Terminal methods
+    pub fn supports_terminal_profiles(&self) -> bool {
+        self.lc.read().unwrap().peer_info.as_ref().map_or(false, |info| {
+            info.features.as_ref().map_or(false, |features| features.terminal_profiles)
+        })
+    }
+
+    pub fn open_profiled_terminal(&self, request: &str) -> Result<(), String> {
+        if !self.supports_terminal_profiles() {
+            return Err("The peer does not support Windows SSH / WSL profiles. Update NearDesk on the controlled computer.".into());
+        }
+        let open = crate::server::terminal_profile::OpenRequest::parse(request)?;
+        let mut action = TerminalAction::new();
+        action.set_open(open);
+        let mut message = Message::new();
+        message.set_terminal_action(action);
+        self.send(Data::Message(message));
+        Ok(())
+    }
+
     pub fn open_terminal(&self, terminal_id: i32, rows: u32, cols: u32) {
         let mut action = TerminalAction::new();
         action.set_open(OpenTerminal {
@@ -1680,6 +1718,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_displays(&self, displays: &Vec<DisplayInfo>);
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);
+    #[cfg(feature = "flutter")]
+    fn bind_file_view_round(&mut self, _state: Arc<Mutex<ConnectionRoundState>>, _round: u32) {}
+    fn on_connection_ended(&self) {}
     fn update_privacy_mode(&self);
     fn set_permission(&self, name: &str, value: bool);
     fn close_success(&self);
@@ -1688,6 +1729,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
+    fn transfer_done(&self, id: i32, file_num: i32, _average_bps: f64) {
+        self.job_done(id, file_num);
+    }
     fn clear_all_jobs(&self);
     fn new_message(&self, msg: String);
     fn update_transfer_list(&self);
@@ -1713,6 +1757,19 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    fn on_borrowed_rgba(
+        &self,
+        display: usize,
+        rgba: &scrap::ImageRgb,
+        staging: &mut scrap::ImageRgb,
+    ) {
+        staging.w = rgba.w;
+        staging.h = rgba.h;
+        staging.align = rgba.align;
+        staging.fmt = rgba.fmt;
+        staging.raw.clone_from(&rgba.raw);
+        self.on_rgba(display, staging);
+    }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
@@ -1935,8 +1992,20 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    #[cfg(feature = "flutter")]
+    let handler = {
+        let mut worker = handler;
+        if worker.is_file_transfer() {
+            worker.ui_handler.bind_file_view_round(worker.connection_round_state.clone(), round);
+        }
+        worker
+    };
     #[cfg(windows)]
     if let Err(error) = handler.update_activity.enter() {
+        #[cfg(feature = "flutter")]
+        if handler.is_file_transfer() {
+            handler.connection_round_state.lock().unwrap().set_disconnected(round);
+        }
         handler.msgbox("error", "Connection Error", &error.to_string(), "");
         return;
     }
@@ -1950,6 +2019,25 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();
+        let ssh = handler.lc.write().unwrap().ssh_forward.as_mut()
+            .map(|forward| forward.listener.take().map(|l| (l, forward.remote_port)));
+        if let Some(pending) = ssh {
+            let Some((listener, remote_port)) = pending else { return };
+            let result = async {
+                crate::port_forward::listen_on(
+                    tokio::net::TcpListener::from_std(listener)?, handler.get_id(),
+                    handler.password.clone(), false, handler.clone(), receiver, &key, &token,
+                    handler.lc.clone(), "127.0.0.1".into(), i32::from(remote_port),
+                ).await
+            }.await;
+            if let Some(forward) = handler.lc.write().unwrap().ssh_forward.as_mut() {
+                forward.active = false;
+            }
+            if let Err(err) = result {
+                handler.on_error(&err.to_string());
+            }
+            return;
+        }
         if handler.is_rdp() {
             let port = handler
                 .get_option("rdp_port".to_owned())

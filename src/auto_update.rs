@@ -8,10 +8,16 @@ use neardesk_update::{
 
 pub mod activity;
 pub mod coordinator;
+mod contact_inbox;
+pub(crate) mod contact_release;
+pub(crate) mod contact_source;
 pub mod health;
 mod host;
 mod incoming;
+mod forwarded;
 mod network;
+mod peer_host;
+pub(crate) mod peer_sync;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -23,11 +29,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-// Release builds supply the verified static publication endpoint. Development builds do not
-// pretend the signalling/relay port is an HTTP update service.
+// Release builds must always carry the verified static publication endpoint: a shipped
+// build without one can never receive a security update, and forgetting the build variable
+// used to produce exactly such builds. Development builds keep the feed unset so they never
+// touch the production endpoint unless explicitly pointed at it.
 const UPDATE_BASE: &str = match option_env!("NEARDESK_UPDATE_BASE_URL") {
     Some(url) => url,
-    None => "",
+    None if cfg!(debug_assertions) => "",
+    None => "https://119.45.50.106/neardesk/updates/stable",
 };
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -54,6 +63,7 @@ enum Message {
     Rollback(String),
     Rejected(u64, String),
     SettingsChanged,
+    IncomingStaged,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -113,6 +123,28 @@ pub fn host_version() -> &'static str {
 pub fn enabled() -> bool {
     Config::get_option(ENABLED_OPTION) != "N"
 }
+pub(crate) fn contact_release_enabled() -> bool {
+    static MANAGED: OnceLock<()> = OnceLock::new();
+    if !enabled() || crate::get_app_name() != "NearDesk" {
+        return false;
+    }
+    if MANAGED.get().is_none() {
+        if !matches!(activity::managed_directory(), Ok(Some(_))) {
+            return false;
+        }
+        let _ = MANAGED.set(());
+    }
+    matches!(activity::maintenance_requested(), Ok(false))
+}
+/// Paths for the unprivileged Agent's read-only view; the store may be owned by the service.
+pub(crate) fn agent_store_directory() -> Result<std::path::PathBuf> {
+    if let Some(directory) = activity::managed_directory().map_err(|error| error.to_string())? {
+        checked_path(&directory, "downloads")
+    } else {
+        Ok(Config::path("updates"))
+    }
+}
+
 fn open_store() -> Result<Store> {
     if let Some(directory) = activity::managed_directory().map_err(|error| error.to_string())? {
         let root = checked_path(&directory, "downloads")?;
@@ -195,9 +227,10 @@ pub fn start_scheduler() {
                 log::warn!("update restore: {error}");
             }
             let mut automatic_retry = Instant::now();
+            let mut resume_download = true;
             let mut network = network::Network::default();
             let mut due = Instant::now() + Duration::from_secs(2);
-            let mut local_due = Instant::now() + Duration::from_secs(5);
+            let mut local_due = Instant::now();
             let mut rejections: VecDeque<(u64, String)> = VecDeque::new();
             loop {
                 let wake = if !rejections.is_empty() {
@@ -208,6 +241,14 @@ pub fn start_scheduler() {
                 let message = receiver.recv_timeout(wake.saturating_duration_since(Instant::now()));
                 let manual = match message {
                     Ok(Message::Check) => true,
+                    Ok(Message::IncomingStaged) => {
+                        automatic_retry = Instant::now();
+                        if rejections.is_empty() {
+                            run_automatic_update(&mut automatic_retry, true);
+                        }
+                        local_due = Instant::now();
+                        continue;
+                    },
                     Ok(Message::Apply(digest)) => {
                         finish_action(dispatch(coordinator::Command::Apply { digest }, &rpc));
                         continue;
@@ -239,7 +280,7 @@ pub fn start_scheduler() {
                             } else if let Err(error) = restore_local() {
                                 log::debug!("local update synchronization deferred: {error}");
                             }
-                            if let Err(error) = incoming::ingest_ready() {
+                            if let Err(error) = incoming::ingest_ready(&rpc) {
                                 log::debug!("update inbox scan deferred: {error}");
                             }
                             if let Err(error) = host::refresh_recovery_helper() {
@@ -249,7 +290,7 @@ pub fn start_scheduler() {
                                 log::debug!("update service status: {error}");
                             }
                             if rejections.is_empty() {
-                                run_automatic_update(&mut automatic_retry);
+                                run_automatic_update(&mut automatic_retry, std::mem::take(&mut resume_download));
                             }
                             local_due = Instant::now() + Duration::from_secs(5);
                         }
@@ -270,7 +311,7 @@ pub fn start_scheduler() {
                     Ok(())
                 };
                 if result.is_ok() {
-                    run_automatic_update(&mut automatic_retry);
+                    run_automatic_update(&mut automatic_retry, false);
                 }
                 due = Instant::now()
                     + if result.is_ok() {
@@ -287,6 +328,14 @@ pub fn start_scheduler() {
         }) {
         Ok(_) => *control = Some(sender),
         Err(error) => log::error!("cannot start update worker: {error}"),
+    }
+}
+
+fn notify_staged() {
+    if let Some(control) = CONTROL.lock().unwrap().as_ref() {
+        if let Err(error) = control.send(Message::IncomingStaged) {
+            log::warn!("update install notification: {error}");
+        }
     }
 }
 
@@ -376,13 +425,23 @@ fn restore_local() -> Result<()> {
             record_download(&release);
         }
     }
-    refresh_choices(&store)
+    refresh_choices(&store)?;
+    record_runtime(&store)
 }
 
 fn refresh_choices(store: &Store) -> Result<()> {
+    let pending = host::pending_request()?;
+    if host::switching_files()? {
+        let mut current = status().lock().unwrap();
+        current.state = if matches!(pending, Some(HostRequest::Rollback { .. })) {
+            "rolling-back"
+        } else { "applying" }.into();
+        current.can_update = false;
+        current.can_rollback = false;
+        return Ok(());
+    }
     let active = store.active()?;
     let installed_host = host::installed()?;
-    let requested = host::requested()?;
     let action_error = host::action_error()?;
     let staged = store.staged()?;
     let previous = store
@@ -393,18 +452,14 @@ fn refresh_choices(store: &Store) -> Result<()> {
     let can_rollback = store.can_rollback()?;
     let (can_update, restart_required) = if let Some(staged) = &staged {
         let release = local_release(store, staged)?;
-        (
-            (HotGeneration::supports(&release) || host::supports(&release)?)
-                && active
-                    .as_ref()
-                    .is_none_or(|active| active.digest != staged.digest)
-                && installed_host
-                    .as_ref()
-                    .is_none_or(|installed| installed.digest != staged.digest)
-                && !store.is_rejected(staged.sequence)?
-                && !requested,
-            !HotGeneration::supports(&release),
-        )
+        let hot = HotGeneration::supports(&release);
+        let newer = active.as_ref().is_none_or(|active| staged.sequence > active.sequence)
+            && installed_host.as_ref().is_none_or(|installed| staged.sequence > installed.sequence);
+        let installable = newer
+            && (hot || (host::supports(&release)? && !host::quarantined(&release)?))
+            && !store.is_rejected(staged.sequence)?
+            && can_install_with_request(pending.as_ref(), !hot);
+        (installable, installable && !hot)
     } else {
         (false, false)
     };
@@ -425,12 +480,21 @@ fn refresh_choices(store: &Store) -> Result<()> {
             current.previous_version = installed.previous_version;
         }
     }
-    if requested {
-        current.state = "waiting-idle".into();
+    if let Some(request) = pending {
+        current.state = match request {
+            HostRequest::Apply { .. } => "queued",
+            HostRequest::Rollback { .. } => "waiting-idle",
+        }.into();
         current.can_rollback = false;
-    } else if current.state == "waiting-idle" {
+    } else if staged.as_ref().is_some_and(|s| Some(&s.digest) == current.running_digest.as_ref()) {
+        if matches!(current.state.as_str(), "ready" | "queued" | "applying" | "waiting-idle" | "idle") {
+            current.state = "applied".into();
+        }
+    } else if matches!(current.state.as_str(), "waiting-idle" | "queued" | "applying") {
         current.state = if current.action_error.is_some() {
             "action-error"
+        } else if can_update {
+            "ready"
         } else {
             "idle"
         }
@@ -439,11 +503,19 @@ fn refresh_choices(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn run_automatic_update(retry: &mut Instant) {
+fn can_install_with_request(pending: Option<&HostRequest>, host_release: bool) -> bool {
+    match pending {
+        None => true,
+        Some(HostRequest::Apply { .. }) => host_release,
+        Some(HostRequest::Rollback { .. }) => false,
+    }
+}
+
+fn run_automatic_update(retry: &mut Instant, fresh_download: bool) {
     if Instant::now() < *retry {
         return;
     }
-    if let Err(error) = apply_automatically() {
+    if let Err(error) = apply_automatically(fresh_download) {
         *retry = Instant::now() + RETRY_INTERVAL;
         log::warn!("automatic update deferred: {error}");
         let target = status().lock().unwrap().target_version.clone();
@@ -451,8 +523,16 @@ fn run_automatic_update(retry: &mut Instant) {
     }
 }
 
-fn apply_automatically() -> Result<()> {
-    if !enabled() || coordinator::is_follower()? || host::requested()? {
+fn apply_automatically(fresh_download: bool) -> Result<()> {
+    if coordinator::is_follower()? {
+        return Ok(());
+    }
+    if let Some(request) = host::pending_request()? {
+        if fresh_download {
+            if let HostRequest::Apply { digest } = request {
+                host::wake_pending_apply(&digest)?;
+            }
+        }
         return Ok(());
     }
     let store = open_store()?;
@@ -460,7 +540,9 @@ fn apply_automatically() -> Result<()> {
     // confirming health. Never use a UI status snapshot to decide which release to replace.
     let running_sequence = store.active()?.map_or(0, |a| a.sequence)
         .max(host::installed()?.map_or(0, |host| host.sequence));
-    let Some(candidate) = store.automatic_candidate(enabled(), running_sequence)? else {
+    // The preference controls unattended downloads. A complete signed host release,
+    // including one explicitly downloaded by the user, is ready to install.
+    let Some(candidate) = store.automatic_candidate(true, running_sequence)? else {
         return Ok(());
     };
     if host::failed_digest()?.as_deref() == Some(candidate.digest.as_str()) {
@@ -468,24 +550,54 @@ fn apply_automatically() -> Result<()> {
     }
     let release = local_release(&store, &candidate)?;
     release.compatible_with(HOST_VERSION, 1)?;
-    if !HotGeneration::supports(&release) && !host::supports(&release)? {
+    let hot = HotGeneration::supports(&release);
+    if hot && !enabled() {
         return Ok(());
     }
-    if has_activity() {
+    if !hot && (!host::supports(&release)? || host::quarantined(&release)?) {
+        return Ok(());
+    }
+    if wait_before_queuing(hot, has_activity) {
         report("waiting-idle", Some(release.manifest().version.clone()), None);
         return Ok(());
     }
     // Both the download owner and poll lease must be released before the independent helper
     // opens the same store. It takes the exclusive activity gate again, closing the idle race.
     drop(store);
-    if enabled() {
-        log::info!("automatically applying verified update {}", release.manifest().version);
-        apply_downloaded(&candidate.digest)?;
+    log::info!("automatically applying verified update {}", release.manifest().version);
+    apply_downloaded(&candidate.digest)
+}
+
+fn wait_before_queuing(hot: bool, busy: impl FnOnce() -> bool) -> bool {
+    // Only in-process hot activation needs an idle application here. Host updates
+    // announce maintenance by queuing first, then the independent helper drains work.
+    hot && busy()
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::{can_install_with_request, HostRequest};
+
+    #[test]
+    fn a_new_download_can_wake_an_older_host_request_without_overwriting_a_rollback() {
+        let apply = HostRequest::Apply { digest: "previous".into() };
+        let rollback = HostRequest::Rollback { digest: "selected".into() };
+        assert!(can_install_with_request(None, true));
+        assert!(can_install_with_request(Some(&apply), true));
+        assert!(!can_install_with_request(Some(&apply), false));
+        assert!(!can_install_with_request(Some(&rollback), true));
     }
-    Ok(())
+
+    #[test]
+    fn an_active_session_defers_hot_activation_but_does_not_block_a_host_request() {
+        assert!(!super::wait_before_queuing(false, || panic!("host admission belongs to the helper")));
+        assert!(super::wait_before_queuing(true, || true));
+        assert!(!super::wait_before_queuing(true, || false));
+    }
 }
 
 fn apply_downloaded(digest: &str) -> Result<()> {
+    if host::wake_pending_apply(digest)? { return Ok(()) }
     let store = open_store()?;
     let staged = store.staged()?.ok_or("no downloaded update is ready")?;
     if staged.digest != digest {
@@ -508,7 +620,7 @@ fn apply_downloaded(digest: &str) -> Result<()> {
         host::queue(HostRequest::Apply {
             digest: digest.to_owned(),
         })?;
-        report("waiting-idle", target, None);
+        report("queued", target, None);
         return Ok(());
     }
     report("applying", Some(release.manifest().version.clone()), None);
@@ -612,12 +724,9 @@ fn sync_active(store: &Store) -> Result<()> {
 }
 
 fn check_and_download(manual: bool, network: &mut network::Network) -> Result<()> {
-    // Keep the accepted request bound to its staged release until the helper consumes it.
-    if host::requested()? {
-        return Ok(());
-    }
     let store = open_store()?;
-    if !store.is_writer() {
+    // Check after acquiring the download lease so an accepted request keeps its candidate.
+    if !store.is_writer() || host::requested()? {
         return Ok(());
     }
     sync_active(&store)?;
@@ -676,8 +785,9 @@ fn fetch_and_download(
         refresh_choices(store)?;
         return Ok(());
     }
-    if store.is_rejected(release.manifest().sequence)? {
-        report("rolled-back", target, Some("release is quarantined".into()));
+    if store.is_rejected(release.manifest().sequence)? || (!hot && host::quarantined(&release)?) {
+        let reason = if hot { None } else { host::action_error()? };
+        report("rolled-back", target, Some(reason.unwrap_or_else(|| "release is quarantined".into())));
         return Ok(());
     }
     report("downloading", target.clone(), None);
@@ -699,6 +809,7 @@ fn fetch_and_download(
         )))
     })?;
     record_download(&release);
+    notify_staged();
     ensure_enabled(manual)?;
     refresh_choices(store)?;
     report(
@@ -749,6 +860,10 @@ fn record_runtime(store: &Store) -> Result<()> {
     let active = HOT.get_or_init(HotSlot::default).snapshot();
     let receipt = serde_json::json!({
         "pid": std::process::id(),
+        "process_start": neardesk_agent::process_identity::running(std::process::id()).ok(),
+        "host_release": host::running_release()?,
+        "reported_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        "generation_digest": active.as_ref().map(|g| &g.digest),
         "host_version": HOST_VERSION,
         "build_date": crate::BUILD_DATE,
         "sequence": active.as_ref().map(|g| g.sequence),

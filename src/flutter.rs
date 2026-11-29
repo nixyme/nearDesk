@@ -204,6 +204,7 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
     -1
 }
 
+pub(crate) mod file_views;
 mod first_frame;
 #[cfg(feature = "vram")]
 pub(crate) mod texture_fallback;
@@ -228,6 +229,7 @@ enum RenderType {
 
 #[derive(Clone)]
 pub struct FlutterHandler {
+    file_publisher: Option<file_views::Publisher>,
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
@@ -238,6 +240,7 @@ pub struct FlutterHandler {
 impl Default for FlutterHandler {
     fn default() -> Self {
         Self {
+            file_publisher: None,
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
             peer_info: Default::default(),
@@ -250,10 +253,120 @@ impl Default for FlutterHandler {
 
 #[derive(Default, Clone)]
 struct RgbaData {
-    // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
-    // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    readers: HashSet<SessionID>,
+    pending: Option<Vec<u8>>,
+}
+
+impl RgbaData {
+    fn offer(&mut self, pixels: &mut Vec<u8>) -> bool {
+        if self.valid {
+            if cfg!(windows) {
+                // Dart reads the size and pointer in separate calls. Once either is
+                // borrowed, keep that allocation alive until next_rgba releases it.
+                let slot = if !self.readers.is_empty() {
+                    self.pending.get_or_insert_with(Vec::new)
+                } else {
+                    &mut self.data
+                };
+                std::mem::swap(slot, pixels);
+            }
+            return false;
+        }
+        std::mem::swap(&mut self.data, pixels);
+        self.valid = true;
+        true
+    }
+
+    fn borrow(&mut self, view: SessionID) -> Option<&[u8]> {
+        if !self.valid {
+            return None;
+        }
+        self.readers.insert(view);
+        Some(&self.data)
+    }
+
+    fn discard_unread(&mut self) {
+        self.pending = None;
+        self.valid = !self.readers.is_empty();
+    }
+
+    fn release(&mut self, view: SessionID) -> bool {
+        if !self.readers.remove(&view) || !self.readers.is_empty() {
+            return false;
+        }
+        if let Some(latest) = self.pending.take() {
+            self.data = latest;
+            return true;
+        }
+        self.valid = false;
+        false
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn latest_desktop_soft_renderer_keeps_borrowed_pixels_and_presents_the_last_update() {
+    let mut view = RgbaData::default();
+    assert!(view.offer(&mut vec![1]));
+    assert!(!view.offer(&mut vec![2; 2]));
+    let reader = SessionID::new_v4();
+    let second = SessionID::new_v4();
+    let ptr = view.borrow(reader).unwrap().as_ptr();
+    assert_eq!(ptr, view.borrow(second).unwrap().as_ptr());
+    for n in 3..=6 {
+        assert!(!view.offer(&mut vec![n; n as usize]));
+    }
+    assert_eq!(view.data.as_ptr(), ptr);
+    assert_eq!(view.data, [2; 2]);
+    assert!(!view.release(second));
+    assert_eq!(view.data.as_ptr(), ptr);
+    assert!(view.release(reader));
+    assert_eq!(view.borrow(reader).unwrap(), [6; 6]);
+    assert!(!view.release(reader));
+    assert!(view.borrow(reader).is_none());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn desktop_blocks_keep_the_decode_canvas_when_switching_renderers() {
+    let handler = FlutterHandler::default();
+    let view = SessionID::new_v4();
+    handler.session_handlers.write().unwrap().insert(view, SessionHandler::default());
+    let mut encoder = crate::desktop_blocks::Encoder::new(256, 128).unwrap();
+    let mut decoder = crate::desktop_blocks::Decoder::default();
+    let mut expected = vec![23; 256 * 128 * 4];
+    let initial = encoder.encode(expected.clone(), 1).unwrap().unwrap();
+    decoder.apply(&initial).unwrap();
+
+    let mut staging = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+    handler.use_texture_render.store(true, Ordering::Relaxed);
+    handler.on_borrowed_rgba(0, decoder.image(), &mut staging);
+    assert!(staging.raw.is_empty());
+    assert!(handler.display_rgbas.read().unwrap().is_empty());
+
+    handler.use_texture_render.store(false, Ordering::Relaxed);
+    {
+        let mut slots = handler.display_rgbas.write().unwrap();
+        let slot = slots.entry(0).or_default();
+        slot.offer(&mut vec![7]);
+        assert_eq!(slot.borrow(view).unwrap(), [7]);
+    }
+    handler.on_borrowed_rgba(0, decoder.image(), &mut staging);
+    let canvas_ptr = decoder.image().raw.as_ptr();
+    expected[128 * 4] = 42;
+    let delta = encoder.encode(expected.clone(), 2).unwrap().unwrap();
+    assert_eq!(delta.blocks.len(), 1);
+    decoder.apply(&delta).unwrap();
+    handler.on_borrowed_rgba(0, decoder.image(), &mut staging);
+    assert_eq!(decoder.image().raw.as_ptr(), canvas_ptr);
+    assert_eq!(decoder.image().raw, expected);
+    let mut slots = handler.display_rgbas.write().unwrap();
+    let slot = slots.get_mut(&0).unwrap();
+    assert_eq!(slot.borrow(view).unwrap(), [7]);
+    assert!(slot.release(view));
+    assert_eq!(slot.borrow(view).unwrap(), expected.as_slice());
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -585,7 +698,20 @@ impl FlutterHandler {
         debug_assert!(h.get("name").is_none());
         h.insert("name", json!(name));
         let out = serde_json::ser::to_string(&h).unwrap_or("".to_owned());
-        for (sid, session) in self.session_handlers.read().unwrap().iter() {
+        let handlers = self.session_handlers.read().unwrap();
+        let mut file_round = None;
+        if let Some(publisher) = &self.file_publisher {
+            if includes.is_empty() && excludes.is_empty() && matches!(name, "connection_ready" | "permission" | "peer_info") {
+                let Some(state) = publisher.record(name, event.first().map(|(key, _)| *key), &out) else {
+                    return;
+                };
+                file_round = Some(state);
+            }
+        }
+        for (sid, session) in handlers.iter() {
+            if file_round.is_some() && session.event_stream.is_none() {
+                continue;
+            }
             let mut push = false;
             if includes.is_empty() {
                 if !excludes.contains(&sid) {
@@ -597,6 +723,8 @@ impl FlutterHandler {
                 }
             }
             if push {
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                if matches!(name, "connection_ready" | "peer_info" | "msgbox") { crate::agent_bridge::operations::event(&sid.to_string(), name, &json!(h)); }
                 if let Some(stream) = &session.event_stream {
                     stream.add(EventToUI::Event(out.clone()));
                 }
@@ -649,7 +777,10 @@ impl FlutterHandler {
     pub fn update_use_texture_render(&self) {
         self.use_texture_render
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
-        self.display_rgbas.write().unwrap().clear();
+        self.display_rgbas.write().unwrap().retain(|_, rgba| {
+            rgba.discard_unread();
+            rgba.valid
+        });
     }
 }
 
@@ -774,6 +905,13 @@ impl InvokeUiSession for FlutterHandler {
     // unused in flutter
     fn clear_all_jobs(&self) {}
 
+    fn transfer_done(&self, id: i32, file_num: i32, average_bps: f64) {
+        self.push_event("job_done", &[
+            ("id", id.to_string()), ("file_num", file_num.to_string()),
+            ("speed", average_bps.to_string())
+        ], &[]);
+    }
+
     fn load_last_job(&self, _cnt: i32, job_json: &str, _auto_start: bool) {
         self.push_event("load_last_job", &[("value", job_json)], &[]);
     }
@@ -865,20 +1003,29 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        if !self.has_visible_views() {
-            return;
+        if self.submit_rgba_to_textures(display, rgba) {
+            self.on_rgba_soft_render(display, &mut rgba.raw);
         }
-        let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
-        self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
-        if !use_texture_render {
-            self.on_rgba_soft_render(display, rgba);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn on_borrowed_rgba(
+        &self,
+        display: usize,
+        rgba: &scrap::ImageRgb,
+        staging: &mut scrap::ImageRgb,
+    ) {
+        if self.submit_rgba_to_textures(display, rgba) {
+            // Copy outside the shared display lock. Dart may still be reading the previous buffer.
+            staging.raw.clone_from(&rgba.raw);
+            self.on_rgba_soft_render(display, &mut staging.raw);
         }
     }
 
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        self.on_rgba_soft_render(display, rgba);
+        self.on_rgba_soft_render(display, &mut rgba.raw);
     }
 
     #[inline]
@@ -991,6 +1138,18 @@ impl InvokeUiSession for FlutterHandler {
 
     fn on_connected(&self, _conn_type: ConnType) {}
 
+    fn bind_file_view_round(&mut self, state: Arc<std::sync::Mutex<crate::ui_session_interface::ConnectionRoundState>>, round: u32) {
+        self.file_publisher = Some(file_views::Publisher { state, round });
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn on_connection_ended(&self) {
+        let ids: Vec<_> = self.session_handlers.read().unwrap().keys().copied().collect();
+        for id in ids {
+            crate::agent_bridge::operations::event(&id.to_string(), "disconnected", &json!({}));
+        }
+    }
+
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
         let has_retry = if retry { "true" } else { "" };
         self.push_event(
@@ -1092,19 +1251,12 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     fn get_rgba(&self, _display: usize) -> *const u8 {
-        if let Some(rgba_data) = self.display_rgbas.read().unwrap().get(&_display) {
-            if rgba_data.valid {
-                return rgba_data.data.as_ptr();
-            }
-        }
-        std::ptr::null_mut()
+        self.soft_rgba_ptr(_display, SessionID::nil())
     }
 
     #[inline]
     fn next_rgba(&self, _display: usize) {
-        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.valid = false;
-        }
+        self.release_soft_rgba(_display, SessionID::nil());
     }
 
     fn update_record_status(&self, start: bool) {
@@ -1193,26 +1345,34 @@ impl InvokeUiSession for FlutterHandler {
 
 impl FlutterHandler {
     #[inline]
-    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
+    fn on_rgba_soft_render(&self, display: usize, pixels: &mut Vec<u8>) {
+        let ready = self.display_rgbas.write().unwrap().entry(display)
+            .or_default().offer(pixels);
+        if ready {
+            self.notify_soft_rgba(display);
         }
-        drop(rgba_write_lock);
+    }
 
+    fn soft_rgba_ptr(&self, display: usize, view: SessionID) -> *const u8 {
+        self.display_rgbas.write().unwrap().get_mut(&display)
+            .and_then(|rgba| rgba.borrow(view)).map_or(std::ptr::null(), |pixels| pixels.as_ptr())
+    }
+
+    fn release_soft_rgba(&self, display: usize, view: SessionID) {
+        let ready = self.display_rgbas.write().unwrap().get_mut(&display)
+            .is_some_and(|rgba| rgba.release(view));
+        if ready {
+            self.notify_soft_rgba(display);
+        }
+    }
+
+    fn discard_unread_rgba(&self, display: usize) {
+        if let Some(rgba) = self.display_rgbas.write().unwrap().get_mut(&display) {
+            rgba.discard_unread();
+        }
+    }
+
+    fn notify_soft_rgba(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1243,19 +1403,19 @@ impl FlutterHandler {
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
         if !is_sent {
             if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
-                rgba_data.valid = false;
+                rgba_data.discard_unread();
             }
         }
     }
 
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn on_rgba_flutter_texture_render(
-        &self,
-        use_texture_render: bool,
-        display: usize,
-        rgba: &mut scrap::ImageRgb,
-    ) {
+    /// Returns whether a visible software view may also need these pixels.
+    fn submit_rgba_to_textures(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
+        if !self.has_visible_views() {
+            return false;
+        }
+        let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         for (_, session) in self.session_handlers.read().unwrap().iter() {
             if !session.render_suspended && (use_texture_render || session.displays.len() > 1) {
                 if session.renderer.on_rgba(display, rgba) {
@@ -1265,6 +1425,7 @@ impl FlutterHandler {
                 }
             }
         }
+        !use_texture_render
     }
 }
 
@@ -1305,6 +1466,7 @@ pub fn session_add(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    ssh_request: Option<(u16, u16)>,
 ) -> ResultType<FlutterSession> {
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER
@@ -1367,8 +1529,12 @@ pub fn session_add(
         conn_token,
     );
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some((preferred, remote)) = ssh_request {
+        crate::port_forward::prepare_ssh_forward(&mut session.lc.write().unwrap(), preferred, remote)?;
+    }
     let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone(), ssh_request.map(|_| *session_id));
 
     Ok(session)
 }
@@ -1384,6 +1550,11 @@ pub fn session_start_(
     id: &str,
     event_stream: StreamSink<EventToUI>,
 ) -> ResultType<()> {
+    if let Some(session) = sessions::get_session_by_session_id(session_id) {
+        if session.is_file_transfer() {
+            return file_views::attach(&session, session_id, event_stream);
+        }
+    }
     // is_connected is used to indicate whether to start a peer connection. For two cases:
     // 1. "Move tab to new window"
     // 2. multi ui session within the same peer connection.
@@ -1587,13 +1758,16 @@ pub mod connection_manager {
             debug_assert!(h.get("name").is_none());
             h.insert("name", json!(name));
 
-            if let Some(s) = GLOBAL_EVENT_STREAM.read().unwrap().get(super::APP_TYPE_CM) {
+            // The main window hosts the connection manager; it is the only
+            // consumer of these session events.
+            let streams = GLOBAL_EVENT_STREAM.read().unwrap();
+            if let Some(s) = streams.get(super::APP_TYPE_MAIN) {
                 s.add(serde_json::ser::to_string(&h).unwrap_or("".to_owned()));
             } else {
                 println!(
                     "Push event {} failed. No {} event stream found.",
                     name,
-                    super::APP_TYPE_CM
+                    super::APP_TYPE_MAIN
                 );
             };
         }
@@ -1710,10 +1884,11 @@ pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         return session
             .display_rgbas
-            .read()
+            .write()
             .unwrap()
-            .get(&display)
-            .map_or(0, |rgba| rgba.data.len());
+            .get_mut(&display)
+            .and_then(|rgba| rgba.borrow(session_id))
+            .map_or(0, |pixels| pixels.len());
     }
     0
 }
@@ -1722,7 +1897,7 @@ pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
 pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize) -> *const u8 {
     if let Ok(session_id) = char_to_session_id(session_uuid_str) {
         if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-            return s.ui_handler.get_rgba(display);
+            return s.ui_handler.soft_rgba_ptr(display, session_id);
         }
     }
 
@@ -1731,7 +1906,7 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
 
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        return s.ui_handler.next_rgba(display);
+        s.ui_handler.release_soft_rgba(display, session_id);
     }
 }
 
@@ -2052,7 +2227,7 @@ pub mod sessions {
 
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
-        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+        static ref SESSIONS: RwLock<HashMap<(String, ConnType, Option<SessionID>), FlutterSession>> = Default::default();
     }
 
     #[inline]
@@ -2060,7 +2235,7 @@ pub mod sessions {
         SESSIONS
             .read()
             .unwrap()
-            .get(&(peer_id, conn_type))
+            .get(&(peer_id, conn_type, None))
             .map(|s| s.ui_handler.session_handlers.read().unwrap().len())
             .unwrap_or(0)
     }
@@ -2071,7 +2246,7 @@ pub mod sessions {
             .read()
             .unwrap()
             .iter()
-            .find_map(|((peer_id, t), s)| {
+            .find_map(|((peer_id, t, _), s)| {
                 if *t == conn_type
                     && s.ui_handler
                         .session_handlers
@@ -2104,13 +2279,16 @@ pub mod sessions {
 
     #[inline]
     pub fn get_session_by_peer_id(peer_id: String, conn_type: ConnType) -> Option<FlutterSession> {
-        SESSIONS.read().unwrap().get(&(peer_id, conn_type)).cloned()
+        SESSIONS.read().unwrap().get(&(peer_id, conn_type, None)).cloned()
     }
 
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        crate::agent_bridge::operations::event(&id.to_string(), "closed", &json!({}));
         let mut remove_peer_key = None;
-        for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
+        let mut sessions = SESSIONS.write().unwrap();
+        for (peer_key, s) in sessions.iter_mut() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             let remove_ret = write_lock.remove(id);
             match remove_ret {
@@ -2119,13 +2297,21 @@ pub mod sessions {
                         remove_peer_key = Some(peer_key.clone());
                     } else {
                         check_remove_unused_displays(None, id, s, &write_lock);
+                        drop(write_lock);
+                        let ready: Vec<_> = s.ui_handler.display_rgbas.write().unwrap().iter_mut()
+                            .filter_map(|(&display, rgba)| rgba.release(*id).then_some(display))
+                            .collect();
+                        for display in ready {
+                            s.ui_handler.notify_soft_rgba(display);
+                        }
                     }
                     break;
                 }
                 None => {}
             }
         }
-        let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
+        let s = sessions.remove(&remove_peer_key?);
+        drop(sessions);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
         s
@@ -2236,7 +2422,7 @@ pub mod sessions {
                     // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
                     s.switch_display(value[0]);
                     // Reset the valid flag of the display.
-                    s.next_rgba(value[0] as usize);
+                    s.ui_handler.discard_unread_rgba(value[0] as usize);
 
                     if !is_desktop {
                         s.capture_displays(vec![], vec![], value);
@@ -2278,11 +2464,13 @@ pub mod sessions {
     }
 
     #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
+    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession, owner: Option<SessionID>) {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        crate::agent_bridge::operations::requested(&session_id.to_string(), &session.get_id(), &format!("{conn_type:?}"));
         SESSIONS
             .write()
             .unwrap()
-            .entry((session.get_id(), conn_type))
+            .entry((session.get_id(), conn_type, owner))
             .or_insert(session)
             .ui_handler
             .session_handlers
@@ -2306,7 +2494,7 @@ pub mod sessions {
         session_id: SessionID,
         displays: Vec<i32>,
     ) -> bool {
-        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type)) {
+        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type, None)) {
             let mut h = SessionHandler::default();
             h.displays = displays.iter().map(|x| *x as usize).collect::<_>();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2325,7 +2513,7 @@ pub mod sessions {
             // If the session is a single display session, it may be a software rgba rendered display.
             // If this is the second time the display is opened, the old valid flag may be true.
             if displays.len() == 1 {
-                s.ui_handler.next_rgba(displays[0] as usize);
+                s.ui_handler.discard_unread_rgba(displays[0] as usize);
             }
             true
         } else {
@@ -2341,7 +2529,7 @@ pub mod sessions {
     #[inline]
     #[cfg(not(target_os = "ios"))]
     pub fn has_sessions_running(conn_type: ConnType) -> bool {
-        SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
+        SESSIONS.read().unwrap().iter().any(|((_, r#type, _), s)| {
             *r#type == conn_type && s.session_handlers.read().unwrap().len() != 0
         })
     }
@@ -2349,7 +2537,7 @@ pub mod sessions {
     #[inline]
     #[cfg(not(target_os = "ios"))]
     pub fn has_connected_sessions_running(conn_type: ConnType) -> bool {
-        SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
+        SESSIONS.read().unwrap().iter().any(|((_, r#type, _), s)| {
             *r#type == conn_type
                 && s.session_handlers.read().unwrap().len() != 0
                 && s.connection_round_state.lock().unwrap().is_connected()

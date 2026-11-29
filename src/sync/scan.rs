@@ -3,7 +3,7 @@
 pub use super::blocks::{block_hash, hash_blocks};
 use hbb_common::serde_json;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -26,8 +26,70 @@ pub struct FileIndexEntry {
 /// snapshot is compared and stored, and map-iteration order would make that flaky.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FolderIndex {
+    /// A legacy wire response cannot attest that every locked path was reported.
+    #[serde(skip)]
+    pub(super) legacy_wire: bool,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub pair_id: String,
+    /// Deletion fingerprints recorded when the source's journal could not prove the
+    /// departure. A matching fingerprint on the next healthy scan confirms the
+    /// deletion, which is then signed and propagated instead of repaired.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_missing: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<super::journal::Observation>,
+    /// Present exclusively in the coordinator's durable agreement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_observation: Option<super::journal::Observation>,
     #[serde(deserialize_with = "deserialize_files")]
     pub files: BTreeMap<String, FileIndexEntry>,
+    /// Ciphertext trees can use empty directories as part of their on-disk format.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_paths"
+    )]
+    pub vault_dirs: BTreeSet<String>,
+    /// Paths that exist on disk but could not be read during this scan because another
+    /// program holds them (browser caches, databases). They are absent from `files` so no
+    /// content is transferred, and `diff` treats them as off-limits on both sides: a
+    /// transient lock must never look like a deletion. The set travels with the index so
+    /// the other side also holds its copy instead of acting on the gap.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_paths"
+    )]
+    pub unreadable: BTreeSet<String>,
+}
+
+fn deserialize_paths<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    struct Dirs;
+    impl<'de> serde::de::Visitor<'de> for Dirs {
+        type Value = BTreeSet<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("bounded unique ciphertext directories")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error;
+            let mut dirs = BTreeSet::new();
+            let mut budget = super::limits::IndexBudget::default();
+            while let Some(path) = seq.next_element::<String>()? {
+                budget.admit(&path, 0).map_err(A::Error::custom)?;
+                super::paths::validate(&path).map_err(A::Error::custom)?;
+                if !dirs.insert(path) {
+                    return Err(A::Error::custom("duplicate ciphertext directory"));
+                }
+            }
+            Ok(dirs)
+        }
+    }
+    d.deserialize_seq(Dirs)
 }
 
 // Reject expanding collections during decoding; encoded bytes alone do not bound Vec overhead.
@@ -47,11 +109,13 @@ fn deserialize_blocks<'de, D: serde::Deserializer<'de>>(
             use serde::de::Error;
             let mut blocks = Vec::new();
             while let Some(block) = seq.next_element::<String>()? {
-                if blocks.len() >= super::limits::MAX_BLOCKS
-                    || block.len() != 32
+                if blocks.len() >= super::limits::MAX_BLOCKS {
+                    return Err(A::Error::custom(super::limits::block_limit()));
+                }
+                if block.len() != 32
                     || !block.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    return Err(A::Error::custom("invalid or excessive sync block digests"));
+                    return Err(A::Error::custom("invalid sync block digest"));
                 }
                 blocks.push(block);
             }
@@ -78,8 +142,11 @@ fn deserialize_files<'de, D: serde::Deserializer<'de>>(
             let mut files = BTreeMap::new();
             let mut budget = super::limits::IndexBudget::default();
             while let Some(path) = map.next_key::<String>()? {
-                if files.len() >= super::limits::MAX_FILES || files.contains_key(&path) {
-                    return Err(A::Error::custom("duplicate or excessive sync files"));
+                if files.len() >= super::limits::MAX_FILES {
+                    return Err(A::Error::custom(super::limits::entry_limit()));
+                }
+                if files.contains_key(&path) {
+                    return Err(A::Error::custom("duplicate sync file"));
                 }
                 super::paths::validate(&path).map_err(A::Error::custom)?;
                 let entry = map.next_value::<FileIndexEntry>()?;
@@ -100,14 +167,23 @@ fn deserialize_files<'de, D: serde::Deserializer<'de>>(
 /// which this portable scanner does not have. A snapshot is an observation, not a cache key.
 pub fn scan(root: &Path, rules: &IgnoreRules) -> io::Result<FolderIndex> {
     let mut index = FolderIndex::default();
+    rules.validate()?;
+    let mut observation = super::journal::Observation::start(root)?;
+    observation.ignore = rules.clone();
+    index.observation = Some(observation);
     walk(
         root,
         root,
         rules,
         &mut index,
         &mut super::limits::IndexBudget::default(),
+        &mut vec![0; super::BLOCK_SIZE],
+        false,
     )?;
     index.validate()?;
+    if index.observation.as_ref().map(|o| o.root) != Some(super::journal::object(root)?) {
+        return Err(io::Error::other("sync root changed during scan"));
+    }
     Ok(index)
 }
 
@@ -117,7 +193,15 @@ fn walk(
     rules: &IgnoreRules,
     index: &mut FolderIndex,
     budget: &mut super::limits::IndexBudget,
+    hash_buffer: &mut [u8],
+    inside_vault: bool,
 ) -> io::Result<()> {
+    let inside_vault = inside_vault || super::vault::on_disk(dir);
+    if inside_vault && dir != root {
+        let rel = rel_path(root, dir);
+        budget.admit(&rel, 0)?;
+        index.vault_dirs.insert(rel);
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| at_path(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| at_path(dir, e))?;
@@ -129,7 +213,17 @@ fn walk(
         })?;
         let path = entry.path();
         let rel = rel_path(root, &path);
-        if is_reserved(&name) || rules.is_ignored(&rel) {
+        let reserved = is_reserved(&name);
+        if reserved || rules.is_ignored(&rel) {
+            if let (Some(observation), Some((parent, _))) = (&mut index.observation, rel.rsplit_once('/')) {
+                observation.local_children.insert(parent.into());
+            }
+            if inside_vault && !reserved {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(".sync-ignore excludes part of an encrypted repository: {rel}"),
+                ));
+            }
             continue;
         }
         super::paths::validate(&rel)?;
@@ -144,17 +238,32 @@ fn walk(
             ));
         }
         if meta.is_dir() {
-            walk(root, &path, rules, index, budget)?;
+            let dir_id = super::journal::object(&path)?;
+            index.observation.as_mut().unwrap().objects.insert(rel, dir_id);
+            walk(root, &path, rules, index, budget, hash_buffer, inside_vault)?;
         } else if meta.is_file() {
+            let object = super::journal::object(&path)?;
             let modified = meta.modified().map_err(|e| at_path(&path, e))?;
             let mtime = modified
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                .as_secs();
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             budget.admit(&rel, meta.len().div_ceil(super::BLOCK_SIZE as u64))?;
-            let blocks = hash_blocks(&path).map_err(|e| at_path(&path, e))?;
+            let blocks = match std::fs::File::open(&path)
+                .and_then(|mut file| super::blocks::hash_reader(&mut file, hash_buffer))
+            {
+                Ok(blocks) => blocks,
+                // A file another program holds must not fail the whole folder. Omitting
+                // it while naming it in `unreadable` keeps both sides from mistaking the
+                // gap for a deletion; the file syncs on the first scan after it unlocks.
+                Err(error) if transient_read_error(&error) => {
+                    index.unreadable.insert(rel.clone());
+                    continue;
+                }
+                Err(error) => return Err(at_path(&path, error)),
+            };
             let after = std::fs::symlink_metadata(&path).map_err(|e| at_path(&path, e))?;
             if super::paths::is_link(&after)
+                || super::journal::object(&path)? != object
                 || after.len() != meta.len()
                 || after.modified()? != modified
             {
@@ -163,11 +272,14 @@ fn walk(
                     format!("sync file changed while scanning: {}", path.display()),
                 ));
             }
+            let observation = index.observation.as_mut().unwrap();
+            observation.modified.insert(rel.clone(), (mtime.as_secs(), mtime.subsec_nanos()));
+            observation.objects.insert(rel.clone(), object);
             index.files.insert(
                 rel,
                 FileIndexEntry {
                     size: meta.len(),
-                    mtime,
+                    mtime: mtime.as_secs(),
                     blocks,
                 },
             );
@@ -180,10 +292,57 @@ fn at_path(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
+/// Errors a program holding a file produces when we try to read it. `ERROR_LOCK_VIOLATION`
+/// (33) and `ERROR_SHARING_VIOLATION` (32) arrive as uncategorized on Windows; access
+/// denied (5) covers files whose ACL forbids the scanning account.
+fn transient_read_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
 impl FolderIndex {
     /// Validate persisted, local and remote indexes before they can participate in a diff.
     pub fn validate(&self) -> io::Result<()> {
+        if self.pending_missing.len() > super::limits::MAX_FILES || self.pending_missing.iter().any(|(path, key)| {
+            let agreed_dir = self.observation.as_ref().zip(self.peer_observation.as_ref())
+                .is_some_and(|(a,b)| a.is_directory(path) && b.is_directory(path));
+            !(self.files.contains_key(path) || agreed_dir) || key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid missing-file evidence"));
+        }
+        for observation in self.observation.iter().chain(&self.peer_observation) {
+            observation.validate()?;
+        }
         let mut budget = super::limits::IndexBudget::default();
+        for path in &self.vault_dirs {
+            budget.admit(path, 0)?;
+            super::paths::validate(path)?;
+            if self.files.contains_key(path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| self.files.contains_key(&path[..i]))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ciphertext directory collides with a file",
+                ));
+            }
+        }
+        for path in &self.unreadable {
+            budget.admit(path, 0)?;
+            super::paths::validate(path)?;
+            if self.files.contains_key(path)
+                || self.vault_dirs.contains(path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| self.files.contains_key(&path[..i]))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unreadable sync path collides with an indexed entry",
+                ));
+            }
+        }
         for (path, entry) in &self.files {
             budget.admit(path, entry.blocks.len() as u64)?;
             super::paths::validate(path)?;
@@ -222,7 +381,7 @@ pub(super) fn is_reserved(name: &str) -> bool {
             .windows(marker.len())
             .any(|part| part.eq_ignore_ascii_case(marker.as_bytes()))
     };
-    name.eq_ignore_ascii_case(super::IGNORE_FILE)
+    name.eq_ignore_ascii_case(super::history::DIRECTORY) || name.eq_ignore_ascii_case(super::IGNORE_FILE)
         || contains_marker(super::PARTIAL_SUFFIX_PREFIX)
         || contains_marker(super::CONFLICT_MARKER)
         || (name.starts_with('.') && contains_marker(".sync-index-"))
@@ -260,33 +419,50 @@ pub fn store_index(root: &Path, index: &FolderIndex, suffix: &str) -> io::Result
 
 /// A missing snapshot starts an empty history; corruption and access failures abort the round.
 pub fn load_index(root: &Path, suffix: &str) -> io::Result<FolderIndex> {
+    Ok(load_optional_index(root, suffix)?.unwrap_or_default())
+}
+
+pub(super) fn load_optional_index(root: &Path, suffix: &str) -> io::Result<Option<FolderIndex>> {
     let path = index_path(root, suffix);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FolderIndex::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(at_path(&path, e)),
     };
     if file.metadata()?.len() > super::limits::MAX_SNAPSHOT_BYTES {
-        return Err(super::limits::exceeded());
+        return Err(super::limits::snapshot_limit());
     }
     let mut data = Vec::new();
     file.take(super::limits::MAX_SNAPSHOT_BYTES + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 > super::limits::MAX_SNAPSHOT_BYTES {
-        return Err(super::limits::exceeded());
+        return Err(super::limits::snapshot_limit());
     }
     let index: FolderIndex =
         serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     index.validate()?;
-    Ok(index)
+    Ok(Some(index))
 }
 
-fn index_path(root: &Path, suffix: &str) -> std::path::PathBuf {
+pub(super) fn index_path(root: &Path, suffix: &str) -> std::path::PathBuf {
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "folder".to_string());
-    root.join(format!(".{name}.sync-index-{suffix}.json"))
+    let leaf = format!(".{name}.sync-index-{suffix}.json");
+    #[cfg(windows)]
+    let length = leaf.encode_utf16().count();
+    #[cfg(not(windows))]
+    let length = leaf.len();
+    root.join(if length <= 255 {
+        leaf
+    } else {
+        format!(".sync-index-{suffix}.json")
+    })
+}
+
+pub(super) fn index_exists(root: &Path, suffix: &str) -> io::Result<bool> {
+    index_path(root, suffix).try_exists()
 }
 
 #[cfg(test)]
@@ -309,7 +485,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn locked_file_aborts_scan_and_failed_snapshot_replace_keeps_old_bytes() {
+    fn a_locked_file_is_skipped_and_failed_snapshot_replace_keeps_old_bytes() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = temp_dir("locked");
         let data_path = dir.join("data");
@@ -319,10 +495,14 @@ mod tests {
             .share_mode(0)
             .open(&data_path)
             .unwrap();
-        assert!(scan(&dir, &IgnoreRules::default()).is_err());
+        let scanning = scan(&dir, &IgnoreRules::default()).unwrap();
+        assert!(scanning.unreadable.contains("data"));
+        assert!(!scanning.files.contains_key("data"));
         drop(held);
 
         let index = scan(&dir, &IgnoreRules::default()).unwrap();
+        assert!(!index.unreadable.contains("data"));
+        assert!(index.files.contains_key("data"));
         store_index(&dir, &index, "agreed").unwrap();
         let path = index_path(&dir, "agreed");
         let before = fs::read(&path).unwrap();

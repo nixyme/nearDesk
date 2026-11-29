@@ -1,3 +1,6 @@
+#[path = "agent_native.rs"]
+pub(crate) mod agent_native;
+
 use std::sync::{Arc, RwLock};
 
 use crate::client::*;
@@ -88,6 +91,43 @@ pub async fn listen(
     if is_rdp {
         run_rdp(addr.port(), &rdp_display_name(&lc, &id));
     }
+    listen_on(listener, id, password, is_rdp, interface, ui_receiver, key, token, lc, remote_host, remote_port).await
+}
+
+pub(crate) struct SshForward {
+    pub listener: Option<std::net::TcpListener>,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub active: bool,
+}
+
+pub(crate) fn prepare_ssh_forward(lc: &mut LoginConfigHandler, preferred: u16, remote: u16) -> ResultType<()> {
+    if remote == 0 || lc.conn_type != ConnType::PORT_FORWARD || lc.ssh_forward.is_some() {
+        bail!("Invalid SSH tunnel request");
+    }
+    let bind = |port| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port));
+    let listener = match bind(preferred) {
+        Err(e) if preferred != 0 && matches!(e.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) => bind(0)?,
+        result => result?,
+    };
+    listener.set_nonblocking(true)?;
+    lc.ssh_forward = Some(SshForward {
+        local_port: listener.local_addr()?.port(),
+        remote_port: remote,
+        listener: Some(listener),
+        active: true,
+    });
+    Ok(())
+}
+
+pub(crate) async fn listen_on(
+    listener: tokio::net::TcpListener,
+    id: String, password: String, is_rdp: bool, interface: impl Interface,
+    ui_receiver: mpsc::UnboundedReceiver<Data>, key: &str, token: &str,
+    lc: Arc<RwLock<LoginConfigHandler>>, remote_host: String, remote_port: i32,
+) -> ResultType<()> {
+    let addr = listener.local_addr()?;
     let mut ui_receiver = ui_receiver;
     // One tunnel per mapping; the listener drops it on its way out, and that
     // ends the tunnel.
@@ -813,6 +853,24 @@ mod tests {
         assert!(!peer_supports_mux(&pi));
         pi.features = Some(Features { port_forward_mux: true, ..Default::default() }).into();
         assert!(peer_supports_mux(&pi));
+    }
+
+    #[test]
+    fn ssh_forward_reserves_its_own_loopback_port() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy = occupied.local_addr().unwrap().port();
+        let mut lc = LoginConfigHandler::default();
+        assert!(prepare_ssh_forward(&mut lc, 0, 22).is_err());
+        lc.conn_type = ConnType::PORT_FORWARD;
+        assert!(prepare_ssh_forward(&mut lc, 0, 0).is_err());
+        prepare_ssh_forward(&mut lc, busy, 2222).unwrap();
+        let forward = lc.ssh_forward.as_ref().unwrap();
+        let addr = forward.listener.as_ref().unwrap().local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), busy);
+        assert_eq!(forward.remote_port, 2222);
+        assert_eq!(addr.port(), forward.local_port);
+        assert!(prepare_ssh_forward(&mut lc, 0, 22).is_err());
     }
 
     #[test]

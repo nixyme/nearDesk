@@ -20,7 +20,7 @@
 
 use super::{
     display_service::check_display_changed, service::ServiceTmpl,
-    video_qos::{VideoQoS, FLOOR_FPS},
+    video_qos::{InputActivity, VideoQoS, FLOOR_FPS},
     *,
 };
 #[cfg(target_os = "linux")]
@@ -44,7 +44,7 @@ use scrap::Capturer;
 use scrap::{
     aom::AomEncoderConfig,
     codec::{Encoder, EncoderCfg, Quality},
-    record::{Recorder, RecorderContext},
+    record::{AsyncRecorder as Recorder, RecorderContext},
     vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, Display, EncodeInput, TraitCapturer, TraitPixelBuffer,
 };
@@ -65,6 +65,11 @@ mod restart;
 mod capture_fallback;
 
 pub const OPTION_REFRESH: &'static str = "refresh";
+#[cfg(test)]
+#[path = "video_service/latest_desktop_tests.rs"]
+mod latest_desktop_tests;
+
+const OPTION_PREDICTIVE_CODEC: &str = "latest-desktop-predictive-codec";
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -110,8 +115,12 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = mpsc::Sender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<(i32, Option<Instant>)>>>;
+enum CaptureNotice {
+    Fetched((i32, Option<Instant>)),
+    CheckRefresh,
+}
+type FrameFetchedNotifierSender = mpsc::Sender<CaptureNotice>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<CaptureNotice>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -122,7 +131,9 @@ lazy_static::lazy_static! {
     //   Because web client does not send the display index in message `VideoReceived`.
     // 2. The client is closing.
     static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<usize, HashSet<i32>>>> = Default::default();
-    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Arc::new(Mutex::new(VideoQoS::quality_first()));
+    pub(super) static ref INPUT_ACTIVITY: InputActivity = InputActivity::default();
+    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> =
+        Arc::new(Mutex::new(VideoQoS::quality_first().with_input_activity(INPUT_ACTIVITY.clone())));
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
@@ -137,7 +148,7 @@ struct Screenshot {
 #[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
     if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
-        notifier.0.send((conn_id, frame_tm)).ok();
+        notifier.0.send(CaptureNotice::Fetched((conn_id, frame_tm))).ok();
     }
 }
 
@@ -159,8 +170,17 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
     let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
     for display_idx in vec_display_idx {
         if let Some(notifier) = notifiers.get(&display_idx) {
-            notifier.0.send((conn_id, frame_tm)).ok();
+            notifier.0.send(CaptureNotice::Fetched((conn_id, frame_tm))).ok();
         }
+    }
+}
+
+pub(super) fn wake_for_refresh(service: &str) {
+    let Some(display) = [VideoSource::Monitor, VideoSource::Camera].into_iter()
+        .find_map(|source| service.strip_prefix(source.service_name_prefix()))
+        .and_then(|index| index.parse::<usize>().ok()) else { return; };
+    if let Some((sender, _)) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display) {
+        let _ = sender.send(CaptureNotice::CheckRefresh);
     }
 }
 
@@ -194,8 +214,21 @@ impl VideoFrameController {
         }
     }
 
+    fn can_advance(&self, fetched_conn_ids: &HashSet<i32>) -> bool {
+        self.send_conn_ids.is_empty() || !fetched_conn_ids.is_disjoint(&self.send_conn_ids)
+    }
+
+    fn wait_for_receipt_or_refresh(
+        &mut self, fetched: &mut HashSet<i32>, sp: &GenericService, timeout_ms: u64,
+    ) -> bool {
+        self.try_wait_next(fetched, timeout_ms);
+        // A discarded picture cannot produce a receipt. The capture loop
+        // must be able to refresh its encoder without advancing any viewer.
+        self.can_advance(fetched) || sp.is_option_true(OPTION_REFRESH)
+    }
+
     fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
-        if self.send_conn_ids.is_empty() {
+        if self.send_conn_ids.is_empty() && timeout_millis != 0 {
             return;
         }
         let receiver = FRAME_FETCHED_NOTIFIERS
@@ -205,15 +238,12 @@ impl VideoFrameController {
             .map(|n| n.1.clone());
         let Some(receiver) = receiver else { return };
         let receiver = receiver.lock().unwrap();
-        match receiver.recv_timeout(Duration::from_millis(timeout_millis)) {
-            Ok((id, _)) => {
-                fetched_conn_ids.insert(id);
+        if let Ok(first) = receiver.recv_timeout(Duration::from_millis(timeout_millis)) {
+            for notice in std::iter::once(first).chain(receiver.try_iter()) {
+                if let CaptureNotice::Fetched((id, _)) = notice {
+                    fetched_conn_ids.insert(id);
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => return,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-        for (id, _) in receiver.try_iter() {
-            fetched_conn_ids.insert(id);
         }
     }
 }
@@ -617,12 +647,27 @@ fn run(vs: VideoService) -> ResultType<()> {
         &Config::get_option("allow-auto-record-incoming"),
     );
     let client_record = video_qos.record();
+    let live_desktop = vs.source.is_monitor() && !client_record && !record_incoming;
+    if live_desktop {
+        quality = video_qos.live_desktop_quality(quality);
+    }
     drop(video_qos);
+    let can_use_latest = cfg!(all(windows, feature = "flutter")) && vs.source.is_monitor()
+        && display_idx < crate::desktop_blocks::MAX_DISPLAYS && !client_record && !record_incoming
+        && sp.get_option(OPTION_PREDICTIVE_CODEC) != Some(format!("{:?}", Encoder::negotiated_codec()));
+    let latest_desktop = can_use_latest && sp.all_support_latest_desktop();
+    let keyframe_interval = if latest_desktop {
+        Some(1)
+    } else if client_record || record_incoming {
+        Some(240)
+    } else {
+        None
+    };
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
         quality,
-        client_record,
+        keyframe_interval,
         record_incoming,
         last_portable_service_running,
         vs.source,
@@ -642,7 +687,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
-                client_record,
+                keyframe_interval,
                 record_incoming,
                 last_portable_service_running,
                 vs.source,
@@ -659,7 +704,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!(e);
         }
     }
-    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+    VIDEO_QOS.lock().unwrap().report_encoder_bitrate(encoder.bitrate(), quality);
     VIDEO_QOS
         .lock()
         .unwrap()
@@ -671,6 +716,12 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut block_encoder = if cfg!(all(windows, feature = "flutter"))
+        && vs.source.is_monitor() && display_idx < crate::desktop_blocks::MAX_DISPLAYS
+        && !encoder.is_hardware() && !client_record && !record_incoming
+        && Encoder::all_support_desktop_blocks()
+        && Config::get_option("disable-desktop-blocks") != "Y"
+    { crate::desktop_blocks::Encoder::new(c.width, c.height) } else { None };
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -696,17 +747,23 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut static_state = StaticRefreshState {
+        live_desktop,
+        quality_retry_at: None,
+        window_motion: Default::default(),
         episode_refreshes: 0,
         last_refresh_bytes: 0,
         last_refresh: Instant::now(),
         interval: read_static_refresh_interval(),
         pending_frame: false,
+        latest_desktop: latest_desktop.then(crate::latest_desktop::CodecHeaders::default),
     };
     // Keep the deferral permission across the intervening encode; otherwise
     // halving delivery can immediately disengage it and restart the cycle.
     let mut skip_engaged = false;
     let mut cadence = scrap::performance::FrameCadence::default();
     let mut last_rate_hint = 0u32;
+    let watch_damage = cfg!(windows) && vs.source.is_monitor() && !client_record
+        && !record_incoming && encoder.support_changing_quality();
     let mut rate_hint_time = Instant::now();
     let mut cpu_used: i32 = 7; // VP9 realtime speed; adapted from encode load
     let mut encode_load_ema: f32 = 0.0;
@@ -717,8 +774,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
+        #[cfg(windows)]
+        let before_restore = (vs.source.is_monitor() && !client_record && !record_incoming
+            && encoder.support_changing_quality()
+            && static_state.window_motion.observe(Instant::now(), || {
+                resource_policy::window_moving_on_display(c.origin, c.width, c.height)
+            })).then_some(quality);
         check_qos(
             &mut encoder,
+            &mut static_state,
             &mut quality,
             &mut spf,
             client_record,
@@ -728,11 +792,21 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut idle_ticks,
             &mut last_second_rate,
         )?;
+        #[cfg(windows)]
+        if block_encoder.is_none() && before_restore.is_some_and(|previous| quality > previous) {
+            static_state.pending_frame = true;
+        }
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
                 let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
             }
             log::info!("switch to refresh");
+            bail!("SWITCH");
+        }
+        if can_use_latest && sp.all_support_latest_desktop() != latest_desktop {
+            bail!("SWITCH");
+        }
+        if block_encoder.is_some() && !Encoder::all_support_desktop_blocks() {
             bail!("SWITCH");
         }
         if codec_format != Encoder::negotiated_codec() {
@@ -825,9 +899,22 @@ fn run(vs: VideoService) -> ResultType<()> {
         };
         let mut capture_idle = false;
         let capacity_start = Instant::now();
-        let res = match c.frame(capture_timeout) {
-            Ok(frame) => {
+        let captured = if watch_damage {
+            c.frame_with_damage(capture_timeout)
+        } else {
+            c.frame(capture_timeout).map(|frame| (frame, scrap::DesktopDamage::Other))
+        };
+        let res = match captured {
+            Ok((frame, damage)) => {
                 if frame.valid() {
+                    let at = Instant::now();
+                    if watch_damage && static_state.window_motion.on_picture(at, damage) {
+                        let limited = static_state.window_motion.quality(at, quality);
+                        if limited < quality {
+                            resource_policy::apply_live_quality(&mut encoder, &mut quality, limited,
+                                &mut static_state.quality_retry_at);
+                        }
+                    }
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -895,107 +982,137 @@ fn run(vs: VideoService) -> ResultType<()> {
                             display_idx as i32,
                         );
                     }
-                    let frame_budget = cadence.observe(Instant::now());
-                    if rate_hint_time.elapsed() >= Duration::from_secs(1) {
-                        if let Some(rate) = cadence.rate() {
-                            if last_rate_hint.abs_diff(rate) > (last_rate_hint / 10).max(1) {
-                                match encoder.set_rate_hint(rate) {
-                                    Ok(()) => {
-                                        last_rate_hint = rate;
-                                        VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+                    let block_handled = if let (Some(blocks), scrap::Frame::PixelBuffer(pixels)) =
+                        (block_encoder.as_mut(), &frame) {
+                        sp.snapshot(|sps| {
+                            if sps.has_subscribes() { bail!("SWITCH"); }
+                            Ok(())
+                        })?;
+                        match blocks.encode(get_rgba_from_pixelbuf(pixels)?, ms)? {
+                            Some(update) => {
+                                if !update.blocks.is_empty() {
+                                    let mut vf = VideoFrame::new();
+                                    vf.display = display_idx as _;
+                                    vf.latest_desktop = latest_desktop;
+                                    vf.set_desktop_blocks(update);
+                                    if crate::video_instrument::enabled() {
+                                        crate::video_instrument::tap(crate::video_instrument::Stage::Encoded, ms, vf.display);
                                     }
-                                    Err(err) => log::warn!("encoder rate hint failed: {err}"),
+                                    let mut msg = Message::new(); msg.set_video_frame(vf);
+                                    frame_controller.set_send(now, sp.send_video_frame(msg));
+                                    send_counter += 1;
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    } else { false };
+                    if !block_handled {
+                        // This encoder has not consumed any frames while blocks were active, so
+                        // motion/size fallback starts with a valid codec keyframe.
+                        block_encoder = None;
+                        let frame_budget = cadence.observe(Instant::now());
+                        if rate_hint_time.elapsed() >= Duration::from_secs(1) {
+                            if let Some(rate) = cadence.rate() {
+                                if last_rate_hint.abs_diff(rate) > (last_rate_hint / 10).max(1) {
+                                    match encoder.set_rate_hint(rate) {
+                                        Ok(()) => {
+                                            last_rate_hint = rate;
+                                            VIDEO_QOS.lock().unwrap().report_encoder_bitrate(encoder.bitrate(), quality);
+                                        }
+                                        Err(err) => log::warn!("encoder rate hint failed: {err}"),
+                                    }
+                                }
+                            }
+                            rate_hint_time = Instant::now();
+                        }
+                        let encode_start = Instant::now();
+                        #[cfg(all(windows, feature = "vram"))]
+                        if let scrap::Frame::Texture((texture, rotation)) = &frame {
+                            if let Some(cache) = texture_cache.as_mut() {
+                                if let Err(err) = unsafe { cache.update(*texture, *rotation) } {
+                                    log::warn!("GPU idle refinement unavailable: {err}");
+                                    texture_cache = None;
                                 }
                             }
                         }
-                        rate_hint_time = Instant::now();
-                    }
-                    let encode_start = Instant::now();
-                    #[cfg(all(windows, feature = "vram"))]
-                    if let scrap::Frame::Texture((texture, rotation)) = &frame {
-                        if let Some(cache) = texture_cache.as_mut() {
-                            if let Err(err) = unsafe { cache.update(*texture, *rotation) } {
-                                log::warn!("GPU idle refinement unavailable: {err}");
-                                texture_cache = None;
-                            }
-                        }
-                    }
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    let input_active = codec_format == CodecFormat::VP9
-                        && VIDEO_QOS.lock().unwrap().input_active();
-                    // Cache the latest pixels even when its encode is deferred;
-                    // the desktop may become idle immediately after this frame.
-                    skip_engaged = codec_format == CodecFormat::VP9
-                        && should_skip_frame(
-                            encode_load_ema,
-                            frame_budget,
-                            last_second_rate,
-                            first_frame,
-                            client_record || recorder.lock().unwrap().is_some(),
-                            input_active,
-                            skip_engaged,
-                        );
-                    if skip_engaged && !static_state.pending_frame {
-                        static_state.pending_frame = true;
-                    } else {
-                        let (send_conn_ids, encoded_bytes) = handle_one_frame(
-                            display_idx,
-                            &sp,
-                            frame,
-                            ms,
-                            &mut encoder,
-                            recorder.clone(),
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            capture_width,
-                            capture_height,
-                        )?;
-                        VIDEO_QOS.lock().unwrap().qf_report_encode(
-                            &sp.name(), encode_start.elapsed(), frame_budget,
-                        );
-                        // CPU headroom -> quality: track the per-frame pipeline load
-                        // against the frame budget and adapt the software encoder
-                        // speed every CPU_ADAPT_FRAMES frames. Hardware encoders
-                        // ignore set_speed.
-                        if codec_format == CodecFormat::VP9 && !yuv.is_empty() {
-                            let frame_ms = encode_start.elapsed().as_secs_f32() * 1000.0;
-                            encode_load_ema = if encoded_frames == 0 {
-                                frame_ms
-                            } else {
-                                encode_load_ema * 0.9 + frame_ms * 0.1
-                            };
-                            encoded_frames += 1;
-                            if encoded_frames % CPU_ADAPT_FRAMES == 0
-                                || (input_active && cpu_used < 7)
-                                || (cpu_used < 7 && frame_ms > 8.0)
-                            {
-                                let budget_ms = frame_budget
-                                    .map(|d| d.as_secs_f32() * 1000.0)
-                                    .unwrap_or(encode_load_ema);
-                                let load = if budget_ms > 0.0 {
-                                    encode_load_ema / budget_ms
+                        let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                        let input_active = codec_format == CodecFormat::VP9 && INPUT_ACTIVITY.active();
+                        // Cache the latest pixels even when its encode is deferred;
+                        // the desktop may become idle immediately after this frame.
+                        skip_engaged = codec_format == CodecFormat::VP9
+                            && should_skip_frame(
+                                encode_load_ema,
+                                frame_budget,
+                                last_second_rate,
+                                first_frame,
+                                client_record || recorder.lock().unwrap().is_some(),
+                                input_active,
+                                skip_engaged,
+                            );
+                        if skip_engaged && !static_state.pending_frame {
+                            static_state.pending_frame = true;
+                        } else {
+                            let (send_conn_ids, encoded_bytes) = handle_one_frame(
+                                display_idx,
+                                &sp,
+                                frame,
+                                ms,
+                                &mut encoder,
+                                recorder.clone(),
+                                &mut encode_fail_counter,
+                                &mut first_frame,
+                                capture_width,
+                                capture_height,
+                                static_state.latest_desktop.as_mut(),
+                            )?;
+                            VIDEO_QOS.lock().unwrap().qf_report_encode(
+                                &sp.name(), encode_start.elapsed(), frame_budget,
+                            );
+                            // CPU headroom -> quality: track the per-frame pipeline load
+                            // against the frame budget and adapt the software encoder
+                            // speed every CPU_ADAPT_FRAMES frames. Hardware encoders
+                            // ignore set_speed.
+                            if codec_format == CodecFormat::VP9 && !yuv.is_empty() {
+                                let frame_ms = encode_start.elapsed().as_secs_f32() * 1000.0;
+                                encode_load_ema = if encoded_frames == 0 {
+                                    frame_ms
                                 } else {
-                                    1.0
+                                    encode_load_ema * 0.9 + frame_ms * 0.1
                                 };
-                                let next = adapt_cpu_used(cpu_used, load, input_active);
-                                let next = VIDEO_QOS.lock().unwrap()
-                                    .qf_compression_speed(&sp.name(), cpu_used, next, load, encode_load_ema.max(frame_ms));
-                                if next != cpu_used {
-                                    if encoder.set_speed(next) {
-                                        log::info!(
-                                            "adapt vp9 cpu-used {} -> {} (load {:.2})",
-                                            cpu_used,
-                                            next,
-                                            load
-                                        );
-                                        cpu_used = next;
+                                encoded_frames += 1;
+                                if encoded_frames % CPU_ADAPT_FRAMES == 0
+                                    || (input_active && cpu_used < 7)
+                                    || (cpu_used < 7 && frame_ms > 8.0)
+                                {
+                                    let budget_ms = frame_budget
+                                        .map(|d| d.as_secs_f32() * 1000.0)
+                                        .unwrap_or(encode_load_ema);
+                                    let load = if budget_ms > 0.0 {
+                                        encode_load_ema / budget_ms
+                                    } else {
+                                        1.0
+                                    };
+                                    let next = adapt_cpu_used(cpu_used, load, input_active);
+                                    let next = VIDEO_QOS.lock().unwrap()
+                                        .qf_compression_speed(&sp.name(), cpu_used, next, load, encode_load_ema.max(frame_ms));
+                                    if next != cpu_used {
+                                        if encoder.set_speed(next) {
+                                            log::info!(
+                                                "adapt vp9 cpu-used {} -> {} (load {:.2})",
+                                                cpu_used,
+                                                next,
+                                                load
+                                            );
+                                            cpu_used = next;
+                                        }
                                     }
                                 }
                             }
+                            static_state.pending_frame &= encoded_bytes == 0;
+                            frame_controller.set_send(now, send_conn_ids);
+                            send_counter += 1;
                         }
-                        static_state.pending_frame &= encoded_bytes == 0;
-                        frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
                     }
                 }
                 #[cfg(windows)]
@@ -1041,51 +1158,56 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                let pending_frame = static_state.pending_frame;
-                if let Some(send_conn_ids) = on_static_frame(
-                    &mut encoder,
-                    quality,
-                    &yuv,
-                    ms,
-                    display_idx,
-                    &sp,
-                    recorder.clone(),
-                    &mut encode_fail_counter,
-                    &mut first_frame,
-                    capture_width,
-                    capture_height,
-                    &mut repeat_encode_counter,
-                    repeat_encode_max,
-                    &mut static_state,
-                )? {
-                    // yuv.is_empty() (texture frames) is filtered inside on_static_frame.
-                    frame_controller.set_send(now, send_conn_ids);
-                    if pending_frame && !static_state.pending_frame {
-                        send_counter += 1;
-                    }
-                }
-                #[cfg(all(windows, feature = "vram"))]
-                if yuv.is_empty() {
-                    if let Some(input) = texture_cache.as_ref().and_then(|cache| cache.input()) {
-                        if let Some(conn_ids) = on_static_texture(
-                            &mut encoder,
-                            quality,
-                            input,
-                            ms,
-                            display_idx,
-                            &sp,
-                            recorder.clone(),
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            capture_width,
-                            capture_height,
-                            &mut repeat_encode_counter,
-                            repeat_encode_max,
-                            &mut static_state,
-                        )? {
-                            frame_controller.set_send(now, conn_ids);
+                if block_encoder.is_none() {
+                    let pending_frame = static_state.pending_frame;
+                    if let Some(send_conn_ids) = on_static_frame(
+                        &mut encoder,
+                        quality,
+                        &yuv,
+                        ms,
+                        display_idx,
+                        &sp,
+                        recorder.clone(),
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        capture_width,
+                        capture_height,
+                        &mut repeat_encode_counter,
+                        repeat_encode_max,
+                        &mut static_state,
+                    )? {
+                        // yuv.is_empty() (texture frames) is filtered inside on_static_frame.
+                        frame_controller.set_send(now, send_conn_ids);
+                        if pending_frame && !static_state.pending_frame {
+                            send_counter += 1;
                         }
                     }
+                    #[cfg(all(windows, feature = "vram"))]
+                    if yuv.is_empty() {
+                        if let Some(input) = texture_cache.as_ref().and_then(|cache| cache.input()) {
+                            if let Some(conn_ids) = on_static_texture(
+                                &mut encoder,
+                                quality,
+                                input,
+                                ms,
+                                display_idx,
+                                &sp,
+                                recorder.clone(),
+                                &mut encode_fail_counter,
+                                &mut first_frame,
+                                capture_width,
+                                capture_height,
+                                &mut repeat_encode_counter,
+                                repeat_encode_max,
+                                &mut static_state,
+                            )? {
+                                frame_controller.set_send(now, conn_ids);
+                            }
+                        }
+                    }
+                }
+                if block_encoder.is_some() {
+                    sp.snapshot(|sps| { if sps.has_subscribes() { bail!("SWITCH"); } Ok(()) })?;
                 }
             }
             Err(err) => {
@@ -1133,15 +1255,19 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         let mut fetched_conn_ids = HashSet::new();
+        let wait_for_viewer = !latest_desktop && block_encoder.is_none();
+        if !wait_for_viewer {
+            frame_controller.try_wait_next(&mut fetched_conn_ids, 0);
+        }
         let timeout_millis = 3_000u64;
         let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+        while wait_for_viewer && wait_begin.elapsed().as_millis() < timeout_millis as _ {
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
+            // Credit from any current viewer is enough to advance the shared capture.
+            // Each slow viewer retains its own bounded queue and receipt window.
+            if frame_controller.wait_for_receipt_or_refresh(&mut fetched_conn_ids, &sp, 300) {
                 break;
             }
         }
@@ -1208,7 +1334,7 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
-    client_record: bool,
+    keyframe_interval: Option<usize>,
     record_incoming: bool,
     last_portable_service_running: bool,
     source: VideoSource,
@@ -1224,7 +1350,7 @@ fn setup_encoder(
         &c,
         name.to_string(),
         quality,
-        client_record || record_incoming,
+        keyframe_interval,
         last_portable_service_running,
         source,
     );
@@ -1240,7 +1366,7 @@ fn get_encoder_config(
     c: &CapturerInfo,
     name: String,
     quality: f32,
-    record: bool,
+    keyframe_interval: Option<usize>,
     portable_service: bool,
     source: VideoSource,
 ) -> EncoderCfg {
@@ -1251,8 +1377,6 @@ fn get_encoder_config(
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
-    // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
-    let keyframe_interval = if record { Some(240) } else { None };
 
     // The choice is a composed chain now, not a hand-written one: the same providers in the same
     // order (so this changes no session's behaviour), each able to decline, and any of them —
@@ -1400,6 +1524,7 @@ fn handle_one_frame(
     first_frame: &mut bool,
     width: usize,
     height: usize,
+    headers: Option<&mut crate::latest_desktop::CodecHeaders>,
 ) -> ResultType<(HashSet<i32>, usize)> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1418,6 +1543,14 @@ fn handle_one_frame(
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             vf.display = display as _;
+            vf.latest_desktop = headers.is_some();
+            if headers.is_some_and(|headers| !headers.prepare(&mut vf)) {
+                // A driver may ignore GOP=1. Restart with a fresh ordered stream before
+                // a prediction whose reference may have been replaced reaches the viewer.
+                sp.set_option(OPTION_PREDICTIVE_CODEC, &format!("{:?}", CodecFormat::from(&vf)));
+                log::warn!("desktop encoder could not produce a standalone picture, switching to ordered video");
+                bail!("SWITCH");
+            }
             encoded_bytes = encoded_frame_bytes(&vf);
             // T1: encoding finished. This is where the frame's identity becomes observable -- the
             // encoder writes `pts` into each encoded frame here, and it is the only stage on the
@@ -1604,11 +1737,15 @@ fn refresh_converged(last_refresh_bytes: usize, pixels: usize) -> bool {
 // interval 只是收敛后的看门狗节奏（给迟到的订阅者兜底），看门狗一旦发现
 // 仍有大残差（输出帧仍有分量）会自动重新武装连续修补阶段。
 struct StaticRefreshState {
+    live_desktop: bool,
+    quality_retry_at: Option<Instant>,
+    window_motion: resource_policy::WindowMotion,
     episode_refreshes: u32,
     last_refresh_bytes: usize,
     last_refresh: Instant,
     interval: Duration,
     pending_frame: bool,
+    latest_desktop: Option<crate::latest_desktop::CodecHeaders>,
 }
 
 impl StaticRefreshState {
@@ -1809,6 +1946,7 @@ fn on_static_frame(
             first_frame,
             width,
             height,
+            state.latest_desktop.as_mut(),
         )
     };
     let (conn_ids, bytes) = match plan {
@@ -1859,7 +1997,7 @@ fn on_static_texture(
         state.last_refresh_bytes,
         width * height,
     );
-    let plan = plan_static_encode(sp, &action, *first_frame, quality, state)?;
+    let plan = plan_static_encode(sp, &action, *first_frame || state.pending_frame, quality, state)?;
     if matches!(plan, StaticEncode::Skip) {
         return Ok(None);
     }
@@ -1884,6 +2022,7 @@ fn on_static_texture(
             first_frame,
             width,
             height,
+            state.latest_desktop.as_mut(),
         )
     };
     let (conn_ids, bytes) = match plan {
@@ -1891,6 +2030,7 @@ fn on_static_texture(
         _ => encode(encoder)?,
     };
     VIDEO_QOS.lock().unwrap().qf_report_encode(&sp.name(), encode_start.elapsed(), None);
+    state.pending_frame &= bytes == 0;
     state.episode_refreshes += 1;
     state.last_refresh_bytes = if matches!(plan, StaticEncode::Enhance(target) if target >= scrap::performance::STATIC_QUALITY) {
         bytes
@@ -1902,6 +2042,7 @@ fn on_static_texture(
 
 fn check_qos(
     encoder: &mut Encoder,
+    state: &mut StaticRefreshState,
     ratio: &mut f32,
     spf: &mut Duration,
     client_record: bool,
@@ -1913,20 +2054,14 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    let requested_quality = video_qos.qf_quality_for_display(name);
-    if *ratio != requested_quality {
-        *ratio = requested_quality;
-        if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
-            video_qos.store_bitrate(encoder.bitrate());
-        } else {
-            // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
-                log::info!("switch to change quality");
-                bail!("SWITCH");
-            }
-        }
+    let mut requested_quality = video_qos.qf_quality_for_display(name);
+    if state.live_desktop {
+        requested_quality = video_qos.live_desktop_quality(requested_quality);
     }
+    let requested_quality = state.window_motion.quality(Instant::now(), requested_quality);
+    let apply_quality = *ratio != requested_quality;
+    let switch_for_quality = apply_quality && !encoder.support_changing_quality()
+        && !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom();
     if client_record != video_qos.record() {
         log::info!("switch due to record changed");
         bail!("SWITCH");
@@ -1941,6 +2076,16 @@ fn check_qos(
         *idle_ticks = 0;
     }
     drop(video_qos);
+    if apply_quality {
+        if encoder.support_changing_quality() {
+            resource_policy::apply_live_quality(encoder, ratio, requested_quality, &mut state.quality_retry_at);
+        } else if switch_for_quality {
+            log::info!("switch to change quality");
+            bail!("SWITCH");
+        } else {
+            *ratio = requested_quality;
+        }
+    }
     Ok(())
 }
 
@@ -2023,6 +2168,62 @@ mod tests {
     use super::*;
     use scrap::codec::Decoder;
     use scrap::{ImageFormat, ImageRgb, ImageTexture};
+
+    #[test]
+    fn a_slow_viewer_does_not_hold_back_another_viewers_capture() {
+        let mut controller = VideoFrameController::new(0);
+        controller.send_conn_ids.extend([1, 2]);
+        assert!(!controller.can_advance(&HashSet::from([3])), "old subscribers do not grant credit");
+        assert!(controller.can_advance(&HashSet::from([1])), "viewer 2 need not catch up");
+        assert!(controller.can_advance(&HashSet::from([2])));
+    }
+
+    #[test]
+    fn a_requested_refresh_wakes_capture_without_a_viewer_receipt() {
+        let display = usize::MAX - 29;
+        let sp = GenericService::new(get_service_name(VideoSource::Monitor, display), true);
+        let other = GenericService::new(get_service_name(VideoSource::Monitor, display + 1), true);
+        let server = crate::server::new_for_test();
+        let _ = server.write().unwrap().add_service(Box::new(sp.clone()));
+        let _ = server.write().unwrap().add_service(Box::new(other.clone()));
+        let (tx, rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().insert(display, (tx, rx.clone()));
+        let (other_tx, other_rx) = mpsc::channel();
+        let other_rx = Arc::new(Mutex::new(other_rx));
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().insert(display + 1, (other_tx, other_rx.clone()));
+        let mut controller = VideoFrameController::new(display);
+        controller.send_conn_ids.insert(123);
+
+        let (ready, ready_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let service = sp.clone();
+            scope.spawn(move || {
+                let mut fetched = HashSet::new();
+                ready.send(()).unwrap();
+                let resume = controller.wait_for_receipt_or_refresh(&mut fetched, &service, 3000);
+                done.send((resume, fetched)).unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let server = server.read().unwrap();
+            for _ in 0..2 {
+                server.set_video_service_opt(Some((VideoSource::Monitor, display)), OPTION_REFRESH,
+                    crate::server::service::SERVICE_OPTION_VALUE_TRUE);
+            }
+            let (resume, fetched) = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(resume);
+            assert!(fetched.is_empty());
+            assert!(!other.is_option_true(OPTION_REFRESH));
+            assert!(other_rx.lock().unwrap().try_recv().is_err());
+            server.set_video_service_opt(None, OPTION_REFRESH, crate::server::service::SERVICE_OPTION_VALUE_TRUE);
+            assert!(matches!(other_rx.lock().unwrap().try_recv(), Ok(CaptureNotice::CheckRefresh)));
+            assert!(rx.lock().unwrap().try_recv().is_err());
+        });
+        let mut notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
+        notifiers.remove(&display);
+        notifiers.remove(&(display + 1));
+    }
 
     #[test]
     fn test_parse_static_refresh_interval() {
@@ -2134,11 +2335,15 @@ mod tests {
         let (tx, mut rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
         sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
         let mut state = StaticRefreshState {
+            live_desktop: false,
+            quality_retry_at: None,
+            window_motion: Default::default(),
             episode_refreshes: 0,
             last_refresh_bytes: 0,
             last_refresh: Instant::now(),
             interval: Duration::ZERO,
             pending_frame: true,
+            latest_desktop: None,
         };
         let mut failures = 0;
         let mut first = true;
@@ -2155,9 +2360,10 @@ mod tests {
             &mut first,
             width,
             height,
+            None,
         )
         .unwrap();
-        let (_, prior_message) = rx.try_recv().unwrap();
+        let (_, prior_message) = rx.try_recv().unwrap().take();
         let Some(message::Union::VideoFrame(prior_vf)) = &prior_message.union else {
             panic!("initial video expected");
         };
@@ -2191,7 +2397,7 @@ mod tests {
         assert_eq!(result, Some(HashSet::from([1])));
         assert!(!state.pending_frame);
         assert_eq!(state.episode_refreshes, 0, "real update is not enhancement");
-        let (_, message) = rx.try_recv().unwrap();
+        let (_, message) = rx.try_recv().unwrap().take();
         let Some(message::Union::VideoFrame(vf)) = &message.union else {
             panic!("video expected")
         };

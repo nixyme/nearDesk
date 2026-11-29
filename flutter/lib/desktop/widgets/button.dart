@@ -3,6 +3,25 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
+import '../../common/desk_tokens.dart';
+
+BoxDecoration _buttonDecoration(DeskPalette palette, {
+  required bool outline,
+  required bool pressed,
+  required bool hovered,
+  Color? border,
+  double? radius,
+}) {
+  final filled = !outline || pressed;
+  final fill = filled
+      ? Color.alphaBlend(palette.onAccent.withOpacity(pressed ? .14 : hovered ? .07 : 0), palette.accent)
+      : (hovered ? palette.accentSoft : Colors.transparent);
+  return BoxDecoration(
+    color: fill,
+    border: Border.all(color: filled || hovered ? palette.accent : border ?? palette.outline),
+    borderRadius: BorderRadius.circular(radius ?? 8),
+  );
+}
 
 class Button extends StatefulWidget {
   final GestureTapCallback onTap;
@@ -38,6 +57,7 @@ class _ButtonState extends State<Button> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = DeskPalette.of(context);
     return Obx(() => InkWell(
           onTapDown: (_) => pressed.value = true,
           onTapUp: (_) => pressed.value = false,
@@ -51,33 +71,18 @@ class _ButtonState extends State<Button> {
               child: Container(
                 padding: EdgeInsets.all(widget.padding ?? 4.5),
                 alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: pressed.value
-                      ? MyTheme.accent
-                      : (widget.isOutline
-                          ? Colors.transparent
-                          : MyTheme.button),
-                  border: Border.all(
-                    color: pressed.value
-                        ? MyTheme.accent
-                        : hover.value
-                            ? MyTheme.hoverBorder
-                            : (widget.isOutline
-                                ? widget.borderColor ?? MyTheme.border
-                                : MyTheme.button),
-                  ),
-                  borderRadius: BorderRadius.circular(widget.radius ?? 5),
-                ),
+                decoration: _buttonDecoration(palette,
+                    outline: widget.isOutline, pressed: pressed.value, hovered: hover.value,
+                    border: widget.borderColor, radius: widget.radius),
                 child: Text(
                   translate(
                     widget.text,
                   ),
                   style: TextStyle(
                       fontSize: widget.textSize ?? 12.0,
-                      color: widget.isOutline
-                          ? widget.textColor ??
-                              Theme.of(context).textTheme.titleLarge?.color
-                          : Colors.white),
+                      color: widget.isOutline && !pressed.value
+                          ? widget.textColor ?? palette.text
+                          : palette.onAccent),
                 ).marginSymmetric(horizontal: 12),
               )),
         ));
@@ -120,6 +125,7 @@ class _FixedWidthButtonState extends State<FixedWidthButton> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = DeskPalette.of(context);
     return Obx(() => InkWell(
           onTapDown: (_) => pressed.value = true,
           onTapUp: (_) => pressed.value = false,
@@ -130,21 +136,9 @@ class _FixedWidthButtonState extends State<FixedWidthButton> {
             width: widget.width,
             padding: EdgeInsets.all(widget.padding ?? 4.5),
             alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: pressed.value
-                  ? MyTheme.accent
-                  : (widget.isOutline ? Colors.transparent : MyTheme.button),
-              border: Border.all(
-                color: pressed.value
-                    ? MyTheme.accent
-                    : hover.value
-                        ? MyTheme.hoverBorder
-                        : (widget.isOutline
-                            ? widget.borderColor ?? MyTheme.border
-                            : MyTheme.button),
-              ),
-              borderRadius: BorderRadius.circular(widget.radius ?? 5),
-            ),
+            decoration: _buttonDecoration(palette,
+                outline: widget.isOutline, pressed: pressed.value, hovered: hover.value,
+                border: widget.borderColor, radius: widget.radius),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -157,10 +151,9 @@ class _FixedWidthButtonState extends State<FixedWidthButton> {
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         fontSize: widget.textSize ?? 12.0,
-                        color: widget.isOutline
-                            ? widget.textColor ??
-                                Theme.of(context).textTheme.titleLarge?.color
-                            : Colors.white),
+                        color: widget.isOutline && !pressed.value
+                          ? widget.textColor ?? palette.text
+                          : palette.onAccent),
                   ).marginSymmetric(horizontal: 12),
                 ),
               ],

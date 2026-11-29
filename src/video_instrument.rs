@@ -244,6 +244,7 @@ pub fn frame_pts(vf: &base::message_proto::VideoFrame) -> Vec<i64> {
         // RGB/YUV are raw frames, not encoded ones: they have no pts because nothing encoded them,
         // and instrumentation covers the encoded pipeline only.
         Union::Rgb(_) | Union::Yuv(_) => return Vec::new(),
+        Union::DesktopBlocks(blocks) => return vec![blocks.pts],
         // The generated enum is non-exhaustive, so a future codec variant compiles without being
         // listed here and its frames would go unmeasured -- silently, which is the worst way for a
         // measurement to be wrong. This arm is the trade for not breaking the build; whoever adds a

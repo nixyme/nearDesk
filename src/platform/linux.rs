@@ -1,5 +1,6 @@
 use super::{gtk_sudo, CursorData, ResultType};
 use desktop::Desktop;
+mod managed_server;
 pub use base::platform::linux::*;
 
 #[cfg(feature = "drm")]
@@ -915,7 +916,10 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
                 envs,
             )
         }
-        None => Ok(Some(crate::run_me(vec!["--server"])?)),
+        None => {
+            use std::os::unix::process::CommandExt;
+            Ok(Some(crate::linux_self_command()?.arg("--server").process_group(0).spawn()?))
+        }
     }
 }
 
@@ -946,13 +950,13 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
     };
     let deadline = Instant::now() + GRACE;
     while Instant::now() < deadline {
-        match ps.try_wait() {
-            Ok(Some(status)) => {
-                log::warn!("--server exited {status} within {GRACE:?} of starting");
-                *server = None;
-                return false;
+        match managed_server::exited(ps) {
+            Ok(true) => {
+                log::warn!("--server exited within {GRACE:?} of starting");
+                stop_server(server);
+                return server.is_some();
             }
-            Ok(None) => sleep_millis(STEP_MS),
+            Ok(false) => sleep_millis(STEP_MS),
             // We cannot tell; treat it as alive rather than tearing down a possibly healthy child.
             Err(err) => {
                 log::error!("error waiting on the just-started --server: {err}");
@@ -964,15 +968,10 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
 }
 
 fn stop_server(server: &mut Option<Child>) {
-    if let Some(mut ps) = server.take() {
-        allow_err!(ps.kill());
-        sleep_millis(30);
-        match ps.try_wait() {
-            Ok(Some(_status)) => {}
-            Ok(None) => {
-                let _res = ps.wait();
-            }
-            Err(e) => log::error!("error attempting to wait: {e}"),
+    if let Some(mut child) = server.take() {
+        if let Err(error) = managed_server::stop(&mut child) {
+            log::error!("Failed to stop service-owned server {}: {error}", child.id());
+            *server = Some(child);
         }
     }
 }
@@ -986,14 +985,6 @@ fn set_x11_env(desktop: &Desktop) {
     if !desktop.xauth.is_empty() {
         std::env::set_var("XAUTHORITY", &desktop.xauth);
     }
-}
-
-#[inline]
-fn stop_rustdesk_servers() {
-    let _ = run_cmds(&format!(
-        r##"ps -ef | grep -E '{} +--server' | awk '{{print $2}}' | xargs -r kill -9"##,
-        crate::get_app_name().to_lowercase(),
-    ));
 }
 
 fn should_start_server(
@@ -1036,20 +1027,16 @@ fn should_start_server(
     }
 
     if should_kill {
-        if let Some(ps) = server.as_mut() {
-            allow_err!(ps.kill());
-            sleep_millis(30);
+        if server.is_some() {
+            stop_server(server);
             *last_restart = Instant::now();
         }
     }
 
     if let Some(ps) = server.as_mut() {
-        match ps.try_wait() {
-            Ok(Some(_)) => {
-                *server = None;
-                start_new = true;
-            }
-            _ => {}
+        if let Ok(true) = managed_server::exited(ps) {
+            stop_server(server);
+            start_new = server.is_none();
         }
     } else {
         start_new = true;
@@ -1058,16 +1045,8 @@ fn should_start_server(
     start_new
 }
 
-// to-do: stop_server(&mut user_server); may not stop child correctly
-// stop_rustdesk_servers() is just a temp solution here.
-fn force_stop_server() {
-    stop_rustdesk_servers();
-    sleep_millis(super::SERVICE_INTERVAL);
-}
-
 pub fn start_os_service() {
     check_if_stop_service();
-    stop_rustdesk_servers();
     start_uinput_service();
 
     std::thread::spawn(|| {
@@ -1132,7 +1111,6 @@ pub fn start_os_service() {
                 &mut last_restart,
                 &mut server,
             ) {
-                force_stop_server();
                 // Run the login-screen --server as the active seat0 session user (the greeter
                 // account) rather than root, so the DRM capture GPU/EGL convert never loads the
                 // vendor GPU userspace in a privileged process. is_login_wayland() matches a GDM or
@@ -1184,11 +1162,9 @@ pub fn start_os_service() {
                 &mut last_restart,
                 &mut user_server,
             ) {
-                force_stop_server();
                 start_server(Some(&desktop), &mut user_server);
             }
         } else {
-            force_stop_server();
             stop_server(&mut user_server);
             stop_server(&mut server);
         }
@@ -1203,12 +1179,8 @@ pub fn start_os_service() {
         sid = desktop.sid.clone();
     }
 
-    if let Some(ps) = user_server.take().as_mut() {
-        allow_err!(ps.kill());
-    }
-    if let Some(ps) = server.take().as_mut() {
-        allow_err!(ps.kill());
-    }
+    stop_server(&mut user_server);
+    stop_server(&mut server);
     log::info!("Exit");
 }
 
@@ -1421,14 +1393,18 @@ where
     }
 
     let xdg = &format!("XDG_RUNTIME_DIR=/run/user/{uid}");
+    let mut sudo = Command::new("sudo");
+    if arg.as_slice() == ["--server"] {
+        use std::os::unix::process::CommandExt;
+        sudo.process_group(0);
+    }
     if *SUDO_E_PRESERVES_ENV {
         // Original logic: use sudo -E to preserve environment
         let mut args = vec![xdg, "-u", &username, cmd.to_str().unwrap_or("")];
         args.append(&mut arg.clone());
         // -E is required to preserve env
         args.insert(0, "-E");
-        let task = Command::new("sudo").envs(envs).args(args).spawn()?;
-        Ok(Some(task))
+        sudo.envs(envs).args(args);
     } else {
         // Fallback: sudo -u username env VAR=VALUE ... cmd args
         // For systems where sudo -E is not supported (e.g., Ubuntu 25.10+)
@@ -1450,7 +1426,6 @@ where
             it.all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
 
-        let mut sudo = Command::new("sudo");
         sudo.arg("-u").arg(&username).arg("--").arg("env").arg(xdg);
 
         for (k, v) in envs {
@@ -1468,9 +1443,8 @@ where
         }
 
         sudo.arg(cmd).args(arg);
-        let task = sudo.spawn()?;
-        Ok(Some(task))
     }
+    Ok(Some(sudo.spawn()?))
 }
 
 pub fn get_pa_monitor() -> String {

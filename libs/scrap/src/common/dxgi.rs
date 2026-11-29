@@ -53,6 +53,13 @@ impl TraitCapturer for Capturer {
         self.inner.capacity_capture_timing()
     }
 
+    fn frame_with_damage(&mut self, timeout: Duration) -> io::Result<(Frame<'_>, crate::DesktopDamage)> {
+        match self.inner.frame_with_damage(timeout.as_millis() as _, true) {
+            Err(error) if error.kind() == TimedOut => Err(WouldBlock.into()),
+            other => other,
+        }
+    }
+
     fn is_gdi(&self) -> bool {
         self.inner.is_gdi()
     }

@@ -153,7 +153,14 @@ impl Budget {
         // Optional encodes need new delivery feedback before adding more work.
         self.probe(now, feedback, false, 1);
         self.refined_at = Some(now);
-        Some(f32::from(self.steps) / f32::from(MAX_STEPS))
+        // A still picture can spend the spare encode time on detail. Keep the
+        // motion budget at its proven level when the next real frame arrives.
+        let steps = if self.compression_headroom(now) {
+            (self.steps * 2).min(MAX_STEPS)
+        } else {
+            self.steps
+        };
+        Some(f32::from(steps) / f32::from(MAX_STEPS))
     }
 
     pub(super) fn compression_headroom(&self, now: Instant) -> bool {

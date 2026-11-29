@@ -144,6 +144,7 @@ pub const OPTION_ONE_WAY_FILE_TRANSFER: &str = "one-way-file-transfer";
 /// Whether drop-to-send quick transfers may land in the inbox. Default on (""); a deployment
 /// that wants the file manager to be the only door sets it to "N".
 pub const OPTION_QUICK_TRANSFER: &str = "quick-transfer";
+pub const OPTION_QUICK_RECEIVE_DIRECTORY: &str = "quick-receive-directory";
 pub const OPTION_ALLOW_HTTPS_21114: &str = "allow-https-21114";
 pub const OPTION_USE_RAW_TCP_FOR_API: &str = "use-raw-tcp-for-api";
 pub const OPTION_HIDE_POWERED_BY_ME: &str = "hide-powered-by-me";

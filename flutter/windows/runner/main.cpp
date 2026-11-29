@@ -17,7 +17,7 @@ typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
 typedef int (*FUNC_RUSTDESK_GET_APP_NAME)(wchar_t*, int);
 typedef int (*FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)();
 /// Note: `--server`, `--service` are already handled in [core_main.rs].
-const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
+const std::vector<std::string> parameters_white_list = {"--install"};
 
 const wchar_t* getWindowClassName();
 
@@ -51,6 +51,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     argument.erase(argument.find_last_not_of(" \n\r\t"));
   }
 
+  if (!command_line_arguments.empty() &&
+      (command_line_arguments.front() == "--connect" || command_line_arguments.front() == "--terminal" ||
+       command_line_arguments.front() == "--file-transfer")) {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!output || output == INVALID_HANDLE_VALUE) AttachConsole(ATTACH_PARENT_PROCESS);
+  }
   int args_len = 0;
   char** c_args = rustdesk_core_main(&args_len);
   if (!c_args)
@@ -64,6 +70,35 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   std::vector<std::string> rust_args(c_args, c_args + args_len);
   free_c_args(c_args, args_len);
+  std::string launch_id, launch_uri;
+  if (rust_args.size() == 3 && rust_args[0] == "--neardesk-window-launch") {
+    launch_id = rust_args[1];
+    launch_uri = rust_args[2];
+    command_line_arguments = {launch_uri};
+    rust_args.clear();
+  }
+  auto fail_launch = [&]() {
+    if (!launch_id.empty()) {
+      using ReportFailure = void (*)(const char*);
+      auto report = reinterpret_cast<ReportFailure>(GetProcAddress(hInstance, "neardesk_window_launch_failed"));
+      if (report) report(launch_id.c_str());
+    }
+    return EXIT_FAILURE;
+  };
+  auto dispatch = [&](HWND window) {
+    if (launch_uri.empty()) {
+      DispatchToUniLinksDesktop(window);
+      return true;
+    }
+    // The plugin's default helper sends only argv[1]. The tracked URI also contains the target and request ID.
+    COPYDATASTRUCT data{};
+    data.dwData = UNI_LINKS_DESKTOP_MSG_ID;
+    data.cbData = static_cast<DWORD>(launch_uri.size() + 1);
+    data.lpData = const_cast<char*>(launch_uri.c_str());
+    DWORD_PTR result = 0;
+    return SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+                               SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &result) != 0;
+  };
   FUNC_RUSTDESK_IS_DISABLE_INSTALLATION rustdesk_is_disable_installation =
       (FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)GetProcAddress(hInstance, "rustdesk_is_disable_installation");
   bool is_disable_installation =
@@ -90,6 +125,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
+  // Display branding must not change the service, configuration or singleton identity.
+  const std::wstring display_name = app_name == L"NearDesk" ? L"NearDesk MCP" : app_name;
   bool singleton = app_name == L"NearDesk";
   for (const auto& parameter : parameters_white_list) {
     if (std::find(command_line_arguments.begin(), command_line_arguments.end(), parameter)
@@ -98,19 +135,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   NearDeskMainInstance main_instance(singleton);
   if (!main_instance.owner()) {
     for (int attempt = 0; attempt < 100; ++attempt) {
-      HWND existing = ::FindWindowW(getWindowClassName(), app_name.c_str());
+      HWND existing = ::FindWindowW(getWindowClassName(), display_name.c_str());
       if (existing) {
-        if (!command_line_arguments.empty()) DispatchToUniLinksDesktop(existing);
-        else { ::ShowWindow(existing, SW_NORMAL); ::SetForegroundWindow(existing); }
+        if (!command_line_arguments.empty()) return dispatch(existing) ? EXIT_SUCCESS : EXIT_FAILURE;
+        ::ShowWindow(existing, SW_NORMAL);
+        ::SetForegroundWindow(existing);
         return EXIT_SUCCESS;
       }
       Sleep(50);
     }
-    return EXIT_FAILURE;
+    return fail_launch();
   }
 
   // Uri links dispatch
-  HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
+  HWND hwnd = ::FindWindowW(getWindowClassName(), display_name.c_str());
   if (hwnd != NULL) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
@@ -125,7 +163,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     if (!allow_multiple_instances) {
       if (!command_line_arguments.empty()) {
         // Dispatch command line arguments
-        DispatchToUniLinksDesktop(hwnd);
+        const bool sent = dispatch(hwnd);
+        if (!launch_id.empty()) return sent ? EXIT_SUCCESS : EXIT_FAILURE;
       } else {
         // Not called with arguments, or just open the app shortcut on desktop.
         // So we just show the main window instead.
@@ -148,12 +187,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
-  // connection manager hide icon from taskbar
-  bool is_cm_page = false;
-  auto cmParam = std::string("--cm");
-  if (!command_line_arguments.empty() && command_line_arguments.front().compare(0, cmParam.size(), cmParam.c_str()) == 0) {
-    is_cm_page = true;
-  }
   bool is_install_page = false;
   if (!command_line_arguments.empty() && command_line_arguments.front().compare(0, installParam.size(), installParam.c_str()) == 0) {
     is_install_page = true;
@@ -180,15 +213,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Desktop::FitToWorkArea(origin, size);
 
   std::wstring window_title;
-  if (is_cm_page) {
-    window_title = app_name + L" - Connection Manager";
-  } else if (is_install_page) {
-    window_title = app_name + L" - Install";
+  if (is_install_page) {
+    window_title = display_name + L" - Install";
   } else {
-    window_title = app_name;
+    window_title = display_name;
   }
-  if (!window.CreateAndShow(window_title, origin, size, !is_cm_page)) {
-      return EXIT_FAILURE;
+  if (!window.CreateAndShow(window_title, origin, size, true)) {
+      return fail_launch();
   }
   window.SetQuitOnClose(true);
 

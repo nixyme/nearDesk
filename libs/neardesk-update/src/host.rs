@@ -1,9 +1,9 @@
 //! Recoverable replacement of a stopped host installation. Process shutdown, service control
-//! and independent startup health belong to the application. Every mutation requires its
-//! installation-wide quiescence guard; this module never terminates a process.
+//! and independent startup health belong to the application. Replacing installation files
+//! requires exclusive access. A serialized install request can prepare backups while in use.
 use crate::{
     atomic_write, checked_path, ActivityGate, ActivityGuard, ComponentKind, FileEntry,
-    QuiescenceGuard, Result, VerifiedRelease, PUBLIC_KEY,
+    Lease, QuiescenceGuard, Result, VerifiedRelease, PUBLIC_KEY,
 };
 use ring::digest::{Context, SHA256};
 use semver::Version;
@@ -60,6 +60,18 @@ impl HostInstallation {
     pub fn validate_payload(release: &VerifiedRelease) -> Result<()> {
         validate_inventory(&host_files(release)?)
     }
+    /// Verify each signed file at its final relative path before executing any payload.
+    pub fn verify_files(root: &Path, release: &VerifiedRelease) -> Result<()> {
+        let files = host_files(release)?;
+        validate_inventory(&files)?;
+        for (name, entry) in files {
+            let path = checked_path(root, &name)?;
+            verify_file(&path, &entry.sha256, entry.size)
+                .map_err(|error| format!("installed file differs from signed inventory: {name}: {error}"))?;
+        }
+        Ok(())
+    }
+
     pub fn open(root: &Path, platform: &str) -> Result<Self> {
         checked_path(root, STATE_DIRECTORY)?;
         let root = root.canonicalize()?;
@@ -87,6 +99,19 @@ impl HostInstallation {
             .transpose()
     }
 
+    /// A rolled-back transaction still records the signed release it attempted. Use that
+    /// history before queuing or rewriting receipts, including when the old service is running.
+    pub fn quarantines_candidate(&self, candidate: &VerifiedRelease) -> Result<bool> {
+        if !matches!(candidate.manifest().components.as_slice(), [component]
+            if component.kind == ComponentKind::Host && component.id == "host") {
+            return Ok(false);
+        }
+        let Some(journal) = self.journal()? else { return Ok(false) };
+        if journal.phase != HostPhase::RolledBack { return Ok(false); }
+        let attempted = self.release(&journal.envelope)?;
+        Ok(!permits_sequence(&journal, &attempted, candidate))
+    }
+
     pub fn installed_version(&self) -> Result<String> {
         let journal = self.journal()?.ok_or("host installation is not enrolled")?;
         match journal.phase {
@@ -111,6 +136,34 @@ impl HostInstallation {
                 .transpose(),
             _ => Err("host installation has not completed recovery".into()),
         }
+    }
+
+    /// Export only the signed inventory of the running, committed installation. The caller
+    /// owns a fresh temporary parent and removes it when the transfer finishes or fails.
+    pub fn export_committed(&self, parent: &Path, digest: &str, now: u64) -> Result<PathBuf> {
+        let current = || -> Result<VerifiedRelease> {
+            let (phase, release) = self.release_state()?.ok_or("host is not enrolled")?;
+            if phase != HostPhase::Committed || release.digest() != digest
+                || release.manifest().expires_unix <= now {
+                return Err("host release changed, expired or has not been confirmed".into());
+            }
+            Ok(release)
+        };
+        let release = current()?;
+        let directory = checked_path(&parent.canonicalize()?, &release.directory_name())?;
+        fs::create_dir(&directory)?;
+        fs::create_dir(checked_path(&directory, "objects")?)?;
+        let mut seen = BTreeSet::new();
+        for entry in host_files(&release)?.into_values() {
+            if seen.insert(entry.sha256.clone()) {
+                let source = checked_path(&self.root, &entry.path)?;
+                let object = checked_path(&directory, &format!("objects/{}", entry.sha256))?;
+                copy_verified(&source, &object, &entry.sha256, entry.size)?;
+            }
+        }
+        current()?;
+        atomic_write(&checked_path(&directory, "manifest.json")?, release.bytes())?;
+        Ok(directory)
     }
 
     pub fn can_rollback(&self) -> Result<bool> {
@@ -169,6 +222,16 @@ impl HostInstallation {
         self.verify_originals(&journal)?;
         journal.phase = HostPhase::RolledBack;
         self.save(&journal)
+    }
+
+    /// A queued maintenance request drains existing sessions without admitting another one.
+    /// Their remaining operations may still take shared guards until the last session exits.
+    pub fn enter_session(&self) -> Result<ActivityGuard> {
+        let guard = self.enter_operation()?;
+        if checked_path(&self.state, "request.json")?.try_exists()? {
+            return Err("a host update is queued; reconnect after the update".into());
+        }
+        Ok(guard)
     }
 
     pub fn enter_operation(&self) -> Result<ActivityGuard> {
@@ -332,6 +395,25 @@ impl HostInstallation {
         now: u64,
     ) -> Result<()> {
         self.guard(guard)?;
+        self.prepare_release(release, staged_root, host_version, now)
+    }
+
+    /// Copy and verify the transaction files before interrupting any sessions. The request
+    /// lease serializes preparers, while shared activity excludes replacement and rollback.
+    pub fn prepare_requested(
+        &self, owner: &Lease, release: &VerifiedRelease, staged_root: &Path,
+        host_version: &str, now: u64,
+    ) -> Result<()> {
+        if !owner.holds(&self.state.join("request.lock")) {
+            return Err("update request lease belongs to a different installation".into());
+        }
+        let _activity = ActivityGate::open(&self.state)?.enter()?;
+        self.prepare_release(release, staged_root, host_version, now)
+    }
+
+    fn prepare_release(
+        &self, release: &VerifiedRelease, staged_root: &Path, host_version: &str, now: u64,
+    ) -> Result<()> {
         let release = VerifiedRelease::verify_with_key(
             release.bytes(),
             &self.public_key,
@@ -351,16 +433,11 @@ impl HostInstallation {
         }
         let previous_envelope = {
             let old = self.release(&previous.envelope)?;
-            if old.manifest().sequence >= release.manifest().sequence {
-                if old.digest() == release.digest() && previous.phase == HostPhase::Prepared {
-                    return Ok(());
-                }
-                if old.digest() != release.digest()
-                    || previous.phase != HostPhase::RolledBack
-                    || !previous.manual_rollback
-                {
-                    return Err("host release replay, equivocation, or quarantined retry".into());
-                }
+            if !permits_sequence(&previous, &old, &release) {
+                return Err("host release replay, equivocation, or quarantined retry".into());
+            }
+            if previous.phase == HostPhase::Prepared && old.digest() == release.digest() {
+                return Ok(());
             }
             match previous.phase {
                 HostPhase::Committed => Some(previous.envelope),
@@ -567,6 +644,13 @@ impl HostInstallation {
         }
         Ok(())
     }
+}
+
+fn permits_sequence(journal: &Journal, previous: &VerifiedRelease, candidate: &VerifiedRelease) -> bool {
+    candidate.manifest().sequence > previous.manifest().sequence
+        || (candidate.digest() == previous.digest()
+            && (journal.phase == HostPhase::Prepared
+                || (journal.phase == HostPhase::RolledBack && journal.manual_rollback)))
 }
 
 fn host_files(release: &VerifiedRelease) -> Result<BTreeMap<String, FileEntry>> {

@@ -787,6 +787,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("capacity_fps_tip", "依最近 3 秒的擷取、編碼、傳送和解碼處理耗時估算，並考慮排隊與顯示更新率。等待畫面變化的閒置時間不計入。畫面靜止時保留最近一次有效估算並標記靜止，不代表剛剛測量的效能；恢復變化後重新取樣。適用於取樣時的解析度、畫質與畫面負載。"),
         ("Automatically download updates", ""),
         ("Check for updates", ""),
+        ("Install latest version", "安裝新版"),
+        ("Queued for installation", "已排程，準備安裝"),
+        ("Installing update", "正在安裝新版"),
+        ("Installed version", "已安裝版本"),
+        ("Install downloaded updates immediately. Active NearDesk connections will close.", "下載完成後立即安裝，目前的 NearDesk 連線會中斷。"),
         ("Update now", ""),
         ("Roll back to previous version", ""),
         ("Update downloaded", ""),
@@ -804,5 +809,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Automatically update NearDesk", ""),
         ("Download updates and install when no sessions or transfers are active", ""),
         ("Will update when idle", ""),
+        ("Last known IP", "最近已知 IP"),
     ].iter().cloned().collect();
 }

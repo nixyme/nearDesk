@@ -11,6 +11,7 @@ class Peer {
   String password; // shared ab password
   String username; // pc username
   String hostname;
+  String ip; // Last known peer interface addresses, never a reconnect target.
   String platform;
   String alias;
   List<dynamic> tags;
@@ -22,6 +23,24 @@ class Peer {
   String device_group_name;
   String note;
   bool? sameServer;
+
+  String get displayName => alias.isNotEmpty
+      ? alias
+      : hostname.isNotEmpty
+          ? hostname
+          : id;
+
+  List<String> get ipAddresses => ip
+      .split(',')
+      .map((value) => value.trim())
+      .where((value) => value.isNotEmpty)
+      .toList();
+
+  String get addressLabel {
+    final addresses = ipAddresses;
+    if (addresses.isEmpty) return 'IP: —';
+    return 'IP: ${addresses.first}${addresses.length > 1 ? ' +${addresses.length - 1}' : ''}';
+  }
 
   String getId() {
     if (alias != '') {
@@ -36,6 +55,7 @@ class Peer {
         password = json['password'] ?? '',
         username = json['username'] ?? '',
         hostname = json['hostname'] ?? '',
+        ip = json['ip'] ?? '',
         platform = json['platform'] ?? '',
         alias = json['alias'] ?? '',
         tags = json['tags'] ?? [],
@@ -54,6 +74,7 @@ class Peer {
       "password": password,
       "username": username,
       "hostname": hostname,
+      "ip": ip,
       "platform": platform,
       "alias": alias,
       "tags": tags,
@@ -109,6 +130,7 @@ class Peer {
     required this.device_group_name,
     required this.note,
     this.sameServer,
+    this.ip = '',
   });
 
   Peer.loading()
@@ -134,6 +156,7 @@ class Peer {
         password == other.password &&
         username == other.username &&
         hostname == other.hostname &&
+        ip == other.ip &&
         platform == other.platform &&
         alias == other.alias &&
         tags.equals(other.tags) &&
@@ -152,6 +175,7 @@ class Peer {
         password: other.password,
         username: other.username,
         hostname: other.hostname,
+        ip: other.ip,
         platform: other.platform,
         alias: other.alias,
         tags: other.tags.toList(),
@@ -164,6 +188,33 @@ class Peer {
         sameServer: other.sameServer);
     peer.online = other.online;
     return peer;
+  }
+}
+
+/// One status reply covers only the IDs in its request.
+class PeerOnlineUpdate {
+  final Map<String, bool> _states;
+
+  PeerOnlineUpdate.fromEvent(Map<String, dynamic> event)
+      : _states = {
+          for (final id in _ids(event['onlines'])) id: true,
+          for (final id in _ids(event['offlines'])) id: false,
+        };
+
+  static Iterable<String> _ids(dynamic field) => field is String
+      ? field.split(',').where((id) => id.isNotEmpty)
+      : const <String>[];
+
+  bool applyTo(Iterable<Peer> peers) {
+    var changed = false;
+    for (final peer in peers) {
+      final online = _states[peer.id];
+      if (online != null && peer.online != online) {
+        peer.online = online;
+        changed = true;
+      }
+    }
+    return changed;
   }
 }
 
@@ -217,30 +268,7 @@ class Peers extends ChangeNotifier {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    int changedCount = 0;
-    evt['onlines'].split(',').forEach((online) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online) {
-          if (!peers[i].online) {
-            changedCount += 1;
-            peers[i].online = true;
-          }
-        }
-      }
-    });
-
-    evt['offlines'].split(',').forEach((offline) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline) {
-          if (peers[i].online) {
-            changedCount += 1;
-            peers[i].online = false;
-          }
-        }
-      }
-    });
-
-    if (changedCount > 0) {
+    if (PeerOnlineUpdate.fromEvent(evt).applyTo(peers)) {
       event = UpdateEvent.online;
       notifyListeners();
     }

@@ -39,7 +39,8 @@ public:
   AVPacket *pkt_ = NULL;
   bool hwaccel_ = true;
 #ifdef _WIN32
-  bool tried_cuda_i444_ = false;
+  bool select_device_on_format_ = false;
+  bool cuda_device_unavailable_ = false;
 #endif
 
   std::string name_;
@@ -81,7 +82,7 @@ public:
     c_ = NULL;
     hw_device_ctx_ = NULL;
   }
-  int reset() {
+  int reset(bool playback) {
     if (name_.find("h264") != std::string::npos) {
       data_format_ = DataFormat::H264;
     } else if (name_.find("hevc") != std::string::npos) {
@@ -104,7 +105,9 @@ public:
     }
 
 #ifdef _WIN32
-    tried_cuda_i444_ = false;
+    cuda_device_unavailable_ = false;
+    select_device_on_format_ = playback && data_format_ == DataFormat::H265 &&
+                               device_type_ == AV_HWDEVICE_TYPE_D3D11VA;
     if (data_format_ == DataFormat::H265 &&
         device_type_ == AV_HWDEVICE_TYPE_D3D11VA) {
       c_->opaque = this;
@@ -126,7 +129,11 @@ public:
       c_->pkt_timebase = av_make_q(1, 30);
     }
 
-    if (hwaccel_) {
+    bool open_device_now = hwaccel_;
+#ifdef _WIN32
+    open_device_now = hwaccel_ && !select_device_on_format_;
+#endif
+    if (open_device_now) {
       ret =
           av_hwdevice_ctx_create(&hw_device_ctx_, device_type_, NULL, NULL, 0);
       if (ret < 0) {
@@ -134,10 +141,12 @@ public:
         return -1;
       }
       c_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
-      if (!check_support()) {
+      if (!c_->hw_device_ctx || !check_support(hw_device_ctx_)) {
         LOG_ERROR(std::string("check_support failed"));
         return -1;
       }
+    }
+    if (hwaccel_) {
       if (!(sw_frame_ = av_frame_alloc())) {
         LOG_ERROR(std::string("av_frame_alloc failed"));
         return -1;
@@ -186,37 +195,60 @@ public:
 
 private:
 #ifdef _WIN32
+  // FFmpeg owns the frames reference installed by get_format and releases it
+  // before each renegotiation. Keep only the decoder's reference to its device.
+  bool prepare_hevc_frames(AVCodecContext *context, AVHWDeviceType type,
+                           AVPixelFormat format) {
+    if (!hw_device_ctx_ ||
+        reinterpret_cast<AVHWDeviceContext *>(hw_device_ctx_->data)->type != type) {
+      AVBufferRef *device = nullptr;
+      if (av_hwdevice_ctx_create(&device, type, nullptr, nullptr, 0) < 0) {
+        if (type == AV_HWDEVICE_TYPE_CUDA)
+          cuda_device_unavailable_ = true;
+        return false;
+      }
+      if (!check_support(device)) {
+        av_buffer_unref(&device);
+        return false;
+      }
+      av_buffer_unref(&hw_device_ctx_);
+      hw_device_ctx_ = device;
+    }
+    AVBufferRef *frames = nullptr;
+    if (avcodec_get_hw_frames_parameters(context, hw_device_ctx_, format, &frames) < 0)
+      return false;
+    if (av_hwframe_ctx_init(frames) < 0) {
+      av_buffer_unref(&frames);
+      return false;
+    }
+    context->hw_frames_ctx = frames;
+    return true;
+  }
+
   static AVPixelFormat select_hevc_format(AVCodecContext *context,
                                           const AVPixelFormat *formats) {
     auto *decoder = static_cast<FFmpegRamDecoder *>(context->opaque);
     bool full_chroma = false;
     bool cuda_offered = false;
+    bool d3d11_offered = false;
     for (const AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
       full_chroma |= *format == AV_PIX_FMT_YUV444P;
       cuda_offered |= *format == AV_PIX_FMT_CUDA;
+      d3d11_offered |= *format == AV_PIX_FMT_D3D11;
     }
-    // D3D11 cannot download this 8-bit planar 4:4:4 surface. Try CUDA only
-    // for this HEVC profile; ordinary H264/HEVC keeps the existing D3D11 path.
-    if (full_chroma && cuda_offered && !decoder->tried_cuda_i444_) {
-      decoder->tried_cuda_i444_ = true;
-      AVBufferRef *cuda = NULL;
-      if (av_hwdevice_ctx_create(&cuda, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0) >= 0) {
-        AVBufferRef *reference = av_buffer_ref(cuda);
-        if (reference) {
-          av_buffer_unref(&context->hw_device_ctx);
-          context->hw_device_ctx = reference;
-          av_buffer_unref(&decoder->hw_device_ctx_);
-          decoder->hw_device_ctx_ = cuda;
-          LOG_INFO(std::string("HEVC 4:4:4: trying CUDA decode with RAM output"));
-        } else {
-          av_buffer_unref(&cuda);
-        }
-      } else {
-        av_buffer_unref(&cuda);
-      }
+    // A new stream segment can change the download dimensions or plane layout.
+    av_frame_unref(decoder->sw_frame_);
+    if (full_chroma) {
+      // D3D11 cannot download 8-bit planar 4:4:4. A driver that declines
+      // CUDA can still display this segment in the offered software format.
+      if (cuda_offered && !decoder->cuda_device_unavailable_ &&
+          decoder->prepare_hevc_frames(context, AV_HWDEVICE_TYPE_CUDA, AV_PIX_FMT_CUDA))
+        return AV_PIX_FMT_CUDA;
+      return AV_PIX_FMT_YUV444P;
     }
-    // FFmpeg retries without an unsupported hardware format, preserving its
-    // software fallback on GPUs that cannot decode this profile.
+    if (decoder->select_device_on_format_ && d3d11_offered &&
+        decoder->prepare_hevc_frames(context, AV_HWDEVICE_TYPE_D3D11VA, AV_PIX_FMT_D3D11))
+      return AV_PIX_FMT_D3D11;
     return avcodec_default_get_format(context, formats);
   }
 #endif
@@ -294,19 +326,12 @@ private:
     return decoded ? 0 : -1;
   }
 
-  bool check_support() {
+  bool check_support(AVBufferRef *device_ref) {
 #ifdef _WIN32
-    if (device_type_ == AV_HWDEVICE_TYPE_D3D11VA) {
-      if (!c_->hw_device_ctx) {
-        LOG_ERROR(std::string("hw_device_ctx is NULL"));
-        return false;
-      }
-      AVHWDeviceContext *deviceContext =
-          (AVHWDeviceContext *)hw_device_ctx_->data;
-      if (!deviceContext) {
-        LOG_ERROR(std::string("deviceContext is NULL"));
-        return false;
-      }
+    if (!device_ref || !device_ref->data)
+      return false;
+    auto *deviceContext = reinterpret_cast<AVHWDeviceContext *>(device_ref->data);
+    if (deviceContext->type == AV_HWDEVICE_TYPE_D3D11VA) {
       AVD3D11VADeviceContext *d3d11vaDeviceContext =
           (AVD3D11VADeviceContext *)deviceContext->hwctx;
       if (!d3d11vaDeviceContext) {
@@ -355,14 +380,13 @@ extern "C" void ffmpeg_ram_free_decoder(FFmpegRamDecoder *decoder) {
   }
 }
 
-extern "C" FFmpegRamDecoder *
-ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
-                       RamDecodeCallback callback) {
+static FFmpegRamDecoder *new_decoder(const char *name, int device_type, int thread_count,
+                                     RamDecodeCallback callback, bool playback) {
   FFmpegRamDecoder *decoder = NULL;
   try {
     decoder = new FFmpegRamDecoder(name, device_type, thread_count, callback);
     if (decoder) {
-      if (decoder->reset() == 0) {
+      if (decoder->reset(playback) == 0) {
         return decoder;
       }
     }
@@ -376,6 +400,20 @@ ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
   }
   return NULL;
 }
+
+extern "C" FFmpegRamDecoder *
+ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
+                       RamDecodeCallback callback) {
+  return new_decoder(name, device_type, thread_count, callback, false);
+}
+
+#ifdef _WIN32
+extern "C" FFmpegRamDecoder *
+ffmpeg_ram_new_playback_decoder(const char *name, int device_type, int thread_count,
+                                RamDecodeCallback callback) {
+  return new_decoder(name, device_type, thread_count, callback, true);
+}
+#endif
 
 extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
                                  int length, const void *obj) {

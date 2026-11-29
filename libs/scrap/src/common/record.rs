@@ -15,6 +15,9 @@ use std::{
 };
 use webm::mux::{self, Segment, Track, VideoTrack, Writer};
 
+mod async_writer;
+pub use async_writer::AsyncRecorder;
+
 const MIN_SECS: u64 = 1;
 
 // Replace characters that are invalid in Windows filename components so recordings remain portable.
@@ -201,7 +204,7 @@ impl Recorder {
             bail!("check failed");
         }
         let format = CodecFormat::from(frame);
-        if format == CodecFormat::Unknown {
+        if matches!(format, CodecFormat::Unknown | CodecFormat::DesktopBlocks) {
             bail!("unsupported frame type");
         }
         let res = self.check(w, h, format);
@@ -214,33 +217,43 @@ impl Recorder {
             video_frame::Union::Vp8s(vp8s) => {
                 for f in vp8s.frames.iter() {
                     self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
+                    if !self.as_mut().is_some_and(|x| x.write_video(f)) {
+                        bail!("recording muxer write failed");
+                    }
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
                 for f in vp9s.frames.iter() {
                     self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
+                    if !self.as_mut().is_some_and(|x| x.write_video(f)) {
+                        bail!("recording muxer write failed");
+                    }
                 }
             }
             video_frame::Union::Av1s(av1s) => {
                 for f in av1s.frames.iter() {
                     self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
+                    if !self.as_mut().is_some_and(|x| x.write_video(f)) {
+                        bail!("recording muxer write failed");
+                    }
                 }
             }
             #[cfg(feature = "hwcodec")]
             video_frame::Union::H264s(h264s) => {
                 for f in h264s.frames.iter() {
                     self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
+                    if !self.as_mut().is_some_and(|x| x.write_video(f)) {
+                        bail!("recording muxer write failed");
+                    }
                 }
             }
             #[cfg(feature = "hwcodec")]
             video_frame::Union::H265s(h265s) => {
                 for f in h265s.frames.iter() {
                     self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
+                    if !self.as_mut().is_some_and(|x| x.write_video(f)) {
+                        bail!("recording muxer write failed");
+                    }
                 }
             }
             _ => bail!("unsupported frame type"),

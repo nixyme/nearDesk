@@ -24,13 +24,13 @@ pub fn hash_prefix(file: &mut File, length: u64) -> Result<Sha256, String> {
 // Check the opened handle as well as the path: swapping a symlink between canonicalize and
 // open must not turn a granted log directory into arbitrary read access.
 #[cfg(target_os = "linux")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
     let mut buffer = vec![0u8; 1024];
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
@@ -41,7 +41,7 @@ fn opened_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buffer = vec![0u16; 32768];

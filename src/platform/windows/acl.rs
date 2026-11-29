@@ -281,6 +281,22 @@ pub fn set_path_permission_for_portable_service_shmem_file(path: &Path) -> Resul
     set_path_permission_for_portable_service_shmem_impl(path, false)
 }
 
+pub(crate) fn set_path_permission_for_ssh_dir(path: &Path) -> ResultType<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        bail!("Expected an SSH configuration directory at '{}'", path.display());
+    }
+    apply_user_acl(path, ACE_FLAGS(OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0), false)
+}
+
+pub(crate) fn set_path_permission_for_ssh_file(path: &Path) -> ResultType<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        bail!("Expected an SSH configuration file at '{}'", path.display());
+    }
+    apply_user_acl(path, NO_INHERITANCE, false)
+}
+
 #[derive(Debug)]
 pub(super) struct LocalAllocGuard(*mut std::ffi::c_void);
 
@@ -410,21 +426,25 @@ fn set_path_permission_for_portable_service_shmem_impl(
         }
     }
 
+    let inheritance = if expect_dir {
+        ACE_FLAGS(OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0)
+    } else {
+        NO_INHERITANCE
+    };
+    apply_user_acl(path, inheritance, expect_dir)
+}
+
+fn apply_user_acl(path: &Path, inherit_flags: ACE_FLAGS, shared_parent: bool) -> ResultType<()> {
     let user_sid = current_process_user_sid_string()?;
     let local_system_sid = sid_string_to_local_alloc_guard("S-1-5-18")?;
     let administrators_sid = sid_string_to_local_alloc_guard("S-1-5-32-544")?;
     let current_user_sid = sid_string_to_local_alloc_guard(&user_sid)?;
-    let authenticated_users_sid = if expect_dir {
+    let authenticated_users_sid = if shared_parent {
         Some(sid_string_to_local_alloc_guard("S-1-5-11")?)
     } else {
         None
     };
 
-    let inherit_flags = if expect_dir {
-        ACE_FLAGS(OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0)
-    } else {
-        NO_INHERITANCE
-    };
     let mut entries = vec![
         make_sid_trustee_entry(
             local_system_sid.as_sid_ptr(),
@@ -656,6 +676,26 @@ mod tests {
             return false;
         }
         (control & SE_DACL_PROTECTED.0) != 0
+    }
+
+    #[test]
+    fn ssh_config_acl_survives_atomic_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        super::set_path_permission_for_ssh_dir(directory.path()).unwrap();
+        let config = directory.path().join("contacts.conf");
+        for contents in [b"first".as_slice(), b"second"] {
+            neardesk_update::atomic_write(&config, contents).unwrap();
+            let (dacl, _owner) = get_file_dacl(&config).unwrap();
+            let user = sid_string_to_local_alloc_guard(&current_process_user_sid_string().unwrap()).unwrap();
+            assert!(has_allow_ace_with_mask(dacl, user.as_sid_ptr(), FILE_ALL_ACCESS.0));
+            for sid in ["S-1-5-11", "S-1-1-0", "S-1-5-32-545"] {
+                let sid = sid_string_to_local_alloc_guard(sid).unwrap();
+                assert!(!has_any_allow_ace_for_sid(dacl, sid.as_sid_ptr()));
+            }
+        }
+        super::set_path_permission_for_ssh_file(&config).unwrap();
+        let (_, descriptor) = get_file_dacl(&config).unwrap();
+        assert!(is_dacl_protected(PSECURITY_DESCRIPTOR(descriptor.as_sid_ptr())));
     }
 
     #[test]

@@ -44,6 +44,26 @@ pub(super) fn managed_directory() -> ResultType<Option<PathBuf>> {
 }
 
 pub fn enter_operation() -> ResultType<Option<ActivityGuard>> {
+    enter(HostInstallation::enter_operation)
+}
+
+pub fn enter_session() -> ResultType<Option<ActivityGuard>> {
+    enter(HostInstallation::enter_session)
+}
+
+pub(crate) fn maintenance_requested() -> ResultType<bool> {
+    static MANAGED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let directory = match MANAGED.get() {
+        Some(directory) => directory,
+        None => match managed_directory()? {
+            Some(directory) => MANAGED.get_or_init(|| directory),
+            None => return Ok(false),
+        },
+    };
+    Ok(checked_path(directory, "request.json").map_err(|e| anyhow!("{e}"))?.try_exists()?)
+}
+
+fn enter(admit: fn(&HostInstallation) -> neardesk_update::Result<ActivityGuard>) -> ResultType<Option<ActivityGuard>> {
     managed_directory()?
         .map(|directory| {
             let root = directory
@@ -54,7 +74,7 @@ pub fn enter_operation() -> ResultType<Option<ActivityGuard>> {
                     if host.phase()?.is_none() {
                         return Err("managed installation has no verified baseline".into());
                     }
-                    host.enter_operation()
+                    admit(&host)
                 })
                 .map_err(|e| anyhow!("nearDesk is completing an update; reconnect shortly: {e}"))
         })
@@ -69,7 +89,7 @@ impl SessionActivity {
     pub fn enter(&self) -> ResultType<()> {
         let mut guard = self.0.lock().unwrap();
         if guard.is_none() {
-            *guard = enter_operation()?;
+            *guard = enter_session()?;
         }
         Ok(())
     }

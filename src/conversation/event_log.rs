@@ -39,7 +39,7 @@ use hbb_common::serde_json::{self, Value};
 use hbb_common::{bail, ResultType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -358,28 +358,7 @@ fn sort_events(events: &mut [Event]) {
 }
 
 fn fold_file(path: &std::path::Path) -> Vec<Event> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut order: Vec<Event> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        match serde_json::from_str::<Event>(&line) {
-            Ok(event) => {
-                if let Some(&slot) = index.get(&event.id) {
-                    order[slot] = event;
-                } else {
-                    index.insert(event.id.clone(), order.len());
-                    order.push(event);
-                }
-            }
-            Err(_) => {
-                // A torn last line from a crash mid-append is noise; the rest of the file is
-                // still a valid log.
-            }
-        }
-    }
-    order
+    super::fold_jsonl(path, |event: &Event| event.id.as_str()).unwrap_or_default()
 }
 
 fn trim(path: &std::path::Path) {

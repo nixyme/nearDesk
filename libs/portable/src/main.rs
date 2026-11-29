@@ -5,19 +5,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-use bin_reader::{normalize_path, BinaryReader};
+use bin_reader::BinaryReader;
 
 pub mod bin_reader;
 #[cfg(windows)]
 mod ui;
 
-#[cfg(windows)]
-const APP_METADATA: &[u8] = include_bytes!("../app_metadata.toml");
-#[cfg(not(windows))]
-const APP_METADATA: &[u8] = &[];
-const APP_METADATA_CONFIG: &str = "meta.toml";
-const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
-const META_LINE_PREFIX_FILE: &str = "file = ";
 const APP_PREFIX: &str = "rustdesk";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 #[cfg(windows)]
@@ -35,59 +28,6 @@ fn app_dir_name(exe: &str) -> String {
         .unwrap_or_else(|| APP_PREFIX.to_owned())
 }
 
-fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
-    let Ok(app_metadata) = std::str::from_utf8(APP_METADATA) else {
-        return true;
-    };
-    for line in app_metadata.lines() {
-        if line.starts_with(META_LINE_PREFIX_TIMESTAMP) {
-            if let Ok(stored_ts) = line.replace(META_LINE_PREFIX_TIMESTAMP, "").parse::<u64>() {
-                *ts = stored_ts;
-                break;
-            }
-        }
-    }
-    if *ts == 0 {
-        return true;
-    }
-
-    if let Ok(content) = std::fs::read_to_string(dir.join(APP_METADATA_CONFIG)) {
-        for line in content.lines() {
-            if line.starts_with(META_LINE_PREFIX_TIMESTAMP) {
-                if let Ok(stored_ts) = line.replace(META_LINE_PREFIX_TIMESTAMP, "").parse::<u64>() {
-                    return *ts == stored_ts;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
-    let meta_file = dir.join(APP_METADATA_CONFIG);
-    let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
-    for path in package_paths {
-        content.push_str(&format!("{}{}\n", META_LINE_PREFIX_FILE, path));
-    }
-    // Ignore is ok here
-    let _ = std::fs::write(meta_file, content);
-}
-
-fn previous_package_files(dir: &Path) -> Vec<String> {
-    let Ok(content) = std::fs::read_to_string(dir.join(APP_METADATA_CONFIG)) else {
-        return Vec::new();
-    };
-    content
-        .lines()
-        .filter_map(|line| line.strip_prefix(META_LINE_PREFIX_FILE))
-        .map(|path| path.trim().to_owned())
-        .collect()
-}
-
-// meta.toml is plain text in a user-writable directory, and it now drives deletion,
-// so the path is rebuilt from plain components rather than joined as written. A
-// prefix, root or parent component would otherwise escape the extraction directory:
-// Path::join replaces the base entirely when given an absolute path.
 fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     use std::path::Component;
     let mut path = dir.to_path_buf();
@@ -115,82 +55,37 @@ fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
-// A customer who drops a branding asset gets a package without it, and the file
-// would otherwise linger in an existing extraction and keep being used. The wipe
-// cannot cover this: it is keyed on the packer's build timestamp, which is now the
-// same for every customer of a release.
-fn remove_dropped_package_files_with<F>(
-    dir: &Path,
-    current: &[String],
-    mut remove_file: F,
-) -> Vec<String>
-where
-    F: FnMut(&Path) -> std::io::Result<()>,
-{
-    let keep: std::collections::HashSet<String> =
-        current.iter().map(|p| normalize_path(p)).collect();
-    let mut failed = Vec::new();
-    for previous in previous_package_files(dir) {
-        if keep.contains(&normalize_path(&previous)) {
-            continue;
-        }
-        let Some(path) = resolve_within(dir, &previous) else {
-            continue;
-        };
-        if path.is_file() {
-            println!("removing dropped {}", previous);
-            if let Err(error) = remove_file(&path) {
-                eprintln!("failed to remove dropped {}: {}", previous, error);
-                failed.push(previous);
-            }
-        }
+// Separate payloads cannot leave stale DLLs or branding in one another's runtime.
+fn setup(reader: &BinaryReader, base: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let mut identity = md5::Context::new();
+    for file in &reader.files {
+        identity.consume(file.path.as_bytes());
+        identity.consume([0]);
+        identity.consume(file.md5_code);
     }
-    failed
-}
-
-fn remove_dropped_package_files(dir: &Path, current: &[String]) -> Vec<String> {
-    remove_dropped_package_files_with(dir, current, |path| std::fs::remove_file(path))
-}
-
-fn setup(
-    reader: BinaryReader,
-    dir: Option<PathBuf>,
-    clear: bool,
-    _args: &Vec<String>,
-    _ui: &mut bool,
-) -> Option<PathBuf> {
-    let dir = if let Some(dir) = dir {
-        dir
-    } else {
-        // home dir
-        if let Some(dir) = dirs::data_local_dir() {
-            dir.join(app_dir_name(&reader.exe))
-        } else {
-            eprintln!("not found data local dir");
-            return None;
-        }
-    };
-
-    let mut ts = 0;
-    if clear || !is_timestamp_matches(&dir, &mut ts) {
-        #[cfg(windows)]
-        if _args.is_empty() {
-            *_ui = true;
-            ui::setup();
-        }
-        std::fs::remove_dir_all(&dir).ok();
+    let dir = base
+        .join(app_dir_name(&reader.exe))
+        .join("portable-runtime")
+        .join(format!("{:x}", identity.compute()));
+    let executable = resolve_within(&dir, &reader.exe)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid package executable path"))?;
+    if !reader
+        .files
+        .iter()
+        .any(|f| resolve_within(&dir, &f.path).as_ref() == Some(&executable))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "Package executable is missing",
+        ));
     }
-    let mut metadata_paths = reader.package_paths.clone();
-    metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
-    for file in reader.files.iter() {
-        file.write_to_file(&dir);
+    for file in &reader.files {
+        file.write_to_file(&dir)?;
     }
-    write_meta(&dir, ts, &metadata_paths);
     #[cfg(windows)]
     win::copy_runtime_broker(&dir);
-    #[cfg(linux)]
-    reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(executable)
 }
 
 fn use_null_stdio() -> bool {
@@ -227,7 +122,11 @@ fn is_windows_7() -> bool {
     false
 }
 
-fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> std::io::Result<i32> {
+    let wait = matches!(
+        args.first().map(String::as_str),
+        Some("--install" | "--silent-install")
+    );
     println!("executing {}", path.display());
     // setup env
     let exe = std::env::current_exe().unwrap_or_default();
@@ -254,65 +153,83 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     }
-    let _child = cmd.spawn();
-
+    let mut child = cmd.spawn()?;
     #[cfg(windows)]
     if _ui {
-        match _child {
-            Ok(child) => unsafe {
-                winapi::um::winuser::AllowSetForegroundWindow(child.id() as u32);
-            },
-            Err(e) => {
-                eprintln!("{:?}", e);
-            }
+        unsafe {
+            winapi::um::winuser::AllowSetForegroundWindow(child.id());
         }
+    }
+    if wait {
+        Ok(child.wait()?.code().unwrap_or(1))
+    } else {
+        Ok(0)
     }
 }
 
-fn main() -> Result<(), String> {
-    let mut args = Vec::new();
-    let mut arg_exe = Default::default();
-    let mut i = 0;
-    for arg in std::env::args() {
-        if i == 0 {
-            arg_exe = arg.clone();
-        } else {
-            args.push(arg);
-        }
-        i += 1;
-    }
-    let click_setup = args.is_empty() && arg_exe.to_lowercase().ends_with("install.exe");
-    #[cfg(windows)]
-    let quick_support = args.is_empty() && win::is_quick_support_exe(&arg_exe);
-    #[cfg(not(windows))]
-    let quick_support = false;
-
-    let mut ui = false;
+fn run() -> Result<i32, String> {
+    let mut args = std::env::args();
+    let wrapper = args.next().unwrap_or_default();
+    let mut args: Vec<_> = args.collect();
+    let click_setup = args.is_empty() && wrapper.to_lowercase().ends_with("install.exe");
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
-        reader,
-        None,
-        click_setup || args.contains(&"--silent-install".to_owned()),
-        &args,
-        &mut ui,
-    ) {
-        if click_setup {
-            // An installer installs. The interactive page asks for a click that
-            // an unattended (or headless) install cannot provide, and it leaves
-            // the machine half-installed when nobody answers. The page stays
-            // reachable by passing --install explicitly.
-            args = vec!["--silent-install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
-        }
-        execute(exe, args, ui);
+    let base = dirs::data_local_dir().ok_or("Cannot find local application data")?;
+    #[cfg(windows)]
+    if click_setup {
+        ui::setup();
     }
-    Ok(())
+    if click_setup {
+        args.push("--silent-install".to_owned());
+    } else if args.is_empty() {
+        #[cfg(windows)]
+        if win::is_quick_support_exe(&wrapper) {
+            args.push("--quick_support".to_owned());
+        }
+    }
+    // A silent installer only needs its payload until the child returns.
+    let temporary = if args.first().is_some_and(|arg| arg == "--silent-install") {
+        Some(
+            tempfile::Builder::new()
+                .prefix("neardesk-setup-")
+                .tempdir()
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let executable = setup(
+        &reader,
+        temporary.as_ref().map(|t| t.path()).unwrap_or(&base),
+    )
+    .map_err(|e| format!("Cannot extract installer: {e}"))?;
+    execute(executable, args, click_setup)
+        .map_err(|e| format!("Cannot start or wait for NearDesk: {e}"))
+}
+
+fn main() {
+    let code = run().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        #[cfg(windows)]
+        if std::env::args_os().len() == 1 {
+            let message: Vec<_> = error.encode_utf16().chain(Some(0)).collect();
+            let title: Vec<_> = "NearDesk".encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                winapi::um::winuser::MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    title.as_ptr(),
+                    winapi::um::winuser::MB_OK | winapi::um::winuser::MB_ICONERROR,
+                );
+            }
+        }
+        1
+    });
+    std::process::exit(code);
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+    use std::{fs, path::Path};
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
@@ -331,11 +248,10 @@ mod win {
                 }
             }
         }
-        let _allow_err = Command::new("taskkill")
-            .args(&["/F", "/IM", "RuntimeBroker_rustdesk.exe"])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .output();
-        let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
+        // Other clients may still own a running broker.
+        if let Err(error) = fs::copy(src, target_file) {
+            eprintln!("Cannot prepare optional privacy broker: {error}");
+        }
     }
 
     /// Check if the executable is a Quick Support version.
@@ -352,6 +268,28 @@ mod meta_tests {
     use super::*;
 
     #[test]
+    fn missing_child_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(execute(
+            dir.path().join("missing.exe"),
+            vec!["--silent-install".into()],
+            false
+        )
+        .is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_wrapper_returns_child_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fixture.cmd");
+        for code in [0, 37, 997] {
+            std::fs::write(&script, format!("@exit /b {code}\r\n")).unwrap();
+            assert_eq!(execute(script.clone(), vec!["--silent-install".into()], false).unwrap(), code);
+        }
+    }
+
+    #[test]
     fn resolve_within_rejects_paths_that_escape() {
         let base = Path::new("/base");
         assert_eq!(
@@ -362,7 +300,7 @@ mod meta_tests {
             resolve_within(base, ".\\data\\logo.png"),
             Some(base.join("data").join("logo.png"))
         );
-        // meta.toml is user-writable, so these must not reach remove_file.
+        // Invalid package paths must not be extracted.
         assert_eq!(resolve_within(base, "../../etc/passwd"), None);
         assert_eq!(resolve_within(base, "/etc/passwd"), None);
         assert_eq!(resolve_within(base, "C:\\Windows\\System32\\x.dll"), None);

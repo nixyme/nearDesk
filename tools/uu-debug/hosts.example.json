@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "download_root": "/tmp/uu-debug-downloads",
+  "hosts": {
+    "pc9950": {
+      "address": "127.0.0.1",
+      "port": 2222,
+      "user": "admin",
+      "identity_file": "C:/Users/Administrator/.ssh/uu_debug_ed25519",
+      "known_hosts_file": "C:/Users/Administrator/.ssh/uu_debug_known_hosts",
+      "host_key_alias": "uu-pc9950",
+      "wsl_distribution": "Ubuntu-24.04"
+    }
+  }
+}

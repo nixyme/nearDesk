@@ -39,7 +39,7 @@ pub struct Ingested {
 }
 
 /// Scans the configured inbox with this process's store.
-pub fn ingest_ready() -> crate::auto_update::Result<Ingested> {
+pub fn ingest_ready(rpc: &hbb_common::tokio::runtime::Runtime) -> crate::auto_update::Result<Ingested> {
     // The controller's authorization decides whether a push may be sent; this machine's own
     // automatic-update switch still decides whether an arriving one is consumed. Leaving it in the
     // inbox while disabled means turning the switch back on applies the release that already
@@ -48,9 +48,11 @@ pub fn ingest_ready() -> crate::auto_update::Result<Ingested> {
         return Ok(Ingested::default());
     }
     let store = super::open_store()?;
-    // A follower process has no write lease; the writer's scan is the one that counts.
+    // The user cannot write the managed store, and the service cannot discover a
+    // user's inbox through its own Config path. Move bounded bytes through authenticated
+    // local IPC; only the service verifies and stages into its protected store.
     if !store.is_writer() {
-        return Ok(Ingested::default());
+        return super::forwarded::ingest(&inbox_dir(), &store, rpc);
     }
     ingest_from(&inbox_dir(), &store)
 }
@@ -81,6 +83,9 @@ fn ingest_with(
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.file_type().map_or(false, |t| t.is_dir()))
             .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            // Verdicts are evidence, not new arrivals. On Windows the bucket names are
+            // case-insensitive too; rescanning them would move a bucket inside itself.
+            .filter(|name| !name.eq_ignore_ascii_case(ACCEPTED) && !name.eq_ignore_ascii_case(REJECTED))
             .collect(),
         // No inbox means nothing was pushed. Creating it here would turn a read path into a write.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(outcome),
@@ -132,6 +137,7 @@ fn ingest_with(
             Ok(release) => {
                 let version = release.manifest().version.clone();
                 super::record_download(&release);
+                super::notify_staged();
                 retire(root, &path, ACCEPTED, "staged")?;
                 // Staging already succeeded and is durable; a failure to offer it for activation
                 // must not turn the whole scan (or the arrival) into a failure.
@@ -163,7 +169,7 @@ fn ingest_with(
 /// Out of the inbox matters: a directory left in place would be re-judged on every scan, and a
 /// release that failed verification would keep a warning every local cadence. The bucket records
 /// why it was retired, so a person can still see what arrived.
-fn retire(root: &Path, path: &Path, verdict: &str, reason: &str) -> crate::auto_update::Result<()> {
+pub(super) fn retire(root: &Path, path: &Path, verdict: &str, reason: &str) -> crate::auto_update::Result<()> {
     let bucket = root.join(verdict);
     fs::create_dir_all(&bucket)?;
     let name = path
@@ -185,7 +191,7 @@ fn retire(root: &Path, path: &Path, verdict: &str, reason: &str) -> crate::auto_
 
 /// The signal for one judged directory: an event in the task-30 conversation log, never a new
 /// channel. Who wrote the release is not claimed here — the signature already decided that.
-fn signal_event(
+pub(super) fn signal_event(
     kind: &str,
     name: &str,
     release: Option<(u64, String)>,
@@ -286,6 +292,28 @@ mod tests {
         assert_eq!(events[0].kind, "blocked");
         assert_eq!(events[0].step.as_deref(), Some("update-arrival"));
         assert!(!events[0].message.is_empty(), "the signal says why");
+    }
+
+    #[test]
+    fn repeated_scans_preserve_verdicts_and_consume_later_arrivals() {
+        let scratch = Scratch::new("repeat");
+        let store = scratch.store();
+        let inbox = scratch.inbox();
+        let accepted = inbox.join(ACCEPTED).join("old-release");
+        fs::create_dir_all(&accepted).unwrap();
+        fs::write(accepted.join("verdict.txt"), "staged").unwrap();
+        let mut events = Vec::new();
+        for name in ["broken-first", "release-later"] {
+            fs::create_dir_all(inbox.join(name)).unwrap();
+            let outcome = ingest_with(&inbox, &store, &mut |event| events.push(event)).unwrap();
+            assert_eq!(outcome.rejected, vec![name.to_owned()]);
+            assert!(outcome.accepted.is_empty());
+            assert!(inbox.join(REJECTED).join(name).join("verdict.txt").is_file());
+            assert_eq!(ingest_with(&inbox, &store, &mut |event| events.push(event)).unwrap(), Ingested::default());
+            assert_eq!(fs::read_to_string(accepted.join("verdict.txt")).unwrap(), "staged");
+        }
+        assert_eq!(events.len(), 2, "retired releases must not emit duplicate signals");
+        assert!(!inbox.join(REJECTED).join(ACCEPTED).exists());
     }
 
     #[test]

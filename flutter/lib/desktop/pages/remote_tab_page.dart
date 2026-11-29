@@ -103,6 +103,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           display: display,
           displays: displays?.cast<int>(),
           password: params['password'],
+          pairingPassword: params['pairingPassword'],
           toolbarState: ToolbarState(),
           tabController: tabController,
           switchUuid: params['switch_uuid'],
@@ -148,7 +149,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             const AddButton(),
           ],
         ),
-        selectedBorderColor: MyTheme.accent,
+        selectedBorderColor: Theme.of(context).colorScheme.primary,
         pageViewBuilder: (_) => Container(
           color: kColorCanvas,
           child: RemoteTabView(controller: tabController),
@@ -432,7 +433,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
     debugPrint(
-        "[Remote Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        "[Remote Page] call ${call.method} from window $fromWindowId");
 
     dynamic returnValue;
     // for simplify, just replace connectionId
@@ -480,6 +481,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           display: display,
           displays: displays?.cast<int>(),
           password: args['password'],
+          pairingPassword: args['pairingPassword'],
           toolbarState: ToolbarState(),
           tabController: tabController,
           switchUuid: switchUuid,
@@ -493,6 +495,23 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       tabController.clear();
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
+    } else if (call.method == 'pair-contact-password') {
+      final args = call.arguments as Map;
+      final page = tabController.state.value.tabs
+          .where((tab) => tab.key == args['id'])
+          .map((tab) => tab.page)
+          .whereType<RemotePage>()
+          .firstOrNull;
+      if (page == null || args['password'] is! String) {
+        throw StateError('联系人窗口已关闭');
+      }
+      final ffi = page.ffi;
+      final password = args['password'] as String;
+      if (bind.sessionGetCommonSync(sessionId: ffi.sessionId,
+              key: 'pair-contact-password', param: password) != 'true') {
+        throw StateError('联系人窗口已关闭');
+      }
+      returnValue = 'next-login';
     } else if (call.method == kWindowEventActiveSession) {
       final jumpOk = tabController.jumpToByKey(call.arguments);
       if (jumpOk) {

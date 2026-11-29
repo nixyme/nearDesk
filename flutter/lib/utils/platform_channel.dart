@@ -16,6 +16,16 @@ class RdPlatformChannel {
   final MethodChannel _hostMethodChannel =
       MethodChannel("org.rustdesk.rustdesk/host");
 
+  void listenForTrayExit(Future<void> Function() close) {
+    _hostMethodChannel.setMethodCallHandler((call) async {
+      if (call.method == 'exitApplication') {
+        await close();
+        return;
+      }
+      throw MissingPluginException(call.method);
+    });
+  }
+
   /// Bump the position of the mouse cursor, if applicable
   Future<bool> bumpMouse({required int dx, required int dy}) async {
     // No debug output; this call is too chatty.

@@ -27,9 +27,10 @@ package() {
   fi
   mkdir -p "${pkgdir}/usr/bin"
   pushd ${pkgdir} && ln -s /usr/share/rustdesk/rustdesk usr/bin/rustdesk && popd
-  install -Dm 644 $HBB/res/rustdesk.service -t "${pkgdir}/usr/share/rustdesk/files"
-  install -Dm 644 $HBB/res/rustdesk.desktop -t "${pkgdir}/usr/share/rustdesk/files"
-  install -Dm 644 $HBB/res/rustdesk-link.desktop -t "${pkgdir}/usr/share/rustdesk/files"
+  install -Dm 755 "$HBB/res/linux-service-lifecycle" "${pkgdir}/usr/share/rustdesk/files/linux-service-lifecycle"
+  install -Dm 644 "$HBB/res/rustdesk.service" "${pkgdir}/usr/lib/systemd/system/rustdesk.service"
+  install -Dm 644 "$HBB/res/rustdesk.desktop" "${pkgdir}/usr/share/rustdesk/files/rustdesk.desktop"
+  install -Dm 644 "$HBB/res/rustdesk-link.desktop" "${pkgdir}/usr/share/rustdesk/files/rustdesk-link.desktop"
   install -Dm 644 $HBB/res/128x128@2x.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/rustdesk.png"
   install -Dm 644 $HBB/res/scalable.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg"
 }

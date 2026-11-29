@@ -1,10 +1,10 @@
 use neardesk_update::{
-    atomic_write, checked_path, ComponentKind, HostInstallation, HostRequest, Lease, ManagedHost,
-    Result, VerifiedRelease,
+    atomic_write, checked_path, ComponentKind, HostInstallation, HostPhase, HostRequest, Lease, ManagedHost,
+    Result, Store, VerifiedRelease,
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -16,7 +16,7 @@ pub struct InstalledHost {
     pub can_rollback: bool,
 }
 
-fn installation() -> Result<Option<(HostInstallation, ManagedHost, PathBuf)>> {
+pub(super) fn installation() -> Result<Option<(HostInstallation, ManagedHost, PathBuf)>> {
     let Some(state) = super::activity::managed_directory().map_err(|error| error.to_string())?
     else {
         return Ok(None);
@@ -51,6 +51,40 @@ pub fn installed() -> Result<Option<InstalledHost>> {
     }))
 }
 
+/// Capture the managed release this process actually started from. The install directory
+/// can be replaced while an older user process is still exiting; rereading it later must
+/// never relabel that process as the new version.
+pub(super) fn running_release() -> Result<Option<serde_json::Value>> {
+    static RUNNING: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+    if let Some(release) = RUNNING.get() {
+        return Ok(release.clone());
+    }
+    let release = match installation()? {
+        Some((host, _, _)) => host.installed_release()?.and_then(|release| {
+            let manifest = release.manifest();
+            let component = manifest.components.first()?;
+            (component.version == super::HOST_VERSION).then(|| serde_json::json!({
+                "sequence": manifest.sequence,
+                "version": manifest.version,
+                "component_version": component.version,
+                "digest": release.digest(),
+            }))
+        }),
+        None => None,
+    };
+    // Startup may precede the helper's health commit. Retry an absent/mismatched
+    // release on the next cadence, but never relabel a successfully captured one.
+    if release.is_none() {
+        return Ok(None);
+    }
+    Ok(RUNNING.get_or_init(|| release).clone())
+}
+
+pub(super) fn quarantined(release: &VerifiedRelease) -> Result<bool> {
+    let Some((host, _, _)) = installation()? else { return Ok(false) };
+    host.quarantines_candidate(release)
+}
+
 pub fn supports(release: &VerifiedRelease) -> Result<bool> {
     let components = &release.manifest().components;
     if components.len() != 1
@@ -80,11 +114,24 @@ pub fn requested() -> Result<bool> {
 }
 
 fn action_result() -> Result<Option<serde_json::Value>> {
-    use std::io::Read;
     let Some((host, _, _)) = installation()? else {
         return Ok(None);
     };
-    let path = checked_path(host.activity_directory(), "result.json")?;
+    read_record(&checked_path(host.activity_directory(), "result.json")?)
+}
+
+pub(super) fn pending_request() -> Result<Option<HostRequest>> {
+    let Some((host, _, _)) = installation()? else { return Ok(None) };
+    read_record(&checked_path(host.activity_directory(), "request.json")?)
+}
+
+pub(super) fn switching_files() -> Result<bool> {
+    let Some((host, _, _)) = installation()? else { return Ok(false) };
+    Ok(matches!(host.phase()?, Some(HostPhase::Prepared | HostPhase::Applying | HostPhase::AwaitingHealth)))
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    use std::io::Read;
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -93,7 +140,7 @@ fn action_result() -> Result<Option<serde_json::Value>> {
     let mut bytes = Vec::new();
     file.take(8193).read_to_end(&mut bytes)?;
     if bytes.len() > 8192 {
-        return Err("host result exceeds size limit".into());
+        return Err("host update record exceeds size limit".into());
     }
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
@@ -115,34 +162,80 @@ pub fn queue(request: HostRequest) -> Result<()> {
     if !crate::is_server() {
         return Err("only the managed service can request host replacement".into());
     }
-    let (host, _, root) = installation()?.ok_or("host update support is not installed")?;
+    let (host, config, root) = installation()?.ok_or("host update support is not installed")?;
     let state = host.activity_directory();
     let helper = checked_path(state, "host-helper.exe")?;
     if !helper.is_file() {
         return Err("independent host recovery program is missing".into());
     }
+    let request_path = checked_path(state, "request.json")?;
     let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
-    if checked_path(state, "request.json")?.exists() {
-        return Err(
-            "a host update request is already waiting for the installation to become idle".into(),
-        );
+    if let Some(pending) = read_record::<HostRequest>(&request_path)? {
+        if matches!((&request, pending), (HostRequest::Apply { digest }, HostRequest::Apply { digest: old }) if digest == &old) {
+            drop(owner);
+            return start_worker(&root, state, &config);
+        }
+        return Err("a different host update request is already pending".into());
+    }
+    // The selection UI releases the store before requesting the installation lease.
+    // Pin the selected candidate again until the accepted request is on disk.
+    let downloads = Store::open(&checked_path(state, "downloads")?)?;
+    if let HostRequest::Apply { digest } = &request {
+        let staged = downloads.staged()?.filter(|item| item.digest == *digest)
+            .ok_or("downloaded version changed; review the new update before applying")?;
+        if host.quarantines_candidate(&super::local_release(&downloads, &staged)?)? {
+            return Err("this host release was rolled back; a newer signed publication is required".into());
+        }
     }
     atomic_write(
         &checked_path(state, "result.json")?,
-        b"{\"state\":\"queued\",\"error\":null}",
+        &serde_json::to_vec(&serde_json::json!({"state":"queued","error":null,
+            "digest": match &request { HostRequest::Apply { digest } | HostRequest::Rollback { digest } => digest }}))?,
     )?;
     atomic_write(
-        &checked_path(state, "request.json")?,
+        &request_path,
         &serde_json::to_vec(&request)?,
     )?;
+    drop(downloads);
+    drop(owner);
+    start_worker(&root, state, &config)
+}
+
+/// Waking an existing request never edits it. Before preparation the worker can select
+/// a newer verified stage. A reader can still wake it while it holds the store lease.
+pub(super) fn wake_pending_apply(digest: &str) -> Result<bool> {
+    let Some((host, config, root)) = installation()? else { return Ok(false) };
+    if !crate::is_server() { return Ok(false); }
+    let state = host.activity_directory();
+    let Some(HostRequest::Apply { digest: queued }) = read_record(&checked_path(state, "request.json")?)? else {
+        return Ok(false);
+    };
+    if queued != digest {
+        let downloads = Store::view(&checked_path(state, "downloads")?)?;
+        if !matches!(host.phase()?, Some(HostPhase::Committed | HostPhase::RolledBack))
+            || !downloads.staged()?.is_some_and(|stage| stage.digest == digest) {
+            return Ok(false);
+        }
+    }
+    start_worker(&root, state, &config)?;
+    Ok(true)
+}
+
+fn start_worker(root: &Path, state: &Path, config: &ManagedHost) -> Result<()> {
+    #[cfg(windows)]
+    if config.service == "NearDesk" {
+        // A session server can run as the interactive account. The installation's
+        // registered task owns service restarts and cross-session process handles.
+        return neardesk_update::start_recovery_task();
+    }
+    #[cfg(not(windows))]
+    let _ = config;
     let output = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(checked_path(state, "helper.log")?)?;
-    // The registered recovery task also retries an interrupted accepted request. Launching
-    // this protected helper immediately avoids waiting for that periodic recovery tick.
-    drop(owner);
-    Command::new(helper)
+    // Independently named installations use their own enrolled helper.
+    Command::new(checked_path(state, "host-helper.exe")?)
         .arg("--run")
         .arg(root)
         .stdin(Stdio::null())
@@ -163,6 +256,13 @@ pub(super) fn refresh_recovery_helper() -> Result<()> {
     let Some((host, _, root)) = installation()? else { return Ok(()) };
     let state = host.activity_directory();
     let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
+    // The external installer may already have installed the next signed helper.
+    // Keep it in place until the queued transaction commits or rolls back.
+    if checked_path(state, "request.json")?.try_exists()?
+        || !matches!(host.phase()?, Some(neardesk_update::HostPhase::Committed | neardesk_update::HostPhase::RolledBack))
+    {
+        return Ok(());
+    }
     let release = host.installed_release()?.ok_or("no committed helper baseline")?;
     let entry = release.manifest().components[0].files.iter()
         .find(|entry| entry.path == "neardesk-update-host.exe")

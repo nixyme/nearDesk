@@ -729,6 +729,7 @@ pub struct TerminalSession {
     writer_thread: Option<thread::JoinHandle<()>>,
     output_buffer: OutputBuffer,
     title: String,
+    launch_profile: String,
     pid: u32,
     rows: u16,
     cols: u16,
@@ -758,6 +759,7 @@ impl TerminalSession {
             writer_thread: None,
             output_buffer: OutputBuffer::new(),
             title: format!("Terminal {}", terminal_id),
+            launch_profile: String::new(),
             pid: 0,
             rows,
             cols,
@@ -1044,6 +1046,8 @@ impl TerminalServiceProxy {
         open: &OpenTerminal,
     ) -> Result<Option<TerminalResponse>> {
         let mut response = TerminalResponse::new();
+        let profile = super::terminal_profile::validate_open(open)
+            .map_err(|error| anyhow!("{error}"))?;
 
         // When the client requests a terminal_id that doesn't exist but there are
         // surviving persistent sessions, remap the lowest-ID session to the requested
@@ -1056,6 +1060,7 @@ impl TerminalServiceProxy {
         // needs_session_sync is cleared afterward. Remaining sessions are communicated
         // back via `persistent_sessions` with their original server-side IDs.
         if !service.sessions.contains_key(&open.terminal_id)
+            && profile.is_empty()
             && service.needs_session_sync
             && !service.sessions.is_empty()
         {
@@ -1075,6 +1080,9 @@ impl TerminalServiceProxy {
         if let Some(session_arc) = service.sessions.get(&open.terminal_id) {
             // Reconnect to existing terminal
             let mut session = session_arc.lock().unwrap();
+            if !profile.is_empty() && profile != session.launch_profile {
+                return Err(anyhow!("This terminal already uses a different environment; open a new tab"));
+            }
             // Directly enter Active state with pending replay for immediate streaming.
             // The replay combines output_buffer history and the channel backlog that was
             // already pending at reconnect time so the client can suppress stale xterm
@@ -1160,6 +1168,8 @@ impl TerminalServiceProxy {
         );
         let mut session =
             TerminalSession::new(open.terminal_id, open.rows as u16, open.cols as u16);
+        session.launch_profile = super::terminal_profile::normalize(&open.profile)
+            .map_err(|error| anyhow!("{error}"))?;
 
         let pty_size = PtySize {
             rows: open.rows as u16,
@@ -1180,7 +1190,12 @@ impl TerminalServiceProxy {
         let mut cmd = CommandBuilder::new(&shell);
 
         #[cfg(target_os = "windows")]
-        configure_utf8_shell_command(&shell, &mut cmd);
+        if let Some(profile_command) = super::terminal_profile::command(&open.profile)
+            .map_err(|error| anyhow!("{error}"))? {
+            cmd = profile_command;
+        } else {
+            configure_utf8_shell_command(&shell, &mut cmd);
+        }
 
         // macOS-specific terminal configuration
         // 1. Use login shell (-l) to load user's shell profile (~/.zprofile, ~/.bash_profile)
@@ -1381,6 +1396,8 @@ impl TerminalServiceProxy {
 
         let mut session =
             TerminalSession::new(open.terminal_id, open.rows as u16, open.cols as u16);
+        session.launch_profile = super::terminal_profile::normalize(&open.profile)
+            .map_err(|error| anyhow!("{error}"))?;
 
         // Generate unique pipe names for this terminal
         let pipe_id = uuid::Uuid::new_v4();
@@ -1421,6 +1438,7 @@ impl TerminalServiceProxy {
             open.terminal_id,
             open.rows as u16,
             open.cols as u16,
+            &open.profile,
         )?;
 
         // Use HelperProcessGuard for RAII cleanup - terminates process on error
@@ -2080,6 +2098,34 @@ impl TerminalServiceProxy {
 #[cfg(test)]
 mod tests {
     use super::{find_utf8_split_point, OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES};
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_profiles_reconnect_only_to_the_matching_environment() {
+        use super::{PersistentTerminalService, TerminalServiceProxy, TerminalSession};
+        use base::message_proto::OpenTerminal;
+        use std::sync::{Arc, Mutex};
+
+        let profile = crate::server::terminal_profile::normalize(r#"{"kind":"wsl"}"#).unwrap();
+        let mut session = TerminalSession::new(7, 24, 80);
+        session.launch_profile = profile.clone();
+        let mut service = PersistentTerminalService::new("profile-test".into(), true, false);
+        service.sessions.insert(7, Arc::new(Mutex::new(session)));
+        let proxy = TerminalServiceProxy::new("profile-test".into(), Some(true), None);
+        let mut open = OpenTerminal { terminal_id: 7, rows: 24, cols: 80,
+            profile, ..Default::default() };
+        assert!(proxy.handle_open(&mut service, &open).is_ok());
+        open.profile = r#"{"kind":"windows-ssh","user":"admin"}"#.into();
+        let error = proxy.handle_open(&mut service, &open).unwrap_err();
+        assert!(error.to_string().contains("different environment"));
+        // Unprofiled restoration retains existing persistent-session behavior.
+        open.profile.clear();
+        service.needs_session_sync = true;
+        open.terminal_id = 1;
+        assert!(proxy.handle_open(&mut service, &open).is_ok());
+        assert!(service.sessions.contains_key(&1));
+        assert!(!service.sessions.contains_key(&7));
+    }
 
     #[test]
     fn utf8_split_point_returns_full_len_for_complete_input() {

@@ -207,6 +207,10 @@ pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
 }
 
 async fn test_target(target: &str) -> ResultType<SocketAddr> {
+    // A numeric UDP endpoint already fixes both the address and the socket family.
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
     if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
         if let Ok(addr) = s.peer_addr() {
             return Ok(addr);
@@ -287,6 +291,25 @@ mod tests {
     use std::net::ToSocketAddrs;
 
     use super::*;
+
+    #[tokio::test]
+    async fn numeric_udp_targets_send_without_opening_a_tcp_connection() {
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let receiver = UdpSocket::bind(local).await.unwrap();
+            let endpoint = receiver.local_addr().unwrap();
+            let tcp = std::net::TcpListener::bind(endpoint).unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            let (sender, peer) = new_direct_udp_for(&endpoint.to_string()).await.unwrap();
+            assert_eq!(peer, endpoint);
+            sender.send_to(b"udp", peer).await.unwrap();
+            let mut bytes = [0; 3];
+            let (len, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(1), receiver.recv_from(&mut bytes),
+            ).await.unwrap().unwrap();
+            assert_eq!(&bytes[..len], b"udp");
+            assert_eq!(tcp.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
 
     #[test]
     fn test_prefer_ipv6() {

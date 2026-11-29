@@ -12,17 +12,17 @@
 //! session keys. RustDesk's own session authentication (`secure_connection`) still runs on top, so
 //! this adds a transport rather than replacing the layer that decides *who* the peer is.
 //!
-//! # The fixed-port convention, and why it is not optional
+//! # Fixed-port and rendezvous UDP paths
 //!
 //! Both ends must be able to send *first*. A path through a NAT exists only after this end has sent
 //! something out through it, so an end that can only listen is unreachable no matter how well the
 //! other end punches — the engine's `accept_with_probe` documents the measurement (a sniffer saw
 //! zero packets while the far end transmitted hard for twenty seconds). The rendezvous tells each
 //! side the other's public *IP*, but not the source port of the other's nearlink socket, and there
-//! is no field in the punch message to carry it. So the port is a convention: both sides bind
-//! [`port`], and each probes `<peer public IP>:<that port>`. That is also why a fixed port is a
-//! real cost — two simultaneous sessions on one machine cannot both use it — and it is accepted
-//! here as the price of the first version working at all.
+//! is no dedicated mapping field. The fixed-port arm probes the configured destination. If another
+//! session holds the caller's usual source port, a reachable listener can reply to its new source.
+//! On a confirmed rendezvous UDP path, capable peers can also run NearLink on the socket that opened
+//! the mapping. Older peers continue on KCP. See [`mapped_udp`].
 //!
 //! # Switches
 //!
@@ -51,8 +51,10 @@
 //! it may use direct WebRTC without a session relay.
 
 mod device_identity;
+mod fixed_port;
+pub(crate) mod mapped_udp;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,7 +62,7 @@ use std::time::{Duration, Instant};
 use hbb_common::{anyhow::anyhow, log, ResultType};
 use hbb_common::nearlink_engine::{Identity, Link};
 
-/// The port both ends bind unless `NEARDESK_NEARLINK_PORT` says otherwise.
+/// The default listener port and preferred source port for outgoing sessions.
 ///
 /// 21520 is unassigned and outside every range the OS picks from for ephemeral ports on the
 /// platforms this ships on, which matters: a fixed port that collides with the ephemeral range
@@ -135,7 +137,7 @@ pub fn mode() -> Mode {
     }
 }
 
-/// The port both ends bind, and the port each dials on the other.
+/// The configured listener port and preferred source port for outgoing sessions.
 pub fn port() -> u16 {
     std::env::var("NEARDESK_NEARLINK_PORT")
         .ok()
@@ -167,7 +169,7 @@ pub fn candidates(peer_v4: Option<SocketAddr>, peer_v6: Option<SocketAddr>) -> V
     let port = port();
     let mut out = Vec::new();
     let mut push = |ip: IpAddr| {
-        if ip.is_unspecified() {
+        if !crate::connection_policy::usable_direct_ip(ip) {
             return;
         }
         let addr = SocketAddr::new(ip, port);
@@ -186,93 +188,67 @@ pub fn candidates(peer_v4: Option<SocketAddr>, peer_v6: Option<SocketAddr>) -> V
     out
 }
 
-/// Binds a socket for talking to `peer`, on the conventional port and in the peer's family.
-///
-/// The v6 socket is made v6-only: its v4 counterpart is bound separately, and on Windows a
-/// dual-stack `[::]` bind would take the v4 port too, making the second bind fail with an error
-/// that reads as "port in use by someone else". `std` cannot ask for v6-only (`set_only_v6` is
-/// unstable), so the v6 socket is built through `socket2`.
-fn bind_for(peer: &SocketAddr) -> ResultType<UdpSocket> {
-    let port = port();
-    let socket = match peer {
-        SocketAddr::V4(_) => UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
-        SocketAddr::V6(_) => {
-            let unbound = hbb_common::socket2::Socket::new(
-                hbb_common::socket2::Domain::ipv6(),
-                hbb_common::socket2::Type::dgram(),
-                Some(hbb_common::socket2::Protocol::udp()),
-            )?;
-            unbound.set_only_v6(true)?;
-            unbound.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())?;
-            Ok(unbound.into_udp_socket())
-        }
+/// Cancels all blocking socket workers when the async dial loses the transport race.
+struct StopDial(Arc<AtomicBool>);
+
+impl Drop for StopDial {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
-    .map_err(|e| {
-        anyhow!(
-            "cannot bind UDP port {port} for the nearLink transport: {e}. \
-             Another nearDesk session on this machine is probably using it; \
-             set NEARDESK_NEARLINK_PORT to move both ends."
-        )
-    })?;
-    Ok(socket)
 }
 
-/// Dials a peer over nearlink, one thread per candidate, first link wins.
-///
-/// Blocking, and the caller is an async context: this is called through `spawn_blocking`, because
-/// the engine is a blocking API on purpose (its socket is a plain `UdpSocket`, and a sync engine is
-/// one a plugin author can reason about).
-pub fn dial_blocking(
+pub async fn dial(candidates: Vec<SocketAddr>, expected_peer: Vec<u8>, budget: Duration) -> ResultType<Link> {
+    let identity = identity()?;
+    let started = Instant::now();
+    let stop = StopDial(Arc::new(AtomicBool::new(false)));
+    let worker_stop = stop.0.clone();
+    let result = hbb_common::tokio::task::spawn_blocking(move || {
+        let result = dial_blocking(&candidates, &identity, Some(&expected_peer), budget, worker_stop);
+        (candidates, result)
+    }).await?;
+    // A dropped future never records a spurious network failure for a losing candidate.
+    let (candidates, link) = result;
+    base::dial_record::record_dial(&candidates, link.is_ok(), started.elapsed());
+    link
+}
+
+fn dial_blocking(
     candidates: &[SocketAddr],
     identity: &Identity,
     expected_peer: Option<&[u8]>,
     budget: Duration,
+    stop: Arc<AtomicBool>,
 ) -> ResultType<Link> {
-    let started = std::time::Instant::now();
-    let result = dial_blocking_inner(candidates, identity, expected_peer, budget);
-    base::dial_record::record_dial(candidates, result.is_ok(), started.elapsed());
-    result
-}
-
-fn dial_blocking_inner(
-    candidates: &[SocketAddr],
-    identity: &Identity,
-    expected_peer: Option<&[u8]>,
-    budget: Duration,
-) -> ResultType<Link> {
+    let _stop_workers = StopDial(stop.clone());
     if candidates.is_empty() {
         return Err(anyhow!("no nearLink candidate addresses"));
     }
     let (tx, rx) = std::sync::mpsc::channel::<ResultType<Link>>();
-    let stop = Arc::new(AtomicBool::new(false));
     // Task 23 ②: the strategy layer's `punch_interval_ms` decides this attempt's probe cadence.
     // Read here, per attempt, so an adaptation an agent wrote while the product runs applies to the
     // next dial instead of the next restart.
     let punch_interval = base::nearlink_policy::punch_interval();
     log::info!("nearLink: dialling with the strategy layer's punch cadence {punch_interval:?}");
     let mut started = 0;
+    let mut bind_errors = Vec::new();
     for candidate in candidates {
-        let socket = match bind_for(candidate) {
+        let socket = match fixed_port::bind_caller(candidate, port()) {
             Ok(s) => s,
             Err(e) => {
                 // One family failing to bind (no IPv6 on this host, most often) must not cancel the
                 // attempt in the other family, which is the one that will work.
                 log::debug!("nearLink: skipping {candidate}: {e}");
+                bind_errors.push(format!("{candidate}: {e}"));
                 continue;
             }
         };
         let (candidate, identity) = (*candidate, identity.clone());
         let (tx, stop) = (tx.clone(), stop.clone());
         std::thread::spawn(move || {
-            let result =
-                Link::connect_with_cadence(socket, candidate, &identity, budget, punch_interval)
-                    .map_err(|e| anyhow!("{candidate}: {e}"));
-            // The winner sets the flag; a loser is not interrupted mid-handshake (the engine has no
-            // cancellation, and cutting a socket mid-handshake is exactly the failure its comments
-            // warn about), it just runs out its own budget and reports into a channel nobody reads.
-            if result.is_ok() {
-                stop.store(true, Ordering::SeqCst);
-            }
+            let result = Link::connect_with_cadence_until(
+                socket, candidate, &identity, budget, punch_interval,
+                &|| stop.load(Ordering::Acquire),
+            ).map_err(|e| anyhow!("{candidate}: {e}"));
             let _ = tx.send(result);
         });
         started += 1;
@@ -280,7 +256,8 @@ fn dial_blocking_inner(
     drop(tx);
     if started == 0 {
         return Err(anyhow!(
-            "cannot bind the nearLink port in any candidate's address family"
+            "cannot bind the nearLink port in any candidate's address family: {}",
+            bind_errors.join(", ")
         ));
     }
 
@@ -349,13 +326,13 @@ pub fn accept_blocking(
             .filter(|a| family_of(a) == family)
             .copied()
             .collect();
-        let socket = match bind_for(&probe.first().copied().unwrap_or_else(|| {
+        let socket = match fixed_port::bind(&probe.first().copied().unwrap_or_else(|| {
             if family == 6 {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port())
             } else {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port())
             }
-        })) {
+        }), port()) {
             Ok(s) => s,
             Err(e) => {
                 log::debug!("nearLink: not listening on the {family} family: {e}");
@@ -479,6 +456,7 @@ pub fn blocked_by_policy(force_relay: bool, is_proxy: bool) -> Option<&'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
 
     #[test]
     fn a_rustdesk_seed_and_its_public_key_make_the_same_nearlink_identity() {
@@ -668,7 +646,7 @@ mod tests {
             });
             let identity = Identity::generate();
             assert!(
-                dial_blocking(&[peer], &identity, None, budget).is_err(),
+                dial_blocking(&[peer], &identity, None, budget, Arc::new(AtomicBool::new(false))).is_err(),
                 "a peer that never answers cannot produce a link"
             );
             stop.store(true, Ordering::SeqCst);

@@ -12,7 +12,6 @@ use std::{
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rand::Rng;
-use regex::Regex;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
@@ -20,6 +19,7 @@ use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
 
 mod permanent_password;
+mod peer_password;
 
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
@@ -1740,41 +1740,66 @@ impl PeerConfig {
         self.store_(id);
     }
 
+    /// Only an explicit user choice, confirmed by successful login or Forget, calls this.
+    pub fn store_password_choice(&self, id: &str) {
+        let _lock = CONFIG.read().unwrap();
+        self.store_peer(id, peer_password::Change::Credential);
+    }
+
+    /// An explicit preference toggle retains the current credential under the same lock.
+    pub fn store_remember_preference(&self, id: &str) {
+        let _lock = CONFIG.read().unwrap();
+        self.store_peer(id, peer_password::Change::Preference);
+    }
+
+    pub fn password_revision(&self) -> Option<&str> {
+        self.options.get(peer_password::REVISION).map(String::as_str)
+    }
+
+    pub fn store_verified_password(&self, id: &str) -> bool {
+        let _lock = CONFIG.read().unwrap();
+        self.store_peer(id, peer_password::Change::Confirmed)
+    }
+
     fn store_(&self, id: &str) {
+        self.store_peer(id, peer_password::Change::Metadata);
+    }
+
+    fn store_peer(&self, id: &str, change: peer_password::Change) -> bool {
         let mut config = self.clone();
-        config.password =
-            encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         for opt in ["rdp_password", "os-username", "os-password"] {
             if let Some(v) = config.options.get_mut(opt) {
                 *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
             }
         }
-        if let Err(err) = store_path(Self::path(id), config) {
-            log::error!("Failed to store config: {}", err);
+        match peer_password::store(&Self::path(id), config, change) {
+            Ok(accepted) => {
+                NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+                accepted
+            }
+            Err(err) => {
+                log::error!("Failed to store peer configuration: {}", err);
+                false
+            }
         }
-        NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
 
     pub fn remove(id: &str) {
         fs::remove_file(Self::path(id)).ok();
     }
 
-    fn path(id: &str) -> PathBuf {
-        //If the id contains invalid chars, encode it
-        let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
-        let path: PathBuf;
-        if let Ok(forbidden_paths) = forbidden_paths {
-            let id_encoded = if forbidden_paths.is_match(id) {
-                "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
-            } else {
-                id.to_string()
-            };
-            path = [PEERS, id_encoded.as_str()].iter().collect();
+    pub fn filename_stem(id: &str) -> String {
+        if id.bytes()
+            .any(|b| matches!(b, b'<' | b'>' | b':' | b'/' | b'\\' | b'|' | b'?' | b'*'))
+        {
+            format!("base64_{}", base64::encode(id, base64::Variant::Original))
         } else {
-            log::warn!("Regex create failed: {:?}", forbidden_paths.err());
-            // fallback for failing to create this regex.
-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
+            id.to_owned()
         }
+    }
+
+    pub fn path(id: &str) -> PathBuf {
+        let path = Path::new(PEERS).join(Self::filename_stem(id));
         Config::with_extension(Config::path(path))
     }
 

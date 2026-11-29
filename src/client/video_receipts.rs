@@ -1,8 +1,7 @@
 //! Pace buffered video transports by decoder progress, including after initialization.
-//! Granting new sends while pictures remain queued can overflow the live age limit,
-//! discard predictive references and repeatedly restart capture and capacity sampling.
+//! Return each receipt when the decoder has taken its picture or recovery discarded it.
 
-use super::{video_queue::VideoQueue, Data};
+use super::{video_queue::VideoQueue, Data, TransportKind};
 use hbb_common::{log, rendezvous_proto::ConnType, tokio::sync::mpsc};
 use std::{
     collections::VecDeque,
@@ -14,8 +13,15 @@ use std::{
 
 // These transports complete writes when bytes are buffered, before the peer consumes
 // them. Negotiate receipts so their internal queues cannot bypass video backpressure.
-pub(super) fn required(kcp: bool, webrtc: bool, nearlink: bool, kind: ConnType) -> bool {
-    (kcp || webrtc || nearlink) && matches!(kind, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA)
+pub(super) fn required(buffered_stream: bool, route: TransportKind, kind: ConnType) -> bool {
+    // A reused standby presents a loopback TCP socket even when the network leg
+    // buffers writes. Only the viewer's receipt confirms decoder progress.
+    let buffered_route = matches!(
+        route,
+        TransportKind::Udp | TransportKind::Ipv6 | TransportKind::WebRtc | TransportKind::Nearlink
+    );
+    (buffered_stream || buffered_route)
+        && matches!(kind, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA)
 }
 
 pub(crate) struct DecoderStartup {
@@ -57,6 +63,7 @@ impl Drop for Attempt<'_> {
 struct Receipt {
     startup: Arc<DecoderStartup>,
     queue: Weak<VideoQueue>,
+    position: u64,
 }
 
 #[derive(Default)]
@@ -66,7 +73,7 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub fn push(&mut self, startup: &Arc<DecoderStartup>, queue: &Arc<VideoQueue>) -> bool {
-        // Receipt-aware hosts send at most two frames. Bound metadata even if a peer
+        // A normal host uses a small flight window. Bound metadata even if a peer
         // ignores the negotiated pacing request while the decoder is initializing.
         if self.items.len() >= 32 {
             return false;
@@ -74,6 +81,7 @@ impl Pending {
         self.items.push_back(Receipt {
             startup: startup.clone(),
             queue: Arc::downgrade(queue),
+            position: queue.ordered_position(),
         });
         true
     }
@@ -83,7 +91,7 @@ impl Pending {
             receipt.startup.finished.load(Ordering::Acquire)
                     // Dequeue grants overlap with the current decode; arrivals alone do not.
                     // A removed display must not hold the global receipt order indefinitely.
-                    && receipt.queue.upgrade().map_or(true, |queue| queue.len() == 0)
+                    && receipt.queue.upgrade().map_or(true, |queue| queue.receipt_ready(receipt.position))
         }) {
             return false;
         }
@@ -98,13 +106,15 @@ mod tests {
 
     #[test]
     fn buffered_video_transports_require_receipts_without_changing_other_sessions() {
-        for (kcp, webrtc, nearlink) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
+        for (buffered_stream, route) in [
+            (true, TransportKind::Unknown),
+            (false, TransportKind::Nearlink),
+            (false, TransportKind::WebRtc),
+            (false, TransportKind::Udp),
+            (false, TransportKind::Ipv6),
         ] {
             for kind in [ConnType::DEFAULT_CONN, ConnType::VIEW_CAMERA] {
-                assert!(required(kcp, webrtc, nearlink, kind));
+                assert!(required(buffered_stream, route, kind));
             }
             for kind in [
                 ConnType::FILE_TRANSFER,
@@ -112,11 +122,11 @@ mod tests {
                 ConnType::RDP,
                 ConnType::TERMINAL,
             ] {
-                assert!(!required(kcp, webrtc, nearlink, kind));
+                assert!(!required(buffered_stream, route, kind));
             }
         }
         for kind in [ConnType::DEFAULT_CONN, ConnType::VIEW_CAMERA] {
-            assert!(!required(false, false, false, kind));
+            assert!(!required(false, TransportKind::Tcp, kind));
         }
     }
 
@@ -249,6 +259,67 @@ mod tests {
             assert!(!pending.take_ready());
             assert!(!queue.refresh_due());
         }
+    }
+
+    #[test]
+    fn taking_a_decode_batch_returns_only_its_receipts_while_the_next_picture_waits() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let startup = DecoderStartup::new(tx);
+        let queue = Arc::new(VideoQueue::default());
+        let mut pending = Pending::default();
+        for pts in 0..5 {
+            queue.push_frame(frame(pts, pts == 0));
+            assert!(pending.push(&startup, &queue));
+        }
+        queue.recv().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(!pending.take_ready()); // First decoder attempt is still in progress.
+        startup.finish();
+        for _ in 0..4 {
+            assert!(pending.take_ready());
+        }
+        assert!(!pending.take_ready());
+        queue.recv().unwrap();
+        assert!(pending.take_ready());
+        assert!(!pending.take_ready());
+    }
+
+    #[test]
+    fn a_replacement_keyframe_does_not_delay_receipts_for_discarded_pictures() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let startup = DecoderStartup::new(tx);
+        startup.finish();
+        let queue = Arc::new(VideoQueue::default());
+        let mut pending = Pending::default();
+        queue.push_frame(frame(10, true));
+        assert!(pending.push(&startup, &queue));
+        queue.discard();
+        queue.push_frame(frame(11, true));
+        assert!(pending.push(&startup, &queue));
+        assert!(pending.take_ready());
+        assert!(!pending.take_ready());
+        queue.recv().unwrap();
+        assert!(pending.take_ready());
+        assert!(!pending.take_ready());
+    }
+
+    #[test]
+    fn latest_desktop_does_not_hold_a_receipt_from_the_previous_mode() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let startup = DecoderStartup::new(tx);
+        startup.finish();
+        let queue = Arc::new(VideoQueue::default());
+        let mut pending = Pending::default();
+        queue.push_frame(frame(1, true));
+        assert!(pending.push(&startup, &queue));
+        let mut live = frame(2, true);
+        live.latest_desktop = true;
+        queue.push_frame(live);
+        assert!(!pending.take_ready());
+        queue.recv().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(pending.take_ready());
+        assert!(!pending.take_ready());
     }
 
     #[test]

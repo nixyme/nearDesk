@@ -1549,7 +1549,7 @@ class RustdeskImpl {
     throw UnimplementedError("installRunWithoutInstall");
   }
 
-  Future<void> installInstallMe(
+  Future<int> installInstallMe(
       {required String options, required String path, dynamic hint}) {
     throw UnimplementedError("installInstallMe");
   }

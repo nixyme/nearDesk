@@ -7,6 +7,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/models/terminal_mouse_handler.dart';
 import 'terminal_connection_manager.dart';
+import '../../models/terminal_launch_profile.dart';
 
 class TerminalPage extends StatefulWidget {
   TerminalPage({
@@ -19,6 +20,7 @@ class TerminalPage extends StatefulWidget {
     required this.tabKey,
     this.forceRelay,
     this.connToken,
+    this.launchProfile,
     this.onClipboardWriteBlocked,
     this.onClipboardWriteSucceeded,
   }) : super(key: key);
@@ -31,6 +33,7 @@ class TerminalPage extends StatefulWidget {
   final ValueChanged<String>? onClipboardWriteBlocked;
   final ValueChanged<String>? onClipboardWriteSucceeded;
   final int terminalId;
+  final TerminalLaunchProfile? launchProfile;
 
   /// Tab key for focus management, passed from parent to avoid duplicate construction
   final String tabKey;
@@ -74,7 +77,7 @@ class _TerminalPageState extends State<TerminalPage>
     );
 
     // Create terminal model with specific terminal ID
-    _terminalModel = TerminalModel(_ffi, widget.terminalId);
+    _terminalModel = TerminalModel(_ffi, widget.terminalId, widget.launchProfile);
     _terminalModel.onClipboardWriteBlocked = widget.onClipboardWriteBlocked;
     _terminalModel.onClipboardWriteSucceeded = widget.onClipboardWriteSucceeded;
     debugPrint(
@@ -101,9 +104,9 @@ class _TerminalPageState extends State<TerminalPage>
     // Register this terminal model with FFI for event routing
     _ffi.registerTerminalModel(widget.terminalId, _terminalModel);
 
-    // Auto-close tab when shell exits
+    // Keep explicit environment output visible after exit.
     _terminalModel.onClosed = () {
-      if (mounted) {
+      if (mounted && widget.launchProfile == null) {
         widget.tabController.closeBy(widget.tabKey);
       }
     };
@@ -207,9 +210,10 @@ class _TerminalPageState extends State<TerminalPage>
             _terminalModel.terminal,
             controller: _terminalModel.terminalController,
             focusNode: _terminalFocusNode,
+            shortcuts: _terminalModel.keyboardShortcuts,
             // Note: autofocus is not used here because focus is managed manually
             // via _onTabStateChanged() to handle tab switching properly.
-            backgroundOpacity: 0.7,
+            backgroundOpacity: 1,
             padding: _calculatePadding(heightPx),
             onSecondaryTapDown: (details, offset) async {
               final selection = _terminalModel.terminalController.selection;
@@ -218,11 +222,7 @@ class _TerminalPageState extends State<TerminalPage>
                 _terminalModel.terminalController.clearSelection();
                 await Clipboard.setData(ClipboardData(text: text));
               } else {
-                final data = await Clipboard.getData('text/plain');
-                final text = data?.text;
-                if (text != null) {
-                  _terminalModel.terminal.paste(text);
-                }
+                await _terminalModel.pasteFromClipboard();
               }
             },
           );

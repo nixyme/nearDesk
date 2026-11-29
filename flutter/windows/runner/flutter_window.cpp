@@ -174,6 +174,15 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // A delayed or recycled HWND must never deliver an old exit to a new process.
+  static const UINT tray_exit = RegisterWindowMessageW(L"NearDesk.Tray.Exit.v1");
+  if (tray_exit && message == tray_exit && wparam == GetCurrentProcessId() &&
+      flutter_controller_) {
+    flutter::MethodChannel<> channel(flutter_controller_->engine()->messenger(),
+        "org.rustdesk.rustdesk/host", &flutter::StandardMethodCodec::GetInstance());
+    channel.InvokeMethod("exitApplication", nullptr);
+    return 0;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

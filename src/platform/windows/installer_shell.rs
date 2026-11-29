@@ -74,10 +74,19 @@ pub(super) fn shortcut_bytes(
 pub(super) fn embedded_shortcut_commands(bytes: Vec<u8>, filename: &str, name: &str) -> String {
     let encoded = STANDARD.encode(bytes);
     let encoded_path = format!("%~f0.{name}.b64");
+    let write = write_base64_lines(&encoded_path, &encoded);
     format!(
-        "> \"{encoded_path}\" echo {encoded}\r\n\
-         certutil -f -decode \"{encoded_path}\" \"%RUSTDESK_OUTPUT_DIR%\\{filename}\" > nul || exit /b {BATCH_SHORTCUT_DECODE_FAILURE_EXIT_CODE}"
+        "{write}\r\ncertutil -f -decode \"{encoded_path}\" \"%RUSTDESK_OUTPUT_DIR%\\{filename}\" > nul || exit /b {BATCH_SHORTCUT_DECODE_FAILURE_EXIT_CODE}"
     )
+}
+
+// A shell link with arguments or an embedded PowerShell script can exceed cmd's
+// 8191-character command-line limit. certutil and FromBase64String accept CRLF.
+pub(super) fn write_base64_lines(path: &str, encoded: &str) -> String {
+    encoded.as_bytes().chunks(1024).enumerate().map(|(index, chunk)| {
+        let redirect = if index == 0 { ">" } else { ">>" };
+        format!("{redirect} \"{path}\" echo {}", std::str::from_utf8(chunk).unwrap())
+    }).collect::<Vec<_>>().join("\r\n")
 }
 
 pub(super) fn embedded_tray_shortcut_commands(
@@ -115,7 +124,7 @@ pub(super) fn get_system_executable(relative_path: &str) -> ResultType<PathBuf> 
     Ok(path)
 }
 
-fn get_known_folder(id: &windows::core::GUID) -> ResultType<PathBuf> {
+pub(super) fn get_known_folder(id: &windows::core::GUID) -> ResultType<PathBuf> {
     let value = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }?;
     let path = unsafe { value.to_string() };
     unsafe { Com::CoTaskMemFree(Some(value.0.cast())) };

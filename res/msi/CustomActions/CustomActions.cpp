@@ -1,6 +1,7 @@
 // CustomAction.cpp : Defines the entry point for the custom action.
 #include "pch.h"
 #include <stdlib.h>
+#include <vector>
 #include <strutil.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -215,121 +216,30 @@ LExit:
     return WcaFinalize(er);
 }
 
-// https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess
-// **NtQueryInformationProcess** may be altered or unavailable in future versions of Windows.
-// Applications should use the alternate functions listed in this topic.
-// But I do not find the alternate functions.
-// https://github.com/heim-rs/heim/issues/105#issuecomment-683647573
-typedef NTSTATUS(NTAPI *pfnNtQueryInformationProcess)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
-bool TerminateProcessIfNotContainsParam(pfnNtQueryInformationProcess NtQueryInformationProcess, HANDLE process, LPCWSTR excludeParam)
+// Scope termination to this package's installed image. Obtain the name and
+// terminate using the same handle, even if a PID is reused during enumeration.
+static void TerminateInstalledProcesses(LPCWSTR image)
 {
-    bool processClosed = false;
-    PROCESS_BASIC_INFORMATION processInfo;
-    NTSTATUS status = NtQueryInformationProcess(process, ProcessBasicInformation, &processInfo, sizeof(processInfo), NULL);
-    if (status == 0 && processInfo.PebBaseAddress != NULL)
-    {
-        PEB peb;
-        SIZE_T dwBytesRead;
-        if (ReadProcessMemory(process, processInfo.PebBaseAddress, &peb, sizeof(peb), &dwBytesRead))
-        {
-            RTL_USER_PROCESS_PARAMETERS pebUpp;
-            if (ReadProcessMemory(process,
-                                  peb.ProcessParameters,
-                                  &pebUpp,
-                                  sizeof(RTL_USER_PROCESS_PARAMETERS),
-                                  &dwBytesRead))
-            {
-                if (pebUpp.CommandLine.Length > 0)
-                {
-                    // Allocate extra space for null terminator
-                    WCHAR *commandLine = (WCHAR *)malloc(pebUpp.CommandLine.Length + sizeof(WCHAR));
-                    if (commandLine != NULL)
-                    {
-                        // Initialize all bytes to zero for safety
-                        memset(commandLine, 0, pebUpp.CommandLine.Length + sizeof(WCHAR));
-                        if (ReadProcessMemory(process, pebUpp.CommandLine.Buffer,
-                                              commandLine, pebUpp.CommandLine.Length, &dwBytesRead))
-                        {
-                            if (wcsstr(commandLine, excludeParam) == NULL)
-                            {
-                                WcaLog(LOGMSG_STANDARD, "Terminate process : %ls", commandLine);
-                                TerminateProcess(process, 0);
-                                processClosed = true;
-                            }
-                        }
-                        free(commandLine);
-                    }
-                }
-            }
-        }
-    }
-    return processClosed;
-}
-
-// Terminate processes that do not have parameter [excludeParam]
-// Note. This function relies on "NtQueryInformationProcess",
-//       which may not be found.
-//       Then all processes of [processName] will be terminated.
-bool TerminateProcessesByNameW(LPCWSTR processName, LPCWSTR excludeParam)
-{
-    HMODULE hntdll = GetModuleHandleW(L"ntdll.dll");
-    if (hntdll == NULL)
-    {
-        WcaLog(LOGMSG_STANDARD, "Failed to load ntdll.");
-    }
-
-    pfnNtQueryInformationProcess NtQueryInformationProcess = NULL;
-    if (hntdll != NULL)
-    {
-        NtQueryInformationProcess = (pfnNtQueryInformationProcess)GetProcAddress(
-            hntdll, "NtQueryInformationProcess");
-    }
-    if (NtQueryInformationProcess == NULL)
-    {
-        WcaLog(LOGMSG_STANDARD, "Failed to get address of NtQueryInformationProcess.");
-    }
-
-    bool processClosed = false;
-    // Create a snapshot of the current system processes
+    if (!image || PathIsRelativeW(image)) return;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot != INVALID_HANDLE_VALUE)
-    {
-        PROCESSENTRY32W processEntry;
-        processEntry.dwSize = sizeof(PROCESSENTRY32W);
-        if (Process32FirstW(snapshot, &processEntry))
-        {
-            do
-            {
-                if (lstrcmpiW(processName, processEntry.szExeFile) == 0)
-                {
-                    HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processEntry.th32ProcessID);
-                    if (process != NULL)
-                    {
-                        if (NtQueryInformationProcess == NULL)
-                        {
-                            WcaLog(LOGMSG_STANDARD, "Terminate process : %ls, while NtQueryInformationProcess is NULL", processName);
-                            TerminateProcess(process, 0);
-                            processClosed = true;
-                        }
-                        else
-                        {
-                            processClosed = TerminateProcessIfNotContainsParam(
-                                NtQueryInformationProcess,
-                                process,
-                                excludeParam);
-                        }
-                        CloseHandle(process);
-                    }
-                }
-            } while (Process32NextW(snapshot, &processEntry));
-        }
-        CloseHandle(snapshot);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(PathFindFileNameW(image), entry.szExeFile)) continue;
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                FALSE, entry.th32ProcessID);
+            if (!process) continue;
+            WCHAR full[32768];
+            DWORD size = ARRAYSIZE(full);
+            if (QueryFullProcessImageNameW(process, 0, full, &size) && !_wcsicmp(image, full)) {
+                if (TerminateProcess(process, 0)) WaitForSingleObject(process, 5000);
+            }
+            CloseHandle(process);
+        } while (Process32NextW(snapshot, &entry));
     }
-    if (hntdll != NULL)
-    {
-        CloseHandle(hntdll);
-    }
-    return processClosed;
+    CloseHandle(snapshot);
 }
 
 UINT __stdcall TerminateProcesses(
@@ -339,80 +249,19 @@ UINT __stdcall TerminateProcesses(
     DWORD er = ERROR_SUCCESS;
 
     int nResult = 0;
-    wchar_t szProcess[256] = {0};
-    DWORD cchProcess = sizeof(szProcess) / sizeof(szProcess[0]);
+    LPWSTR image = NULL;
 
     hr = WcaInitialize(hInstall, "TerminateProcesses");
     ExitOnFailure(hr, "Failed to initialize");
 
-    MsiGetPropertyW(hInstall, L"TerminateProcesses", szProcess, &cchProcess);
-
-    WcaLog(LOGMSG_STANDARD, "Try terminate processes : %ls", szProcess);
-    TerminateProcessesByNameW(szProcess, L"--install");
+    hr = WcaGetProperty(L"TerminateProcesses", &image);
+    ExitOnFailure(hr, "Failed to read installed process path");
+    TerminateInstalledProcesses(image);
+    ReleaseStr(image);
 
 LExit:
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
-}
-
-// No use for now, it can be refer as an example of ShellExecuteW.
-void AddFirewallRuleCmdline(LPWSTR exeName, LPWSTR exeFile, LPCWSTR dir)
-{
-    HRESULT hr = S_OK;
-    HINSTANCE hi = 0;
-    WCHAR cmdline[1024] = { 0, };
-    WCHAR rulename[500] = { 0, };
-
-    StringCchPrintfW(rulename, sizeof(rulename) / sizeof(rulename[0]), L"%ls Service", exeName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make rulename: %ls", exeName);
-        return;
-    }
-
-    StringCchPrintfW(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), L"advfirewall firewall add rule name=\"%ls\" dir=%ls action=allow program=\"%ls\" enable=yes", rulename, dir, exeFile);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make cmdline: %ls", exeName);
-        return;
-    }
-
-    hi = ShellExecuteW(NULL, L"open", L"netsh", cmdline, NULL, SW_HIDE);
-    // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to change firewall rule : %d, last error: %d", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Firewall rule \"%ls\" (%ls) is added", rulename, dir);
-    }
-}
-
-// No use for now, it can be refer as an example of ShellExecuteW.
-void RemoveFirewallRuleCmdline(LPWSTR exeName)
-{
-    HRESULT hr = S_OK;
-    HINSTANCE hi = 0;
-    WCHAR cmdline[1024] = { 0, };
-    WCHAR rulename[500] = { 0, };
-
-    StringCchPrintfW(rulename, sizeof(rulename) / sizeof(rulename[0]), L"%ls Service", exeName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make rulename: %ls", exeName);
-        return;
-    }
-
-    StringCchPrintfW(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), L"advfirewall firewall delete rule name=\"%ls\"", rulename);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make cmdline: %ls", exeName);
-        return;
-    }
-
-    hi = ShellExecuteW(NULL, L"open", L"netsh", cmdline, NULL, SW_HIDE);
-    // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to change firewall rule \"%ls\" : %d, last error: %d", rulename, (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Firewall rule \"%ls\" is removed", rulename);
-    }
 }
 
 UINT __stdcall AddFirewallRules(
@@ -441,22 +290,14 @@ UINT __stdcall AddFirewallRules(
     WcaLog(LOGMSG_STANDARD, "Try add firewall exceptions for file : %ls", exeFile);
 
     exeName = PathFindFileNameW(exeFile + 1);
-    hr = StringCchPrintfW(exeNameNoExt, 500, exeName);
+    hr = StringCchCopyW(exeNameNoExt, ARRAYSIZE(exeNameNoExt), exeName);
     ExitOnFailure(hr, "Failed to copy exe name: %ls", exeName);
     szNameLen = wcslen(exeNameNoExt);
     if (szNameLen >= 4 && wcscmp(exeNameNoExt + szNameLen - 4, L".exe") == 0) {
         exeNameNoExt[szNameLen - 4] = L'\0';
     }
 
-    //if (exeFile[0] == L'1') {
-    //    AddFirewallRuleCmdline(exeNameNoExt, exeFile, L"in");
-    //    AddFirewallRuleCmdline(exeNameNoExt, exeFile, L"out");
-    //}
-    //else {
-    //    RemoveFirewallRuleCmdline(exeNameNoExt);
-    //}
-
-    AddFirewallRule(exeFile[0] == L'1', exeNameNoExt, exeFile + 1);
+    if (!AddFirewallRule(exeFile[0] == L'1', exeNameNoExt, exeFile + 1)) hr = E_FAIL;
 
 LExit:
     if (pwzData) {
@@ -495,160 +336,104 @@ LExit:
     return WcaFinalize(er);
 }
 
-void TryCreateStartServiceByShell(LPWSTR svcName, LPWSTR svcBinary, LPWSTR szSvcDisplayName);
-UINT __stdcall CreateStartService(__in MSIHANDLE hInstall)
+static DWORD WaitForServiceState(SC_HANDLE svc, DWORD desired)
 {
-    HRESULT hr = S_OK;
-    DWORD er = ERROR_SUCCESS;
-
-    LPWSTR svcParams = NULL;
-    LPWSTR pwz = NULL;
-    LPWSTR pwzData = NULL;
-    LPWSTR svcName = NULL;
-    LPWSTR svcBinary = NULL;
-    wchar_t szSvcDisplayName[500] = { 0 };
-    DWORD cchSvcDisplayName = sizeof(szSvcDisplayName) / sizeof(szSvcDisplayName[0]);
-
-    hr = WcaInitialize(hInstall, "CreateStartService");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    hr = WcaGetProperty(L"CustomActionData", &pwzData);
-    ExitOnFailure(hr, "failed to get CustomActionData");
-
-    pwz = pwzData;
-    hr = WcaReadStringFromCaData(&pwz, &svcParams);
-    ExitOnFailure(hr, "failed to read database key from custom action data: %ls", pwz);
-
-    WcaLog(LOGMSG_STANDARD, "Try create start service : %ls", svcParams);
-
-    svcName = svcParams;
-    svcBinary = wcschr(svcParams, L';');
-    if (svcBinary == NULL) {
-        WcaLog(LOGMSG_STANDARD, "Failed to find binary : %ls", svcParams);
-        goto LExit;
-    }
-    svcBinary[0] = L'\0';
-    svcBinary += 1;
-
-    hr = StringCchPrintfW(szSvcDisplayName, cchSvcDisplayName, L"%ls Service", svcName);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    if (MyCreateServiceW(svcName, szSvcDisplayName, svcBinary)) {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is created.", svcName);
-        if (MyStartServiceW(svcName)) {
-            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is started.", svcName);
-        }
-        else {
-            WcaLog(LOGMSG_STANDARD, "Failed to start service: \"%ls\"", svcName);
-        }
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Failed to create service: \"%ls\"", svcName);
-    }
-
-    if (IsServiceRunningW(svcName)) {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is running.", svcName);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is not running, try create and start service by shell", svcName);
-        TryCreateStartServiceByShell(svcName, svcBinary, szSvcDisplayName);
-    }
-
-LExit:
-    if (pwzData) {
-        ReleaseStr(pwzData);
-    }
-
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
+    const ULONGLONG start = GetTickCount64();
+    do {
+        SERVICE_STATUS_PROCESS status = {};
+        DWORD needed = 0;
+        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed)) return GetLastError();
+        if (status.dwCurrentState == desired) return ERROR_SUCCESS;
+        if (desired == SERVICE_RUNNING && status.dwCurrentState == SERVICE_STOPPED)
+            return status.dwWin32ExitCode ? status.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE;
+        Sleep(200);
+    } while (GetTickCount64() - start < 30000);
+    return ERROR_TIMEOUT;
 }
 
-void TryStopDeleteServiceByShell(LPWSTR svcName);
-UINT __stdcall TryStopDeleteService(__in MSIHANDLE hInstall)
+static DWORD CheckServiceImage(SC_HANDLE svc, LPCWSTR image)
 {
-    HRESULT hr = S_OK;
-    DWORD er = ERROR_SUCCESS;
-
-    int nResult = 0;
-    LPWSTR svcName = NULL;
-    LPWSTR pwz = NULL;
-    LPWSTR pwzData = NULL;
-    wchar_t szExeFile[500] = { 0 };
-    DWORD cchExeFile = sizeof(szExeFile) / sizeof(szExeFile[0]);
-    SERVICE_STATUS_PROCESS svcStatus;
-    DWORD lastErrorCode = 0;
-
-    hr = WcaInitialize(hInstall, "TryStopDeleteService");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    hr = WcaGetProperty(L"CustomActionData", &pwzData);
-    ExitOnFailure(hr, "failed to get CustomActionData");
-
-    pwz = pwzData;
-    hr = WcaReadStringFromCaData(&pwz, &svcName);
-    ExitOnFailure(hr, "failed to read database key from custom action data: %ls", pwz);
-    WcaLog(LOGMSG_STANDARD, "Try stop and delete service : %ls", svcName);
-
-    if (MyStopServiceW(svcName)) {
-        for (int i = 0; i < 10; i++) {
-            if (IsServiceRunningW(svcName)) {
-                Sleep(100);
-            }
-            else {
-                break;
-            }
-        }
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Failed to stop service: \"%ls\", error: 0x%02X.", svcName, GetLastError());
-    }
-
-    if (IsServiceRunningW(svcName)) {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is not stopped after 1000 ms.", svcName);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is stopped.", svcName);
-    }
-
-    if (MyDeleteServiceW(svcName)) {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" deletion is completed without errors.", svcName);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Failed to delete service: \"%ls\", error: 0x%02X.", svcName, GetLastError());
-    }
-
-    if (QueryServiceStatusExW(svcName, &svcStatus)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to delete service: \"%ls\", current status: %d.", svcName, svcStatus.dwCurrentState);
-        TryStopDeleteServiceByShell(svcName);
-    }
-    else {
-        lastErrorCode = GetLastError();
-        if (lastErrorCode == ERROR_SERVICE_DOES_NOT_EXIST) {
-            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is deleted.", svcName);
-        }
-        else {
-            WcaLog(LOGMSG_STANDARD, "Failed to query service status: \"%ls\", error: 0x%02X.", svcName, lastErrorCode);
-            TryStopDeleteServiceByShell(svcName);
-        }
-    }
-
-    // It's really strange that we need sleep here.
-    // But the upgrading may be stuck at "copying new files" because the file is in using.
-    // Steps to reproduce: Install -> stop service in tray --> start service -> upgrade
-    // Sleep(300);
-
-    // Or we can terminate the process
-    hr = StringCchPrintfW(szExeFile, cchExeFile, L"%ls.exe", svcName);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    TerminateProcessesByNameW(szExeFile, L"--not-in-use");
-
-LExit:
-    if (pwzData) {
-        ReleaseStr(pwzData);
-    }
-
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
+    DWORD size = 0;
+    QueryServiceConfigW(svc, NULL, 0, &size);
+    if (!size) return GetLastError();
+    std::vector<BYTE> buf(size);
+    auto config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+    if (!QueryServiceConfigW(svc, config, size, &size)) return GetLastError();
+    return _wcsicmp(config->lpBinaryPathName, image) == 0 ? ERROR_SUCCESS : ERROR_INVALID_OWNER;
 }
+
+static DWORD ChangeInstalledService(SC_HANDLE scm, LPCWSTR name, LPCWSTR image, bool install)
+{
+    DWORD rights = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | (install ? SERVICE_START : SERVICE_STOP | DELETE);
+    bool created = false;
+    SC_HANDLE svc = OpenServiceW(scm, name, rights);
+    if (!svc) {
+        DWORD error = GetLastError();
+        if (error != ERROR_SERVICE_DOES_NOT_EXIST) return error;
+        if (!install) return ERROR_SUCCESS;
+        std::wstring display = std::wstring(name) + L" Service";
+        svc = CreateServiceW(scm, name, display.c_str(), rights | DELETE, SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, image, NULL, NULL, NULL, NULL, NULL);
+        if (!svc) return GetLastError();
+        created = true;
+    }
+    DWORD err = CheckServiceImage(svc, image);
+    if (err == ERROR_SUCCESS && install) {
+        if (!StartServiceW(svc, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) err = GetLastError();
+        if (err == ERROR_SUCCESS) err = WaitForServiceState(svc, SERVICE_RUNNING);
+    } else if (err == ERROR_SUCCESS) {
+        SERVICE_STATUS status = {};
+        if (!ControlService(svc, SERVICE_CONTROL_STOP, &status)) {
+            DWORD stopError = GetLastError();
+            if (stopError != ERROR_SERVICE_NOT_ACTIVE && stopError != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) err = stopError;
+        }
+        if (err == ERROR_SUCCESS) err = WaitForServiceState(svc, SERVICE_STOPPED);
+        if (err == ERROR_SUCCESS && !DeleteService(svc)) err = GetLastError();
+    }
+    if (err != ERROR_SUCCESS && created) DeleteService(svc);
+    CloseServiceHandle(svc);
+    if (err == ERROR_SUCCESS && !install) {
+        const ULONGLONG start = GetTickCount64();
+        do {
+            SC_HANDLE probe = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
+            if (!probe) {
+                DWORD error = GetLastError();
+                if (error == ERROR_SERVICE_DOES_NOT_EXIST) return ERROR_SUCCESS;
+                if (error != ERROR_SERVICE_MARKED_FOR_DELETE) return error;
+            } else {
+                CloseServiceHandle(probe);
+            }
+            Sleep(200);
+        } while (GetTickCount64() - start < 15000);
+        return ERROR_TIMEOUT;
+    }
+    return err;
+}
+
+static UINT ServiceAction(MSIHANDLE installHandle, bool install)
+{
+    HRESULT hr = WcaInitialize(installHandle, install ? "CreateStartService" : "TryStopDeleteService");
+    LPWSTR data = NULL;
+    if (SUCCEEDED(hr)) hr = WcaGetProperty(L"CustomActionData", &data);
+    if (SUCCEEDED(hr)) {
+        LPWSTR binary = data ? wcschr(data, L';') : NULL;
+        if (!binary || binary == data || !binary[1]) hr = E_INVALIDARG;
+        else {
+            *binary++ = L'\0';
+            SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | (install ? SC_MANAGER_CREATE_SERVICE : 0));
+            DWORD error = scm ? ChangeInstalledService(scm, data, binary, install) : GetLastError();
+            if (scm) CloseServiceHandle(scm);
+            hr = HRESULT_FROM_WIN32(error);
+            if (FAILED(hr)) WcaLog(LOGMSG_STANDARD, "Service %ls operation failed: %lu", data, error);
+        }
+    }
+    ReleaseStr(data);
+    return WcaFinalize(SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE);
+}
+
+UINT __stdcall CreateStartService(__in MSIHANDLE hInstall) { return ServiceAction(hInstall, true); }
+UINT __stdcall TryStopDeleteService(__in MSIHANDLE hInstall) { return ServiceAction(hInstall, false); }
 
 UINT __stdcall TryDeleteStartupShortcut(__in MSIHANDLE hInstall)
 {
@@ -722,296 +507,24 @@ UINT __stdcall AddRegSoftwareSASGeneration(__in MSIHANDLE hInstall)
     HRESULT hr = S_OK;
     DWORD er = ERROR_SUCCESS;
 
-     LSTATUS result = 0;
-     HKEY hKey;
-     LPCWSTR subKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
-     LPCWSTR valueName = L"SoftwareSASGeneration";
-     DWORD valueType = REG_DWORD;
-     DWORD valueData = 1;
-     DWORD valueDataSize = sizeof(DWORD);
-
-    HINSTANCE hi = 0;
-
+    HKEY key = NULL;
+    const DWORD enabled = 1;
+    LSTATUS status = ERROR_SUCCESS;
     hr = WcaInitialize(hInstall, "AddRegSoftwareSASGeneration");
     ExitOnFailure(hr, "Failed to initialize");
-
-    hi = ShellExecuteW(NULL, L"open", L"reg", L" add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1", NULL, SW_HIDE);
-    // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to add registry name \"%ls\", %d, %d", valueName, (int)hi, GetLastError());
+    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &key, NULL);
+    if (status == ERROR_SUCCESS) {
+        status = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
+        RegCloseKey(key);
     }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Registry name \"%ls\" is added", valueName);
-    }
-
-    // Why RegSetValueExW always return 998?
-    //
-    result = RegCreateKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, NULL, REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
-    if (result != ERROR_SUCCESS) {
-        WcaLog(LOGMSG_STANDARD, "Failed to create or open registry key: %d", result);
-        goto LExit;
-    }
-
-    result = RegSetValueExW(hKey, valueName, 0, valueType, reinterpret_cast<const BYTE*>(valueData), valueDataSize);
-    if (result != ERROR_SUCCESS) {
-        WcaLog(LOGMSG_STANDARD, "Failed to set registry value: %d", result);
-        RegCloseKey(hKey);
-        goto LExit;
-    }
-
-    WcaLog(LOGMSG_STANDARD, "Registry value has been successfully set.");
-    RegCloseKey(hKey);
+    hr = HRESULT_FROM_WIN32(status);
 
 LExit:
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
-}
-
-UINT __stdcall RemoveAmyuniIdd(
-    __in MSIHANDLE hInstall)
-{
-    HRESULT hr = S_OK;
-    DWORD er = ERROR_SUCCESS;
-
-    int nResult = 0;
-    LPWSTR installFolder = NULL;
-    LPWSTR pwz = NULL;
-    LPWSTR pwzData = NULL;
-
-    WCHAR workDir[1024] = L"";
-    DWORD fileAttributes = 0;
-    HINSTANCE hi = 0;
-
-    SYSTEM_INFO si;
-    LPCWSTR exe = L"deviceinstaller64.exe";
-    WCHAR exePath[1024] = L"";
-
-    BOOL rebootRequired = FALSE;
-
-    hr = WcaInitialize(hInstall, "RemoveAmyuniIdd");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    UninstallDriver(L"usbmmidd", rebootRequired);
-
-    // Only for x86 app on x64
-    GetNativeSystemInfo(&si);
-    if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
-        goto LExit;
-    }
-
-    hr = WcaGetProperty(L"CustomActionData", &pwzData);
-    ExitOnFailure(hr, "failed to get CustomActionData");
-
-    pwz = pwzData;
-    hr = WcaReadStringFromCaData(&pwz, &installFolder);
-    ExitOnFailure(hr, "failed to read database key from custom action data: %ls", pwz);
-
-    hr = StringCchPrintfW(workDir, 1024, L"%lsusbmmidd_v2", installFolder);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    fileAttributes = GetFileAttributesW(workDir);
-    if (fileAttributes == INVALID_FILE_ATTRIBUTES) {
-        WcaLog(LOGMSG_STANDARD, "Amyuni idd dir \"%ls\" is not found, %d", workDir, fileAttributes);
-        goto LExit;
-    }
-
-    hr = StringCchPrintfW(exePath, 1024, L"%ls\\%ls", workDir, exe);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    fileAttributes = GetFileAttributesW(exePath);
-    if (fileAttributes == INVALID_FILE_ATTRIBUTES) {
-        goto LExit;
-    }
-
-    WcaLog(LOGMSG_STANDARD, "Remove amyuni idd %ls in %ls", exe, workDir);
-    hi = ShellExecuteW(NULL, L"open", exe, L"remove usbmmidd", workDir, SW_HIDE);
-    // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to remove amyuni idd : %d, last error: %d", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Amyuni idd is removed");
-    }
-
-LExit:
-    if (pwzData) {
-        ReleaseStr(pwzData);
-    }
-
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
-}
-
-void TryCreateStartServiceByShell(LPWSTR svcName, LPWSTR svcBinary, LPWSTR szSvcDisplayName)
-{
-    HRESULT hr = S_OK;
-    HINSTANCE hi = 0;
-    wchar_t szNewBin[500] = { 0 };
-    DWORD cchNewBin = sizeof(szNewBin) / sizeof(szNewBin[0]);
-    wchar_t szCmd[800] = { 0 };
-    DWORD cchCmd = sizeof(szCmd) / sizeof(szCmd[0]);
-    SERVICE_STATUS_PROCESS svcStatus;
-    DWORD lastErrorCode = 0;
-    int i = 0;
-    int j = 0;
-
-    WcaLog(LOGMSG_STANDARD, "TryCreateStartServiceByShell, service: %ls", svcName);
-
-    TryStopDeleteServiceByShell(svcName);
-    // Do not check the result here
-
-    i = 0;
-    j = 0;
-    // svcBinary is a string with double quotes, we need to escape it for shell arguments.
-    // It is original used for `CreateServiceW`.
-    // eg. "C:\Program Files\MyApp\MyApp.exe" --service -> \"C:\Program Files\MyApp\MyApp.exe\" --service
-    while (true) {
-        if (svcBinary[j] == L'"') {
-            szNewBin[i] = L'\\';
-            i += 1;
-            if (i >= cchNewBin) {
-                WcaLog(LOGMSG_STANDARD, "Failed to copy bin for service: %ls, buffer is not enough", svcName);
-                return;
-            }
-            szNewBin[i] = L'"';
-        }
-        else {
-            szNewBin[i] = svcBinary[j];
-        }
-        if (svcBinary[j] == L'\0') {
-            break;
-        }
-        i += 1;
-        j += 1;
-        if (i >= cchNewBin) {
-            WcaLog(LOGMSG_STANDARD, "Failed to copy bin for service: %ls, buffer is not enough", svcName);
-            return;
-        }
-    }
-
-    hr = StringCchPrintfW(szCmd, cchCmd, L"create %ls binpath= \"%ls\" start= auto DisplayName= \"%ls\"", svcName, szNewBin, szSvcDisplayName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make command: %ls", svcName);
-        return;
-    }
-    hi = ShellExecuteW(NULL, L"open", L"sc", szCmd, NULL, SW_HIDE);
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to create service with shell : %d, last error: 0x%02X.", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is created with shell.", svcName);
-    }
-
-    // Query and log if the service is running.
-    for (int k = 0; k < 10; ++k) {
-        if (!QueryServiceStatusExW(svcName, &svcStatus)) {
-            lastErrorCode = GetLastError();
-            if (lastErrorCode == ERROR_SERVICE_DOES_NOT_EXIST) {
-                if (k == 29) {
-                    WcaLog(LOGMSG_STANDARD, "Failed to query service status: \"%ls\", service is not found.", svcName);
-                    return;
-                }
-                else {
-                    Sleep(100);
-                    continue;
-                }
-            }
-            // Break if the service exists.
-            WcaLog(LOGMSG_STANDARD, "Failed to query service status: \"%ls\", error: 0x%02X.", svcName, lastErrorCode);
-            break;
-        }
-        else {
-            if (svcStatus.dwCurrentState == SERVICE_RUNNING) {
-                WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is running.", svcName);
-                return;
-            }
-            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is not running.", svcName);
-            break;
-        }
-    }
-
-    hr = StringCchPrintfW(szCmd, cchCmd, L"/c sc start %ls", svcName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make command: %ls", svcName);
-        return;
-    }
-    hi = ShellExecuteW(NULL, L"open", L"cmd.exe", szCmd, NULL, SW_HIDE);
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to start service with shell : %d, last error: 0x%02X.", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is started with shell.", svcName);
-    }
-}
-
-void TryStopDeleteServiceByShell(LPWSTR svcName)
-{
-    HRESULT hr = S_OK;
-    HINSTANCE hi = 0;
-    wchar_t szCmd[800] = { 0 };
-    DWORD cchCmd = sizeof(szCmd) / sizeof(szCmd[0]);
-    SERVICE_STATUS_PROCESS svcStatus;
-    DWORD lastErrorCode = 0;
-
-    WcaLog(LOGMSG_STANDARD, "TryStopDeleteServiceByShell, service: %ls", svcName);
-
-    hr = StringCchPrintfW(szCmd, cchCmd, L"/c sc stop %ls", svcName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make command: %ls", svcName);
-        return;
-    }
-    hi = ShellExecuteW(NULL, L"open", L"cmd.exe", szCmd, NULL, SW_HIDE);
-
-    // Query and log if the service is stopped or deleted.
-    for (int k = 0; k < 10; ++k) {
-        if (!IsServiceRunningW(svcName)) {
-            break;
-        }
-        Sleep(100);
-    }
-    if (!QueryServiceStatusExW(svcName, &svcStatus)) {
-        if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
-            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is already deleted.", svcName);
-            return;
-        }
-        WcaLog(LOGMSG_STANDARD, "Failed to query service status: \"%ls\" with shell, error: 0x%02X.", svcName, lastErrorCode);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Status of service: \"%ls\" with shell, current status: %d.", svcName, svcStatus.dwCurrentState);
-    }
-
-    hr = StringCchPrintfW(szCmd, cchCmd, L"/c sc delete %ls", svcName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to make command: %ls", svcName);
-        return;
-    }
-    hi = ShellExecuteW(NULL, L"open", L"cmd.exe", szCmd, NULL, SW_HIDE);
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to delete service with shell : %d, last error: 0x%02X.", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" deletion is completed without errors with shell,", svcName);
-    }
-
-    // Query and log the status of the service after deletion.
-    for (int k = 0; k < 10; ++k) {
-        if (!QueryServiceStatusExW(svcName, &svcStatus)) {
-            if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
-                WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is deleted with shell.", svcName);
-                return;
-            }
-        }
-        Sleep(100);
-    }
-    if (!QueryServiceStatusExW(svcName, &svcStatus)) {
-        lastErrorCode = GetLastError();
-        if (lastErrorCode == ERROR_SERVICE_DOES_NOT_EXIST) {
-            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is deleted with shell.", svcName);
-            return;
-        }
-        WcaLog(LOGMSG_STANDARD, "Failed to query service status: \"%ls\" with shell, error: 0x%02X.", svcName, lastErrorCode);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Failed to delete service: \"%ls\" with shell, current status: %d.", svcName, svcStatus.dwCurrentState);
-    }
 }
 
 UINT __stdcall InstallPrinter(

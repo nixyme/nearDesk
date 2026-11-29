@@ -40,7 +40,10 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import 'folder_sync_access.dart';
+import 'contact_release.dart';
 import 'input_model.dart';
+import 'session_reconnect.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 
@@ -120,9 +123,8 @@ class FfiModel with ChangeNotifier {
   bool? _direct;
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
-  Timer? _timer;
+  final _reconnect = SessionReconnect();
   Timer? _restartReconnectDelayTimer;
-  var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
@@ -255,8 +257,7 @@ class FfiModel with ChangeNotifier {
     _secure = null;
     _direct = null;
     _inputBlocked = false;
-    _timer?.cancel();
-    _timer = null;
+    _reconnect.reset();
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
     resetRestartReconnectState();
@@ -337,11 +338,21 @@ class FfiModel with ChangeNotifier {
     return (evt) async {
       var name = evt['name'];
       if (name == 'msgbox') {
+        final terminals = parent.target?.terminalModels.values
+            .where((m) => m.launchProfile?.contactFallback == true).toList();
+        if (terminals != null && terminals.isNotEmpty) {
+          for (final other in terminals.skip(1)) { other.finishContactFallback(); }
+          if (await terminals.first.tryContactFallback(evt)) return;
+        }
         handleMsgBox(evt, sessionId, peerId);
       } else if (name == 'toast') {
-        handleToast(evt, sessionId, peerId);
+        if (parent.target?.backgroundFileTask != true) handleToast(evt, sessionId, peerId);
       } else if (name == 'set_multiple_windows_session') {
-        handleMultipleWindowsSession(evt, sessionId, peerId);
+        if (parent.target?.backgroundFileTask == true) {
+          parent.target?.fileTaskMessage?.call({'type': 'select-windows-session'});
+        } else {
+          handleMultipleWindowsSession(evt, sessionId, peerId);
+        }
       } else if (name == 'peer_info') {
         handlePeerInfo(evt, peerId, false);
       } else if (name == 'sync_peer_info') {
@@ -349,7 +360,11 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
-        parent.target?.qualityMonitorModel.clearCapacity();
+        for (final model in parent.target?.terminalModels.values ?? <TerminalModel>[]) {
+          model.finishContactFallback();
+        }
+        _reconnect.cancel();
+        parent.target?.qualityMonitorModel.resetConnectionMetrics();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -382,6 +397,9 @@ class FfiModel with ChangeNotifier {
         parent.target?.fileModel.receiveEmptyDirs(evt);
       } else if (name == 'job_progress') {
         parent.target?.fileModel.jobController.tryUpdateJobProgress(evt);
+      } else if (name == 'workspace_sync_speed') {
+        parent.target?.onWorkspaceSyncProgress?.call(evt['upload'] as int, evt['download'] as int,
+            evt['staged_bytes'] as int? ?? 0, evt['total_bytes'] as int?);
       } else if (name == 'job_done') {
         bool? refresh =
             await parent.target?.fileModel.jobController.jobDone(evt);
@@ -432,9 +450,6 @@ class FfiModel with ChangeNotifier {
         // Voice call is closed with reason.
         final reason = evt['reason'].toString();
         parent.target?.chatModel.onVoiceCallClosed(reason);
-      } else if (name == 'on_voice_call_incoming') {
-        // Voice call is requested by the peer.
-        parent.target?.chatModel.onVoiceCallIncoming();
       } else if (name == 'update_voice_call_state') {
         parent.target?.serverModel.updateVoiceCallState(evt);
       } else if (name == 'fingerprint') {
@@ -890,6 +905,7 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the message box event based on [evt] and [id].
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+    if (parent.target?.fileTaskMessage?.call(evt) == true) return;
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
     final type = evt['type'];
@@ -919,17 +935,17 @@ class FfiModel with ChangeNotifier {
     }
 
     if (type == 're-input-password') {
-      wrongPasswordDialog(sessionId, dialogManager, type, title, text);
+      wrongPasswordDialog(sessionId, dialogManager, peerId, type, title, text);
     } else if (type == 'input-2fa') {
-      enter2FaDialog(sessionId, dialogManager);
+      enter2FaDialog(sessionId, dialogManager, peerId);
     } else if (type == 'input-password') {
-      enterPasswordDialog(sessionId, dialogManager);
+      enterPasswordDialog(sessionId, dialogManager, peerId);
     } else if (type == 'terminal-admin-login') {
       enterUserLoginDialog(
-          sessionId, dialogManager, 'terminal-admin-login-tip');
+          sessionId, dialogManager, peerId, 'terminal-admin-login-tip');
     } else if (type == 'terminal-admin-login-password') {
       enterUserLoginAndPasswordDialog(
-          sessionId, dialogManager, 'terminal-admin-login-tip');
+          sessionId, dialogManager, peerId, 'terminal-admin-login-tip');
     } else if (type == 'restarting') {
       // Treat restart messages as reconnect control events. Rust still sends
       // title/text for legacy UI and translation reuse; Flutter keeps the last
@@ -955,7 +971,7 @@ class FfiModel with ChangeNotifier {
       _restartReconnectDelayTimer = null;
       reconnect(dialogManager, sessionId, false);
     } else if (type == 'wait-remote-accept-nook') {
-      showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
+      showWaitAcceptDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
       showOnBlockDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'wait-uac') {
@@ -963,7 +979,7 @@ class FfiModel with ChangeNotifier {
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
-      showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
+      showMsgBox(sessionId, 'error', title, text, link, true, dialogManager);
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
@@ -971,7 +987,8 @@ class FfiModel with ChangeNotifier {
       showPrivacyFailedDialog(
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
-      var hasRetry = evt['hasRetry'] == 'true';
+      var hasRetry = evt['hasRetry'] == 'true' ||
+          isTransientDirectConnectionError(type, title, text);
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
@@ -1016,7 +1033,7 @@ class FfiModel with ChangeNotifier {
       // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
       // The actual wait may exceed 30s (e.g., 20s elapsed + 16s next retry = 36s), which is acceptable
       // since the controlled side reconnects quickly after account changes.
-      // Uses time-based check instead of _reconnects count because user can manually retry.
+      // Uses time-based check instead of a retry count because user can manually retry.
       // https://github.com/rustdesk/rustdesk/discussions/14048
       if (_offlineReconnectStartTime == null) {
         // First offline, record time and start retry
@@ -1081,8 +1098,7 @@ class FfiModel with ChangeNotifier {
       if (noteAllowed && hasRetry) {
         final ffi = parent.target!;
         onSubmit = () async {
-          _timer?.cancel();
-          _timer = null;
+          _reconnect.cancel();
           await showConnEndAuditDialogCloseCanceled(
               ffi: ffi, type: type, title: title, text: text);
           closeConnection();
@@ -1091,17 +1107,13 @@ class FfiModel with ChangeNotifier {
       msgBox(sessionId, type, title, text, link, dialogManager,
           hasCancel: hasCancel,
           reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null,
+          reconnectTimeout: hasRetry ? _reconnect.delaySeconds : null,
           onSubmit: onSubmit);
     }
-    _timer?.cancel();
     if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
-        reconnect(dialogManager, sessionId, false);
-      });
-      _reconnects *= 2;
+      _reconnect.schedule(() => reconnect(dialogManager, sessionId, false));
     } else {
-      _reconnects = 1;
+      _reconnect.reset();
       _offlineReconnectStartTime = null;
     }
   }
@@ -1119,69 +1131,21 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    _reconnect.cancel();
+    if (parent.target?.closed != false) return;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
+    if (parent.target?.connType == ConnType.terminal) {
+      for (final model in parent.target!.terminalModels.values.toList()) {
+        model.onReconnecting();
+      }
+    }
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
     dialogManager.showLoading(translate('Connecting...'),
         onCancel: closeConnection);
-  }
-
-  Future<void> showRelayHintDialog(
-      SessionID sessionId,
-      String type,
-      String title,
-      String text,
-      OverlayDialogManager dialogManager,
-      String peerId) async {
-    var hint = "\n\n${translate('relay_hint_tip')}";
-    if (text.contains("10054") || text.contains("104")) {
-      hint = "";
-    }
-    final text2 = "${translate(text)}$hint";
-
-    if (parent.target != null &&
-        allowAskForNoteAtEndOfConnection(parent.target, false) &&
-        pi.isSet.isTrue) {
-      if (await showConnEndAuditDialogCloseCanceled(
-          ffi: parent.target!, type: type, title: title, text: text2)) {
-        return;
-      }
-      closeConnection();
-      return;
-    }
-
-    dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
-      onClose() {
-        closeConnection();
-        close();
-      }
-
-      final style =
-          ElevatedButton.styleFrom(backgroundColor: Colors.green[700]);
-
-      return CustomAlertDialog(
-        title: null,
-        content: msgboxContent(type, title, text2),
-        actions: [
-          dialogButton('Close', onPressed: onClose, isOutline: true),
-          if (type == 'relay-hint')
-            dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
-                buttonStyle: style,
-                isOutline: true),
-          dialogButton('Retry',
-              onPressed: () => reconnect(dialogManager, sessionId, false)),
-          if (type == 'relay-hint2')
-            dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
-                buttonStyle: style),
-        ],
-        onCancel: onClose,
-      );
-    });
   }
 
   void showConnectedWaitingForImage(OverlayDialogManager dialogManager,
@@ -1415,7 +1379,16 @@ class FfiModel with ChangeNotifier {
       virtualMouseMode.loadOptions();
     }
     if (connType == ConnType.fileTransfer) {
-      parent.target?.fileModel.onReady();
+      if (!isCache && isWindows) {
+        _pi.contactRelease = contactReleaseVersion(evt['platform_additions']);
+        if (parent.target?.backgroundFileTask == false && _pi.contactRelease.isNotEmpty) {
+          unawaited(contactReleaseChecks.checkContact(peerId, _pi.contactRelease, sessionId));
+        }
+      }
+      if (!isCache && isDesktop && parent.target?.backgroundFileTask == false) {
+        FolderSyncAccess.instance.verified(peerId);
+      }
+      if (parent.target?.backgroundReleaseCheck != true) parent.target?.fileModel.onReady();
     } else if (connType == ConnType.terminal) {
       // Call onReady on all registered terminal models
       final models = parent.target?._terminalModels.values ?? [];
@@ -1455,7 +1428,7 @@ class FfiModel with ChangeNotifier {
             () => parent.target?._applyPendingMonitorRestore());
       }
       if (displays.isNotEmpty) {
-        _reconnects = 1;
+        _reconnect.reset();
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
         waitForFirstImage.value = true;
@@ -3601,9 +3574,16 @@ class QualityMonitorModel with ChangeNotifier {
   var _show = false;
   final _data = QualityMonitorData();
   Timer? _capacityExpiry;
+  bool _firstDelayProbe = true;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  void resetConnectionMetrics() {
+    _firstDelayProbe = true;
+    _data.delay = null;
+    clearCapacity();
+  }
 
   void clearCapacity() {
     _capacityExpiry?.cancel();
@@ -3716,7 +3696,10 @@ class QualityMonitorModel with ChangeNotifier {
         }
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
-        _data.delay = evt['delay'];
+        // The host sends its previous round trip. Its opening probe has no result yet.
+        final delay = evt['delay'] as String;
+        if (!_firstDelayProbe || delay != '0') _data.delay = delay;
+        _firstDelayProbe = false;
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -3787,6 +3770,11 @@ enum ConnType {
 
 /// Flutter state manager and data communication with the Rust core.
 class FFI {
+  // Hidden file tasks own their prompts and failures, without closing a desktop tab.
+  bool backgroundFileTask = false;
+  bool backgroundReleaseCheck = false;
+  bool Function(Map<String, dynamic>)? fileTaskMessage;
+  void Function(int upload, int download, int staged, int? total)? onWorkspaceSyncProgress;
   var id = '';
   var version = '';
   var connType = ConnType.defaultConn;
@@ -3870,10 +3858,12 @@ class FFI {
     bool isFileTransfer = false,
     bool isViewCamera = false,
     bool isPortForward = false,
+    void Function(SessionID)? prepareSshForward,
     bool isRdp = false,
     bool isTerminal = false,
     String? switchUuid,
     String? password,
+    String? pairingPassword,
     bool? isSharedPassword,
     String? connToken,
     bool? forceRelay,
@@ -3910,8 +3900,9 @@ class FFI {
     final isNewPeer = tabWindowId == null;
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
-    if (isNewPeer) {
-      // ignore: unused_local_variable
+    if (isNewPeer && prepareSshForward != null) {
+      prepareSshForward(sessionId);
+    } else if (isNewPeer) {
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
@@ -3926,6 +3917,10 @@ class FFI {
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
       );
+      if (pairingPassword != null && addRes.isEmpty) {
+        bind.sessionGetCommonSync(sessionId: sessionId,
+            key: 'pair-contact-password', param: pairingPassword);
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -4148,7 +4143,7 @@ class FFI {
     }
     imageModel.callbacksOnFirstImage.clear();
     await imageModel.update(null);
-    qualityMonitorModel.clearCapacity();
+    qualityMonitorModel.resetConnectionMetrics();
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();
@@ -4264,6 +4259,7 @@ const kInvalidDisplayIndex = -1;
 
 class PeerInfo with ChangeNotifier {
   String version = '';
+  String contactRelease = '';
   String username = '';
   String hostname = '';
   String platform = '';

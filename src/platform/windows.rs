@@ -102,7 +102,11 @@ mod installer_shell;
 mod managed_install;
 pub(crate) mod lifecycle;
 mod msi_registry;
-pub(crate) use acl::current_process_user_sid_string;
+mod uninstall;
+pub(crate) use acl::{
+    current_process_user_sid_string, set_path_permission_for_ssh_dir,
+    set_path_permission_for_ssh_file,
+};
 pub use acl::{
     set_path_permission, set_path_permission_for_portable_service_shmem_dir,
     set_path_permission_for_portable_service_shmem_file,
@@ -665,12 +669,13 @@ extern "system" {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         log::info!("Got service control event: {:?}", control_event);
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
-                send_close(crate::POSTFIX_SERVICE).ok();
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = stop.send(true);
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
@@ -685,8 +690,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         service_type: SERVICE_TYPE,
         // The new state
         current_state: ServiceState::Running,
-        // Accept stop events when running
-        controls_accepted: ServiceControlAccept::STOP,
+        // SCM only delivers shutdown when the service subscribes to it.
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
         // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
         // Only used for pending states, otherwise must be zero
@@ -697,14 +702,23 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     };
 
     // Tell the system that the service is running now
-    status_handle.set_service_status(next_status)?;
+    if let Err(error) = import_initial_service_config() {
+        status_handle.set_service_status(ServiceStatus {
+            current_state: ServiceState::Stopped,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(13),
+            ..next_status.clone()
+        })?;
+        return Err(error);
+    }
+    status_handle.set_service_status(next_status.clone())?;
 
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
-    loop {
+    while !*stopping.borrow() {
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
             .map(|e| e.sid)
@@ -720,7 +734,11 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 }
             }
         }
-        let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
+        let res = tokio::select! {
+            biased;
+            _ = stopping.changed() => break,
+            result = timeout(super::SERVICE_INTERVAL, incoming.next()) => result,
+        };
         match res {
             Ok(res) => match res {
                 Some(Ok(stream)) => {
@@ -801,6 +819,15 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         }
     }
 
+    if let Err(err) = status_handle.set_service_status(ServiceStatus {
+        current_state: ServiceState::StopPending,
+        controls_accepted: ServiceControlAccept::empty(),
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(3),
+        ..next_status.clone()
+    }) {
+        log::warn!("Failed to report pending service stop: {err}");
+    }
     if !h_process.is_null() {
         send_close_async("").await.ok();
         unsafe { CloseHandle(h_process) };
@@ -810,10 +837,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         service_type: SERVICE_TYPE,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
+        ..next_status
     })?;
 
     Ok(())
@@ -929,11 +953,6 @@ pub fn run_exe_in_session(
         );
     }
     Ok(None)
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn send_close(postfix: &str) -> ResultType<()> {
-    send_close_async(postfix).await
 }
 
 async fn send_close_async(postfix: &str) -> ResultType<()> {
@@ -1319,19 +1338,23 @@ fn get_valid_subkey() -> String {
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
     }
-    let subkey = get_subkey(IS1, false);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    for wow in [false, true] {
+        let key = get_subkey(&app_name, wow);
+        if !get_reg_of(&key, "InstallLocation").is_empty() {
+            return key;
+        }
     }
-    let subkey = get_subkey(IS1, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    for wow in [false, true] {
+        let key = get_subkey(IS1, wow);
+        let root = get_reg_of(&key, "InstallLocation");
+        if get_reg_of(&key, "DisplayName").eq_ignore_ascii_case(&app_name)
+            && Path::new(&root).is_absolute()
+            && Path::new(&root).join(format!("{app_name}.exe")).is_file()
+        {
+            return key;
+        }
     }
-    let subkey = get_subkey(&app_name, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
-    return get_subkey(&app_name, false);
+    get_subkey(&app_name, false)
 }
 
 // Return install options other than InstallLocation.
@@ -1347,6 +1370,9 @@ pub fn get_install_options() -> String {
     let start_menu_shortcuts = get_reg_of_hkcr(&subkey, REG_NAME_INSTALL_STARTMENUSHORTCUTS);
     if let Some(start_menu_shortcuts) = start_menu_shortcuts {
         opts.insert(REG_NAME_INSTALL_STARTMENUSHORTCUTS, start_menu_shortcuts);
+    }
+    if let Ok(Some(path)) = managed_install::canonical_setup_path() {
+        opts.insert("FIXEDPATH", path);
     }
     let printer = get_reg_of_hkcr(&subkey, REG_NAME_INSTALL_PRINTER);
     if let Some(printer) = printer {
@@ -1390,20 +1416,9 @@ fn get_default_install_info() -> (String, String, String, String) {
 }
 
 fn get_default_install_path() -> String {
-    let mut pf = "C:\\Program Files".to_owned();
-    if let Ok(x) = std::env::var("ProgramFiles") {
-        if std::path::Path::new(&x).exists() {
-            pf = x;
-        }
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let tmp = pf.replace("Program Files", "Program Files (x86)");
-        if std::path::Path::new(&tmp).exists() {
-            pf = tmp;
-        }
-    }
-    format!("{}\\{}", pf, crate::get_app_name())
+    installer_shell::get_known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files"))
+        .join(crate::get_app_name()).to_string_lossy().into_owned()
 }
 
 pub fn check_update_broker_process() -> ResultType<()> {
@@ -1524,6 +1539,7 @@ pub fn remove_meta_toml_cmd(is_msi: bool, path: &str) -> String {
 
 fn get_after_install(
     exe: &str,
+    import_config: bool,
     reg_value_start_menu_shortcuts: Option<String>,
     reg_value_desktop_shortcuts: Option<String>,
     reg_value_printer: Option<String>,
@@ -1531,13 +1547,6 @@ fn get_after_install(
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
     let nested_exe = escape_nested_cmd_ampersands(exe);
-
-    // reg delete HKEY_CURRENT_USER\Software\Classes for
-    // https://github.com/rustdesk/rustdesk/commit/f4bdfb6936ae4804fc8ab1cf560db192622ad01a
-    // and https://github.com/leanflutter/uni_links_desktop/blob/1b72b0226cec9943ca8a84e244c149773f384e46/lib/src/protocol_registrar_impl_windows.dart#L30
-    let hcu = RegKey::predef(HKEY_CURRENT_USER);
-    hcu.delete_subkey_all(format!("Software\\Classes\\{}", exe))
-        .ok();
 
     let desktop_shortcuts = reg_value_desktop_shortcuts
         .map(|v| {
@@ -1580,25 +1589,35 @@ fn get_after_install(
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=out action=allow program=\"{exe}\" enable=yes
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
     {create_service}
+    {paired_ssh}
     reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
-    ", create_service=get_create_service(&exe))
+    ", create_service=get_create_service(&exe, import_config), paired_ssh=if app_name == "NearDesk" && !config::is_outgoing_only() {
+        format!("start /wait \"\" \"{exe}\" --agent ssh-install\n    if errorlevel 1 exit /b 1")
+    } else { String::new() })
 }
 
-pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum InstallOutcome {
+    Installed = 0,
+    Queued = neardesk_update::INSTALL_UPDATE_PENDING,
+}
+
+pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<InstallOutcome> {
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
     let (installed_subkey, _, _, _) = get_install_info();
     if get_windows_installer_state(&installed_subkey)? == Some(true) {
         bail!("Cannot install the EXE package over an existing MSI installation");
     }
-    let uninstall_str = get_uninstall(false, false)?;
     let mut path = path.trim_end_matches('\\').to_owned();
-    let (subkey, _path, start_menu, exe) = get_default_install_info();
-    let mut exe = exe;
+    let (subkey, default_path, start_menu, _) = get_default_install_info();
     if path.is_empty() {
-        path = _path;
-    } else {
-        exe = exe.replace(&_path, &path);
+        path = managed_install::canonical_setup_path()?.unwrap_or(default_path);
     }
+    let exe = Path::new(&path)
+        .join(format!("{}.exe", crate::get_app_name()))
+        .to_string_lossy()
+        .into_owned();
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
@@ -1627,15 +1646,18 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         current_exe.parent().ok_or_else(|| anyhow!("Installer has no directory"))?,
         Path::new(&path), &app_name,
     )? {
-        run_cmds(commands, debug, "install_update")?;
-        run_after_run_cmds(silent);
-        return Ok(());
+        let outcome = installer_handoff::run_install_update(commands, debug)?;
+        if outcome == InstallOutcome::Installed {
+            run_after_run_cmds(silent);
+        }
+        return Ok(outcome);
     }
     let public_setup = managed_install::commands(
         current_exe.parent().ok_or_else(|| anyhow!("Installer has no directory"))?,
         Path::new(&path),
         &app_name,
     )?;
+    let uninstall_str = uninstall::prepare_install(&path, public_setup.as_ref().is_some_and(|setup| setup.resume_fresh))?;
     let config_path = Config::file();
     validate_install_value(
         config_path
@@ -1654,8 +1676,9 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         &format!("{app_name}.lnk"),
         "mk_shortcut",
     );
+    let uninstaller = uninstall::Launcher::new(&subkey, &app_name)?;
     let uninstall_shortcut_commands = embedded_shortcut_commands(
-        shortcut_bytes(&exe, Some("--uninstall"), Some("msiexec.exe"))?,
+        shortcut_bytes(&uninstaller.program, Some(&uninstaller.arguments), Some("msiexec.exe"))?,
         &format!("Uninstall {app_name}.lnk"),
         "uninstall_shortcut",
     );
@@ -1688,13 +1711,11 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{start_menu}\\\"
         reg_value_printer = "1".to_owned();
     }
 
-    let meta = std::fs::symlink_metadata(&current_exe)?;
-    let mut size = meta.len() / 1024;
-    if let Some(parent_dir) = current_exe.parent() {
-        if let Some(d) = parent_dir.to_str() {
-            size = get_directory_size_kb(d);
-        }
-    }
+    let size = match &public_setup {
+        Some(setup) => setup.size_kib,
+        None => current_exe.parent().and_then(Path::to_str)
+            .map(get_directory_size_kb).unwrap_or(std::fs::metadata(&current_exe)?.len() / 1024),
+    };
     // https://docs.microsoft.com/zh-cn/windows/win32/msi/uninstall-registry-key?redirectedfrom=MSDNa
     // https://www.windowscentral.com/how-edit-registry-using-command-prompt-windows-10
     // https://www.tenforums.com/tutorials/70903-add-remove-allowed-apps-through-windows-firewall-windows-10-a.html
@@ -1708,13 +1729,6 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
     );
     let src_exe = cur_exe.clone();
 
-    // potential bug here: if run_cmd cancelled, but config file is changed.
-    if let Some(lic) = get_license() {
-        Config::set_option("key".into(), lic.key);
-        Config::set_option("custom-rendezvous-server".into(), lic.host);
-        Config::set_option("api-server".into(), lic.api);
-    }
-
     let tray_shortcuts = if config::is_outgoing_only() {
         "".to_owned()
     } else {
@@ -1727,9 +1741,7 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
     let install_remote_printer = if install_printer {
         // No need to use `|| true` here.
         // The script will not exit even if `--install-remote-printer` panics.
-        format!("\"{}\" --install-remote-printer", &src_exe)
-    } else if is_win_10_or_greater() {
-        format!("\"{}\" --uninstall-remote-printer", &src_exe)
+        format!("\"{}\" --install-remote-printer", &exe)
     } else {
         "".to_owned()
     };
@@ -1739,9 +1751,10 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
     // New code should be written in a common function.
     let cmds = format!(
         "
+{stage_bundle}
 {uninstall_str}
 chcp 65001
-md \"{path}\"
+if not exist \"{path}\\.\" md \"{path}\" || exit /b 1
 {copy_exe}
 reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
@@ -1754,7 +1767,7 @@ reg add {subkey} /f /v Publisher /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
 reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
 reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
-reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\"
+{register_uninstaller}
 reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
 {mk_shortcut_commands}
@@ -1764,124 +1777,58 @@ reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
 copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {dels}
 {before_managed_service}
-{import_config}
 {after_install}
 {after_managed_service}
 {install_remote_printer}
 {sleep}
     ",
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
-        nested_exe = escape_nested_cmd_ampersands(&exe),
+        register_uninstaller = uninstaller.register(&path, get_reg_string_of(&subkey, "InstallLocation")?.is_none())?,
         version = install_version.replace("-", "."),
         build_date = crate::BUILD_DATE,
         before_managed_service = public_setup.as_ref().map(|c| c.before_service.as_str()).unwrap_or(""),
         after_managed_service = public_setup.as_ref().map(|c| c.after_service.as_str()).unwrap_or(""),
         after_install = get_after_install(
             &exe,
+            true,
             Some(reg_value_start_menu_shortcuts),
             Some(reg_value_desktop_shortcuts),
             Some(reg_value_printer)
         ),
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        import_config = get_import_config(&exe),
+        stage_bundle = public_setup.as_ref().map(|c| c.stage.as_str()).unwrap_or(""),
+        copy_exe = match &public_setup {
+            Some(setup) => setup.publish.clone(),
+            None => copy_exe_cmd(&src_exe, &exe, &path)?,
+        },
     );
     run_cmds(cmds, debug, "install")?;
+    if let Some(lic) = get_license() {
+        Config::set_option("key".into(), lic.key);
+        Config::set_option("custom-rendezvous-server".into(), lic.host);
+        Config::set_option("api-server".into(), lic.api);
+    }
+
     run_after_run_cmds(silent);
-    Ok(())
+    Ok(InstallOutcome::Installed)
 }
 
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
     run_cmds(
-        get_after_install(&exe, None, None, None),
+        get_after_install(&exe, false, None, None, None),
         true,
         "after_install",
     )
 }
 
 pub fn run_before_uninstall() -> ResultType<()> {
-    run_cmds(get_before_uninstall(true), true, "before_install")
+    uninstall::stop_installed()
 }
 
-fn get_before_uninstall(kill_self: bool) -> String {
-    let app_name = crate::get_app_name();
-    let ext = app_name.to_lowercase();
-    let filter = if kill_self {
-        "".to_string()
-    } else {
-        format!(" /FI \"PID ne {}\"", get_current_pid())
-    };
-    format!(
-        "
-    chcp 65001
-    {managed_tasks}
-    sc stop {app_name}
-    sc delete {app_name}
-    taskkill /F /IM {broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
-    reg delete HKEY_CLASSES_ROOT\\.{ext} /f
-    reg delete HKEY_CLASSES_ROOT\\{ext} /f
-    netsh advfirewall firewall delete rule name=\"{app_name} Service\"
-    ",
-        managed_tasks = managed_install::uninstall_commands(&app_name),
-        broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
-    )
-}
-
-/// Constructs the uninstall command string for the application.
-///
-/// # Parameters
-/// - `kill_self`: The command will kill the process of current app name. If `true`, it will kill
-///   the current process as well. If `false`, it will exclude the current process from the kill
-///   command.
-/// - `uninstall_printer`: If `true`, includes commands to uninstall the remote printer.
-///
-/// # Details
-/// The `uninstall_printer` parameter determines whether the command to uninstall the remote printer
-/// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
-/// related command is omitted from the script.
-fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
-    let (subkey, path, start_menu, _) = get_install_info();
-    let installer_state = get_windows_installer_state(&subkey)?;
-    if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
-        return Ok(build_msi_uninstall_command(&product_code));
-    }
-    if installer_state == Some(true) {
-        bail!("MSI product code was not found in {subkey}");
-    }
-
-    let mut uninstall_cert_cmd = "".to_string();
-    let mut uninstall_printer_cmd = "".to_string();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_path) = exe.to_str() {
-            uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
-            if uninstall_printer {
-                uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
-            }
-        }
-    }
-    Ok(format!(
-        "
-    {before_uninstall}
-    {uninstall_printer_cmd}
-    {uninstall_cert_cmd}
-    reg delete {subkey} /f
-    {uninstall_amyuni_idd}
-    if exist \"{path}\" rd /s /q \"{path}\"
-    if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
-    if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
-    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
-    ",
-        before_uninstall=get_before_uninstall(kill_self),
-        uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
-        app_name = crate::get_app_name(),
-    ))
-}
-
-pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+pub fn uninstall_me() -> ResultType<()> {
+    uninstall::remove()
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
@@ -3245,6 +3192,22 @@ impl Drop for WakeLock {
     }
 }
 
+fn tray_mutex_name() -> Vec<u16> {
+    wide_string(&format!("Local\\{}_tray", crate::get_app_name()))
+}
+
+pub fn tray_running_in_session() -> bool {
+    use winapi::um::{errhandlingapi::GetLastError, synchapi::OpenMutexW, winnt::SYNCHRONIZE};
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZE, FALSE, tray_mutex_name().as_ptr());
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
 // `check_process("--tray", ..)` can miss a tray process that is already running,
 // and every miss spawns one more tray icon.
 //
@@ -3272,7 +3235,7 @@ pub fn try_lock_tray_single_instance() -> bool {
     };
     // `Local\` is the per session namespace, so the name is scoped to this
     // session already and cannot be squatted by another user.
-    let name = wide_string(&format!("Local\\{}_tray", crate::get_app_name()));
+    let name = tray_mutex_name();
     unsafe {
         // A successful `CreateMutexW` doesn't clear the last error, clear it to
         // reliably detect `ERROR_ALREADY_EXISTS`.
@@ -3356,11 +3319,9 @@ chcp 65001
 taskkill /F /IM {app_name}.exe{filter}
 {tray_shortcut_commands}
 copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
-{import_config}
 {create_service}
     ",
-        import_config = get_import_config(exe),
-        create_service = get_create_service(exe),
+        create_service = get_create_service(exe, true),
     ))
 }
 
@@ -3558,7 +3519,7 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
     let (uninstall_printer_cmd, install_printer_cmd) = if is_printer_installed {
         (
             format!("\"{}\" --uninstall-remote-printer", &src_exe),
-            format!("\"{}\" --install-remote-printer", &src_exe),
+            format!("\"{}\" --install-remote-printer", &exe),
         )
     } else {
         ("".to_owned(), "".to_owned())
@@ -3947,28 +3908,37 @@ pub fn update_me_msi(msi: &str, quiet: bool) -> ResultType<()> {
     Ok(())
 }
 
-fn get_import_config(exe: &str) -> String {
-    if config::is_outgoing_only() {
-        return "".to_string();
+// The installer registers the real service once. The service consumes the
+// initiating user's configuration as SYSTEM before reporting Running.
+fn import_initial_service_config() -> ResultType<()> {
+    const SOURCE: &str = "NearDeskInitialConfig";
+    let service = format!(r"SYSTEM\CurrentControlSet\Services\{}", crate::get_app_name());
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let registration = machine.open_subkey(&service)?;
+    let path: String = match registration.get_value(SOURCE) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let key = machine.open_subkey_with_flags(service, KEY_SET_VALUE)?;
+    if let Err(error) = crate::core_main::import_config(&path) {
+        key.set_value("NearDeskInitialConfigFailed", &1u32)?;
+        return Err(error);
     }
-    let exe = escape_nested_cmd_ampersands(exe);
-    let config_path = Config::file();
-    let config_path = escape_nested_cmd_ampersands(config_path.to_str().unwrap_or(""));
-    format!("
-sc stop {app_name}
-sc delete {app_name}
-sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{app_name} Service\"
-{service_identity}
-sc start {app_name}
-sc stop {app_name}
-sc delete {app_name}
-",
-    service_identity = managed_install::service_identity_commands(&crate::get_app_name()),
-    app_name = crate::get_app_name(),
-)
+    key.delete_value(SOURCE)?;
+    Ok(())
 }
 
-fn get_create_service(exe: &str) -> String {
+fn initial_config_commands(app_name: &str) -> (String, String) {
+    let source = Config::file();
+    let source = source.to_string_lossy();
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\{app_name}");
+    let register = format!(r#"reg add "HKLM\{key}" /v NearDeskInitialConfig /t REG_SZ /d "{source}" /f || exit /b 1"#);
+    let wait = format!(r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('{key}'); if (!$key) {{exit 1}}; $until=[DateTime]::UtcNow.AddSeconds(30); try {{while ($null -ne $key.GetValue('NearDeskInitialConfig')) {{if ($key.GetValue('NearDeskInitialConfigFailed') -or [DateTime]::UtcNow -ge $until) {{exit 1}}; Start-Sleep -Milliseconds 150}}}} finally {{$key.Dispose()}}" || exit /b 1"#);
+    (register, wait)
+}
+
+fn get_create_service(exe: &str, import_config: bool) -> String {
     if config::is_outgoing_only() {
         return "".to_string();
     }
@@ -3979,10 +3949,18 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
 ", app_name = crate::get_app_name())
     } else {
         let exe = escape_nested_cmd_ampersands(exe);
+        let app_name = crate::get_app_name();
+        let (register_config, wait_for_config) = if import_config {
+            initial_config_commands(&app_name)
+        } else {
+            Default::default()
+        };
         format!("
-sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
+sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\" || exit /b 1
 {service_identity}
-sc start {app_name}
+{register_config}
+sc start {app_name} || exit /b 1
+{wait_for_config}
 ",
     service_identity = managed_install::service_identity_commands(&crate::get_app_name()),
     app_name = crate::get_app_name())
@@ -3993,10 +3971,7 @@ fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
     if !silent {
         log::debug!("Spawn new window");
-        allow_err!(std::process::Command::new("cmd")
-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .spawn());
+        allow_err!(std::process::Command::new(&exe).spawn());
     }
     if Config::get_option("stop-service") != "Y" {
         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
@@ -4179,16 +4154,6 @@ impl Drop for WallPaperRemover {
     fn drop(&mut self) {
         // If the old background is a slideshow, it will be converted into an image. AnyDesk does the same.
         allow_err!(Self::set_wallpaper(Some(self.old_path.clone())));
-    }
-}
-
-fn get_uninstall_amyuni_idd() -> String {
-    match std::env::current_exe() {
-        Ok(path) => format!("\"{}\" --uninstall-amyuni-idd", path.to_str().unwrap_or("")),
-        Err(e) => {
-            log::warn!("Failed to get current exe path, cannot get command of uninstalling idd, Zzerror: {:?}", e);
-            "".to_string()
-        }
     }
 }
 
@@ -4862,11 +4827,6 @@ mod tests {
         };
 
         assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn test_uninstall_cert() {
-        println!("uninstall driver certs: {:?}", cert::uninstall_cert());
     }
 
     #[test]

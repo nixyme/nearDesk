@@ -33,6 +33,7 @@ use video_service::VideoSource;
 use crate::ipc::Data;
 
 pub mod audio_service;
+pub(crate) mod terminal_profile;
 #[cfg(target_os = "windows")]
 pub mod terminal_helper;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -248,6 +249,12 @@ pub async fn create_tcp_connection(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let mut stream = stream;
+    // Keep the actual sender when standby activation replaces this Stream with
+    // its local TCP endpoint. Only the accepted desktop login turns pacing on.
+    let desktop_pacing = match &stream {
+        Stream::Nearlink(link) => Some(link.desktop_pacing()),
+        _ => None,
+    };
     // The address the connection layer keys on, whitelist and admission alike.
     let addr = hbb_common::try_into_v4(addr);
     let id = server.write().unwrap().get_new_id();
@@ -256,12 +263,35 @@ pub async fn create_tcp_connection(
     let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
         bail!("too many unauthenticated connections from {}", addr.ip());
     };
-    tokio::select! {
+    let standby = tokio::select! {
         handshake = identity_handshake(&mut stream, secure) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
-    }
+    };
+    #[cfg(windows)]
+    let (id, unauthorized) = if let Some((contact, key)) = standby {
+        if crate::agent_bridge::standby::CERTIFICATE_ONLY.try_with(|_| ()).is_ok() { bail!("expected SSH certificate login"); }
+        if meta.controlled_context.is_some() || meta.control_permissions.is_some() {
+            bail!("scoped connections cannot be used for standby");
+        }
+        // The paired handshake above proved the controller holds the enrolled key, so the
+        // standby stream and the login over it are one trusted connection. Keep the already
+        // admitted slot instead of releasing it and admitting a second one: the old
+        // release/re-admit let a burst of rapid standby reconnects (and every background
+        // agent poll) exhaust the per-address unauthenticated cap, after which the host
+        // refused every retry from that address for minutes.
+        stream = crate::agent_bridge::standby::accept(stream, contact, key).await?;
+        tokio::select! {
+            handshake = identity_handshake(&mut stream, true) => {
+                if handshake?.is_some() { bail!("nested standby request"); }
+            }
+            _ = unauthorized.evicted() => bail!("standby login evicted"),
+        }
+        (id, unauthorized)
+    } else { (id, unauthorized) };
+    #[cfg(not(windows))]
+    let _ = standby;
 
     #[cfg(target_os = "macos")]
     {
@@ -282,6 +312,7 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
+        desktop_pacing,
     )
     .await;
     Ok(())
@@ -289,7 +320,7 @@ pub async fn create_tcp_connection(
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<Option<(String,Vec<u8>)>> {
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
@@ -307,6 +338,8 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
             bail!("WebRTC local DTLS fingerprint unavailable");
         }
         msg_out.set_signed_id(SignedId {
+            #[cfg(windows)]
+            standby_version: 1,
             id: sign::sign(
                 &IdPk {
                     id: Config::get_id(),
@@ -333,6 +366,14 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                 &pk.asymmetric_value,
                                 &our_sk_b,
                             )?);
+                            #[cfg(windows)]
+                            if !pk.standby_proof.is_empty() {
+                                let challenge = match &msg_out.union {
+                                    Some(message::Union::SignedId(si)) => &si.id,
+                                    _ => bail!("missing standby challenge"),
+                                };
+                                return Ok(Some(crate::agent_bridge::standby::accept_proof(challenge, &pk)?));
+                            }
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
                             log::info!("Force to update pk");
@@ -352,7 +393,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub async fn accept_connection(
@@ -527,7 +568,13 @@ impl Server {
             }
 
             if Self::is_video_service_name(k) {
-                v.set_option(opt, value);
+                let previous = v.set_option(opt, value);
+                if opt == video_service::OPTION_REFRESH
+                    && value == service::SERVICE_OPTION_VALUE_TRUE
+                    && previous.as_deref() != Some(value)
+                {
+                    video_service::wake_for_refresh(k);
+                }
             }
         }
     }
@@ -650,6 +697,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
     });
 
     if is_server {
+        #[cfg(windows)]
+        crate::agent_bridge::ssh_trust::start_installation();
         crate::common::set_server_running(true);
         std::thread::spawn(move || {
             if let Err(err) = crate::ipc::start("") {

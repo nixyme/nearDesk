@@ -11,10 +11,15 @@
 //! - **Diff**: comparing my index, your index, and *the index of our last agreement* yields a
 //!   [`SyncPlan`]: which blocks to pull from you, which of your files my deletions should
 //!   remove, and which paths changed on both sides since the agreement — conflicts.
-//! - **Conflicts**: newest mtime wins; the loser is kept as `name.sync-conflict-<peer>-<ts>`
-//!   rather than destroyed. Syncthing's rule, and the only one that never loses data.
+//! - **Conflicts**: newest mtime wins; equal mtimes fall back to the content hash so every
+//!   pair in a mesh names the same winner. The loser is kept as
+//!   `name.sync-conflict-<peer>-<ts>` rather than destroyed.
 //! - **Deletes**: a file present in the last agreement, absent now, and not re-modified —
-//!   propagates. A file that never was in an agreement is just a new file on one side.
+//!   propagates. The source's file-system journal is the fast proof; when it cannot
+//!   testify, a second healthy scan with the same pair and file identities confirms the
+//!   deletion. A file that never was in an agreement is just a new file on one side.
+//!   Bulk disappearances stop for explicit approval, and a replica whose root identity
+//!   changed while empty is rebuilt from its peers instead of being read as deletions.
 //!
 //! ## Layering (why this module has no transport in it)
 //!
@@ -25,18 +30,25 @@
 //!
 //! ## The `.sync-partial-*` landing rule
 //!
-//! Every downloaded file lands as `name.sync-partial-<pid>` beside its target and is renamed
+//! Every downloaded file lands as a short `.sync-partial-<digest>` beside its target and is renamed
 //! into place only when complete, so a crash mid-sync leaves an obvious garbage file, never a
 //! half-written real one — the same discipline the transfer path's `.download` suffix has.
 
+pub(crate) mod access;
 pub mod apply;
 mod blocks;
+mod chunks;
+mod delta;
 pub mod diff;
 pub mod ignore;
 mod paths;
 mod limits;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) mod volume;
 pub mod scan;
+mod vault;
 pub mod session;
+pub mod progress;
 pub mod wire;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod wire_client;
@@ -55,3 +67,14 @@ pub const BLOCK_SIZE: usize = 128 * 1024;
 pub const IGNORE_FILE: &str = ".sync-ignore";
 pub const PARTIAL_SUFFIX_PREFIX: &str = ".sync-partial-";
 pub const CONFLICT_MARKER: &str = ".sync-conflict-";
+
+pub mod workspace;
+mod definition;
+mod pair_agreement;
+mod lineage;
+mod mutation;
+mod lease;
+mod names;
+mod journal;
+mod protection;
+mod history;

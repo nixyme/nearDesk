@@ -93,6 +93,8 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+mod candidates;
+
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
 #[cfg(target_os = "windows")]
@@ -107,6 +109,7 @@ mod transfer_rate;
 mod udp_mapping;
 mod ipv6_priority;
 mod connection_status;
+pub mod peer_online;
 pub mod screenshot;
 pub(crate) mod video_queue;
 mod video_receipts;
@@ -435,7 +438,13 @@ impl Client {
         }
         crate::connection_policy::require_direct(Config::is_proxy(), interface.is_policy_relay())?;
         #[cfg(windows)]
-        if !interface.is_force_relay() && interface.get_lch().read().unwrap().other_server.is_none() {
+        if !interface.is_force_relay()
+            && interface.get_lch().read().unwrap().other_server.is_none()
+            // Background agent/port-forward work must not consume the single parked
+            // transport: that ticket is the manual connection's fast path, and a
+            // background take leaves the next manual connect without it.
+            && crate::agent_bridge::standby::BACKGROUND.try_with(|_| ()).is_err()
+        {
             if let Some((stream, pin, kind)) = crate::agent_bridge::standby::take(peer).await {
                 return Ok(((stream, true, Some(pin), None, kind), (0, String::new()), false));
             }
@@ -524,7 +533,7 @@ impl Client {
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
             // WebSocket transports signaling; the session still requires direct ICE.
             match WebRTCStream::new_direct("", CONNECT_TIMEOUT).await {
-                Ok(stream) => Some(stream),
+                Ok(stream) => Some(OffererGuard::new(stream)),
                 Err(err) => {
                     log::warn!("webrtc offerer setup failed: {}", err);
                     None
@@ -627,6 +636,14 @@ impl Client {
     /// signaling is compatible with direct ICE and does not require a session relay.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
         if !crate::get_webrtc_enabled() {
+            return false;
+        }
+        // A standby park is a background reservation of one warm transport; the actual
+        // session is opened later by the normal login. Building an ICE offerer for it
+        // leaves an agent whose sockets are not closed when the parked handshake ends
+        // without a session (measured 2026-11-27: thousands of leaked UDP sockets after
+        // hours of parking, which then starved the user's first manual connect).
+        if crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok() {
             return false;
         }
         if Config::is_proxy() {
@@ -821,7 +838,7 @@ impl Client {
         mut stop_udp_tx: Option<oneshot::Sender<()>>,
         peer_ipv6_candidate: &AtomicBool,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
-        webrtc_offerer: Option<WebRTCStream>,
+        mut webrtc_offerer: Option<OffererGuard>,
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
@@ -836,10 +853,6 @@ impl Client {
         (i32, String),
         bool,
     )> {
-        // Wrap the offerer so any early return below (?/bail) or cancellation of this future by
-        // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
-        // into_inner() once the stream is adopted into a connection attempt.
-        let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
@@ -946,7 +959,12 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
-        'punch_attempts: for i in 1..=3 {
+        // Five rounds: 3+6+9+12+15 s. Three rounds (~18 s total) were measured on
+        // 2026-11-26 to expire inside a 30-60 s peer silent window that followed a
+        // background port-forward session, so an immediate reconnect failed even
+        // though the peer answered again a few seconds later. The first answer still
+        // wins immediately; the longer ladder only matters when the peer is silent.
+        'punch_attempts: for i in 1..=5 {
             if i == 2 {
                 // The initial signal may proceed immediately. Extend mapping discovery only
                 // through its first unanswered round, and preserve a port arriving at the deadline.
@@ -1003,7 +1021,7 @@ impl Client {
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
-                            if request.udp_port > 0 && ph.is_udp && s.is_some() {
+                            if request.udp_port > 0 && ph.is_udp && crate::connection_policy::usable_direct_ip(peer_addr.ip()) {
                                 if let Some(s) = s {
                                     if !crate::common::udp_candidates::needs_candidate_search(peer_addr) {
                                         allow_err!(s.connect(peer_addr).await);
@@ -1280,6 +1298,13 @@ impl Client {
             }
             bail!("Failed to connect via rendezvous server");
         }
+        // The rendezvous can label a foreign private address as local (measured on 2026-11-25:
+        // 192.168.43.6 was delivered to a host on 192.168.0.96). If the label is kept, it also
+        // shortens every direct attempt to one second, so clear it before choosing the budget.
+        let peer_scope = candidates::scope(peer_addr, is_local);
+        if is_local && peer_scope != candidates::PeerScope::Local {
+            log::info!("Peer address {peer_addr} has no confirmed LAN route ({peer_scope:?}); ignoring is_local");
+        }
         let time_used = start.elapsed().as_millis() as u64;
         let punch_type = udp_mapping::punch_type(&request, allow_tcp_punch);
         log::info!(
@@ -1287,7 +1312,7 @@ impl Client {
             time_used,
             punch_type,
             relay_server,
-            if is_local {
+            if peer_scope == candidates::PeerScope::Local {
                 "is_local: true".to_owned()
             } else {
                 format!("nat_type: {:?}", peer_nat_type)
@@ -1303,7 +1328,7 @@ impl Client {
                 time_used,
                 peer_nat_type,
                 my_nat_type,
-                is_local,
+                peer_scope,
                 &key,
                 interface,
                 udp.0,
@@ -1329,7 +1354,7 @@ impl Client {
         punch_time_used: u64,
         peer_nat_type: NatType,
         my_nat_type: i32,
-        is_local: bool,
+        peer_scope: candidates::PeerScope,
         key: &str,
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
@@ -1350,6 +1375,11 @@ impl Client {
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
+        let peer_usable = peer_scope != candidates::PeerScope::Unusable;
+        let is_local = peer_scope == candidates::PeerScope::Local;
+        if !peer_usable {
+            log::info!("Skipping unusable peer address {peer}; other direct paths remain eligible");
+        }
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
         if is_local || peer_nat_type == NatType::SYMMETRIC {
@@ -1400,7 +1430,7 @@ impl Client {
         // "connected the old way" instead of "cannot connect".
         let nearlink = crate::nearlink_transport::mode();
         let nearlink_only = nearlink == crate::nearlink_transport::Mode::Only;
-        let mapped_ipv4 = udp_socket_nat.is_some() && crate::common::udp_candidates::needs_candidate_search(peer);
+        let mapped_ipv4 = peer_usable && udp_socket_nat.is_some() && crate::common::udp_candidates::needs_candidate_search(peer);
         let mut mapped_peer_key = None;
         if nearlink != crate::nearlink_transport::Mode::Off {
             // A policy that exists to hide this machine's address outranks a transport preference:
@@ -1419,30 +1449,36 @@ impl Client {
                     if mapped_ipv4 || udp_socket_v6.is_some() {
                         mapped_peer_key = crate::nearlink_transport::mapped_udp::peer_key(peer_id, &signed_id_pk, key);
                     }
+                    let peer_v6 = udp_socket_v6
+                        .as_ref()
+                        .and_then(|s| s.peer_addr().ok())
+                        .filter(|addr| candidates::usable(*addr));
                     let candidates = crate::nearlink_transport::candidates(
-                        Some(peer),
-                        udp_socket_v6.as_ref().and_then(|s| s.peer_addr().ok()),
+                        peer_usable.then_some(peer),
+                        peer_v6,
                     );
-                    let budget = crate::nearlink_transport::budget_for(connect_timeout);
-                    let expected_pk = signed_id_pk.clone();
-                    let fut = async move {
-                        let link = crate::nearlink_transport::dial(candidates, expected_pk, budget).await?;
-                        let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
-                        Ok((Stream::Nearlink(stream), None, TransportKind::Nearlink, true))
+                    if !candidates.is_empty() {
+                        let budget = crate::nearlink_transport::budget_for(connect_timeout);
+                        let expected_pk = signed_id_pk.clone();
+                        let fut = async move {
+                            let link = crate::nearlink_transport::dial(candidates, expected_pk, budget).await?;
+                            let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
+                            Ok((Stream::Nearlink(stream), None, TransportKind::Nearlink, true))
+                        }
+                        .boxed();
+                        direct_futures.push(fut);
+                        log::info!(
+                            "nearLink transport is {} for this connection, budget {:?}",
+                            if nearlink_only { "the only transport" } else { "preferred" },
+                            budget
+                        );
                     }
-                    .boxed();
-                    direct_futures.push(fut);
-                    log::info!(
-                        "nearLink transport is {} for this connection, budget {:?}",
-                        if nearlink_only { "the only transport" } else { "preferred" },
-                        budget
-                    );
                 }
             }
         }
         // Under the strict switch the legacy direct attempts are not built at all, so no fallback
         // can quietly satisfy "the session ran over nearlink".
-        if !nearlink_only && allow_tcp_punch {
+        if !nearlink_only && allow_tcp_punch && peer_usable {
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
                 async move {
@@ -1452,7 +1488,7 @@ impl Client {
                 .boxed(),
             );
         }
-        if !nearlink_only || (mapped_ipv4 && mapped_peer_key.is_some()) {
+        if (!nearlink_only || (mapped_ipv4 && mapped_peer_key.is_some())) && peer_usable {
             if let Some(udp_socket_nat) = udp_socket_nat {
                 direct_futures.push(
                     async move {
@@ -1467,7 +1503,12 @@ impl Client {
                 );
             }
         }
-        let has_ipv6 = udp_socket_v6.is_some() && (!nearlink_only || mapped_peer_key.is_some());
+        let ipv6_peer_usable = udp_socket_v6
+            .as_ref()
+            .and_then(|s| s.peer_addr().ok())
+            .map(candidates::usable)
+            .unwrap_or(false);
+        let has_ipv6 = ipv6_peer_usable && (!nearlink_only || mapped_peer_key.is_some());
         if has_ipv6 {
             if let Some(udp_socket_v6) = udp_socket_v6 {
                 direct_futures.insert(0,
@@ -3813,6 +3854,7 @@ impl LoginConfigHandler {
             password: password.into(),
             my_id,
             my_name: display_name,
+            my_hostname: crate::hostname(),
             my_platform,
             video_ack_required: self.video_ack_required,
             supports_latest_desktop: cfg!(all(windows, feature = "flutter"))
@@ -4765,7 +4807,11 @@ pub async fn handle_hash(
     }
     // personal ab password
     if password.is_empty() {
-        try_get_password_from_personal_ab(lc.clone(), &mut password);
+        let id = lc.read().unwrap().id.clone();
+        if let Some(hash) = personal_ab_password(&id) {
+            password = hash.clone();
+            lc.write().unwrap().password_source = PasswordSource::PersonalAb(hash);
+        }
     }
 
     if password.is_empty() {
@@ -4810,29 +4856,27 @@ pub async fn handle_hash(
     true
 }
 
-#[inline]
-fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
+fn personal_ab_password(id: &str) -> Option<Vec<u8>> {
     let access_token = LocalConfig::get_option("access_token");
-    let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
-        let id = lc.read().unwrap().id.clone();
-        if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
-            if let Some(p) = ab
-                .peers
-                .iter()
-                .find_map(|p| if p.id == id { Some(p) } else { None })
-            {
-                if let Ok(hash_password) = base64::decode(p.hash.clone(), base64::Variant::Original)
-                {
-                    if !hash_password.is_empty() {
-                        *password = hash_password.clone();
-                        lc.write().unwrap().password_source =
-                            PasswordSource::PersonalAb(hash_password);
-                    }
-                }
-            }
-        }
+    if access_token.is_empty() {
+        return None;
     }
+    let ab = config::Ab::load();
+    if ab.access_token != access_token {
+        return None;
+    }
+    let book = ab.ab_entries.iter().find(|a| a.personal())?;
+    let peer = book.peers.iter().find(|p| p.id == id)?;
+    base64::decode(&peer.hash, base64::Variant::Original)
+        .ok()
+        .filter(|hash| !hash.is_empty())
+}
+
+pub(crate) fn has_background_file_credential(id: &str) -> bool {
+    crate::common::is_valid_untrusted_peer_id(id)
+        && (!PeerConfig::load(id).password.is_empty()
+            || !crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD).is_empty()
+            || personal_ab_password(id).is_some())
 }
 
 /// Send login message to peer.
@@ -5032,6 +5076,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     VideoQueueReady,
+    #[cfg(windows)]
+    ContactRelease(std::sync::mpsc::SyncSender<String>),
     SyncWorkspace(String, std::sync::mpsc::SyncSender<String>, Arc<crate::sync::progress::TransferProgress>),
     Close,
     RejectInsecureConnection,
@@ -5427,149 +5473,6 @@ async fn hc_connection_(
     Ok(())
 }
 
-pub mod peer_online {
-    use hbb_common::{
-        anyhow::bail,
-        config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
-        log,
-        rendezvous_proto::*,
-        sleep,
-        socket_client::connect_tcp,
-        ResultType, Stream,
-    };
-
-    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
-        let test = false;
-        if test {
-            sleep(1.5).await;
-            let mut onlines = ids;
-            let offlines = onlines.drain((onlines.len() / 2)..).collect();
-            f(onlines, offlines)
-        } else {
-            let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
-                Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
-                }
-                Err(e) => {
-                    log::debug!("query onlines, {}", &e);
-                }
-            }
-        }
-    }
-
-    async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
-        let tmp: Vec<&str> = rendezvous_server.split(":").collect();
-        if tmp.len() != 2 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let port: u16 = tmp[1].parse()?;
-        if port == 0 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let online_server = format!("{}:{}", tmp[0], port - 1);
-        connect_tcp(online_server, CONNECT_TIMEOUT).await
-    }
-
-    async fn query_online_states_(
-        ids: &Vec<String>,
-        timeout: std::time::Duration,
-    ) -> ResultType<(Vec<String>, Vec<String>)> {
-        let mut msg_out = RendezvousMessage::new();
-        msg_out.set_online_request(OnlineRequest {
-            id: Config::get_id(),
-            peers: ids.clone(),
-            ..Default::default()
-        });
-
-        let mut socket = match create_online_stream().await {
-            Ok(s) => s,
-            Err(e) => {
-                log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
-            }
-        };
-        // TODO: Use long connections to avoid socket creation
-        // If we use a Arc<Mutex<Option<FramedStream>>> to hold and reuse the previous socket,
-        // we may face the following error:
-        // An established connection was aborted by the software in your host machine. (os error 10053)
-        if let Err(e) = socket.send(&msg_out).await {
-            log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
-        }
-        // Retry for 2 times to get the online response
-        for _ in 0..2 {
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout.as_millis() as _))
-                    .await
-            {
-                match msg_in.union {
-                    Some(rendezvous_message::Union::OnlineResponse(online_response)) => {
-                        let states = online_response.states;
-                        let mut onlines = Vec::new();
-                        let mut offlines = Vec::new();
-                        for i in 0..ids.len() {
-                            // bytes index from left to right
-                            let bit_value = 0x01 << (7 - i % 8);
-                            if (states[i / 8] & bit_value) == bit_value {
-                                onlines.push(ids[i].clone());
-                            } else {
-                                offlines.push(ids[i].clone());
-                            }
-                        }
-                        return Ok((onlines, offlines));
-                    }
-                    _ => {
-                        // ignore
-                    }
-                }
-            } else {
-                // TODO: Make sure socket closed?
-                bail!("Online stream receives None");
-            }
-        }
-
-        bail!("Failed to query online states, no online response");
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use crate::client::Client;
-        use hbb_common::rendezvous_proto::IceCandidate;
-        use hbb_common::tokio;
-
-        #[test]
-        fn accepts_webrtc_ice_by_session_key_only() {
-            let ice = IceCandidate {
-                session_key: "session-a".to_owned(),
-                candidate: "candidate-json".to_owned(),
-                ..Default::default()
-            };
-
-            assert!(Client::is_expected_webrtc_ice_candidate(&ice, "session-a"));
-            assert!(!Client::is_expected_webrtc_ice_candidate(&ice, "session-b"));
-        }
-
-        #[tokio::test]
-        async fn test_query_onlines() {
-            super::query_online_states(
-                vec![
-                    "152183996".to_owned(),
-                    "165782066".to_owned(),
-                    "155323351".to_owned(),
-                    "460952777".to_owned(),
-                ],
-                |onlines: Vec<String>, offlines: Vec<String>| {
-                    println!("onlines: {:?}, offlines: {:?}", &onlines, &offlines);
-                },
-            )
-            .await;
-        }
-    }
-}
-
 async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
@@ -5741,6 +5644,18 @@ mod webrtc_race_tests {
         tokio::time::{sleep, Duration, Instant},
         ResultType,
     };
+
+    #[test]
+    fn accepts_webrtc_ice_by_session_key_only() {
+        let ice = super::IceCandidate {
+            session_key: "session-a".to_owned(),
+            candidate: "candidate-json".to_owned(),
+            ..Default::default()
+        };
+
+        assert!(super::Client::is_expected_webrtc_ice_candidate(&ice, "session-a"));
+        assert!(!super::Client::is_expected_webrtc_ice_candidate(&ice, "session-b"));
+    }
 
     fn ok_after(ms: u64, tag: &'static str) -> BoxFuture<'static, ResultType<&'static str>> {
         async move {

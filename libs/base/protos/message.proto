@@ -22,6 +22,28 @@ enum Chroma {
   I444 = 1;
 }
 
+// Independently decodable, native-resolution RGBA blocks. No inter-frame references.
+// A batch is applied atomically; generation changes require a complete initial surface.
+message DesktopBlock {
+  uint32 index = 1;
+  uint64 version = 2;
+  bytes data = 3;
+  bool compressed = 4;
+}
+message DesktopBlockRequest {
+  int32 display = 1;
+  uint64 generation = 2;
+  // Empty requests the initialization surface; otherwise repair only these blocks.
+  repeated uint32 indices = 3;
+}
+message DesktopBlocks {
+  uint64 generation = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  int64 pts = 4;
+  repeated DesktopBlock blocks = 5;
+}
+
 message VideoFrame {
   oneof union {
     EncodedVideoFrames vp9s = 6;
@@ -31,8 +53,11 @@ message VideoFrame {
     EncodedVideoFrames h265s = 11;
     EncodedVideoFrames vp8s = 12;
     EncodedVideoFrames av1s = 13;
+    DesktopBlocks desktop_blocks = 15;
   }
   int32 display = 14;
+  // Negotiated live desktop update. No application-level VideoReceived is expected.
+  bool latest_desktop = 16;
 }
 
 message DisplayInfo {
@@ -84,6 +109,16 @@ message LoginRequest {
   string my_platform = 13;
   bytes hwid = 14;
   string avatar = 17;
+  // nearDesk fork: device proof over this login challenge and requested operation.
+  bytes contact_key = 18;
+  bytes contact_proof = 19;
+  bool supports_latest_desktop = 20;
+  // Optional SSH enrollment on an authenticated contact profile request.
+  string ssh_login_key = 21;
+  bytes ssh_login_proof = 22;
+  bool ssh_pair = 23;
+  bool ssh_login = 24;
+  string my_hostname = 25; // Display metadata for incoming sessions.
 }
 
 message Terminal {
@@ -101,6 +136,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool terminal_profiles = 4; // Explicit Windows SSH and WSL launch targets.
 }
 
 message CodecAbility {
@@ -413,17 +449,28 @@ message FileAction {
     FileRename rename = 10;
     ReadEmptyDirs read_empty_dirs = 11;
     SyncIndexRequest sync_index_request = 20;
+    SyncBlockRequest sync_block_request = 21;
+    SyncMutationRequest sync_mutation_request = 22;
   }
 }
 
 message FileTransferCancel { int32 id = 1; }
 
-// ---- Task 20 folder sync (S2): index exchange rides the file-action channel. ----
-// Block payloads themselves stream through the regular file-transfer jobs; these two
-// messages only carry the "what does your folder look like" half of the protocol.
+// ---- Task 20 folder sync (S2): index exchange and block pulls ride the file-action channel. ----
+// The file-transfer job machinery moves whole files with its own resume/confirm protocol;
+// sync needs arbitrary single blocks (and no job bookkeeping), so it gets its own pair of
+// messages on the same authenticated channel. A block is BLOCK_SIZE (128 KiB) or the short
+// tail of a file.
 message SyncIndexRequest {
   int32 id = 1;
   string path = 2; // folder on the receiving machine to scan
+  bool accepts_unreadable_paths = 3;
+}
+message SyncBlockRequest {
+  int32 id = 1;
+  string root = 2; // folder on the serving machine
+  string path = 3; // sync-relative path inside root
+  uint32 block_id = 4;
 }
 message SyncIndexEntry {
   string path = 1;
@@ -435,6 +482,24 @@ message SyncIndex {
   int32 id = 1;
   string error = 2; // empty = scan succeeded
   repeated SyncIndexEntry entries = 3;
+  repeated string vault_directories = 4; // includes empty directories in ciphertext trees
+  bytes protection_v1 = 5; // root generation, journal cursor, file identities and device key
+  repeated string unreadable_paths = 6; // present on disk, omitted from entries until readable
+  bool reports_unreadable_paths = 7; // distinguishes a complete scan from an older peer omitting locks
+}
+message SyncBlock {
+  int32 id = 1;
+  bytes data = 2;
+  string error = 3; // empty = data is the requested block
+}
+
+// Conditional writes for folder synchronization. The file session must already be authorized.
+message SyncMutationRequest { int32 id = 1; string command = 2; bytes data = 3; }
+message SyncMutationReply {
+  int32 id = 1;
+  string error = 2;
+  bool block_reuse_v1 = 3; // advertised by the connection manager that performs the copy
+  bytes data = 4; // content-defined chunk signatures or per-copy results
 }
 
 message FileResponse {
@@ -446,6 +511,8 @@ message FileResponse {
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
     SyncIndex sync_index = 20;
+    SyncBlock sync_block = 21;
+    SyncMutationReply sync_mutation_reply = 22;
   }
 }
 
@@ -685,6 +752,7 @@ message SupportedDecoding {
   int32 ability_av1 = 6;
   CodecAbility i444 = 7;
   Chroma prefer_chroma = 8;
+  bool desktop_blocks = 9;
 }
 
 message OptionMessage {
@@ -736,9 +804,13 @@ message TestDelay {
 message PublicKey {
   bytes asymmetric_value = 1;
   bytes symmetric_value = 2;
+  bytes standby_proof = 3;
 }
 
-message SignedId { bytes id = 1; }
+message SignedId {
+  bytes id = 1;
+  uint32 standby_version = 2;
+}
 
 message AudioFormat {
   uint32 sample_rate = 1;
@@ -887,6 +959,7 @@ message Misc {
     DisplayResolution change_display_resolution = 36;
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
+    DesktopBlockRequest desktop_block_request = 39;
   }
 }
 
@@ -921,6 +994,7 @@ message OpenTerminal {
   int32 terminal_id = 1;  // 0 for default terminal
   uint32 rows = 2;
   uint32 cols = 3;
+  string profile = 4; // Validated launch profile JSON; empty keeps the default shell.
 }
 
 message ResizeTerminal {
@@ -1050,5 +1124,7 @@ message Message {
     TerminalAction terminal_action = 31;
     TerminalResponse terminal_response = 32;
     PortForwardChannel port_forward_channel = 33;
+    // Password-free LAN text channel; never authorizes a control/file session.
+    string lan_chat = 34;
   }
 }

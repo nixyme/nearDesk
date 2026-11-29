@@ -1,0 +1,185 @@
+//! Per-pair coordination leases for the centreless sync mesh.
+//!
+//! Every participant may try to run a folder pair. The two ends agree on one authority:
+//! the device with the lower NearDesk ID. The authority only stores a short lease file;
+//! it is not a data relay and does not need its client UI running. A claimant holds the
+//! lease for one round; the other side's attempt sees the fresh file and skips.
+//!
+//! The authority is a passive file holder because both processes on that machine (the
+//! client that initiates and the connection manager that serves the peer's lease request)
+//! must see the same state. A lease expires after [`LEASE_TTL`] so a crashed coordinator
+//! cannot block the pair forever.
+
+use hbb_common::{anyhow::anyhow, bail, config::Config, ResultType};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Long enough for a slow multi-gigabyte round. A coordinator that crashes without
+/// releasing it blocks the pair only this long; the lease serializes rounds but is not
+/// the data-safety gate (compare-before-replace still protects every write).
+pub(super) const LEASE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Stable on both ends: folder id plus the two device IDs in sorted order.
+pub(super) fn pair_key(folder_id: &str, self_id: &str, peer_id: &str) -> ResultType<String> {
+    if folder_id.is_empty() || folder_id.len() > 512 {
+        bail!("invalid sync folder id");
+    }
+    if self_id.is_empty() || peer_id.is_empty() {
+        bail!("missing device id for sync lease");
+    }
+    let (lower, upper) = if self_id <= peer_id {
+        (self_id, peer_id)
+    } else {
+        (peer_id, self_id)
+    };
+    let mut digest = Sha256::new();
+    digest.update(folder_id.as_bytes());
+    digest.update([0]);
+    digest.update(lower.as_bytes());
+    digest.update([0]);
+    digest.update(upper.as_bytes());
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub(super) fn self_is_authority(self_id: &str, peer_id: &str) -> bool {
+    self_id <= peer_id
+}
+
+pub(super) fn acquire(key: &str, holder: &str, ttl: Duration) -> ResultType<bool> {
+    acquire_at(&directory(), key, holder, ttl)
+}
+
+pub(super) fn release(key: &str, holder: &str) -> ResultType<()> {
+    release_at(&directory(), key, holder)
+}
+
+fn directory() -> PathBuf {
+    Config::path("workspace-sync").join("leases")
+}
+
+fn acquire_at(base: &Path, key: &str, holder: &str, ttl: Duration) -> ResultType<bool> {
+    let path = lease_path(base, key)?;
+    if holder.is_empty() || holder.len() > 128 || holder.chars().any(char::is_control) {
+        bail!("invalid sync lease holder");
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // create_new is the atomic claim shared by the authority's client and its connection
+    // manager. The few retries only cover an expired lease being removed concurrently.
+    for _ in 0..4 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(holder.as_bytes())?;
+                file.sync_all()?;
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let current = fs::read_to_string(&path).unwrap_or_default();
+                if current == holder {
+                    // The same coordinator re-enters (e.g. a retry); renew the lease age.
+                    fs::write(&path, holder)?;
+                    return Ok(true);
+                }
+                let expired = fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_none_or(|age| age > ttl);
+                if !expired {
+                    return Ok(false);
+                }
+                let _ = fs::remove_file(&path);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn release_at(base: &Path, key: &str, holder: &str) -> ResultType<()> {
+    let path = lease_path(base, key)?;
+    if fs::read_to_string(&path).ok().as_deref() == Some(holder) {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+fn lease_path(base: &Path, key: &str) -> ResultType<PathBuf> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("invalid sync lease key"));
+    }
+    Ok(base.join(format!("{key}.lease")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "neardesk-lease-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn one_claimant_and_a_release_frees_the_pair() {
+        let dir = temp("basic");
+        let key = pair_key("folder-a", "device-2", "device-1").unwrap();
+        assert!(acquire_at(&dir, &key, "device-2", LEASE_TTL).unwrap());
+        assert!(!acquire_at(&dir, &key, "device-1", LEASE_TTL).unwrap());
+        release_at(&dir, &key, "device-2").unwrap();
+        assert!(acquire_at(&dir, &key, "device-1", LEASE_TTL).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_foreign_release_does_not_steal_the_lease() {
+        let dir = temp("steal");
+        let key = pair_key("folder-a", "a", "b").unwrap();
+        assert!(acquire_at(&dir, &key, "a", LEASE_TTL).unwrap());
+        release_at(&dir, &key, "b").unwrap();
+        assert!(!acquire_at(&dir, &key, "b", LEASE_TTL).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_same_holder_can_reenter_and_an_expired_lease_is_reclaimed() {
+        let dir = temp("renew");
+        let key = pair_key("folder-a", "a", "b").unwrap();
+        assert!(acquire_at(&dir, &key, "a", LEASE_TTL).unwrap());
+        assert!(acquire_at(&dir, &key, "a", LEASE_TTL).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(acquire_at(&dir, &key, "b", Duration::from_millis(1)).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn both_ends_compute_the_same_pair_key() {
+        assert_eq!(
+            pair_key("folder-a", "a", "b").unwrap(),
+            pair_key("folder-a", "b", "a").unwrap()
+        );
+        assert_ne!(
+            pair_key("folder-a", "a", "b").unwrap(),
+            pair_key("folder-b", "a", "b").unwrap()
+        );
+        assert!(pair_key("", "a", "b").is_err());
+    }
+}

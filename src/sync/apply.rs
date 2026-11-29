@@ -10,13 +10,16 @@ use std::path::{Path, PathBuf};
 use super::diff::Pull;
 use super::{CONFLICT_MARKER, PARTIAL_SUFFIX_PREFIX};
 
-/// The partial path for a target: `name.sync-partial-<tag>`, beside the target.
+/// Same-directory staging, including when the final name already fills a component.
 pub fn partial_path(target: &Path, tag: &str) -> PathBuf {
-    let name = target
+    let mut id = target
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    target.with_file_name(format!("{name}{PARTIAL_SUFFIX_PREFIX}{tag}"))
+        .unwrap_or_default()
+        .as_encoded_bytes()
+        .to_vec();
+    id.push(0);
+    id.extend_from_slice(tag.as_bytes());
+    target.with_file_name(format!("{PARTIAL_SUFFIX_PREFIX}{}", super::block_hash(&id)))
 }
 
 /// Writes one block into the partial file at its block offset, pre-sizing the file to
@@ -26,6 +29,15 @@ pub fn partial_path(target: &Path, tag: &str) -> PathBuf {
 pub fn write_block(
     target: &Path,
     tag: &str,
+    block_id: usize,
+    data: &[u8],
+    total_size: u64,
+) -> std::io::Result<()> {
+    write_partial_block(&partial_path(target, tag), block_id, data, total_size)
+}
+
+pub(super) fn write_partial_block(
+    p: &Path,
     block_id: usize,
     data: &[u8],
     total_size: u64,
@@ -40,23 +52,27 @@ pub fn write_block(
             "invalid sync block offset or length",
         ));
     }
-    let p = partial_path(target, tag);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(false)
-        .read(true)
-        .write(true)
-        .open(&p)?;
-    if f.metadata()?.len() != total_size {
-        f.set_len(total_size)?;
-    }
+    let mut f = open_partial(p, total_size)?;
     let offset = (block_id as u64) * (super::BLOCK_SIZE as u64);
     use std::io::Seek;
     f.seek(std::io::SeekFrom::Start(offset))?;
     f.write_all(data)
+}
+
+pub(super) fn open_partial(p: &Path, total_size: u64) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(false)
+        .read(true)
+        .write(true)
+        .open(p)?;
+    if f.metadata()?.len() != total_size {
+        f.set_len(total_size)?;
+    }
+    Ok(f)
 }
 
 /// Whether a partial file holds every needed block with matching hashes — the only gate
@@ -95,23 +111,7 @@ pub fn apply_delete(root: &Path, rel: &str) -> std::io::Result<()> {
     };
     if meta.is_file() {
         std::fs::remove_file(&target)?;
-        let mut dir = target.parent();
-        while let Some(d) = dir {
-            if d == root.as_path() {
-                break;
-            }
-            if d.read_dir()
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false)
-            {
-                if std::fs::remove_dir(d).is_err() {
-                    break;
-                }
-            } else {
-                break;
-            }
-            dir = d.parent();
-        }
+        prune_empty_parents(&root, &target);
         Ok(())
     } else if meta.is_dir() {
         if target
@@ -127,30 +127,87 @@ pub fn apply_delete(root: &Path, rel: &str) -> std::io::Result<()> {
     }
 }
 
-/// Moves a just-lost conflict aside: `name.sync-conflict-<peer>-<ts>.<ext>` beside the
-/// original, never deleting the loser. The winner then lands over the original name.
+pub(super) fn prune_empty_parents(root: &Path, target: &Path) {
+        let mut dir = target.parent();
+        while let Some(d) = dir {
+            if d == root {
+                break;
+            }
+            if d.read_dir()
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                if std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+            } else {
+                break;
+            }
+            dir = d.parent();
+        }
+}
+
+/// Preserve an independent copy before the verified winner atomically replaces the original.
 pub fn keep_conflict_copy(path: &Path, peer: &str) -> std::io::Result<Option<PathBuf>> {
-    if !path.exists() {
-        return Ok(None);
+    use std::{fs, io};
+    let mut source = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(source.metadata()?.permissions().mode());
     }
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
-        _ => (name.clone(), String::new()),
-    };
-    let mut kept = path.with_file_name(format!("{stem}{CONFLICT_MARKER}{peer}-{ts}{ext}"));
-    for n in 1.. {
-        if !kept.exists() {
-            break;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, ext) = name.split_at(name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()));
+    let peer: String = peer
+        .chars()
+        .take(32)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    for n in 0u64.. {
+        let serial = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let suffix = format!("{CONFLICT_MARKER}{peer}-{ts}{serial}");
+        let filename = if stem.len() + suffix.len() + ext.len() <= 255 {
+            format!("{stem}{suffix}{ext}")
+        } else {
+            let prefix: String = stem.chars().take(16).collect();
+            let id = super::block_hash(name.as_bytes());
+            let ext = if ext.len() <= 32 { ext } else { "" };
+            format!("{prefix}-{id}{suffix}{ext}")
+        };
+        let kept = path.with_file_name(filename);
+        let mut copy = match options.open(&kept) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all()) {
+            drop(copy);
+            let _ = fs::remove_file(&kept);
+            return Err(e);
         }
-        kept = path.with_file_name(format!("{stem}{CONFLICT_MARKER}{peer}-{ts}-{n}{ext}"));
+        return Ok(Some(kept));
     }
-    std::fs::rename(path, &kept)?;
-    Ok(Some(kept))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "conflict names exhausted",
+    ))
 }
 
 /// Reject non-relative names and existing links/reparse points beneath the selected root.
@@ -295,7 +352,7 @@ mod tests {
         let kept = keep_conflict_copy(&p, "pc9950").unwrap().unwrap();
         assert!(kept.to_string_lossy().contains(".sync-conflict-pc9950-"));
         assert_eq!(std::fs::read(&kept).unwrap(), b"loser");
-        assert!(!p.exists(), "the name is free for the winner");
+        assert_eq!(std::fs::read(&p).unwrap(), b"loser");
         std::fs::remove_dir_all(&dir).ok();
     }
 

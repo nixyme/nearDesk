@@ -10,7 +10,7 @@
 | `udp-punch` | UDP 打洞：两侧互探直到一方抵达 | `enable-udp-punch` |
 | `tcp-punch` | TCP 打洞：给过 TCP、丢 UDP 的网络 | `enable-tcp-punch` |
 | `ipv6-punch` | 优先走可用的公网 IPv6 路径 | `enable-ipv6-punch` |
-| `webrtc` | WebRTC：只剩 TURN/STUN 路径时 | `enable-webrtc` |
+| `webrtc` | WebRTC：仅接受可建立直连的 ICE/STUN 路径，排除 TURN 中继 | `enable-webrtc` |
 | `nearlink` | nearlink 链路：打洞路径 + 引擎自身认证加密 | 复用 `enable-udp-punch`（它本质就是一条 UDP 打洞直连；无独立开关） |
 
 ## 组成文件
@@ -38,7 +38,7 @@
 ## nearlink 传输的开关
 
 `NEARDESK_TRANSPORT` 环境变量是**策略**，**默认（未设置）= nearLink 优先**：nearLink 与老传输
-**并行竞速**、先通者胜，老传输与中继仍是退路（2026-10-02 产品决策「以后都用 NearLink」）。
+**并行竞速**、先通者胜，既有直连传输仍可参与竞速；不回退中继（2026-10-02 产品决策「以后都用 NearLink」）。
 要偏离默认才设这个变量：
 
 - `nearlink` = 显式钉住默认；

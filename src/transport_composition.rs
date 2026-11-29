@@ -85,7 +85,7 @@ pub const CATALOGUE: &[Catalogued] = &[
     },
     Catalogued {
         name: "webrtc",
-        description: "WebRTC, when a TURN or STUN path is the only one left",
+        description: "WebRTC direct ICE/STUN paths; TURN relay candidates are excluded",
         allowed: webrtc_setting,
     },
     Catalogued {

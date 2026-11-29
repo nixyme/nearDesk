@@ -104,7 +104,6 @@ lazy_static::lazy_static! {
     // Is server logic running. The server code can invoked to run by the main process if --server is not running.
     static ref SERVER_RUNNING: Arc<RwLock<bool>> = Default::default();
     static ref IS_MAIN: bool = std::env::args().nth(1).map_or(true, |arg| !arg.starts_with("--"));
-    static ref IS_CM: bool = std::env::args().nth(1) == Some("--cm".to_owned());
 }
 
 pub struct SimpleCallOnReturn {
@@ -287,11 +286,6 @@ pub fn is_peer_path_allowed(_path: &str, _allow_empty: bool) -> bool {
 #[inline]
 pub fn is_main() -> bool {
     *IS_MAIN
-}
-
-#[inline]
-pub fn is_cm() -> bool {
-    *IS_CM
 }
 
 // Is server logic running.
@@ -849,17 +843,22 @@ pub fn refresh_rendezvous_server() {
     });
 }
 
-pub fn run_me<T: AsRef<std::ffi::OsStr>>(args: Vec<T>) -> std::io::Result<std::process::Child> {
-    #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_self_command() -> std::io::Result<std::process::Command> {
     if let Ok(appdir) = std::env::var("APPDIR") {
-        let appimage_cmd = std::path::Path::new(&appdir).join("AppRun");
-        if appimage_cmd.exists() {
-            log::info!("path: {:?}", appimage_cmd);
-            return std::process::Command::new(appimage_cmd).args(&args).spawn();
+        let appimage = std::path::Path::new(&appdir).join("AppRun");
+        if appimage.exists() {
+            return Ok(std::process::Command::new(appimage));
         }
     }
-    let cmd = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(cmd);
+    Ok(std::process::Command::new(std::env::current_exe()?))
+}
+
+pub fn run_me<T: AsRef<std::ffi::OsStr>>(args: Vec<T>) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = linux_self_command()?;
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     let mut force_foreground = false;
     #[cfg(windows)]

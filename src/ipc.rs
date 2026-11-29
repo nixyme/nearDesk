@@ -140,6 +140,9 @@ pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnC
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum FS {
+    WorkspaceIndex { id: i32, root: String, #[serde(default)] accepts_unreadable_paths: bool },
+    WorkspaceBlock { id: i32, root: String, path: String, block: u32 },
+    WorkspaceMutation { id: i32, command: String, data: Vec<u8>, #[serde(default)] sender: Option<crate::sync::workspace::WorkspaceSender> },
     ReadEmptyDirs {
         dir: String,
         include_hidden: bool,
@@ -324,6 +327,8 @@ pub enum SwitchSidesUuidAction {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
+    LanChat(crate::conversation::lan_chat::Delivery),
+    LanChatAck(String, String),
     #[cfg(windows)]
     UpdateCommand(crate::auto_update::coordinator::Command),
     #[cfg(windows)]
@@ -335,6 +340,12 @@ pub enum Data {
         is_terminal: bool,
         peer_id: String,
         name: String,
+        #[serde(default)]
+        hostname: String,
+        #[serde(default)]
+        peer_platform: String,
+        #[serde(default)]
+        peer_ip: String,
         avatar: String,
         authorized: bool,
         port_forward: String,
@@ -412,6 +423,9 @@ pub enum Data {
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
     FileTransferLog((String, String)),
+    /// Local UI query for active attachment rates in one contact's conversation.
+    ContactReceiveSpeeds(String, Option<std::collections::BTreeMap<String, u64>>),
+    ContactReceiveProgress(String, Option<std::collections::BTreeMap<String, crate::conversation::contacts::ReceiveProgress>>),
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
@@ -451,6 +465,10 @@ pub enum Data {
         compressed: bool,
         conn_id: i32,
     },
+    /// Returns one CM read credit only after the network send has completed.
+    FileReadAck { id: i32, error: String },
+    /// Releases receive backpressure after CM has handled the disk write.
+    FileWriteAck { id: i32 },
     /// File read completed successfully
     FileReadDone {
         id: i32,
@@ -805,7 +823,14 @@ async fn handle(data: Data, stream: &mut Connection) {
     match data {
         #[cfg(windows)]
         Data::UpdateCommand(command) => {
-            allow_err!(stream.send(&Data::UpdateResponse(crate::auto_update::coordinator::accept(command))).await);
+            let response = match command {
+                request @ crate::auto_update::coordinator::Command::Import { .. } => {
+                    hbb_common::tokio::task::spawn_blocking(move || crate::auto_update::coordinator::accept(request))
+                        .await.unwrap_or_else(|error| Err(error.to_string()))
+                }
+                command => crate::auto_update::coordinator::accept(command),
+            };
+            allow_err!(stream.send(&Data::UpdateResponse(response)).await);
         }
         #[cfg(windows)]
         Data::UpdateResponse(_) => (),
@@ -919,7 +944,19 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::Config((name, value)) => match value {
             None => {
                 let value;
-                if name == "id" {
+                if name.starts_with("ssh-trust:") {
+                    let request = name.clone();
+                    value = match tokio::task::spawn_blocking(move || crate::agent_bridge::ssh_trust::service_request(&request)).await {
+                        Ok(reply) => reply,
+                        Err(error) => Some(serde_json::json!({"error":error.to_string()}).to_string()),
+                    };
+                } else if name.starts_with("contact-access:") {
+                    let request = name.clone();
+                    value = match tokio::task::spawn_blocking(move || crate::contact_access::service_request(&request)).await {
+                        Ok(reply) => reply,
+                        Err(error) => Some(serde_json::json!({"error": error.to_string()}).to_string()),
+                    };
+                } else if name == "id" {
                     value = Some(Config::get_id());
                 } else if name == "temporary-password" {
                     value = Some(password::temporary_password());

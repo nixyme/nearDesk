@@ -6,12 +6,30 @@
 //! ignore list that can surprise its user is worse than a small one.
 
 /// Loaded from `.sync-ignore` at the folder root when present.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IgnoreRules {
     patterns: Vec<String>,
 }
 
 impl IgnoreRules {
+    pub(super) fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub(super) fn validate(&self) -> std::io::Result<()> {
+        use super::limits::{MAX_FILES, MAX_PATH_BYTES, MAX_PATH_LEN};
+        use std::io::{Error, ErrorKind::InvalidData};
+        if self.patterns.len() > MAX_FILES {
+            return Err(Error::new(InvalidData, format!("同步忽略规则超过 {MAX_FILES} 条的上限")));
+        }
+        if self.patterns.iter().any(|p| p.len() > MAX_PATH_LEN) {
+            return Err(Error::new(InvalidData, format!("单条同步忽略规则超过 {MAX_PATH_LEN} 字节的上限")));
+        }
+        if self.patterns.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES {
+            return Err(Error::new(InvalidData, format!("同步忽略规则总长度超过 {MAX_PATH_BYTES} 字节的上限")));
+        }
+        Ok(())
+    }
     pub fn from_folder(root: &std::path::Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(root.join(crate::sync::IGNORE_FILE)) {
             Ok(text) => Ok(Self::from_text(&text)),
@@ -37,6 +55,16 @@ impl IgnoreRules {
             .iter()
             .any(|p| glob_match(p, rel) || glob_match(p, name))
     }
+
+    /// A subtree skipped by the scanner must also be excluded on the receiving side.
+    pub(super) fn excludes_path(&self, rel: &str) -> bool {
+        !rel.is_empty()
+            && !self.patterns.is_empty()
+            && (self.is_ignored(rel)
+                || rel
+                    .match_indices('/')
+                    .any(|(i, _)| self.is_ignored(&rel[..i])))
+    }
 }
 
 /// Glob with `*` (any run, including `/`) and `?` (one char, not `/`). `*` crossing `/` is
@@ -45,41 +73,24 @@ impl IgnoreRules {
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    matches_at(&p, 0, &t, 0)
-}
-
-fn matches_at(p: &[char], pi: usize, t: &[char], ti: usize) -> bool {
-    let (mut pi, mut ti) = (pi, ti);
-    loop {
-        if pi == p.len() {
-            return ti == t.len();
-        }
-        match p[pi] {
-            '*' => {
-                // try consuming 0..=n chars; recursion depth bounded by pattern length
-                for skip in ti..=t.len() {
-                    if matches_at(p, pi + 1, t, skip) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            '?' => {
-                if ti == t.len() || t[ti] == '/' {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            c => {
-                if ti == t.len() || t[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
+    let (mut pi, mut ti) = (0, 0);
+    let mut wildcard = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            pi += 1;
+            wildcard = Some((pi, ti));
+        } else if p.get(pi).is_some_and(|&c| if c == '?' { t[ti] != '/' } else { c == t[ti] }) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((resume, start)) = wildcard {
+            ti = start + 1;
+            pi = resume;
+            wildcard = Some((resume, ti));
+        } else {
+            return false;
         }
     }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 #[cfg(test)]

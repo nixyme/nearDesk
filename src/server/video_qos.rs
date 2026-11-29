@@ -87,6 +87,17 @@ const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
 const MAX_BR_MULTIPLE: f32 = 1.0;
 
+/// The highest video bitrate the upward probe will ask for. Desktop content is
+/// visually lossless around this rate for 1080p-1440p; pushing higher only builds
+/// queues, which costs the latency this probe exists to protect.
+const BOOST_CEILING_KBPS: f32 = 40_000.0;
+/// Multiplicative step of the upward probe.
+const BOOST_STEP: f32 = 1.25;
+/// Clean delay samples required per upward step.
+const BOOST_GOOD_SAMPLES: u32 = 3;
+/// Absolute cap on the probe multiplier; the bitrate ceiling still applies.
+const BOOST_MAX: f32 = 8.0;
+
 const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
@@ -295,6 +306,7 @@ struct UserData {
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
     resource_feedback: resources::Feedback,
     latency_guard: latency_guard::Guard,
+    desktop_delivery: Option<latency_guard::DesktopDelivery>,
 }
 
 /// The QoS controller's policy numbers, as a deployment may set them.
@@ -447,19 +459,43 @@ struct DisplayData {
     resource_budget: resources::Budget,
 }
 
+/// Input handlers only publish an instant. They must never wait for codec work under VIDEO_QOS.
+#[derive(Clone, Default)]
+pub(super) struct InputActivity(Arc<Mutex<Option<Instant>>>);
+
+impl InputActivity {
+    pub(super) fn note(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < INPUT_ACTIVE_WINDOW)
+    }
+}
+
 // Main QoS controller structure
 pub struct VideoQoS {
     /// The policy numbers in force: built-in defaults, or this machine's overrides.
     policy: QosPolicy,
     quality_first: bool,
     valve_steps: u8,
-    last_input_at: Option<Instant>,
+    input_activity: InputActivity,
     cadence_short: u8,
     fps: u32,
     ratio: f32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
+    /// Upward probe multiplier (1.0 = no probe; the base ratio only).
+    boost: f32,
+    /// Consecutive clean samples since the last upward step.
+    boost_good: u32,
+    /// The ratio most recently handed to the encoder, used to recover the base
+    /// bitrate from the encoder's reported bitrate.
+    last_ratio: f32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
@@ -475,13 +511,16 @@ impl Default for VideoQoS {
             policy,
             quality_first: false,
             valve_steps: 0,
-            last_input_at: None,
+            input_activity: InputActivity::default(),
             cadence_short: 0,
             fps: FPS,
             ratio: policy.br_balanced,
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
+            boost: 1.0,
+            boost_good: 0,
+            last_ratio: BR_BEST,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
@@ -494,6 +533,11 @@ impl Default for VideoQoS {
 
 // Clock; tests drive a virtual clock so timing is deterministic.
 impl VideoQoS {
+    pub(super) fn with_input_activity(mut self, activity: InputActivity) -> Self {
+        self.input_activity = activity;
+        self
+    }
+
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.test_now {
@@ -543,9 +587,16 @@ impl VideoQoS {
         }
     }
 
-    // Store bitrate for later use
-    pub fn store_bitrate(&mut self, bitrate: u32) {
+    // Keep the measured bitrate and the ratio applied to that same encoder together.
+    pub fn report_encoder_bitrate(&mut self, bitrate: u32, applied_ratio: f32) {
         self.bitrate_store = bitrate;
+        self.last_ratio = applied_ratio;
+    }
+
+    #[cfg(test)]
+    fn store_bitrate(&mut self, bitrate: u32) {
+        let applied = self.ratio();
+        self.report_encoder_bitrate(bitrate, applied);
     }
 
     // Get stored bitrate
@@ -556,15 +607,44 @@ impl VideoQoS {
     // Get current bitrate ratio with bounds checking
     pub fn ratio(&mut self) -> f32 {
         if self.quality_first {
-            let base = self.latest_quality().ratio().max(BR_BEST);
+            let explicit = self.explicit_quality();
+            let base = explicit.map_or(BR_BEST, |quality| quality.ratio().max(BR_BEST));
+            // The upward probe runs only for the default quality on a real encoder
+            // (the reported bitrate is what makes the ceiling meaningful). An
+            // explicit setting is never overridden, and the policy stays
+            // deterministic until the first encoder exists.
+            let probe = if explicit.is_none() && self.bitrate_store > 0 {
+                self.boost
+            } else {
+                1.0
+            };
             let valve = VALVE_FACTOR.powi(self.valve_steps as i32);
-            let ratio = (base * valve).max(self.policy.br_speed);
-            return self.qf_latency_cap().map_or(ratio, |cap| ratio.min(cap));
+            let ceiling = self.adaptive_ceiling();
+            let ratio = (base * valve * probe)
+                .max(self.policy.br_speed)
+                .min(ceiling);
+            let ratio = self.qf_latency_cap().map_or(ratio, |cap| ratio.min(cap));
+            return ratio;
         }
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
             self.ratio = self.policy.br_balanced;
         }
         self.ratio
+    }
+
+    /// The ratio the upward probe may reach, expressed against the encoder's base
+    /// bitrate. Before the first encoder reports its bitrate the absolute probe cap
+    /// applies; afterwards the ceiling is the smaller of that cap and the absolute
+    /// bitrate ceiling for desktop content.
+    fn adaptive_ceiling(&self) -> f32 {
+        if self.bitrate_store == 0 || self.last_ratio <= 0.0 {
+            return BOOST_MAX;
+        }
+        let base_bitrate = self.bitrate_store as f32 / self.last_ratio;
+        if base_bitrate <= 0.0 {
+            return BOOST_MAX;
+        }
+        (BOOST_CEILING_KBPS / base_bitrate).max(BR_BEST)
     }
 
     // Check if any user is in recording mode
@@ -602,11 +682,13 @@ impl VideoQoS {
     pub fn on_connection_close(&mut self, id: i32) {
         self.users.remove(&id);
         if self.users.is_empty() {
-            *self = if self.quality_first {
+            let reset = if self.quality_first {
                 Self::quality_first()
             } else {
                 Self::default()
             };
+            *self.input_activity.0.lock().unwrap() = None;
+            *self = reset.with_input_activity(self.input_activity.clone());
             return;
         }
         // The stream follows the remaining viewers at once; a departed viewer's
@@ -668,18 +750,16 @@ impl VideoQoS {
 
     fn valve_step_down(&mut self, why: &str) {
         self.valve_steps = (self.valve_steps + 1).min(VALVE_MAX_STEPS);
+        // The probe must not fight the valve: a confirmed congestion event returns the
+        // ratio to the base, then the valve's own reduction applies on top.
+        self.boost = 1.0;
+        self.boost_good = 0;
         log::info!("quality valve step {} ({why})", self.valve_steps);
-    }
-
-    /// 输入事件到达时由连接层调用（两种模式都记录；只有 quality_first 消费）。
-    pub fn qf_note_input_activity(&mut self) {
-        self.last_input_at = Some(Instant::now());
     }
 
     /// 是否处于交互窗口内（最近 300 ms 有输入）。
     pub fn input_active(&self) -> bool {
-        self.last_input_at
-            .is_some_and(|t| t.elapsed() < INPUT_ACTIVE_WINDOW)
+        self.input_activity.active()
     }
 
     /// 每秒汇报交付节奏：sends 为当秒发送帧数，idle_ticks 为当秒采集空转
@@ -720,9 +800,16 @@ impl VideoQoS {
             user.delay.consecutive_bad_samples =
                 (user.delay.consecutive_bad_samples + 1).min(VALVE_BAD_CONFIRM);
             user.delay.good_samples = 0;
-            if user.delay.consecutive_bad_samples >= VALVE_BAD_CONFIRM {
+            let confirmed = user.delay.consecutive_bad_samples >= VALVE_BAD_CONFIRM;
+            if confirmed {
                 user.delay.consecutive_bad_samples = 0;
-                drop(user);
+            }
+            drop(user);
+            // Queueing started: return the probe to the base at once, then let the
+            // confirmed-sample valve reduce the base if the excess persists.
+            self.boost = 1.0;
+            self.boost_good = 0;
+            if confirmed {
                 self.valve_step_down(&format!("excess {excess} ms"));
             }
             return;
@@ -743,6 +830,24 @@ impl VideoQoS {
                 u.delay.good_samples = 0;
             }
             log::info!("quality valve recovered to step {}", self.valve_steps);
+        }
+        // Upward probe: a clean path earns one step per BOOST_GOOD_SAMPLES samples,
+        // up to the bitrate ceiling. It runs only for the default quality once a real
+        // encoder's bitrate is known, while the valve is open; any excess resets it,
+        // so a capable path uses its bandwidth while a queueing one returns to the
+        // base before the picture gets later.
+        if self.valve_steps == 0 && self.bitrate_store > 0 && self.explicit_quality().is_none() {
+            self.boost_good = self.boost_good.saturating_add(1);
+            if self.boost_good >= BOOST_GOOD_SAMPLES {
+                self.boost_good = 0;
+                let next = (self.boost * BOOST_STEP).min(BOOST_MAX);
+                if next > self.boost {
+                    self.boost = next;
+                    log::info!("quality boost stepped up to {:.2}", self.boost);
+                }
+            }
+        } else {
+            self.boost_good = 0;
         }
     }
 
@@ -1023,6 +1128,17 @@ impl VideoQoS {
                 },
             ))
             .1
+    }
+
+    /// The quality a viewer actually chose, if any. The [`Self::latest_quality`]
+    /// fallback is a policy default, not a choice; the upward probe must only act
+    /// on the default so an explicit setting is never overridden.
+    fn explicit_quality(&self) -> Option<Quality> {
+        self.users
+            .values()
+            .filter_map(|user| user.quality)
+            .max_by_key(|(time, _)| *time)
+            .map(|(_, quality)| quality)
     }
 
     // Lowest ratio the latest quality allows: keeps about 1Mbps at high resolutions.

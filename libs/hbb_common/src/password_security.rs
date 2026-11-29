@@ -1,10 +1,8 @@
+#[path = "connection_password.rs"]
+mod connection_password;
+
 use crate::config::Config;
 use sodiumoxide::{base64, crypto::secretbox};
-use std::sync::{Arc, RwLock};
-
-lazy_static::lazy_static! {
-    pub static ref TEMPORARY_PASSWORD:Arc<RwLock<String>> = Arc::new(RwLock::new(get_auto_password()));
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerificationMethod {
@@ -29,14 +27,27 @@ fn get_auto_password() -> String {
     }
 }
 
-// Should only be called in server
-pub fn update_temporary_password() {
-    *TEMPORARY_PASSWORD.write().unwrap() = get_auto_password();
+const CONNECTION_PASSWORD_FILE: &str = "connection-password.json";
+
+// Only the server reads the credential. Desktop UIs request it over IPC.
+pub fn temporary_password() -> String {
+    match connection_password::load_or_create(&Config::path(CONNECTION_PASSWORD_FILE), get_auto_password)
+    {
+        Ok(password) => password,
+        Err(error) => {
+            log::error!("Could not load the saved connection password: {error}");
+            String::new()
+        }
+    }
 }
 
-// Should only be called in server
-pub fn temporary_password() -> String {
-    TEMPORARY_PASSWORD.read().unwrap().clone()
+// Explicit user refresh only; do not rotate on login, disconnect or failed attempts.
+pub fn update_temporary_password() {
+    if let Err(error) =
+        connection_password::refresh(&Config::path(CONNECTION_PASSWORD_FILE), get_auto_password)
+    {
+        log::error!("Could not save the refreshed connection password: {error}");
+    }
 }
 
 fn verification_method() -> VerificationMethod {

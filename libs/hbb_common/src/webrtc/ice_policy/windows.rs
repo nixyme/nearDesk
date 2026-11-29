@@ -16,7 +16,7 @@ use winapi::{
     um::{iphlpapi::GetAdaptersAddresses, iptypes::IP_ADAPTER_ADDRESSES_LH},
 };
 
-pub(super) fn tailscale_ips() -> io::Result<Vec<IpAddr>> {
+pub fn tailscale_ips() -> io::Result<Vec<IpAddr>> {
     let mut bytes = 15 * 1024u32;
     for _ in 0..3 {
         if bytes == 0 || bytes > 1024 * 1024 {

@@ -60,6 +60,8 @@ nearlink-context = { path = "../nearLink/crates/nearlink-context" }
 serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"
+semver = "1"
+tempfile = "3"
 serde_repr = "0.1"
 cfg-if = "1.0"
 lazy_static = "1.4"
@@ -112,6 +114,8 @@ system_shutdown = "4.0"
 qrcode-generator = "4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+glob = "0.3"
+shlex = "1.3"
 neardesk-update = { path = "libs/neardesk-update" }
 winapi = { version = "0.3", features = [
     "winuser",
@@ -215,7 +219,7 @@ jni = "0.21"
 android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
 
 [workspace]
-members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer"]
+members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer", "libs/webrtc-ice"]
 exclude = ["vdi/host", "libs/neardesk-update", "libs/neardesk-agent"]
 
 # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
@@ -224,6 +228,11 @@ exclude = ["vdi/host", "libs/neardesk-update", "libs/neardesk-agent"]
 # to carry NVENC HEVC YUV444 (task 07 A5); upstream has no chroma knob.
 [patch.'https://github.com/rustdesk-org/hwcodec']
 hwcodec = { path = 'libs/hwcodec' }
+
+# webrtc-ice 0.13.0 from rustdesk-org/webrtc @ 80d5a20532cf58f5d4d237c437a98ceb85ee40dc.
+# Keep candidate registration and UDP cleanup ordered when a transport race closes ICE.
+[patch.'https://github.com/rustdesk-org/webrtc']
+webrtc-ice = { path = "libs/webrtc-ice" }
 
 [patch.crates-io]
 libxdo-sys = { path = "libs/libxdo-sys-stub" }

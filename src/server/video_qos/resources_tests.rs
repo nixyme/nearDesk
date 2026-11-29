@@ -136,7 +136,7 @@ fn interaction_freezes_growth_without_erasing_proven_quality() {
 #[test]
 fn idle_refinement_probes_gradually_and_waits_for_delivery() {
     let now = Instant::now();
-    let mut budget = measured(now, 2, 16);
+    let mut budget = measured(now, 4, 16);
     assert_eq!(budget.refinement(now, now), Some(0.1));
     assert_eq!(
         budget.refinement(now + Duration::from_millis(50), now),
@@ -149,4 +149,20 @@ fn idle_refinement_probes_gradually_and_waits_for_delivery() {
         None,
         "stale compute evidence needs an ordinary frame first"
     );
+}
+
+#[test]
+fn spare_encode_time_brings_forward_static_detail_without_raising_motion_quality() {
+    let start = Instant::now();
+    let mut budget = measured(start, 2, 16);
+    for probe in 1..=5u8 {
+        let now = start + PROBE_INTERVAL * u32::from(probe - 1);
+        budget.observe(now, Duration::from_millis(2), Some(Duration::from_millis(16)));
+        assert_eq!(budget.refinement(now, now), Some(f32::from(probe * 2) / 10.0));
+        assert_eq!(budget.refinement(now, now), None);
+        assert_eq!(budget.boost(now, Some(now), false, false), f32::from(probe) / 10.0);
+    }
+    let now = start + PROBE_INTERVAL * 5;
+    budget.observe(now, Duration::from_millis(9), Some(Duration::from_millis(16)));
+    assert_eq!(budget.refinement(now, now), None);
 }

@@ -98,6 +98,24 @@ impl Stream {
         }
     }
 
+    /// Bytes this stream has accepted but the peer has not cumulatively acknowledged yet, i.e.
+    /// the queue in front of the wire. Zero for transports that do not keep one, so a caller that
+    /// wants to bound added latency can pace against it without knowing the transport.
+    ///
+    /// The nearlink stream reserves a frame's whole payload when it is queued and releases it
+    /// when the frame is acknowledged, so this is the exact depth that a relay bridging an
+    /// interactive session onto it must keep small: otherwise several seconds of video sit in
+    /// front of the link, arrive too late for the receiver's age limit, and starve the very ACKs
+    /// that would drain them.
+    #[inline]
+    pub fn queued_bytes(&self) -> usize {
+        match self {
+            Stream::Nearlink(s) => s.queued_bytes(),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        }
+    }
+
     /// Whether ICE has stopped hearing from the peer on a WebRTC transport. Transient and
     /// recoverable — it says the peer is worth suspecting, never that the session is over — and
     /// always false for transports this change leaves alone.

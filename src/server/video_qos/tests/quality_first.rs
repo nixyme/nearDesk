@@ -138,6 +138,31 @@ fn input_activity_window_is_bounded() {
     let mut qos = VideoQoS::quality_first();
     qos.on_connection_open(1);
     assert!(!qos.input_active());
-    qos.qf_note_input_activity();
+    qos.input_activity.note();
     assert!(qos.input_active());
+}
+
+#[test]
+fn input_remains_live_during_encoder_work_and_across_viewers() {
+    let activity = InputActivity::default();
+    let encoder = Mutex::new(VideoQoS::quality_first().with_input_activity(activity.clone()));
+    let mut busy = encoder.lock().unwrap();
+    busy.on_connection_open(1);
+    busy.on_connection_open(2);
+    let (done, noted) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            activity.note();
+            done.send(()).unwrap();
+        });
+        noted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(busy.input_active());
+    });
+    busy.on_connection_close(1);
+    assert!(busy.input_active());
+    busy.on_connection_close(2);
+    assert!(!activity.active());
+    busy.on_connection_open(3);
+    activity.note();
+    assert!(busy.input_active());
 }

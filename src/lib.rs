@@ -17,6 +17,7 @@ mod server;
 pub use self::server::*;
 mod client;
 mod lan;
+mod peer_history;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]
@@ -75,6 +76,8 @@ pub mod clipboard_file;
 pub mod privacy_mode;
 pub mod video_instrument;
 mod video_capacity;
+mod desktop_blocks;
+mod latest_desktop;
 
 #[cfg(windows)]
 pub mod virtual_display_manager;
@@ -95,6 +98,7 @@ pub mod transport_composition;
 // Per-peer conversation history (quick transfer's log): JSONL under config/peers/, folded
 // last-wins. The UI reads it through the FFI wrappers in `flutter_ffi`.
 pub mod conversation;
+mod contact_access;
 // Folder synchronization engine (task 20): scan/index/diff/ignore/landing are the pure core;
 // transport (S2), watching (S3) and UI (S4) drive it from outside.
 pub mod sync;

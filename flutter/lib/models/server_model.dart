@@ -3,17 +3,12 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
-import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
-import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
-import '../desktop/pages/server_page.dart' as desktop;
-import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
 import 'model.dart';
 
@@ -31,24 +26,23 @@ class ServerModel with ChangeNotifier {
   bool _fileOk = false;
   bool _clipboardOk = false;
   bool _showElevation = false;
-  bool hideCm = false;
   int _connectStatus = 0; // Rendezvous Server status
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
   bool _allowNumericOneTimePassword = false;
   String _approveMode = "";
-  int _zeroClientLengthCounter = 0;
 
   late String _emptyIdShow;
   late final IDTextEditingController _serverId;
+  String _deviceId = '';
+  String get deviceId => _deviceId;
+
+  Future<String> getOrFetchDeviceId() async =>
+      _deviceId.isEmpty ? await fetchID() : _deviceId;
   final _serverPasswd =
       TextEditingController(text: translate("Generating ..."));
 
-  final tabController = DesktopTabController(tabType: DesktopTabType.cm);
-
   final List<Client> _clients = [];
-
-  Timer? cmHiddenTimer;
 
   final _wakelockKey = UniqueKey();
 
@@ -84,12 +78,6 @@ class ServerModel with ChangeNotifier {
 
   setVerificationMethod(String method) async {
     await bind.mainSetOption(key: kOptionVerificationMethod, value: method);
-    /*
-    if (method != kUsePermanentPassword) {
-      await bind.mainSetOption(
-          key: 'allow-hide-cm', value: bool2option('allow-hide-cm', false));
-    }
-    */
   }
 
   String get temporaryPasswordLength {
@@ -106,12 +94,6 @@ class ServerModel with ChangeNotifier {
 
   setApproveMode(String mode) async {
     await bind.mainSetOption(key: kOptionApproveMode, value: mode);
-    /*
-    if (mode != 'password') {
-      await bind.mainSetOption(
-          key: 'allow-hide-cm', value: bool2option('allow-hide-cm', false));
-    }
-    */
   }
 
   bool get allowNumericOneTimePassword => _allowNumericOneTimePassword;
@@ -134,19 +116,6 @@ class ServerModel with ChangeNotifier {
     _emptyIdShow = translate("Generating ...");
     _serverId = IDTextEditingController(text: _emptyIdShow);
 
-    /*
-    // initital _hideCm at startup
-    final verificationMethod =
-        bind.mainGetOptionSync(key: kOptionVerificationMethod);
-    final approveMode = bind.mainGetOptionSync(key: kOptionApproveMode);
-    _hideCm = option2bool(
-        'allow-hide-cm', bind.mainGetOptionSync(key: 'allow-hide-cm'));
-    if (!(approveMode == 'password' &&
-        verificationMethod == kUsePermanentPassword)) {
-      _hideCm = false;
-    }
-    */
-
     timerCallback() async {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
@@ -156,22 +125,13 @@ class ServerModel with ChangeNotifier {
         notifyListeners();
       }
 
-      if (desktopType == DesktopType.cm) {
+      // The main window hosts the connection-manager IPC and is the only
+      // session UI, so it polls the incoming-session list.
+      if (isDesktop && desktopType == DesktopType.main) {
         final res = await bind.cmCheckClientsLength(length: _clients.length);
         if (res != null) {
           debugPrint("clients not match!");
           updateClientState(res);
-        } else {
-          if (_clients.isEmpty) {
-            hideCmWindow();
-            if (_zeroClientLengthCounter++ == 12) {
-              // 6 second
-              windowManager.close();
-            }
-          } else {
-            _zeroClientLengthCounter = 0;
-            if (!hideCm) showCmWindow();
-          }
         }
       }
 
@@ -232,14 +192,6 @@ class ServerModel with ChangeNotifier {
     final approveMode = await bind.mainGetOption(key: kOptionApproveMode);
     final numericOneTimePassword =
         await mainGetBoolOption(kOptionAllowNumericOneTimePassword);
-    /*
-    var hideCm = option2bool(
-        'allow-hide-cm', await bind.mainGetOption(key: 'allow-hide-cm'));
-    if (!(approveMode == 'password' &&
-        verificationMethod == kUsePermanentPassword)) {
-      hideCm = false;
-    }
-    */
     if (_approveMode != approveMode) {
       _approveMode = approveMode;
       update = true;
@@ -264,9 +216,6 @@ class ServerModel with ChangeNotifier {
       update = true;
     }
     if (_temporaryPasswordLength != temporaryPasswordLength) {
-      if (_temporaryPasswordLength.isNotEmpty) {
-        bind.mainUpdateTemporaryPassword();
-      }
       _temporaryPasswordLength = temporaryPasswordLength;
       update = true;
     }
@@ -274,19 +223,6 @@ class ServerModel with ChangeNotifier {
       _allowNumericOneTimePassword = numericOneTimePassword;
       update = true;
     }
-    /*
-    if (_hideCm != hideCm) {
-      _hideCm = hideCm;
-      if (desktopType == DesktopType.cm) {
-        if (hideCm) {
-          await hideCmWindow();
-        } else {
-          await showCmWindow();
-        }
-      }
-      update = true;
-    }
-    */
     if (update) {
       notifyListeners();
     }
@@ -453,12 +389,14 @@ class ServerModel with ChangeNotifier {
     WakelockManager.disable(_wakelockKey);
   }
 
-  fetchID() async {
+  Future<String> fetchID() async {
     final id = await bind.mainGetMyId();
-    if (id != _serverId.id) {
+    if (id != _deviceId || id != _serverId.id) {
+      _deviceId = id;
       _serverId.id = id;
       notifyListeners();
     }
+    return id;
   }
 
   changeStatue(String name, bool value) {
@@ -498,22 +436,14 @@ class ServerModel with ChangeNotifier {
 
     final oldClientLenght = _clients.length;
     _clients.clear();
-    tabController.state.value.tabs.clear();
 
     for (var clientJson in clientsJson) {
       try {
         final client = Client.fromJson(clientJson);
+        if (_isAgentSession(client)) continue;
         _clients.add(client);
-        _addTab(client);
       } catch (e) {
         debugPrint("Failed to decode clientJson '$clientJson', error $e");
-      }
-    }
-    if (desktopType == DesktopType.cm) {
-      if (_clients.isEmpty) {
-        hideCmWindow();
-      } else if (!hideCm) {
-        showCmWindow();
       }
     }
     if (_clients.length != oldClientLenght) {
@@ -525,6 +455,9 @@ class ServerModel with ChangeNotifier {
   void addConnection(Map<String, dynamic> evt) {
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
+      // The nearDesk agent reaches its peer over a loopback port-forward. Those
+      // sessions are internal plumbing and must not surface as sessions.
+      if (_isAgentSession(client)) return;
       if (client.authorized) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
         final index = _clients.indexWhere((c) => c.id == client.id);
@@ -548,16 +481,12 @@ class ServerModel with ChangeNotifier {
         }
         _clients.add(client);
       }
-      _addTab(client);
-      // remove disconnected
-      final index_disconnected = _clients
-          .indexWhere((c) => c.disconnected && c.peerId == client.peerId);
-      if (index_disconnected >= 0) {
-        _clients.removeAt(index_disconnected);
-        tabController.remove(index_disconnected);
-      }
-      if (desktopType == DesktopType.cm && !hideCm) {
-        showCmWindow();
+      // Remove every session that has already disconnected; a peer's reconnect
+      // would otherwise leave the ended session behind.
+      for (var i = _clients.length - 1; i >= 0; i--) {
+        if (_clients[i].disconnected) {
+          _clients.removeAt(i);
+        }
       }
       scrollToBottom();
       notifyListeners();
@@ -566,27 +495,6 @@ class ServerModel with ChangeNotifier {
     } catch (e) {
       debugPrint("Failed to call loginRequest,error:$e");
     }
-  }
-
-  void _addTab(Client client) {
-    tabController.add(TabInfo(
-        key: client.id.toString(),
-        label: client.name,
-        closable: false,
-        onTap: () {},
-        page: desktop.buildConnectionCard(client)));
-    Future.delayed(Duration.zero, () async {
-      if (!hideCm) windowOnTop(null);
-    });
-    // Only do the hidden task when on Desktop.
-    if (client.authorized && isDesktop) {
-      cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm) windowManager.minimize();
-        cmHiddenTimer = null;
-      });
-    }
-    parent.target?.chatModel
-        .updateConnIdOfKey(MessageKey(client.peerId, client.id));
   }
 
   void showLoginDialog(Client client) {
@@ -686,8 +594,6 @@ class ServerModel with ChangeNotifier {
     } else {
       bind.cmLoginRes(connId: client.id, res: res);
       parent.target?.invokeMethod("cancel_notification", client.id);
-      final index = _clients.indexOf(client);
-      tabController.remove(index);
       _clients.remove(client);
       if (isAndroid) androidUpdatekeepScreenOn();
     }
@@ -702,16 +608,12 @@ class ServerModel with ChangeNotifier {
         if (index >= 0) {
           if (close) {
             _clients.removeAt(index);
-            tabController.remove(index);
           } else {
             _clients[index].disconnected = true;
           }
         }
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(id));
         parent.target?.invokeMethod("cancel_notification", id);
-      }
-      if (desktopType == DesktopType.cm && _clients.isEmpty) {
-        hideCmWindow();
       }
       if (isAndroid) androidUpdatekeepScreenOn();
       notifyListeners();
@@ -720,21 +622,11 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  /// `byOperator` false means the CM's window went away rather than a person asking for the
-  /// peers to go. The sessions end either way; only the close reason differs, and with it
-  /// whether the peer is allowed to reconnect. See `ipc::Data::CmWindowClosed`.
-  Future<void> closeAll({bool byOperator = true}) async {
-    await Future.wait(_clients.map((client) => byOperator
-        ? bind.cmCloseConnection(connId: client.id)
-        : bind.cmCloseConnectionWindow(connId: client.id)));
+  Future<void> closeAll() async {
+    await Future.wait(
+        _clients.map((client) => bind.cmCloseConnection(connId: client.id)));
     _clients.clear();
-    tabController.state.value.tabs.clear();
     if (isAndroid) androidUpdatekeepScreenOn();
-  }
-
-  void jumpTo(int id) {
-    final index = _clients.indexWhere((client) => client.id == id);
-    tabController.jumpTo(index);
   }
 
   void setShowElevation(bool show) {
@@ -751,16 +643,11 @@ class ServerModel with ChangeNotifier {
       if (index != -1) {
         _clients[index].inVoiceCall = client.inVoiceCall;
         _clients[index].incomingVoiceCall = client.incomingVoiceCall;
-        if (client.incomingVoiceCall) {
-          if (isAndroid) {
-            showVoiceCallDialog(client);
-          } else {
-            // Has incoming phone call, let's set the window on top.
-            Future.delayed(Duration.zero, () {
-              windowOnTop(null);
-            });
-          }
+        if (client.incomingVoiceCall && isAndroid) {
+          showVoiceCallDialog(client);
         }
+        // On desktop the session panel shows the incoming call; the main window
+        // is not raised on its own.
         notifyListeners();
       }
     } catch (e) {
@@ -796,6 +683,15 @@ enum ClientType {
   terminal,
 }
 
+
+/// The nearDesk agent reaches its peer over a loopback port-forward (the agent's
+/// default port and its certificate port). Those sessions are internal plumbing
+/// and must not surface as sessions.
+bool _isAgentSession(Client client) {
+  final forward = client.portForward;
+  return forward == '127.0.0.1:41120' || forward == '127.0.0.1:41121';
+}
+
 class Client {
   int id = 0; // client connections inner count id
   bool authorized = false;
@@ -804,6 +700,7 @@ class Client {
   bool isTerminal = false;
   String portForward = "";
   String name = "";
+  String hostname = "";
   String avatar = "";
   String peerId = ""; // peer user's id,show at app
   bool keyboard = false;
@@ -833,6 +730,7 @@ class Client {
     isTerminal = json['is_terminal'] ?? false;
     portForward = json['port_forward'];
     name = json['name'];
+    hostname = json['hostname'] as String? ?? '';
     avatar = json['avatar'] ?? '';
     peerId = json['peer_id'];
     keyboard = json['keyboard'];
@@ -858,6 +756,7 @@ class Client {
     data['is_terminal'] = isTerminal;
     data['port_forward'] = portForward;
     data['name'] = name;
+    data['hostname'] = hostname;
     data['avatar'] = avatar;
     data['peer_id'] = peerId;
     data['keyboard'] = keyboard;

@@ -12,7 +12,7 @@ use webrtc::{
 use webrtc::util::vnet::interface::Interface;
 
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IcePolicy {

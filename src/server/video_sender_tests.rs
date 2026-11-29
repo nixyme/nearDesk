@@ -424,7 +424,7 @@ async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream
         let mut message = video(pts == 1, pts);
         Arc::make_mut(&mut message).mut_video_frame().mut_h264s().frames[0].data =
             vec![pts as u8; 1024].into();
-        assert!(window.try_send(0));
+        assert!(window.try_send(0, 1024, std::time::Instant::now()));
         time::timeout(Duration::from_secs(5), sender.start(&mut host, message)).await.unwrap().unwrap();
         // Nearlink accepts the buffered write inside start; WebRTC completes via Sent.
         if !sender.is_idle() {
@@ -437,7 +437,7 @@ async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream
     // The app has read neither picture even though both writes completed.
     assert!(sender.is_idle());
     assert!(!window.can_send());
-    assert!(!window.try_send(0));
+    assert!(!window.try_send(0, 1024, std::time::Instant::now()));
     viewer.send(&input(false)).await.unwrap();
     receive_input(&mut sender, &mut host, &input(false)).await;
     assert!(!window.can_send());
@@ -452,7 +452,7 @@ async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream
     receipt.mut_misc().set_video_received(true);
     viewer.send(&receipt).await.unwrap();
     receive_input(&mut sender, &mut host, &receipt).await;
-    assert_eq!(window.received(), Some(0));
-    assert!(window.try_send(0));
+    assert_eq!(window.received(std::time::Instant::now()), Some(0));
+    assert!(window.try_send(0, 1024, std::time::Instant::now()));
     assert!(!window.can_send());
 }

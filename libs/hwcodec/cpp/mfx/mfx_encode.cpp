@@ -467,7 +467,9 @@ private:
       mfxBS_.DataOffset = 0;
       mfxBS_.TimeStamp = ms * 90; // ms to 90KHZ
       mfxBS_.DecodeTimeStamp = mfxBS_.TimeStamp;
-      sts = mfxENC_->EncodeFrameAsync(NULL, in, &mfxBS_, &syncp);
+      mfxEncodeCtrl intra = {};
+      intra.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+      sts = mfxENC_->EncodeFrameAsync(gop_ == 1 && in ? &intra : nullptr, in, &mfxBS_, &syncp);
       if (MFX_ERR_NONE == sts) {
         if (!syncp) {
           LOG_ERROR(std::string("should not happen, error is none while syncp is null"));
@@ -531,7 +533,7 @@ private:
     memset(&coding_option2_, 0, sizeof(mfxExtCodingOption2));
     coding_option2_.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
     coding_option2_.Header.BufferSz = sizeof(mfxExtCodingOption2);
-    coding_option2_.RepeatPPS = MFX_CODINGOPTION_OFF;
+    coding_option2_.RepeatPPS = gop_ == 1 ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
     extbuffers_[1] = (mfxExtBuffer *)&coding_option2_;
 
     // coding option3

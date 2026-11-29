@@ -35,6 +35,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Agent-readable progress events, kept apart from the display history — see the module docs
 /// of [`event_log`].
 pub mod event_log;
+pub mod contacts;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub mod agent;
+#[doc(hidden)]
+pub mod lan_chat;
 
 /// How many entries a conversation keeps. Older entries are trimmed when a new one arrives;
 /// DragTo keeps history as a convenience, not an archive.
@@ -158,20 +163,7 @@ pub(crate) mod test_support {
 /// Shared with [`event_log`] so the two per-peer stores cannot disagree about what a peer's
 /// files are called — a disagreement here would silently split one peer into two histories.
 fn peer_base(id: &str) -> String {
-    let forbidden = id.bytes().any(|b| {
-        matches!(b, b'<' | b'>' | b':' | b'/' | b'\\' | b'|' | b'?' | b'*')
-    });
-    if forbidden {
-        // Same alphabet and padding as the peer-config decoder expects (sodiumoxide's
-        // "Original" variant and base64 0.22's STANDARD agree).
-        use hbb_common::base64::Engine;
-        format!(
-            "base64_{}",
-            hbb_common::base64::engine::general_purpose::STANDARD.encode(id.as_bytes())
-        )
-    } else {
-        id.to_string()
-    }
+    hbb_common::config::PeerConfig::filename_stem(id)
 }
 
 /// Reads a peer's history, folded to one record per id, oldest first.
@@ -245,9 +237,10 @@ pub fn set_status(id: &str, rec_id: &str, status: &str) -> ResultType<()> {
         bail!("no conversation entry {rec_id} for peer");
     };
     rec.status = status.to_string();
-    let line = serde_json::to_string(rec)?;
+    let mut line = serde_json::to_string(rec)?;
+    line.push('\n');
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    writeln!(f, "{line}")?;
+    f.write_all(line.as_bytes())?;
     Ok(())
 }
 
@@ -260,27 +253,36 @@ pub fn clear(id: &str) -> ResultType<()> {
 }
 
 fn fold_file(path: &std::path::Path) -> Vec<ConversationRecord> {
-    let Ok(f) = std::fs::File::open(path) else {
-        return Vec::new();
+    fold_jsonl(path, |record: &ConversationRecord| record.id.as_str()).unwrap_or_default()
+}
+
+/// An absent log is a new thread. Other I/O errors must not become a cached empty thread.
+fn fold_jsonl<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    id: impl Fn(&T) -> &str,
+) -> std::io::Result<Vec<T>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let mut order: Vec<ConversationRecord> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-        match serde_json::from_str::<ConversationRecord>(&line) {
-            Ok(rec) => {
-                if seen.insert(rec.id.clone()) {
-                    order.push(rec);
-                } else if let Some(existing) = order.iter_mut().find(|r| r.id == rec.id) {
-                    *existing = rec;
-                }
-            }
-            Err(_) => {
-                // A torn last line (crash mid-append) is history noise, not a reason to lose
-                // the rest of the file.
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut order = Vec::new();
+    let mut slots = std::collections::HashMap::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        // A crash can leave a torn record. Keep all the other complete records.
+        if let Ok(record) = serde_json::from_slice::<T>(&line) {
+            if let Some(&slot) = slots.get(id(&record)) {
+                order[slot] = record;
+            } else {
+                slots.insert(id(&record).to_owned(), order.len());
+                order.push(record);
             }
         }
+        line.clear();
     }
-    order
+    Ok(order)
 }
 
 fn trim(path: &std::path::Path) {

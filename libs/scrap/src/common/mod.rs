@@ -132,10 +132,22 @@ pub fn would_block_if_equal(old: &mut Vec<u8>, b: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DesktopDamage {
+    Other,
+    LargeMove,
+    LargeRedraw,
+}
+
 pub trait TraitCapturer {
     // We doesn't support
     #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
+
+    #[cfg(not(target_os = "ios"))]
+    fn frame_with_damage(&mut self, timeout: std::time::Duration) -> std::io::Result<(Frame<'_>, DesktopDamage)> {
+        self.frame(timeout).map(|frame| (frame, DesktopDamage::Other))
+    }
 
     #[cfg(windows)]
     fn is_gdi(&self) -> bool;
@@ -312,6 +324,7 @@ pub enum CodecFormat {
     AV1,
     H264,
     H265,
+    DesktopBlocks,
     Unknown,
 }
 
@@ -323,6 +336,7 @@ impl From<&VideoFrame> for CodecFormat {
             Some(video_frame::Union::Av1s(_)) => CodecFormat::AV1,
             Some(video_frame::Union::H264s(_)) => CodecFormat::H264,
             Some(video_frame::Union::H265s(_)) => CodecFormat::H265,
+            Some(video_frame::Union::DesktopBlocks(_)) => CodecFormat::DesktopBlocks,
             _ => CodecFormat::Unknown,
         }
     }
@@ -336,6 +350,7 @@ impl From<&video_frame::Union> for CodecFormat {
             video_frame::Union::Av1s(_) => CodecFormat::AV1,
             video_frame::Union::H264s(_) => CodecFormat::H264,
             video_frame::Union::H265s(_) => CodecFormat::H265,
+            video_frame::Union::DesktopBlocks(_) => CodecFormat::DesktopBlocks,
             _ => CodecFormat::Unknown,
         }
     }
@@ -361,6 +376,7 @@ impl ToString for CodecFormat {
             CodecFormat::AV1 => "AV1".into(),
             CodecFormat::H264 => "H264".into(),
             CodecFormat::H265 => "H265".into(),
+            CodecFormat::DesktopBlocks => "Lossless blocks".into(),
             CodecFormat::Unknown => "Unknown".into(),
         }
     }

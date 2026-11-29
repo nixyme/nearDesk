@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -100,20 +101,19 @@ class _PortForwardPageState extends State<PortForwardPage>
         }
       }(), builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.done) {
-          return Container(
-            decoration: BoxDecoration(
-                border: Border.all(
-                    width: 20,
-                    color: Theme.of(context).scaffoldBackgroundColor)),
+          final p = DeskPalette.of(context);
+          return Padding(
+            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 buildPrompt(context),
                 Flexible(
                   child: Container(
-                    decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.background,
-                        border: Border.all(width: 1, color: MyTheme.border)),
+                    clipBehavior: Clip.antiAlias,
+                    decoration: BoxDecoration(color: p.surface,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: p.border)),
                     child:
                         widget.isRDP ? buildRdp(context) : buildTunnel(context),
                   ),
@@ -131,19 +131,19 @@ class _PortForwardPageState extends State<PortForwardPage>
     return Obx(() => Offstage(
           offstage: pfs.isEmpty && !widget.isRDP,
           child: Container(
-              height: 45,
-              color: const Color(0xFF007F00),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(color: DeskPalette.of(context).accentSoft,
+                  borderRadius: BorderRadius.circular(8)),
               child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
                       translate('Listening ...'),
-                      style: const TextStyle(fontSize: 16, color: Colors.white),
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: DeskPalette.of(context).accent),
                     ),
                     Text(
                       translate('not_close_tcp_tip'),
-                      style: const TextStyle(
-                          fontSize: 10, color: Color(0xFFDDDDDD), height: 1.2),
+                      style: TextStyle(fontSize: 12, color: DeskPalette.of(context).muted),
                     )
                   ])).marginOnly(bottom: 8),
         ));
@@ -163,8 +163,8 @@ class _PortForwardPageState extends State<PortForwardPage>
           itemBuilder: ((context, index) {
             if (index == 0) {
               return Container(
-                height: 25,
-                color: Theme.of(context).scaffoldBackgroundColor,
+                height: 34,
+                color: DeskPalette.of(context).surface,
                 child: Row(children: [
                   text('Local Port'),
                   const SizedBox(width: _kColumn1Width),
@@ -251,17 +251,15 @@ class _PortForwardPageState extends State<PortForwardPage>
 
   Widget buildTunnelDataRow(BuildContext context, _PortForward pf, int index) {
     text(String label) => Expanded(
-        child: Text(label, style: const TextStyle(fontSize: 20))
+        child: Text(label, style: DeskTokens.mono.copyWith(fontSize: 14))
             .marginOnly(left: _kTextLeftMargin));
 
     return Container(
       height: _kRowHeight,
       decoration: BoxDecoration(
           color: index % 2 == 0
-              ? MyTheme.currentThemeMode() == ThemeMode.dark
-                  ? const Color(0xFF202020)
-                  : const Color(0xFFF4F5F6)
-              : Theme.of(context).colorScheme.background),
+              ? DeskPalette.of(context).inset
+              : DeskPalette.of(context).surface),
       child: Row(children: [
         text(pf.localPort.toString()),
         const SizedBox(width: _kColumn1Width),
@@ -299,7 +297,7 @@ class _PortForwardPageState extends State<PortForwardPage>
     text2(String label) => Expanded(
             child: Text(
           label,
-          style: const TextStyle(fontSize: 20),
+          style: DeskTokens.mono.copyWith(fontSize: 14),
         ).marginOnly(left: _kTextLeftMargin));
     return Theme(
       data: Theme.of(context)
@@ -310,8 +308,8 @@ class _PortForwardPageState extends State<PortForwardPage>
           itemBuilder: ((context, index) {
             if (index == 0) {
               return Container(
-                height: 25,
-                color: Theme.of(context).scaffoldBackgroundColor,
+                height: 34,
+                color: DeskPalette.of(context).surface,
                 child: Row(children: [
                   text1('Local Port'),
                   const SizedBox(width: _kColumn1Width),

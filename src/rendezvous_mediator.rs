@@ -36,6 +36,8 @@ use crate::{
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
+mod udp_replies;
+
 type Message = RendezvousMessage;
 
 fn connection_meta(
@@ -167,6 +169,7 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
+    udp_requests: Arc<udp_replies::PendingRequests>,
 }
 
 impl RendezvousMediator {
@@ -191,6 +194,10 @@ impl RendezvousMediator {
         check_zombie();
         let server = new_server();
         #[cfg(windows)]
+        if crate::platform::is_installed() && crate::is_server() {
+            tokio::spawn(crate::agent_bridge::standby::serve_certificates(server.clone()));
+        }
+        #[cfg(windows)]
         crate::auto_update::health::services_ready();
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
@@ -204,6 +211,8 @@ impl RendezvousMediator {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let start_lan_listening = crate::platform::is_installed();
         if start_lan_listening {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            tokio::spawn(crate::conversation::lan_chat::listen());
             std::thread::spawn(move || {
                 allow_err!(super::lan::start_listening());
             });
@@ -280,6 +289,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            udp_requests: Default::default(),
         };
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
@@ -516,6 +526,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            udp_requests: Default::default(),
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
@@ -666,21 +677,19 @@ impl RendezvousMediator {
         log::debug!("Handle intranet from {:?}", peer_addr);
         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
         let local_addr = socket.local_addr();
-        // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
-        let local_addr: SocketAddr =
-            format!("{}:{}", local_addr.ip(), local_addr.port()).parse()?;
-        let mut msg_out = Message::new();
-        msg_out.set_local_addr(LocalAddr {
-            id: Config::get_id(),
-            socket_addr: AddrMangle::encode(peer_addr).into(),
-            local_addr: AddrMangle::encode(local_addr).into(),
-            relay_server,
-            version: crate::VERSION.to_owned(),
-            socket_addr_v6,
-            ..Default::default()
-        });
-        let bytes = msg_out.write_to_bytes()?;
-        socket.send_raw(bytes).await?;
+        let reply = intranet_tcp_reply(
+            local_addr, fla.socket_addr, relay_server, socket_addr_v6, Config::get_id(),
+        );
+        if let rendezvous_message::Union::PunchHoleSent(punch) = reply {
+            if !crate::client::tcp_punch_allowed()
+                || crate::nearlink_transport::mode() == crate::nearlink_transport::Mode::Only
+            {
+                bail!("No usable LAN TCP address; retaining other direct candidates");
+            }
+            log::info!("Ignoring unusable LAN address {local_addr}; negotiating a mapped TCP address");
+            return send_tcp_punch(socket, punch, peer_addr, server, meta).await;
+        }
+        socket.send(&Message { union: Some(reply), ..Default::default() }).await?;
         crate::accept_connection(server.clone(), socket, peer_addr, true, meta).await;
         Ok(())
     }
@@ -688,9 +697,8 @@ impl RendezvousMediator {
     /// Build the WebRTC answerer for a punch-hole offer and return the SDP answer that rides in
     /// the punch reply (PunchHoleSent / RelayResponse).
     ///
-    /// Awaited inline on the punch-reply path, which only holds because everything here is local
-    /// (pc + keygen + SDP; trickle means the answer carries no candidates). Keep network I/O out
-    /// — connection setup belongs in the detached task below.
+    /// The first reply can include early direct ICE candidates. The SDP has a short
+    /// gathering deadline; forwarding later candidates and connecting run independently.
     async fn spawn_webrtc_answerer(
         &self,
         ph: &PunchHole,
@@ -700,7 +708,7 @@ impl RendezvousMediator {
     ) -> ResultType<String> {
         let mut stream =
             WebRTCStream::new_direct(&ph.webrtc_sdp_offer, CONNECT_TIMEOUT).await?;
-        let answer = stream.local_endpoint().to_owned();
+        let answer = stream.rendezvous_endpoint().await.to_owned();
         let session_key = stream.session_key().to_owned();
         let return_route = ph.socket_addr.clone();
 
@@ -855,15 +863,28 @@ impl RendezvousMediator {
             ),
         )?;
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
-        let last = *LAST_MSG.lock().await;
-        *LAST_MSG.lock().await = (peer_addr, Instant::now());
-        // skip duplicate punch hole messages
-        if last.0 == peer_addr && last.1.elapsed().as_millis() < 100 {
-            return Ok(());
-        }
-        let peer_addr_v6 = hbb_common::AddrMangle::decode(&ph.socket_addr_v6);
         let local_proxy = use_ws() || Config::is_proxy();
         let relay = local_proxy || ph.force_relay;
+        let mapped_peer = u16::try_from(ph.udp_port)
+            .ok()
+            .map(|port| SocketAddr::new(peer_addr.ip(), port));
+        let pending_udp = if !relay
+            && mapped_peer.is_some_and(crate::common::udp_candidates::needs_candidate_search)
+        {
+            let Some(pending) = self.udp_requests.begin(&ph) else {
+                return Ok(());
+            };
+            Some(pending)
+        } else {
+            let mut last = LAST_MSG.lock().await;
+            let duplicate = last.0 == peer_addr && last.1.elapsed().as_millis() < 100;
+            *last = (peer_addr, Instant::now());
+            if duplicate {
+                return Ok(());
+            }
+            None
+        };
+        let peer_addr_v6 = hbb_common::AddrMangle::decode(&ph.socket_addr_v6);
         let mut socket_addr_v6 = Default::default();
         let meta = connection_meta(
             ph.control_permissions.clone().into_option(),
@@ -889,7 +910,7 @@ impl RendezvousMediator {
                     server.clone(),
                     meta.clone(),
                 );
-                if nearlink_mode == crate::nearlink_transport::Mode::Only {
+                if nearlink_mode == crate::nearlink_transport::Mode::Only && pending_udp.is_none() && peer_addr_v6.port() == 0 {
                     return accept.await;
                 }
                 tokio::spawn(async move {
@@ -901,7 +922,8 @@ impl RendezvousMediator {
         }
         // WebRTC uses Direct ICE admission even when the legacy request says force_relay
         // for WebSocket signaling. Proxy and explicit relay intent were rejected above.
-        let webrtc_viable = !ph.webrtc_sdp_offer.is_empty();
+        let mapped_only = nearlink_mode == crate::nearlink_transport::Mode::Only && !relay;
+        let webrtc_viable = !mapped_only && !ph.webrtc_sdp_offer.is_empty();
         let webrtc_sdp_answer = if webrtc_viable {
             self.spawn_webrtc_answerer(
                 &ph,
@@ -918,8 +940,20 @@ impl RendezvousMediator {
             String::new()
         };
         if peer_addr_v6.port() > 0 && !relay {
-            socket_addr_v6 =
-                start_ipv6(peer_addr_v6, peer_addr, server.clone(), meta.clone()).await;
+            // The IPv6 probe/STUN can be stuck for seconds when the carrier or router drops
+            // it (measured 2026-11-26 against the 9950 peer: punches went unanswered for
+            // minutes while the probe sat in its timeout). The punch answer must not wait on
+            // it: the IPv4 and nearLink paths remain valid, so bound the v6 setup and answer
+            // with an empty v6 when it is not ready in time.
+            socket_addr_v6 = tokio::time::timeout(
+                Duration::from_millis(800),
+                start_ipv6(peer_addr_v6, peer_addr, server.clone(), meta.clone()),
+            )
+            .await
+            .unwrap_or_default();
+            if mapped_only && pending_udp.is_none() {
+                return self.send_direct_candidates(ph.socket_addr, socket_addr_v6, String::new()).await;
+            }
         }
         let relay_server = self.get_relay_server(ph.relay_server);
         // NAT classification alone does not prove a direct path impossible. Keep the bounded
@@ -946,7 +980,7 @@ impl RendezvousMediator {
         };
         if ph.udp_port > 0 {
             peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta)
+            self.punch_udp_hole(peer_addr, server, msg_punch, meta, pending_udp)
                 .await?;
             return Ok(());
         }
@@ -962,25 +996,8 @@ impl RendezvousMediator {
             return Ok(());
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
-        let mut socket = {
-            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-            let local_addr = socket.local_addr();
-            // key important here for punch hole to tell my gateway incoming peer is safe.
-            // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
-            // `local_addr` itself is shared, not exclusive - every socket here binds it with the
-            // reuse flags `new_socket` sets.
-            allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
-            socket
-        };
-        let mut msg_out = Message::new();
-        msg_out.set_punch_hole_sent(msg_punch);
-        let bytes = msg_out.write_to_bytes()?;
-        socket.send_raw(bytes).await?;
-        let local_addr = socket.local_addr();
-        // The listener inside takes this address over, so the mediator's socket goes first.
-        drop(socket);
-        punch_tcp_until_connected(server, peer_addr, local_addr, meta).await;
-        Ok(())
+        let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        send_tcp_punch(socket, msg_punch, peer_addr, server, meta).await
     }
 
     async fn punch_udp_hole(
@@ -989,12 +1006,22 @@ impl RendezvousMediator {
         server: ServerPtr,
         msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
+        pending: Option<Arc<udp_replies::PendingRequest>>,
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
+        if let Some(pending) = pending {
+            let replies = pending.repeat_answers(Arc::downgrade(&socket), addr, data);
+            let listen = udp_nat_listen(socket, peer_addr, peer_addr, server, meta);
+            tokio::pin!(listen);
+            return tokio::select! {
+                result = &mut listen => result,
+                _ = replies => listen.await,
+            };
+        }
         let socket_cloned = socket.clone();
         tokio::spawn(async move {
             for _ in 0..2 {
@@ -1003,7 +1030,7 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(socket_cloned.clone(), peer_addr, peer_addr, server, meta).await?;
+        udp_nat_listen(socket_cloned, peer_addr, peer_addr, server, meta).await?;
         Ok(())
     }
 
@@ -1188,6 +1215,50 @@ impl Sink<'_> {
     }
 }
 
+fn intranet_tcp_reply(
+    local_addr: SocketAddr,
+    socket_addr: bytes::Bytes,
+    relay_server: String,
+    socket_addr_v6: bytes::Bytes,
+    id: String,
+) -> rendezvous_message::Union {
+    if crate::connection_policy::usable_direct_ip(local_addr.ip()) {
+        rendezvous_message::Union::LocalAddr(LocalAddr {
+            local_addr: AddrMangle::encode(local_addr).into(),
+            id, socket_addr, relay_server, socket_addr_v6,
+            version: crate::VERSION.to_owned(),
+            ..Default::default()
+        })
+    } else {
+        // hbbs takes the source mapping from this TCP connection. Echoing its local
+        // TUN address in LocalAddr would instead tell the caller it shares our LAN.
+        rendezvous_message::Union::PunchHoleSent(PunchHoleSent {
+            id, socket_addr, relay_server, socket_addr_v6,
+            version: crate::VERSION.to_owned(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn send_tcp_punch(
+    mut socket: Stream,
+    reply: PunchHoleSent,
+    peer_addr: SocketAddr,
+    server: ServerPtr,
+    meta: ConnectionMeta,
+) -> ResultType<()> {
+    let local_addr = socket.local_addr();
+    // Open the mapping before announcing it. The listener and subsequent simultaneous
+    // opens must reuse the same socket address that the rendezvous observed.
+    allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
+    let mut message = Message::new();
+    message.set_punch_hole_sent(reply);
+    socket.send(&message).await?;
+    drop(socket);
+    punch_tcp_until_connected(server, peer_addr, local_addr, meta).await;
+    Ok(())
+}
+
 async fn start_ipv6(
     peer_addr_v6: SocketAddr,
     peer_addr_v4: SocketAddr,
@@ -1199,7 +1270,7 @@ async fn start_ipv6(
         let server = server.clone();
         tokio::spawn(async move {
             allow_err!(
-                udp_nat_listen(socket.clone(), peer_addr_v6, peer_addr_v4, server, meta).await
+                udp_nat_listen(socket, peer_addr_v6, peer_addr_v4, server, meta).await
             );
         });
         return local_addr_v6;
@@ -1215,10 +1286,19 @@ async fn udp_nat_listen(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let tm = Instant::now();
-    let socket_cloned = socket.clone();
+    let local_addr = socket.local_addr();
     let func = async {
-        let init_packet = if crate::common::udp_candidates::needs_candidate_search(peer_addr) {
-            crate::common::udp_candidates::punch(socket.clone(), peer_addr, true).await?
+        use crate::{common::udp_candidates, nearlink_transport};
+        let mode = nearlink_transport::mode();
+        let init_packet = if udp_candidates::needs_candidate_search(peer_addr) || (peer_addr.is_ipv6() && mode != nearlink_transport::Mode::Off) {
+            match udp_candidates::punch(socket.clone(), peer_addr, true, mode).await? {
+                udp_candidates::Transport::Kcp(packet) => packet,
+                udp_candidates::Transport::Nearlink => {
+                    let stream = nearlink_transport::mapped_udp::accept(socket).await?;
+                    crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
+                    return Ok(());
+                }
+            }
         } else {
             socket.connect(peer_addr).await?;
             crate::punch_udp(socket.clone(), true).await?
@@ -1234,8 +1314,8 @@ async fn udp_nat_listen(
     };
     func.await.map_err(|e: anyhow::Error| {
         anyhow::anyhow!(
-            "Stop listening on {:?} for remote {peer_addr} with KCP, {:?} elapsed: {e}",
-            socket_cloned.local_addr(),
+            "Stop listening on {:?} for remote {peer_addr} over UDP, {:?} elapsed: {e}",
+            local_addr,
             tm.elapsed()
         )
     })?;
@@ -1479,6 +1559,70 @@ mod tests {
 
     fn queue(route: &mut IceRoute, candidate: &str) -> bool {
         route.queue(candidate.to_owned())
+    }
+
+    #[test]
+    fn unusable_lan_address_returns_mapped_tcp_and_preserves_ipv6() {
+        use super::{intranet_tcp_reply, rendezvous_message::Union, AddrMangle};
+        let controller = "192.0.2.8:60833".parse().unwrap();
+        let ipv6 = "[2001:db8::1]:39531".parse().unwrap();
+
+        for (ip, expect_lan) in [
+            ("198.18.0.1:12884", false),
+            ("[::ffff:198.19.255.255]:12884", false),
+            ("127.0.0.1:12884", false),
+            ("192.168.0.7:12884", true),
+        ] {
+            let local: SocketAddr = ip.parse().unwrap();
+            let reply = intranet_tcp_reply(local, AddrMangle::encode(controller).into(),
+                String::new(), AddrMangle::encode(ipv6).into(), "1500395235".into());
+            let (id, destination, candidate) = match reply {
+                Union::PunchHoleSent(punch) => {
+                    assert!(!expect_lan);
+                    (punch.id, punch.socket_addr, punch.socket_addr_v6)
+                }
+                Union::LocalAddr(lan) => {
+                    assert!(expect_lan);
+                    assert_eq!(AddrMangle::decode(&lan.local_addr), local);
+                    (lan.id, lan.socket_addr, lan.socket_addr_v6)
+                }
+                _ => panic!("expected a direct TCP answer"),
+            };
+            assert_eq!(id, "1500395235");
+            assert_eq!(AddrMangle::decode(&destination), controller);
+            assert_eq!(AddrMangle::decode(&candidate), ipv6);
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_tcp_reply_travels_on_the_original_signaling_connection() {
+        use super::{rendezvous_message::Union, AddrMangle, ConnectionMeta, Message, PunchHoleSent, Stream};
+        use hbb_common::protobuf::Message as _;
+
+        let signaling = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let controller = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let signaling_addr = signaling.local_addr().unwrap();
+        let peer_addr = controller.local_addr().unwrap();
+        let socket = tokio::net::TcpStream::connect(signaling_addr).await.unwrap();
+        let local_addr = socket.local_addr().unwrap();
+        let (inbound, observed) = signaling.accept().await.unwrap();
+        assert_eq!(observed, local_addr);
+        let reply = PunchHoleSent {
+            id: "1500395235".into(),
+            socket_addr: AddrMangle::encode(peer_addr).into(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(super::send_tcp_punch(Stream::from(socket, local_addr), reply,
+            peer_addr, crate::server::new_for_test(), ConnectionMeta::default()));
+        let mut stream = Stream::from(inbound, signaling_addr);
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await.unwrap().unwrap().unwrap();
+        task.abort();
+        let Some(Union::PunchHoleSent(reply)) = Message::parse_from_bytes(&bytes).unwrap().union else {
+            panic!("expected mapped TCP reply");
+        };
+        assert_eq!(reply.id, "1500395235");
+        assert_eq!(AddrMangle::decode(&reply.socket_addr), peer_addr);
     }
 
     #[test]

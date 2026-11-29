@@ -14,6 +14,7 @@ Abstract:
 #include <stdio.h>
 #include <netfw.h>
 #include <strsafe.h>
+#include <string>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -26,7 +27,7 @@ HRESULT    WFCOMInitialize(INetFwPolicy2** ppNetFwPolicy2);
 void       WFCOMCleanup(INetFwPolicy2* pNetFwPolicy2);
 HRESULT    RemoveFirewallRule(
     __in INetFwPolicy2* pNetFwPolicy2,
-    __in LPWSTR exeName);
+    __in LPWSTR exeName, __in LPWSTR exeFile);
 HRESULT    AddFirewallRuleWithEdgeTraversal(__in INetFwPolicy2* pNetFwPolicy2,
                                             __in bool in,
                                             __in LPWSTR exeName,
@@ -69,10 +70,10 @@ bool AddFirewallRule(bool add, LPWSTR exeName, LPWSTR exeFile)
         // Add firewall rule with EdgeTraversalOption=DeferApp (Windows7+) if available 
         //   else add with Edge=True (Vista and Server 2008).
         hr = AddFirewallRuleWithEdgeTraversal(pNetFwPolicy2, true, exeName, exeFile);
-        hr = AddFirewallRuleWithEdgeTraversal(pNetFwPolicy2, false, exeName, exeFile);
+        if (SUCCEEDED(hr)) hr = AddFirewallRuleWithEdgeTraversal(pNetFwPolicy2, false, exeName, exeFile);
     }
     else {
-        hr = RemoveFirewallRule(pNetFwPolicy2, exeName);
+        hr = RemoveFirewallRule(pNetFwPolicy2, exeName, exeFile);
     }
     result = SUCCEEDED(hr);
 
@@ -102,51 +103,55 @@ BSTR MakeRuleName(__in LPWSTR exeName)
     return SysAllocString(pwszTemp);
 }
 
-HRESULT    RemoveFirewallRule(
-    __in INetFwPolicy2* pNetFwPolicy2,
-    __in LPWSTR exeName)
+HRESULT RemoveFirewallRule(INetFwPolicy2* policy, LPWSTR exeName, LPWSTR exeFile)
 {
-    HRESULT hr = S_OK;
-    INetFwRules* pNetFwRules = NULL;
+    // INetFwRules::Remove takes only a display name. Netsh can restrict deletion
+    // to one executable even when other installations have identical rule names.
+    WCHAR system[MAX_PATH];
+    UINT length = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    if (!length || length >= ARRAYSIZE(system)) return E_FAIL;
+    const std::wstring netsh = std::wstring(system) + L"\\netsh.exe";
+    std::wstring command = L"\"" + netsh + L"\" advfirewall firewall delete rule name=\"" +
+        exeName + L" Service\" program=\"" + exeFile + L"\"";
+    // A missing matching rule is a normal first install/retry. Verify the
+    // postcondition using the firewall API since netsh's exit 1 is ambiguous.
+    STARTUPINFOW start = {sizeof(start)};
+    PROCESS_INFORMATION process = {};
+    if (!CreateProcessW(netsh.c_str(), &command[0], NULL, NULL, FALSE, CREATE_NO_WINDOW,
+        NULL, system, &start, &process)) return HRESULT_FROM_WIN32(GetLastError());
+    CloseHandle(process.hThread);
+    DWORD wait = WaitForSingleObject(process.hProcess, 30000);
+    CloseHandle(process.hProcess);
+    if (wait != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 
-    WCHAR pwszTemp[STRING_BUFFER_SIZE] = L"";
-
-    BSTR RuleName = NULL;
-
-    RuleName = MakeRuleName(exeName);
-    if (NULL == RuleName)
-    {
-        WcaLog(LOGMSG_STANDARD, "\nERROR: Insufficient memory\n");
-        goto Cleanup;
+    INetFwRules* rules = NULL;
+    IUnknown* collection = NULL;
+    IEnumVARIANT* iterator = NULL;
+    HRESULT hr = policy->get_Rules(&rules);
+    if (SUCCEEDED(hr)) hr = rules->get__NewEnum(&collection);
+    if (SUCCEEDED(hr)) hr = collection->QueryInterface(IID_PPV_ARGS(&iterator));
+    std::wstring name = std::wstring(exeName) + L" Service";
+    while (SUCCEEDED(hr)) {
+        VARIANT item;
+        VariantInit(&item);
+        hr = iterator->Next(1, &item, NULL);
+        if (hr != S_OK) break;
+        INetFwRule* rule = NULL;
+        BSTR label = NULL, app = NULL;
+        hr = (item.vt == VT_DISPATCH) ? item.pdispVal->QueryInterface(IID_PPV_ARGS(&rule)) : E_UNEXPECTED;
+        if (SUCCEEDED(hr)) hr = rule->get_Name(&label);
+        if (SUCCEEDED(hr) && label && _wcsicmp(label, name.c_str()) == 0) {
+            hr = rule->get_ApplicationName(&app);
+            if (SUCCEEDED(hr) && app && !_wcsicmp(app, exeFile)) hr = E_FAIL;
+        }
+        if (rule) rule->Release();
+        SysFreeString(label);
+        SysFreeString(app);
+        VariantClear(&item);
     }
-
-    hr = pNetFwPolicy2->get_Rules(&pNetFwRules);
-    if (FAILED(hr))
-    {
-        WcaLog(LOGMSG_STANDARD, "Failed to retrieve firewall rules collection : 0x%08lx\n", hr);
-        goto Cleanup;
-    }
-
-    // We need to "Remove()" twice, because both "in" and "out" rules are added?
-    // There's no remarks for this case https://learn.microsoft.com/en-us/windows/win32/api/netfw/nf-netfw-inetfwrules-remove
-    hr = pNetFwRules->Remove(RuleName);
-    hr = pNetFwRules->Remove(RuleName);
-    if (FAILED(hr)) {
-        WcaLog(LOGMSG_STANDARD, "Failed to remove firewall rule \"%ls\" : 0x%08lx\n", exeName, hr);
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Firewall rule \"%ls\" is removed\n", exeName);
-    }
-
-Cleanup:
-
-    SysFreeString(RuleName);
-
-    if (pNetFwRules != NULL)
-    {
-        pNetFwRules->Release();
-    }
-
+    if (iterator) iterator->Release();
+    if (collection) collection->Release();
+    if (rules) rules->Release();
     return hr;
 }
 

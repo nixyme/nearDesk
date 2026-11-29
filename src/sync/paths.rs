@@ -4,9 +4,14 @@
 use std::io;
 
 pub(super) fn validate(rel: &str) -> io::Result<()> {
+    use super::limits::{MAX_DEPTH, MAX_PATH_LEN};
+    if rel.len() > MAX_PATH_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("同步路径超过 {MAX_PATH_LEN} 字节的上限")));
+    }
+    if rel.split('/').count() > MAX_DEPTH {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("同步路径超过 {MAX_DEPTH} 层的上限")));
+    }
     if rel.is_empty()
-        || rel.len() > super::limits::MAX_PATH_LEN
-        || rel.split('/').count() > super::limits::MAX_DEPTH
         || rel.split('/').any(|part| {
             let base = part
                 .split('.')

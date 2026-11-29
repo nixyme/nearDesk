@@ -225,7 +225,11 @@ class PlatformFFI {
         debugPrint(
             '_appType:$_appType,info1-id:$id,info2-name:$name,dir:$_dir');
       }
-      if (desktopType == DesktopType.cm) {
+      // The connection-manager IPC belongs to the desktop window that can show
+      // incoming sessions. The main window hosts it; the service never starts a
+      // separate --cm window, and refuses connections while no main process is
+      // listening.
+      if (isDesktop && desktopType == DesktopType.main) {
         await _ffiBind.cmInit();
       }
       await _ffiBind.mainDeviceId(id: id);

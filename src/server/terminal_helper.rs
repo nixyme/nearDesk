@@ -707,16 +707,23 @@ pub fn launch_terminal_helper_with_token(
     terminal_id: i32,
     rows: u16,
     cols: u16,
+    profile: &str,
 ) -> Result<HelperProcessInfo> {
     let exe_path =
         std::env::current_exe().map_err(|e| anyhow!("Failed to get current exe path: {}", e))?;
 
     // Build command line arguments (without exe path to avoid escaping issues)
     // lpApplicationName will contain the exe path separately
-    let cmd_args = format!(
+    let mut cmd_args = format!(
         "--terminal-helper {} {} {} {} {}",
         input_pipe_name, output_pipe_name, rows, cols, terminal_id
     );
+    if !profile.is_empty() {
+        let profile = super::terminal_profile::normalize(profile).map_err(|error| anyhow!("{error}"))?;
+        // Hex keeps spaces and quotes out of CommandLineToArgvW parsing. No credentials are passed.
+        cmd_args.push(' ');
+        cmd_args.push_str(&hex::encode(profile));
+    }
 
     log::debug!("Launching terminal helper for terminal {}", terminal_id);
 
@@ -815,7 +822,7 @@ pub fn is_helper_process_running(handle: HANDLE) -> bool {
 }
 
 /// Run terminal helper process
-/// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id>
+/// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id> [profile_hex]
 pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     if args.len() < 5 {
         return Err(anyhow!(
@@ -860,8 +867,15 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     let shell = get_default_shell();
     log::debug!("Using shell: {}", shell);
 
+    let profile = super::terminal_profile::helper_profile(args.get(5))
+        .map_err(|error| anyhow!("{error}"))?;
     let mut cmd = CommandBuilder::new(&shell);
-    configure_utf8_shell_command(&shell, &mut cmd);
+    if let Some(profile_command) = super::terminal_profile::command(&profile)
+        .map_err(|error| anyhow!("{error}"))? {
+        cmd = profile_command;
+    } else {
+        configure_utf8_shell_command(&shell, &mut cmd);
+    }
     let mut child = pty_pair
         .slave
         .spawn_command(cmd)

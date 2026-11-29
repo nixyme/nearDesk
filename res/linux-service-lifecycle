@@ -1,0 +1,70 @@
+#!/bin/sh
+# Package-manager callbacks. Systemd units in /etc and /run belong to the host.
+set -eu
+action=$1
+family=$2
+unit=rustdesk.service
+vendor=/usr/lib/systemd/system/$unit
+local=/etc/systemd/system/$unit
+runtime=/run/systemd/system/$unit
+
+if [ "$action" = upgrade ] && [ -f "$local" ] && [ ! -L "$local" ]; then
+    # Older RPM and Arch packages copied this exact stock unit into /etc. Its
+    # ExecStop killed unrelated processes. Preserve any administrator edits.
+    stock=b0fd3ca6f39c10aa18df902515d9765cdba7e8640c673a119427183bcaf64f60
+    if [ "$(tr -d '\r' < "$local" | sha256sum | cut -d ' ' -f 1)" = "$stock" ]; then
+        wants=/etc/systemd/system/multi-user.target.wants/$unit
+        if [ -L "$wants" ] && [ "$(readlink -f "$wants")" = "$local" ]; then
+            ln -snf "$vendor" "$wants"
+        fi
+        rm -f "$local"
+    fi
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+if [ -e "$local" ] || [ -L "$local" ] || [ -e "$runtime" ] || [ -L "$runtime" ]; then
+    exit 0
+fi
+
+case "$action" in
+    install)
+        if [ "$family" = deb ]; then
+            deb-systemd-helper enable "$unit"
+        else
+            systemctl enable "$unit"
+        fi
+        if [ -d /run/systemd/system ]; then
+            if [ "$family" = deb ]; then
+                deb-systemd-invoke start "$unit"
+            else
+                systemctl start "$unit"
+            fi
+        fi
+        ;;
+    upgrade)
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet "$unit"; then
+            if [ "$family" = deb ]; then
+                deb-systemd-invoke restart "$unit"
+            else
+                systemctl try-restart "$unit"
+            fi
+        fi
+        ;;
+    remove)
+        if [ -d /run/systemd/system ]; then
+            if [ "$family" = deb ]; then
+                deb-systemd-invoke stop "$unit"
+            else
+                systemctl stop "$unit"
+            fi
+        fi
+        if [ "$family" = deb ]; then
+            deb-systemd-helper disable "$unit"
+        else
+            systemctl disable "$unit"
+        fi
+        ;;
+    *) exit 2 ;;
+esac

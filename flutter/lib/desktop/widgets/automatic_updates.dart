@@ -59,16 +59,20 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     final state = _status['state'] as String? ?? 'idle';
     if (state == 'unsupported') return const SizedBox.shrink();
     final target = _status['target_version'] as String?;
+    final installed = _status['host_version'] as String?;
     final running = _status['component_version'] as String?;
     final busy = _requesting ||
         state == 'applying' ||
+        state == 'queued' ||
         state == 'rolling-back' ||
         state == 'waiting-idle';
     final checking = state == 'checking' || state == 'downloading';
     final label = switch (state) {
       'checking' => translate('Waiting'),
       'waiting-idle' => translate('Will update when idle'),
-      'applying' || 'rolling-back' => translate('Waiting'),
+      'queued' => translate('Queued for installation'),
+      'applying' => translate('Installing update'),
+      'rolling-back' => translate('Waiting'),
       'downloading' =>
         translate('Downloading {}').replaceAll('{}', target ?? ''),
       'applied' => translate('Finished'),
@@ -81,8 +85,8 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SwitchListTile.adaptive(
         contentPadding: EdgeInsets.zero,
-        title: Text(translate('Automatically update NearDesk')),
-        subtitle: Text(translate('Download updates and install when no sessions or transfers are active')),
+        title: Text(translate('Automatically download updates')),
+        subtitle: Text(translate('Install downloaded updates immediately. Active NearDesk connections will close.').replaceAll('NearDesk', appDisplayName)),
         value: _status['enabled'] == true,
         onChanged: (value) async {
           await bind.mainUpdateSetEnabled(enabled: value);
@@ -105,13 +109,11 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
         ),
       ]),
       Wrap(spacing: 8, runSpacing: 8, children: [
-        ElevatedButton(
-          onPressed: busy || checking || _status['can_update'] != true
-              ? null
-              : () => _request(() => bind.mainUpdateApply(
-                    digest: _status['downloaded_digest'] as String,
-                  )),
-          child: Text(translate('Update now')),
+        InstallDownloadedUpdateButton(
+          status: _status,
+          label: translate('Install latest version'),
+          submitting: _requesting,
+          onInstall: (digest) => _request(() => bind.mainUpdateApply(digest: digest)),
         ),
         TextButton(
           onPressed: busy || _status['can_rollback'] != true
@@ -122,6 +124,8 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
           child: Text(translate('Roll back to previous version')),
         ),
       ]),
+      if (installed != null)
+        Text('${translate('Installed version')}: $installed'),
       if (_status['downloaded_version'] != null)
         Text(
             '${translate('Downloaded version')}: ${_status['downloaded_version']}'),
@@ -130,12 +134,39 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
       if (_status['can_rollback'] == true)
         Text(
             '${translate('Previous version')}: ${_status['previous_version'] ?? translate('Built-in version')}'),
-      if (_status['restart_required'] == true)
-        Text(translate('Update requires an idle restart')),
       if (_status['action_error'] != null)
         Text(_status['action_error'] as String,
             style: TextStyle(color: Theme.of(context).colorScheme.error)),
       const SizedBox(height: 8),
     ]);
+  }
+}
+
+class InstallDownloadedUpdateButton extends StatelessWidget {
+  const InstallDownloadedUpdateButton({
+    super.key,
+    required this.status,
+    required this.label,
+    required this.submitting,
+    required this.onInstall,
+  });
+
+  final Map<String, dynamic> status;
+  final String label;
+  final bool submitting;
+  final ValueChanged<String> onInstall;
+
+  @override
+  Widget build(BuildContext context) {
+    final digest = status['downloaded_digest'];
+    if (status['can_update'] != true || digest is! String || digest.isEmpty ||
+        digest == status['running_digest'] ||
+        status['state'] == 'applying' || status['state'] == 'rolling-back') {
+      return const SizedBox.shrink();
+    }
+    return ElevatedButton(
+      onPressed: submitting ? null : () => onInstall(digest),
+      child: Text(label),
+    );
   }
 }

@@ -73,6 +73,15 @@ impl EmptyExtraFieldService {
     }
 }
 
+impl ServiceTmpl<ConnInner> {
+    pub(super) fn all_support_latest_desktop(&self) -> bool {
+        let service = self.0.read().unwrap();
+        service.has_subscribes() && service.subscribes.values()
+            .chain(service.new_subscribes.values())
+            .all(|sub| sub.supports_latest_desktop)
+    }
+}
+
 impl<T: Subscriber + From<ConnInner>> ServiceInner<T> {
     fn send_new_subscribes(&mut self, msg: Arc<Message>) {
         for s in self.new_subscribes.values_mut() {

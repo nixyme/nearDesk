@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub(super) struct SendBudget {
     bytes: Arc<Semaphore>,
     frames: Arc<Semaphore>,
@@ -17,6 +18,12 @@ impl SendBudget {
             bytes: Arc::new(Semaphore::new(bytes)),
             frames: Arc::new(Semaphore::new(frames)),
         }
+    }
+
+    /// Bytes still free in the budget. The total is a compile-time constant of the stream, so
+    /// the difference is the payload queued or awaiting acknowledgement.
+    pub(super) fn available_bytes(&self) -> usize {
+        self.bytes.available_permits()
     }
 
     /// The caller selects this future against cancellation and its send deadline. Dropping a
@@ -51,12 +58,14 @@ impl FrameReservation {
         OutboundFrame {
             data,
             _reservation: self,
+            first_sent: None,
         }
     }
 }
 
 pub(super) struct OutboundFrame {
     pub(super) data: Bytes,
+    pub(super) first_sent: Option<tokio::sync::oneshot::Sender<()>>,
     _reservation: FrameReservation,
 }
 

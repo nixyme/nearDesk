@@ -34,6 +34,37 @@ fn pts(vf: &VideoFrame) -> Vec<i64> {
 }
 
 #[test]
+fn latest_desktop_replacement_respects_reset_and_recording() {
+    let queue = VideoQueue::default();
+    let push = |pts| {
+        let mut vf = frame(pts, true);
+        vf.latest_desktop = true;
+        assert!(!queue.push_frame(vf));
+    };
+    push(1);
+    push(2);
+    queue.send(MediaData::Reset).ok().unwrap();
+    push(3);
+    push(4);
+    queue.send(MediaData::RecordScreen(true)).ok().unwrap();
+    push(5);
+    push(6);
+    queue.send(MediaData::RecordScreen(false)).ok().unwrap();
+    push(7);
+    push(8);
+    assert_eq!(pts(&take(&queue)), [2]);
+    assert!(matches!(queue.recv().unwrap(), MediaData::Reset));
+    assert_eq!(pts(&take(&queue)), [4]);
+    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(true)));
+    for expected in [5, 6] {
+        assert_eq!(pts(&take(&queue)), [expected]);
+    }
+    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
+    assert_eq!(pts(&take(&queue)), [8]);
+    assert_eq!(queue.state.lock().unwrap().bytes, 0);
+}
+
+#[test]
 fn idle_queue_delivers_immediately_without_waiting_for_a_batch() {
     let queue = VideoQueue::default();
     assert!(!queue.push_frame(frame(1, true)));
@@ -97,7 +128,6 @@ fn overload_discards_the_broken_chain_and_requests_one_refresh() {
     for i in 0..MAX_PENDING_FRAMES {
         assert!(!queue.push_at(frame(i as _, i == 0), now));
     }
-    assert!(!queue.is_backpressured());
     assert!(queue.push_at(frame(MAX_PENDING_FRAMES as _, false), now));
     assert_eq!(queue.len(), 0);
     for i in (MAX_PENDING_FRAMES + 1)..200 {
@@ -175,22 +205,18 @@ fn refresh_retry_remains_available_when_the_peer_becomes_static() {
 }
 
 #[test]
-fn recording_keeps_frames_and_original_backpressure_until_stop_is_drained() {
+fn recording_keeps_in_budget_frames_without_pausing_network_reads() {
     let queue = VideoQueue::default();
     let now = Instant::now();
     assert!(queue.send(MediaData::RecordScreen(true)).is_ok());
     queue.push_at(frame(1, true), now);
-    assert!(!queue.is_backpressured());
-    queue.push_at(frame(2, false), now + MAX_QUEUE_AGE * 2);
-    assert!(queue.is_backpressured());
+    queue.push_at(frame(2, false), now + Duration::from_millis(2));
     assert!(queue.send(MediaData::RecordScreen(false)).is_ok());
-    assert!(queue.is_backpressured());
     assert!(matches!(
         queue.recv().unwrap(),
         MediaData::RecordScreen(true)
     ));
     assert_eq!(pts(&take(&queue)), [1]);
-    assert!(!queue.is_backpressured());
     assert_eq!(pts(&take(&queue)), [2]);
     assert!(matches!(
         queue.recv().unwrap(),
@@ -203,10 +229,9 @@ fn a_display_added_during_recording_preserves_its_first_frames_and_drains_on_clo
     let queue = VideoQueue::new(true);
     let now = Instant::now();
     queue.push_at(frame(1, true), now);
-    queue.push_at(frame(2, false), now + MAX_QUEUE_AGE * 2);
-    assert!(queue.is_backpressured());
+    queue.push_at(frame(2, false), now + Duration::from_millis(2));
     assert!(queue.send(MediaData::RecordScreen(false)).is_ok());
-    queue.push_at(frame(3, false), now + MAX_QUEUE_AGE * 3);
+    queue.push_at(frame(3, false), now + Duration::from_millis(3));
     queue.close();
     assert_eq!(pts(&take(&queue)), [1]);
     assert_eq!(pts(&take(&queue)), [2]);
@@ -227,7 +252,6 @@ fn an_overloaded_display_does_not_discard_another_displays_reference_chain() {
         queues[0].push_at(frame(i as _, i == 0), now);
     }
     assert!(queues[0].push_at(frame(100, false), now));
-    assert!(queues.iter().all(|queue| !queue.is_backpressured()));
     queues[1].push_at(frame(2, false), now);
     assert_eq!(pts(&take(&queues[1])), [1, 2]);
     assert!(!queues[1].refresh_due());
@@ -280,7 +304,6 @@ async fn stalled_decoder_does_not_hide_control_messages_in_an_encrypted_stream()
     let queue = VideoQueue::default();
     let receive = async {
         loop {
-            assert!(!queue.is_backpressured());
             let bytes = viewer.next().await.unwrap().unwrap();
             match Message::parse_from_bytes(&bytes).unwrap().union {
                 Some(message::Union::VideoFrame(vf)) => {
@@ -392,7 +415,6 @@ fn intact_tcp_burst_keeps_the_reference_chain_without_requesting_a_refresh() {
     for pts in 0..11 {
         assert!(!queue.push_at(frame(pts, pts == 0), now));
     }
-    assert!(!queue.is_backpressured());
     let mut decoded = Vec::new();
     while queue.len() > 0 {
         decoded.extend(pts(&take(&queue)));
@@ -472,4 +494,68 @@ fn hevc_recording_and_reset_boundaries_do_not_merge_frames() {
     assert_eq!(pts(&take(&queue)), [3]);
     assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
     assert_eq!(pts(&take(&queue)), [4, 5]);
+}
+
+#[test]
+fn recording_overload_reports_failure_without_stopping_control_reads() {
+    let queue = VideoQueue::new(true);
+    let now = Instant::now();
+    queue.push_at(frame(1, true), now);
+    assert!(queue.push_at(frame(2, false), now + MAX_QUEUE_AGE));
+    assert!(queue.take_recording_failure());
+    assert!(!queue.take_recording_failure());
+    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
+    queue.push_at(frame(3, true), now + MAX_QUEUE_AGE);
+    assert_eq!(pts(&take(&queue)), [3]);
+}
+
+#[test]
+fn block_updates_coalesce_in_the_real_decode_queue_without_losing_pixels() {
+    let queue = VideoQueue::default();
+    let mut encoder = crate::desktop_blocks::Encoder::new(256,128).unwrap();
+    let mut pixels = vec![0;256*128*4];
+    for n in 0..100 {
+        pixels[(n % 256)*4] = n as u8;
+        let mut frame = VideoFrame::new();
+        frame.set_desktop_blocks(encoder.encode(pixels.clone(),n as i64).unwrap().unwrap());
+        assert!(!queue.push_frame(frame));
+    }
+    assert_eq!(queue.len(),1);
+    let frame = take(&queue);
+    let mut decoder = crate::desktop_blocks::Decoder::default();
+    decoder.apply(crate::desktop_blocks::blocks(&frame).unwrap()).unwrap();
+    assert_eq!(decoder.image().raw, pixels);
+}
+
+#[test]
+fn losing_a_queued_tile_requires_a_complete_surface_before_resuming() {
+    let queue = VideoQueue::default();
+    let now = Instant::now();
+    let mut encoder = crate::desktop_blocks::Encoder::new(256, 128).unwrap();
+    let mut decoder = crate::desktop_blocks::Decoder::default();
+    let mut pixels = vec![0; 256 * 128 * 4];
+    let mut frame = |pixels: &[u8], pts| {
+        let mut vf = VideoFrame::new();
+        vf.set_desktop_blocks(encoder.encode(pixels.to_vec(), pts).unwrap().unwrap());
+        vf
+    };
+    let initial = frame(&pixels, 1);
+    decoder.apply(crate::desktop_blocks::blocks(&initial).unwrap()).unwrap();
+    pixels[0] = 11;
+    let first = frame(&pixels, 2);
+    assert!(!queue.push_at(first.clone(), now));
+    queue.send(MediaData::Reset).unwrap();
+    pixels[128 * 4] = 22;
+    let second = frame(&pixels, 3);
+    assert!(queue.push_at(second.clone(), now + MAX_QUEUE_AGE));
+    assert_eq!(queue.len(), 0);
+    assert!(matches!(queue.recv().unwrap(), MediaData::Reset));
+
+    let mut full = crate::desktop_blocks::blocks(&first).unwrap().clone();
+    crate::desktop_blocks::merge(&mut full, crate::desktop_blocks::blocks(&second).unwrap()).unwrap();
+    let mut repair = VideoFrame::new();
+    repair.set_desktop_blocks(full);
+    assert!(!queue.push_at(repair, now + MAX_QUEUE_AGE));
+    decoder.apply(crate::desktop_blocks::blocks(&take(&queue)).unwrap()).unwrap();
+    assert_eq!(decoder.image().raw, pixels);
 }

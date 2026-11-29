@@ -122,6 +122,7 @@ impl EncoderPolicy {
 }
 
 pub struct HotGeneration {
+    pub digest: String,
     pub sequence: u64,
     pub version: String,
     pub component_version: String,
@@ -166,6 +167,7 @@ impl HotGeneration {
             ComponentKind::Host => return Err("host code cannot be loaded as a policy".into()),
         };
         Ok(Self {
+            digest: release.digest().to_owned(),
             sequence: release.manifest().sequence,
             version: release.manifest().version.clone(),
             component_version: component.version.clone(),
@@ -218,6 +220,7 @@ mod tests {
 
     fn generation(sequence: u64, mask: i32) -> HotGeneration {
         HotGeneration {
+            digest: format!("{sequence:064x}"),
             sequence,
             version: format!("1.0.{sequence}"),
             component_version: "1.0.0".into(),

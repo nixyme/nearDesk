@@ -63,6 +63,31 @@ impl Drop for Handle {
     }
 }
 
+/// Elevation alone cannot authorize the worker. Read the account SID from this process token.
+pub(super) fn current_process_is_system() -> Result<bool> {
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_QUERY, TOKEN_USER},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(error());
+    }
+    let token = Handle::new(token)?;
+    let mut needed = 0;
+    unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed); }
+    if needed < size_of::<TOKEN_USER>() as u32 || needed > 65536 {
+        return Err("invalid process token user information size".into());
+    }
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    let data = buffer.as_mut_ptr().cast();
+    if unsafe { GetTokenInformation(token.0, TokenUser, data, needed, &mut needed) } == 0 {
+        return Err(error());
+    }
+    let user = unsafe { &*data.cast::<TOKEN_USER>() };
+    Ok(unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0 })
+}
+
 pub struct Process {
     handle: Handle,
     pub pid: u32,
@@ -72,13 +97,22 @@ impl Process {
     pub fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(self.handle.0, 0) != WAIT_OBJECT_0 }
     }
+    fn error_if_alive(&self, reason: neardesk_update::Error) -> Result<()> {
+        if self.alive() { Err(reason) } else { Ok(()) }
+    }
+
     pub fn loaded(&self, library: &Path) -> Result<bool> {
         let snapshot = Handle::new(unsafe {
             CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, self.pid)
-        })?;
+        }).map_err(|e| format!("CreateToolhelp32Snapshot(modules) PID {}: {e}", self.pid))?;
         let mut module: MODULEENTRY32W = unsafe { zeroed() };
         module.dwSize = size_of::<MODULEENTRY32W>() as u32;
         let mut more = unsafe { Module32FirstW(snapshot.0, &mut module) };
+        if more == 0 {
+            let reason = std::io::Error::last_os_error();
+            if reason.raw_os_error() == Some(18) { return Ok(false); } // ERROR_NO_MORE_FILES
+            return Err(format!("Module32FirstW PID {}: {reason}", self.pid).into());
+        }
         while more != 0 {
             let count = module
                 .szExePath
@@ -91,7 +125,50 @@ impl Process {
             }
             more = unsafe { Module32NextW(snapshot.0, &mut module) };
         }
+        let reason = std::io::Error::last_os_error();
+        if reason.raw_os_error() != Some(18) {
+            return Err(format!("Module32NextW PID {}: {reason}", self.pid).into());
+        }
         Ok(false)
+    }
+}
+
+fn open_executable(pid: u32, executable: &Path) -> Result<Option<Process>> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        let reason = std::io::Error::last_os_error();
+        if reason.raw_os_error() == Some(87) { return Ok(None); }
+        return Err(format!("OpenProcess PID {pid}: {reason}").into());
+    }
+    let handle = Handle(raw);
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+        return Err(format!("QueryFullProcessImageNameW PID {pid}: {}", error()).into());
+    }
+    let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+    if !equal_path(&path, executable) { return Ok(None); }
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {
+        return Err(format!("ProcessIdToSessionId PID {pid}: {}", error()).into());
+    }
+    Ok(Some(Process { handle, pid, session }))
+}
+
+/// A receipt names a candidate only. Bind both samples to the same live process instance,
+/// exact installed executable and loaded library, even if Windows later reuses the PID.
+pub(super) fn health_process(pid: u32, executable: &Path, library: &Path) -> Result<Option<u64>> {
+    use windows_sys::Win32::{Foundation::{FILETIME, WAIT_TIMEOUT}, System::Threading::GetProcessTimes};
+    let Some(process) = open_executable(pid, executable)? else { return Ok(None) };
+    if !process.loaded(library)? { return Ok(None); }
+    let (mut created, mut ended, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe { zeroed() };
+    if unsafe { GetProcessTimes(process.handle.0, &mut created, &mut ended, &mut kernel, &mut user) } == 0 {
+        return Err(format!("GetProcessTimes PID {pid}: {}", error()).into());
+    }
+    match unsafe { WaitForSingleObject(process.handle.0, 0) } {
+        WAIT_TIMEOUT => Ok(Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))),
+        WAIT_OBJECT_0 => Ok(None),
+        _ => Err(format!("WaitForSingleObject PID {pid}: {}", error()).into()),
     }
 }
 
@@ -113,41 +190,8 @@ pub fn processes(executable: &Path) -> Result<Vec<Process>> {
             .position(|v| *v == 0)
             .unwrap_or(entry.szExeFile.len());
         if String::from_utf16_lossy(&entry.szExeFile[..count]).eq_ignore_ascii_case(name) {
-            let raw = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-                    0,
-                    entry.th32ProcessID,
-                )
-            };
-            if raw.is_null() {
-                let error = std::io::Error::last_os_error();
-                // ERROR_INVALID_PARAMETER means the snapshotted process has exited.
-                if error.raw_os_error() != Some(87) {
-                    return Err(error.into());
-                }
-            } else {
-                let handle = Handle(raw);
-                let mut buffer = vec![0u16; 32768];
-                let mut length = buffer.len() as u32;
-                if unsafe {
-                    QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length)
-                } == 0
-                {
-                    return Err(error());
-                }
-                let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
-                if equal_path(&path, executable) {
-                    let mut session = 0;
-                    if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session) } == 0 {
-                        return Err(error());
-                    }
-                    found.push(Process {
-                        handle,
-                        pid: entry.th32ProcessID,
-                        session,
-                    });
-                }
+            if let Some(process) = open_executable(entry.th32ProcessID, executable)? {
+                found.push(process);
             }
         }
         more = unsafe { Process32NextW(snapshot.0, &mut entry) };
@@ -284,10 +328,13 @@ impl Service {
             return Ok(());
         }
         let mut status: SERVICE_STATUS = unsafe { zeroed() };
-        if unsafe { ControlService(self.0 .0, SERVICE_CONTROL_STOP, &mut status) } == 0
-            && self.state()? != SERVICE_STOP_PENDING
-        {
-            return Err(error());
+        if unsafe { ControlService(self.0 .0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            let stop_error = error();
+            match self.state()? {
+                SERVICE_STOPPED => return Ok(()),
+                SERVICE_STOP_PENDING => (),
+                _ => return Err(stop_error),
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.state()? != SERVICE_STOPPED {
@@ -319,7 +366,8 @@ unsafe extern "system" fn close_window(window: HWND, context: LPARAM) -> i32 {
     1
 }
 
-/// Caller must hold the installation's exclusive activity guard for this entire operation.
+/// The transaction owner calls this after signed preparation, or under exclusive recovery.
+/// Only processes running the enrolled executable belong to this installation.
 pub fn stop_processes(service: &Service, executable: &Path) -> Result<BTreeSet<u32>> {
     let mut sessions = BTreeSet::new();
     for process in processes(executable)? {
@@ -327,7 +375,7 @@ pub fn stop_processes(service: &Service, executable: &Path) -> Result<BTreeSet<u
             sessions.insert(process.session);
         }
     }
-    service.stop()?;
+    service.stop().map_err(|e| format!("stop Windows service: {e}"))?;
     for _ in 0..3 {
         let targets = processes(executable)?;
         if targets.is_empty() {
@@ -343,11 +391,23 @@ pub fn stop_processes(service: &Service, executable: &Path) -> Result<BTreeSet<u
         }
         for process in targets {
             if process.alive() {
-                if unsafe { TerminateProcess(process.handle.0, 0) } == 0 {
-                    return Err(error());
+                // Only a still-live managed process that ignored the close request needs
+                // termination rights. Keep the verified image's original handle throughout.
+                let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
+                if raw.is_null() {
+                    let open_error = error();
+                    process.error_if_alive(format!("open verified process {} for termination: {open_error}", process.pid).into())?;
+                    continue;
+                }
+                let terminate = Handle::new(raw)?;
+                if !process.alive() { continue; }
+                if unsafe { TerminateProcess(terminate.0, 0) } == 0 {
+                    let terminate_error = error();
+                    process.error_if_alive(format!("terminate verified process {}: {terminate_error}", process.pid).into())?;
+                    continue;
                 }
                 if unsafe { WaitForSingleObject(process.handle.0, 5000) } != WAIT_OBJECT_0 {
-                    return Err("managed process did not exit".into());
+                    return Err(format!("managed process {} did not exit", process.pid).into());
                 }
             }
         }
@@ -426,5 +486,34 @@ mod tests {
             .unwrap()
             .loaded(&foreign.with_extension("dll"))
             .unwrap());
+    }
+
+    #[test]
+    fn worker_account_matches_the_windows_token_identity() {
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let output = std::process::Command::new(Path::new(&system).join("System32").join("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        assert!(output.status.success());
+        let reported = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(current_process_is_system().unwrap(), reported.contains("\"S-1-5-18\""));
+    }
+
+    #[test]
+    fn a_stop_error_is_suppressed_only_after_the_original_process_has_exited() {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        let active = unsafe { GetCurrentProcessId() };
+        let current = Process {pid: active, session:0, handle:Handle::new(unsafe {
+            OpenProcess(PROCESS_SYNCHRONIZE,0,active)
+        }).unwrap()};
+        let denied = || std::io::Error::from_raw_os_error(5).into();
+        assert!(current.error_if_alive(denied()).is_err());
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "no-such-test"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let finished = Process {pid, session:0, handle:Handle::new(child.into_raw_handle().cast()).unwrap()};
+        finished.error_if_alive(denied()).unwrap();
     }
 }

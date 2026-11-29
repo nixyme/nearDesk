@@ -374,19 +374,6 @@ class _TerminalPageState extends State<TerminalPage>
     return EdgeInsets.only(left: 5.0, right: 5.0, top: topBottom, bottom: topBottom + _sysKeyboardHeight + _keyboardHeight);
   }
 
-  /// Pastes clipboard text through TerminalModel so keyboard-only modifiers and
-  /// mobile Enter normalization never alter clipboard data.
-  Future<void> _pasteClipboardText() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text;
-    if (text == null || !mounted) return;
-
-    await _terminalModel.pasteText(text);
-    if (mounted) {
-      _terminalModel.terminalController.clearSelection();
-    }
-  }
-
   KeyEventResult _handleTerminalKeyEvent(FocusNode _, KeyEvent event) {
     final hardwareKeyboard = HardwareKeyboard.instance;
     final shouldPaste = shouldHandleTerminalPasteShortcut(
@@ -402,9 +389,7 @@ class _TerminalPageState extends State<TerminalPage>
     );
     if (!shouldPaste) return KeyEventResult.ignored;
 
-    // Only locked virtual modifiers need interception. Without a lock, keep
-    // xterm's default hardware paste behavior, including bracketed paste mode.
-    unawaited(_pasteClipboardText());
+    unawaited(_terminalModel.pasteClipboardAndClearSelection());
     return KeyEventResult.handled;
   }
 
@@ -445,7 +430,7 @@ class _TerminalPageState extends State<TerminalPage>
                     //
                     // Android works fine without this workaround.
                     deleteDetection: isIOS,
-                    shortcuts: platformTerminalShortcuts(),
+                    shortcuts: _terminalModel.keyboardShortcuts,
                     onKeyEvent: terminalCopyHandler(
                       _terminalModel.terminal,
                       _terminalModel.terminalController,
@@ -459,7 +444,7 @@ class _TerminalPageState extends State<TerminalPage>
                         _terminalModel.terminalController.clearSelection();
                         await Clipboard.setData(ClipboardData(text: text));
                       } else {
-                        await _pasteClipboardText();
+                        await _terminalModel.pasteClipboardAndClearSelection();
                       }
                     },
                   );

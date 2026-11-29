@@ -1,7 +1,10 @@
+import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'dart:convert';
+import 'dart:io' as io;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart' show FfiException;
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -46,7 +49,7 @@ class _InstallPageState extends State<InstallPage> {
       enableResizeEdges: windowManagerEnableResizeEdges,
       child: Container(
         child: Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.background,
+            backgroundColor: Theme.of(context).colorScheme.surface,
             body: DesktopTab(controller: tabController)),
       ),
     );
@@ -68,6 +71,10 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   final RxBool printer = false.obs;
   final RxBool showProgress = false.obs;
   final RxBool btnEnabled = true.obs;
+  final installError = ''.obs;
+  final queued = false.obs;
+  static const queuedExitCode = 997;
+  late final bool fixedPath;
 
   // todo move to theme.
   final buttonStyle = OutlinedButton.styleFrom(
@@ -76,8 +83,10 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   );
 
   _InstallPageBodyState() {
-    controller = TextEditingController(text: bind.installInstallPath());
     final installOptions = jsonDecode(bind.installInstallOptions());
+    final String? path = installOptions['FIXEDPATH'];
+    fixedPath = path != null;
+    controller = TextEditingController(text: path ?? bind.installInstallPath());
     startmenu.value = installOptions['STARTMENUSHORTCUTS'] != '0';
     desktopicon.value = installOptions['DESKTOPSHORTCUTS'] != '0';
     printer.value = installOptions['PRINTER'] == '1';
@@ -91,12 +100,15 @@ class _InstallPageBodyState extends State<_InstallPageBody>
 
   @override
   void dispose() {
+    controller.dispose();
     windowManager.removeListener(this);
     super.dispose();
   }
 
   @override
   void onWindowClose() {
+    if (showProgress.value) return;
+    if (queued.value) io.exit(queuedExitCode);
     gFFI.close();
     super.onWindowClose();
     windowManager.setPreventClose(false);
@@ -129,15 +141,15 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   @override
   Widget build(BuildContext context) {
     final double em = 13;
-    final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
+    final p = DeskPalette.of(context);
     return Scaffold(
         backgroundColor: null,
         body: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(translate('Installation'),
-                  style: Theme.of(context).textTheme.headlineMedium),
+              DeskSectionHeading(
+                  Icons.install_desktop_outlined, translate('Installation')),
               Row(
                 children: [
                   Text('${translate('Installation Path')}:')
@@ -151,14 +163,15 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                       ),
                     ).workaroundFreezeLinuxMint().marginOnly(right: 10),
                   ),
-                  Obx(
-                    () => OutlinedButton.icon(
-                      icon: Icon(Icons.folder_outlined, size: 16),
-                      onPressed: btnEnabled.value ? selectInstallPath : null,
-                      style: buttonStyle,
-                      label: Text(translate('Change Path')),
-                    ),
-                  )
+                  if (!fixedPath)
+                    Obx(
+                      () => OutlinedButton.icon(
+                        icon: Icon(Icons.folder_outlined, size: 16),
+                        onPressed: btnEnabled.value ? selectInstallPath : null,
+                        style: buttonStyle,
+                        label: Text(translate('Change Path')),
+                      ),
+                    )
                 ],
               ).marginSymmetric(vertical: 2 * em),
               Option(startmenu, label: 'Create start menu shortcuts')
@@ -169,11 +182,9 @@ class _InstallPageBodyState extends State<_InstallPageBody>
               Container(
                   padding: EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: isDarkTheme
-                        ? Color.fromARGB(135, 87, 87, 90)
-                        : Colors.grey[100],
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.grey),
+                    color: p.accentSoft,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: p.border),
                   ),
                   child: Row(
                     children: [
@@ -205,6 +216,16 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                       )
                     ],
                   )).marginSymmetric(vertical: 2 * em),
+              Obx(() => queued.value
+                  ? Text(translate('Will update when idle'))
+                      .marginOnly(bottom: 12)
+                  : const SizedBox.shrink()),
+              Obx(() => installError.value.isEmpty
+                  ? const SizedBox.shrink()
+                  : SelectableText(installError.value,
+                          style: TextStyle(
+                              color: Theme.of(context).colorScheme.error))
+                      .marginOnly(bottom: 12)),
               Row(
                 children: [
                   Expanded(
@@ -216,9 +237,10 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   Obx(
                     () => OutlinedButton.icon(
                       icon: Icon(Icons.close_rounded, size: 16),
-                      label: Text(translate('Cancel')),
-                      onPressed:
-                          btnEnabled.value ? () => windowManager.close() : null,
+                      label: Text(translate(queued.value ? 'Close' : 'Cancel')),
+                      onPressed: (queued.value || btnEnabled.value)
+                          ? () => windowManager.close()
+                          : null,
                       style: buttonStyle,
                     ).marginOnly(right: 10),
                   ),
@@ -250,18 +272,33 @@ class _InstallPageBodyState extends State<_InstallPageBody>
         ));
   }
 
-  void install() {
-    do_install() {
-      btnEnabled.value = false;
-      showProgress.value = true;
-      String args = '';
-      if (startmenu.value) args += ' startmenu';
-      if (desktopicon.value) args += ' desktopicon';
-      if (printer.value) args += ' printer';
-      bind.installInstallMe(options: args, path: controller.text);
+  Future<void> install() async {
+    if (!btnEnabled.value) return;
+    btnEnabled.value = false;
+    showProgress.value = true;
+    installError.value = '';
+    final options = [
+      if (startmenu.value) 'startmenu',
+      if (desktopicon.value) 'desktopicon',
+      if (printer.value) 'printer',
+    ].join(' ');
+    try {
+      final code =
+          await bind.installInstallMe(options: options, path: controller.text);
+      if (!mounted) return;
+      showProgress.value = false;
+      if (code == queuedExitCode) {
+        queued.value = true;
+        return;
+      }
+      await windowManager.close();
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is FfiException ? error.message : error.toString();
+      installError.value = '${translate('Installation failed!')}\n$message';
+      showProgress.value = false;
+      btnEnabled.value = true;
     }
-
-    do_install();
   }
 
   void selectInstallPath() async {

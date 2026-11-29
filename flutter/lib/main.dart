@@ -9,7 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
-import 'package:flutter_hbb/desktop/pages/server_page.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_file_transfer_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_view_camera_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_port_forward_screen.dart';
@@ -19,6 +18,7 @@ import 'package:flutter_hbb/desktop/screen/desktop_conversation_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -30,6 +30,8 @@ import 'mobile/pages/home_page.dart';
 import 'mobile/pages/server_page.dart';
 import 'mobile/widgets/deploy_dialog.dart';
 import 'models/platform_model.dart';
+import 'desktop/desktop_cursor_binding.dart';
+import 'desktop/pages/workspace_ssh_window.dart';
 
 /// Basic window and launch properties.
 int? kWindowId;
@@ -38,9 +40,13 @@ late List<String> kBootArgs;
 
 Future<void> main(List<String> args) async {
   earlyAssert();
-  WidgetsFlutterBinding.ensureInitialized();
+  if (isDesktop) {
+    DesktopCursorBinding();
+  } else {
+    WidgetsFlutterBinding.ensureInitialized();
+  }
 
-  debugPrint("launch args: $args");
+  debugPrint("launch argument count: ${args.length}");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {
@@ -51,9 +57,6 @@ Future<void> main(List<String> args) async {
   if (args.isNotEmpty && args.first == 'multi_window') {
     kWindowId = int.parse(args[1]);
     stateGlobal.setWindowId(kWindowId!);
-    if (!isMacOS) {
-      WindowController.fromWindowId(kWindowId!).showTitleBar(false);
-    }
     final argument = args[2].isEmpty
         ? <String, dynamic>{}
         : jsonDecode(args[2]) as Map<String, dynamic>;
@@ -62,6 +65,9 @@ Future<void> main(List<String> args) async {
     // Because stateGlobal.windowId is a global value.
     argument['windowId'] = kWindowId;
     kWindowType = type.windowType;
+    if (!isMacOS) {
+      WindowController.fromWindowId(kWindowId!).showTitleBar(kWindowType == WindowType.Ssh);
+    }
     switch (kWindowType) {
       case WindowType.RemoteDesktop:
         desktopType = DesktopType.remote;
@@ -103,14 +109,12 @@ Future<void> main(List<String> args) async {
           argument,
           kAppTypeDesktopConversation,
         );
+      case WindowType.Ssh:
+        desktopType = DesktopType.portForward;
+        runMultiWindow(argument, kAppTypeDesktopSsh);
       default:
         break;
     }
-  } else if (args.isNotEmpty && args.first == '--cm') {
-    debugPrint("--cm started");
-    desktopType = DesktopType.cm;
-    await windowManager.ensureInitialized();
-    runConnectionManagerScreen();
   } else if (args.contains('--install')) {
     runInstallPage();
   } else {
@@ -138,7 +142,8 @@ Future<void> initEnv(String appType) async {
 }
 
 void runMainApp(bool startService) async {
-  // register uni links
+  // Register before asynchronous startup. Windows buffers an early tray request.
+  if (isWindows) RdPlatformChannel.instance.listenForTrayExit(desktopLifecycle.exit);
   await initEnv(kAppTypeMain);
   checkUpdate();
   // trigger connection status updater
@@ -165,8 +170,17 @@ void runMainApp(bool startService) async {
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+    final handledByLinks =
+        handledByUniLinks || handleUriLink(cmdArgs: kBootArgs);
+    // The tray starts the main process hidden at login. It hosts the connection
+    // manager and, when folders are active, the sync scheduler, so both keep
+    // running with no window on screen.
+    final background = kBootArgs.contains('--background');
+    if (handledByLinks || background) {
       windowManager.hide();
+      if (background) {
+        rustDeskWinManager.registerActiveWindow(kWindowMainId);
+      }
     } else {
       windowManager.show();
       windowManager.focus();
@@ -198,9 +212,10 @@ void runMultiWindow(
 ) async {
   await initEnv(appType);
   final title = getWindowName();
-  // set prevent close to true, we handle close event manually
-  WindowController.fromWindowId(kWindowId!).setPreventClose(true);
-  if (isMacOS) {
+  // Tabbed sessions handle close events themselves. A conversation uses native close.
+  await WindowController.fromWindowId(kWindowId!)
+      .setPreventClose(appType != kAppTypeDesktopConversation);
+  if (isMacOS && appType != kAppTypeDesktopSsh) {
     disableWindowMovable(kWindowId);
   }
   late Widget widget;
@@ -236,6 +251,9 @@ void runMultiWindow(
       widget = DesktopConversationScreen(
         params: argument,
       );
+      break;
+    case kAppTypeDesktopSsh:
+      widget = const WorkspaceSshWindow();
       break;
     default:
       // no such appType
@@ -286,80 +304,16 @@ void runMultiWindow(
     case kAppTypeDesktopTerminal:
       await restoreWindowPosition(WindowType.Terminal, windowId: kWindowId!);
       break;
+    case kAppTypeDesktopConversation:
+    case kAppTypeDesktopSsh:
+      // The conversation registry sets its frame before showing the window.
+      break;
     default:
       // no such appType
       exit(0);
   }
   // show window from hidden status
   WindowController.fromWindowId(kWindowId!).show();
-}
-
-void runConnectionManagerScreen() async {
-  await initEnv(kAppTypeConnectionManager);
-  _runApp(
-    '',
-    const DesktopServerPage(),
-    MyTheme.currentThemeMode(),
-  );
-  final hide = await bind.cmGetConfig(name: "hide_cm") == 'true';
-  gFFI.serverModel.hideCm = hide;
-  if (hide) {
-    await hideCmWindow(isStartup: true);
-  } else {
-    await showCmWindow(isStartup: true);
-  }
-  setResizable(false);
-  // Start the uni links handler and redirect links to Native, not for Flutter.
-  listenUniLinks(handleByFlutter: false);
-}
-
-bool _isCmReadyToShow = false;
-
-showCmWindow({bool isStartup = false}) async {
-  if (isStartup) {
-    WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
-    await windowManager.waitUntilReadyToShow(windowOptions, null);
-    bind.mainHideDock();
-    await Future.wait([
-      windowManager.show(),
-      windowManager.focus(),
-      windowManager.setOpacity(1)
-    ]);
-    // ensure initial window size to be changed
-    await windowManager.setSizeAlignment(
-        kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-    _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 1) {
-      await windowManager.setOpacity(1);
-      await windowManager.focus();
-      await windowManager.minimize(); //needed
-      await windowManager.setSizeAlignment(
-          kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-      windowOnTop(null);
-    }
-  }
-}
-
-hideCmWindow({bool isStartup = false}) async {
-  if (isStartup) {
-    WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat);
-    windowManager.setOpacity(0);
-    await windowManager.waitUntilReadyToShow(windowOptions, null);
-    bind.mainHideDock();
-    await windowManager.minimize();
-    await windowManager.hide();
-    _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 0) {
-      await windowManager.setOpacity(0);
-      bind.mainHideDock();
-      await windowManager.minimize();
-      await windowManager.hide();
-    }
-  }
 }
 
 void _runApp(
@@ -508,8 +462,8 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           navigatorKey: globalKey,
           debugShowCheckedModeBanner: false,
           title: isWeb
-              ? '${bind.mainGetAppNameSync()} Web Client V2 (Preview)'
-              : bind.mainGetAppNameSync(),
+              ? '$appDisplayName Web Client V2 (Preview)'
+              : appDisplayName,
           theme: MyTheme.lightTheme,
           darkTheme: MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),

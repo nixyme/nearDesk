@@ -5,6 +5,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Your Desktop", "你的桌面"),
         ("desk_tip", "你的桌面可以通过下面的 ID 和密码访问。"),
         ("Password", "密码"),
+        ("Unknown hostname", "主机名未知"),
         ("Ready", "就绪"),
         ("Established", "已建立"),
         ("connecting_status", "正在接入 RustDesk 网络..."),
@@ -787,6 +788,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("capacity_fps_tip", "按最近 3 秒的采集、编码、发送和解码处理耗时估算，并考虑排队与显示刷新率。等待画面变化的空闲时间不计入。画面静止时保留最近一次有效估算并标记静止，不代表刚刚测量的性能；恢复变化后重新取样。适用于采样时的分辨率、画质和画面负载。"),
         ("Automatically download updates", "自动下载更新"),
         ("Check for updates", "检查更新"),
+        ("Install latest version", "安装新版"),
+        ("Queued for installation", "已排队，准备安装"),
+        ("Installing update", "正在安装新版"),
+        ("Installed version", "已安装版本"),
+        ("Install downloaded updates immediately. Active NearDesk connections will close.", "下载完成后立即安装，当前 NearDesk 连接会断开。"),
         ("Update now", "立即更新"),
         ("Roll back to previous version", "回退到上一版本"),
         ("Update downloaded", "更新已下载"),
@@ -804,5 +810,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Automatically update NearDesk", "自动更新 NearDesk"),
         ("Download updates and install when no sessions or transfers are active", "自动下载，在没有远控会话或文件传输时安装"),
         ("Will update when idle", "等待空闲后自动更新"),
+        ("Last known IP", "最近已知 IP"),
     ].iter().cloned().collect();
 }

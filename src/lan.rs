@@ -196,13 +196,10 @@ fn send_query() -> ResultType<Vec<UdpSocket>> {
     // So we need to use the id to avoid discovering ourselves.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let id = crate::ui_interface::get_id();
-    // `crate::ui_interface::get_id()` will cause error:
-    // `get_id()` uses async code with `current_thread`, which is not allowed in this context.
-    //
-    // No need to get id for desktop platforms.
-    // We can use the mac address to identify the device.
+    // Desktop discovery runs inside Tokio. Read the cached identity without IPC so
+    // our listener can ignore our broadcast even on adapters without a MAC address.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let id = "".to_owned();
+    let id = Config::get_id_or(String::new());
     let peer = PeerDiscovery {
         cmd: "ping".to_owned(),
         id,
@@ -311,7 +308,9 @@ fn spawn_wait_responses(sockets: Vec<UdpSocket>) -> UnboundedReceiver<config::Di
 }
 
 async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>) -> ResultType<()> {
+    let local_id = Config::get_id_or(String::new());
     let mut peers = config::LanPeers::load().peers;
+    peers.retain(|peer| peer.id != local_id);
     peers.iter_mut().for_each(|peer| {
         peer.online = false;
     });
@@ -322,6 +321,7 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
         tokio::select! {
             data = rx.recv() => match data {
                 Some(mut peer) => {
+                    if peer.id == local_id { continue; }
                     let in_response_set = !response_set.insert(peer.id.clone());
                     if let Some(pos) = peers.iter().position(|x| x.is_same_peer(&peer) ) {
                         let peer1 = peers.remove(pos);

@@ -60,6 +60,11 @@ use hbb_common::tokio::time::Instant;
 /// this is tens of seconds of video; the point is that it is finite.
 pub const DEFAULT_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
+const MAX_QUEUED_VIDEO_AGE: Duration = Duration::from_millis(100);
+const MAX_SMALL_BACKLOG_AGE: Duration = Duration::from_millis(250);
+const SMALL_BACKLOG_BYTES: usize = 32 * 1024;
+const SMALL_BACKLOG_PICTURES: usize = 4;
+
 /// Minimum spacing between host-initiated refresh requests.
 ///
 /// Deliberately much larger than the client's `REFRESH_RETRY` (1 s). A refresh restarts the shared
@@ -84,9 +89,10 @@ struct ReferenceRecovery {
 pub struct VideoBacklog {
     max_bytes: usize,
     pending_bytes: AtomicUsize,
-    /// Set when a frame was refused; cleared by the consumer when it has discarded the backlog.
-    overflowed: AtomicBool,
+    /// Set when video was dropped or expired; cleared by the consumer when it handles recovery.
+    recovery_pending: AtomicBool,
     reference_lost: AtomicBool,
+    recording: AtomicBool,
     reference: Mutex<ReferenceRecovery>,
     flushed_frames: AtomicU64,
     /// Wakes the consumer when a frame is refused. Without this the producer's refusal would be
@@ -95,6 +101,7 @@ pub struct VideoBacklog {
     dropped_frames: AtomicU64,
     dropped_bytes: AtomicU64,
     overflow_episodes: AtomicU64,
+    age_recoveries: AtomicU64,
     refreshes: AtomicU64,
     last_refresh: Mutex<Option<Instant>>,
 }
@@ -104,14 +111,16 @@ impl Default for VideoBacklog {
         Self {
             max_bytes: DEFAULT_MAX_PENDING_BYTES,
             pending_bytes: AtomicUsize::new(0),
-            overflowed: AtomicBool::new(false),
+            recovery_pending: AtomicBool::new(false),
             reference_lost: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
             reference: Mutex::new(ReferenceRecovery::default()),
             flushed_frames: AtomicU64::new(0),
             notifier: Notify::new(),
             dropped_frames: AtomicU64::new(0),
             dropped_bytes: AtomicU64::new(0),
             overflow_episodes: AtomicU64::new(0),
+            age_recoveries: AtomicU64::new(0),
             refreshes: AtomicU64::new(0),
             last_refresh: Mutex::new(None),
         }
@@ -153,7 +162,7 @@ impl VideoBacklog {
                     reference.refresh_pending = true;
                 }
                 self.reference_lost.store(true, Ordering::Release);
-                self.overflowed.store(true, Ordering::Release);
+                self.recovery_pending.store(true, Ordering::Release);
                 // `notify_one` stores a permit when nobody is waiting, so a refusal that happens
                 // while the consumer is busy is still observed on its next pass.
                 self.notifier.notify_one();
@@ -193,12 +202,84 @@ impl VideoBacklog {
         }
     }
 
-    /// Consumer side: true exactly once per overflow episode.
+    /// Consumer side: true once per queued-video recovery event.
     ///
     /// Swap rather than load, so two passes cannot both act on one episode and request two
     /// refreshes for a single backlog.
-    pub fn take_overflow(&self) -> bool {
-        self.overflowed.swap(false, Ordering::AcqRel)
+    pub fn take_recovery(&self) -> bool {
+        self.recovery_pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn set_recording(&self, recording: bool) {
+        self.recording.store(recording, Ordering::Release);
+    }
+
+    /// Catch up only if another ordered picture of this display is actually waiting.
+    /// A late receipt can leave a single picture queued after motion stops. Dropping
+    /// that last picture would force a new keyframe to show exactly the same desktop.
+    pub(super) fn expire_stale_video(
+        &self,
+        queued_at: Instant,
+        now: Instant,
+        msg: &Arc<base::message_proto::Message>,
+        next: &mut Option<crate::latest_desktop::VideoItem>,
+        queue: &mut hbb_common::tokio::sync::mpsc::UnboundedReceiver<crate::latest_desktop::VideoItem>,
+    ) -> bool {
+        use base::message_proto::message;
+        let age = now.saturating_duration_since(queued_at);
+        if self.recording.load(Ordering::Acquire) || age < MAX_QUEUED_VIDEO_AGE {
+            return false;
+        }
+        let Some(message::Union::VideoFrame(vf)) = msg.union.as_ref() else {
+            return false;
+        };
+        if vf.latest_desktop || crate::desktop_blocks::is_frame(vf) {
+            return false;
+        }
+
+        let last_refresh = self.last_refresh.lock().unwrap();
+        if last_refresh.is_some_and(|last| {
+            now.saturating_duration_since(last) < REFRESH_MIN_INTERVAL
+        }) {
+            return false;
+        }
+        // Peek without waiting for capture. Keep the next item for normal delivery,
+        // including display switches and frames for another display or codec.
+        if next.is_none() {
+            *next = queue.try_recv().ok();
+        }
+        let Some(crate::latest_desktop::VideoItem::Ordered(_, successor)) = next.as_ref() else {
+            return false;
+        };
+        if !matches!(&successor.union, Some(message::Union::VideoFrame(later))
+            if !later.latest_desktop && later.display == vf.display
+                && crate::latest_desktop::same_picture_codec(vf, later))
+        {
+            return false;
+        }
+        // A late viewer receipt can leave a few intact, small pictures waiting.
+        // Sending them preserves the prediction chain without restarting the encoder.
+        // The current picture and the saved successor are outside the receiver.
+        if age < MAX_SMALL_BACKLOG_AGE
+            && self.pending_bytes() <= SMALL_BACKLOG_BYTES
+            && queue.len() <= SMALL_BACKLOG_PICTURES - 2
+        {
+            return false;
+        }
+        let mut reference = self.reference.lock().unwrap();
+        if reference.refresh_pending {
+            return false;
+        }
+        reference.lost_at = Some(now);
+        reference.recovered_displays.clear();
+        reference.refresh_pending = true;
+        self.reference_lost.store(true, Ordering::Release);
+        self.recovery_pending.store(true, Ordering::Release);
+        self.age_recoveries.fetch_add(1, Ordering::Relaxed);
+        drop(reference);
+        drop(last_refresh);
+        self.notifier.notify_one();
+        true
     }
 
     /// Queue depth does not repair a missing prediction reference. Each display
@@ -215,6 +296,7 @@ impl VideoBacklog {
         let Some(message::Union::VideoFrame(vf)) = msg.union.as_ref() else {
             return false;
         };
+        if crate::desktop_blocks::is_frame(vf) { return false; }
         let mut reference = self.reference.lock().unwrap();
         let fresh = reference.lost_at.is_some_and(|lost| queued_at > lost);
         if fresh && reference.recovered_displays.contains(&vf.display) {
@@ -269,11 +351,11 @@ impl VideoBacklog {
         self.pending_bytes.load(Ordering::Acquire)
     }
 
-    pub fn overflowed(&self) -> bool {
-        self.overflowed.load(Ordering::Acquire)
+    pub fn recovery_pending(&self) -> bool {
+        self.recovery_pending.load(Ordering::Acquire)
     }
 
-    /// A future that completes when the producer refuses a frame. Used as a `select!` branch.
+    /// A future that completes when the producer refuses or expires video. Used by `select!`.
     pub async fn notified(&self) {
         self.notifier.notified().await
     }
@@ -297,19 +379,20 @@ impl VideoBacklog {
         true
     }
 
-    /// One line of counters for the log, emitted when an overflow episode is handled.
+    /// One line of counters for the log, emitted when queue recovery is handled.
     ///
     /// The dropped-frame count is the number that must never be silently non-zero: it is the only
     /// evidence that the picture was allowed to be wrong.
     pub fn summary(&self) -> String {
         format!(
-            "video backlog: pending={}B/{}B dropped_frames={} dropped_bytes={} flushed_frames={} episodes={} refreshes={}",
+            "video backlog: pending={}B/{}B dropped_frames={} dropped_bytes={} flushed_frames={} overflows={} age_recoveries={} refreshes={}",
             self.pending_bytes(),
             self.max_bytes,
             self.dropped_frames.load(Ordering::Relaxed),
             self.dropped_bytes.load(Ordering::Relaxed),
             self.flushed_frames.load(Ordering::Relaxed),
             self.overflow_episodes.load(Ordering::Relaxed),
+            self.age_recoveries.load(Ordering::Relaxed),
             self.refreshes.load(Ordering::Relaxed),
         )
     }
@@ -356,7 +439,7 @@ mod tests {
         assert_eq!(b.pending_bytes(), 100);
         // The next frame does not fit and must not be admitted.
         assert!(!b.reserve(1));
-        assert!(b.overflowed(), "a refusal must arm the refresh flag");
+        assert!(b.recovery_pending(), "a refusal must arm the refresh flag");
         assert!(!b.reserve(1), "still refused while the backlog is full");
     }
 
@@ -382,7 +465,7 @@ mod tests {
         // the overflow flag, which is what this half of the test is actually about.
         assert!(b.reserve(0));
         assert!(
-            !b.overflowed(),
+            !b.recovery_pending(),
             "a passing control message must not arm the flag"
         );
         assert_eq!(b.pending_bytes(), 0);
@@ -390,7 +473,7 @@ mod tests {
         // the refused video frame alone.
         assert!(b.reserve(10));
         assert!(!b.reserve(1), "video is refused while full");
-        assert!(b.overflowed(), "the refused video frame armed the flag");
+        assert!(b.recovery_pending(), "the refused video frame armed the flag");
         assert!(b.reserve(0), "control traffic still passes");
         assert_eq!(b.pending_bytes(), 10, "a free message consumes no budget");
     }
@@ -400,11 +483,11 @@ mod tests {
         let b = VideoBacklog::new(10);
         assert!(b.reserve(10));
         assert!(!b.reserve(10));
-        assert!(b.take_overflow(), "the episode is reported once");
-        assert!(!b.take_overflow(), "and not a second time");
+        assert!(b.take_recovery(), "the recovery is reported once");
+        assert!(!b.take_recovery(), "and not a second time");
         // A new episode is reported again.
         assert!(!b.reserve(10));
-        assert!(b.take_overflow());
+        assert!(b.take_recovery());
     }
 
     fn video(display: i32, keys: &[bool]) -> Arc<base::message_proto::Message> {
@@ -425,6 +508,91 @@ mod tests {
         let mut message = Message::new();
         message.set_video_frame(vf);
         Arc::new(message)
+    }
+
+    #[test]
+    fn stale_ordered_video_starts_recovery_and_accepts_a_later_keyframe() {
+        let b = VideoBacklog::new(100);
+        let now = Instant::now();
+        let queued_at = now - MAX_SMALL_BACKLOG_AGE;
+        let mut stale = video(0, &[false]);
+
+        let (tx, mut queue) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        let newer = video(0, &[false]);
+        assert!(tx.send(crate::latest_desktop::VideoItem::Ordered(now, newer.clone())).is_ok());
+        let mut next = None;
+        assert!(b.expire_stale_video(queued_at, now, &stale, &mut next, &mut queue));
+        assert!(Arc::ptr_eq(&next.unwrap().take().1, &newer));
+        assert!(b.recovery_pending());
+        assert!(b.refresh_pending());
+        assert!(b.should_discard_video(queued_at, &mut stale));
+
+        let mut keyframe = video(0, &[true]);
+        assert!(!b.should_discard_video(now + Duration::from_nanos(1), &mut keyframe));
+    }
+
+    #[test]
+    fn a_late_receipt_drains_a_short_intact_chain_but_still_recovers_real_backlogs() {
+        use crate::latest_desktop::VideoItem;
+        for (bytes, pictures, age, recover) in [
+            (SMALL_BACKLOG_BYTES, SMALL_BACKLOG_PICTURES, 100, false),
+            (2048, 2, 249, false),
+            (2048, 2, 250, true),
+            (SMALL_BACKLOG_BYTES + 1, 2, 100, true),
+            (2048, SMALL_BACKLOG_PICTURES + 1, 100, true),
+        ] {
+            let backlog = VideoBacklog::default();
+            let (send, mut queue) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+            let now = Instant::now();
+            let queued_at = now - Duration::from_millis(age);
+            let mut current = video(0, &[false]);
+            let successor = video(0, &[false]);
+            assert!(backlog.reserve(bytes));
+            for _ in 1..pictures {
+                assert!(send.send(VideoItem::Ordered(now, successor.clone())).is_ok());
+            }
+            let mut next = None;
+            assert_eq!(backlog.expire_stale_video(queued_at, now, &current, &mut next, &mut queue), recover);
+            assert!(Arc::ptr_eq(&next.unwrap().take().1, &successor));
+            assert_eq!(backlog.should_discard_video(queued_at, &mut current), recover);
+            assert_eq!(backlog.refresh_pending(), recover);
+        }
+    }
+
+    #[test]
+    fn late_final_picture_is_sent_across_idle_control_and_other_display_boundaries() {
+        use crate::latest_desktop::VideoItem;
+        let backlog = VideoBacklog::new(100);
+        let (send, mut queue) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        let now = Instant::now();
+        let queued = now - MAX_QUEUED_VIDEO_AGE;
+        let mut picture = video(0, &[false]);
+        let mut next = None;
+        assert!(!backlog.expire_stale_video(queued, now, &picture, &mut next, &mut queue));
+        for boundary in [Arc::new(base::message_proto::Message::new()), video(1, &[true])] {
+            assert!(send.send(VideoItem::Ordered(now, boundary.clone())).is_ok());
+            assert!(!backlog.expire_stale_video(queued, now, &picture, &mut next, &mut queue));
+            assert!(Arc::ptr_eq(&next.take().unwrap().take().1, &boundary));
+        }
+        assert!(!backlog.should_discard_video(queued, &mut picture));
+        assert!(!backlog.take_recovery());
+        assert!(!backlog.refresh_pending());
+    }
+
+    #[test]
+    fn recording_keeps_old_ordered_video() {
+        let b = VideoBacklog::new(100);
+        b.set_recording(true);
+        let now = Instant::now();
+        let queued_at = now - MAX_QUEUED_VIDEO_AGE;
+
+        let (tx, mut queue) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        assert!(tx.send(crate::latest_desktop::VideoItem::Ordered(now, video(0, &[false]))).is_ok());
+        let mut next = None;
+        assert!(!b.expire_stale_video(queued_at, now, &video(0, &[false]), &mut next, &mut queue));
+        assert!(next.is_none());
+        assert!(!b.recovery_pending());
+        assert!(!b.refresh_pending());
     }
 
     #[test]

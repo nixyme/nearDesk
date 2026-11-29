@@ -19,11 +19,17 @@ pub(super) struct IndexBudget {
 
 impl IndexBudget {
     pub(super) fn admit(&mut self, path: &str, blocks: u64) -> io::Result<()> {
-        if self.files >= MAX_FILES
-            || blocks > (MAX_BLOCKS - self.blocks) as u64
-            || path.len() > MAX_PATH_BYTES - self.path_bytes
-        {
-            return Err(exceeded());
+        if self.files >= MAX_FILES {
+            return Err(entry_limit());
+        }
+        if blocks > (MAX_BLOCKS - self.blocks) as u64 {
+            return Err(block_limit());
+        }
+        if path.len() > MAX_PATH_BYTES - self.path_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("同步索引中路径总长度超过上限（{} 字节）", MAX_PATH_BYTES),
+            ));
         }
         self.files += 1;
         self.blocks += blocks as usize;
@@ -32,10 +38,31 @@ impl IndexBudget {
     }
 }
 
-pub(super) fn exceeded() -> io::Error {
+pub(super) fn entry_limit() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "sync index exceeds its resource limits",
+        format!("同步索引超过 {} 个条目的上限", MAX_FILES),
+    )
+}
+
+pub(super) fn block_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "同步索引超过 {} 个数据块的上限（每块 {} KiB）",
+            MAX_BLOCKS,
+            super::BLOCK_SIZE / 1024
+        ),
+    )
+}
+
+pub(super) fn snapshot_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "同步索引快照超过 {} MiB 的上限",
+            MAX_SNAPSHOT_BYTES / (1024 * 1024)
+        ),
     )
 }
 
@@ -56,7 +83,7 @@ impl<W> SnapshotWriter<W> {
 impl<W: Write> Write for SnapshotWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
-            return Err(exceeded());
+            return Err(snapshot_limit());
         }
         let written = self.inner.write(bytes)?;
         self.remaining -= written as u64;
@@ -77,13 +104,25 @@ mod tests {
         let mut budget = IndexBudget::default();
         assert!(budget.admit("a", u64::MAX).is_err());
         budget.admit("a", MAX_BLOCKS as u64).unwrap();
-        assert!(budget.admit("b", 1).is_err());
+        assert!(budget
+            .admit("b", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("1048576 个数据块"));
         budget.admit("empty", 0).unwrap();
         budget.files = MAX_FILES;
-        assert!(budget.admit("c", 0).is_err());
+        assert!(budget
+            .admit("c", 0)
+            .unwrap_err()
+            .to_string()
+            .contains("100000 个条目"));
         budget.files = 0;
         budget.path_bytes = MAX_PATH_BYTES;
-        assert!(budget.admit("d", 0).is_err());
+        assert!(budget
+            .admit("d", 0)
+            .unwrap_err()
+            .to_string()
+            .contains("8388608 字节"));
     }
 
     #[test]
@@ -93,7 +132,11 @@ mod tests {
             remaining: 4,
         };
         writer.write_all(b"abc").unwrap();
-        assert!(writer.write_all(b"de").is_err());
+        assert!(writer
+            .write_all(b"de")
+            .unwrap_err()
+            .to_string()
+            .contains("64 MiB"));
         assert_eq!(writer.inner, b"abc");
         writer.write_all(b"d").unwrap();
     }

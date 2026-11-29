@@ -366,7 +366,7 @@ impl HwRamDecoder {
             device_type: info.hwdevice.clone(),
             thread_count: codec_thread_num(16) as _,
         };
-        match Decoder::new(ctx) {
+        match Decoder::new_for_playback(ctx) {
             Ok(decoder) => Ok(HwRamDecoder {
                 decoder,
                 info,

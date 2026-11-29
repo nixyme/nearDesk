@@ -84,17 +84,13 @@ class ConnectStatus: Reactor.Component {
         } else if (connect_status == 0) {
             return translate('connecting_status');
         }
-        if (!handler.using_public_server()) return translate('Ready');
-        return <span>{translate("Ready")}, <span .link #setup-server>{translate("setup_server_tip")}</span></span>;
+        return translate('Ready');
     }
 
     event click $(#start-service) () {
         handler.set_option("stop-service", "");
     }
 
-    event click $(#setup-server) () {
-        handler.open_url("https://rustdesk.com/blog/id-relay-set/");
-    }
 }
 
 function createNewConnect(id, type) {
@@ -1042,7 +1038,6 @@ class TemporaryPasswordLengthMenu: Reactor.Component {
         var old_length = handler.get_option('temporary-password-length');
         if (length != old_length) {
             handler.set_option('temporary-password-length', length);
-            handler.update_temporary_password();
             this.toggleMenuState();
             passwordArea.update();
         }

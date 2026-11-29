@@ -115,7 +115,7 @@ fn verified_install_bootstrap(
     // disabled, then expanded indirectly so literal `!` survives: S=source,
     // R=runner, Q=cmd.exe, H=certutil.exe, F=findstr.exe, C=created flag, E=exit code.
     Ok(format!(
-        "setlocal DisableDelayedExpansion & set \"S={source}\" & set \"R={runner}\" & \
+        "setlocal DisableDelayedExpansion & set \"ERRORLEVEL=\" & set \"S={source}\" & set \"R={runner}\" & \
          set \"Q={cmd}\" & set \"H={certutil}\" & set \"F={findstr}\" & \
          set \"C=0\" & set \"E=0\" & setlocal EnableDelayedExpansion & \
          if exist \"!R!\" (set \"E={INSTALL_HANDOFF_RUNNER_EXISTS_EXIT_CODE}\") else (\
@@ -142,18 +142,32 @@ fn verified_install_parameters(script: &InstallCommandScript) -> ResultType<Stri
 }
 
 pub(super) fn run_cmds(cmds: String, show: bool, tip: &str) -> ResultType<()> {
+    run_checked(cmds, show, tip, false).map(|_| ())
+}
+
+pub(super) fn run_install_update(cmds: String, show: bool) -> ResultType<super::InstallOutcome> {
+    run_checked(cmds, show, "install_update", true)
+}
+
+fn run_checked(cmds: String, show: bool, tip: &str, allow_queued: bool) -> ResultType<super::InstallOutcome> {
     validate_install_app_name(&crate::get_app_name())?;
     let script = write_install_script(cmds)?;
     let cmd_path = get_system_executable(CMD_RELATIVE_PATH)?;
     let parameters = verified_install_parameters(&script)?;
     let exit_code = run_elevated_and_wait(&cmd_path, &parameters, show)?;
+    if allow_queued && exit_code == neardesk_update::INSTALL_UPDATE_PENDING as u32 {
+        return Ok(super::InstallOutcome::Queued);
+    }
+    if allow_queued && exit_code == neardesk_update::InstallUpdateBusy::EXIT_CODE as u32 {
+        return Err(neardesk_update::InstallUpdateBusy("installer request lease or download store").into());
+    }
     if exit_code != 0 {
         bail!(
             "{tip} failed with elevated exit code {exit_code}: {}",
             elevated_install_failure_reason(exit_code)
         );
     }
-    Ok(())
+    Ok(super::InstallOutcome::Installed)
 }
 
 fn elevated_install_failure_reason(exit_code: u32) -> &'static str {
@@ -272,10 +286,24 @@ mod tests {
         assert!(!marker.exists(), "replaced script must not execute");
     }
 
+    #[test]
+    fn busy_and_queued_upgrades_survive_verified_handoff() {
+        let runner = tempfile::tempdir().unwrap();
+        for code in [neardesk_update::InstallUpdateBusy::EXIT_CODE, neardesk_update::INSTALL_UPDATE_PENDING] {
+            let command = super::super::managed_install::propagate_update_status(
+                &format!(r#""%ComSpec%" /d /c exit {code}"#),
+            );
+            let script = write_install_script(format!("{command}exit /b 40")).unwrap();
+            let bootstrap = verified_install_bootstrap(&script, runner.path()).unwrap();
+            assert_eq!(run_install_bootstrap_for_test(&bootstrap).status.code(), Some(code));
+        }
+    }
+
     fn run_install_bootstrap_for_test(bootstrap: &str) -> std::process::Output {
         let cmd = get_system_executable(CMD_RELATIVE_PATH).expect("system cmd.exe should resolve");
         let mut command = std::process::Command::new(cmd);
         command
+            .env("ERRORLEVEL", "9")
             .env("PROGRAMDATA", "rustdesk_untrusted")
             .env("PUBLIC", "rustdesk_untrusted")
             .env("RUSTDESK_HANDOFF_EXPAND", "expanded");

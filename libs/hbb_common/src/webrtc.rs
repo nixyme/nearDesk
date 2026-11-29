@@ -17,7 +17,11 @@
 //!   candidates private. 0.17+ exposes them; switch and delete the parse.
 
 mod ice_policy;
+#[cfg(windows)]
+pub use ice_policy::windows::tailscale_ips;
+mod rendezvous_endpoint;
 use ice_policy::IcePolicy;
+use rendezvous_endpoint::RendezvousEndpoint;
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
@@ -96,6 +100,7 @@ pub struct WebRTCStream {
     // Taken once at construction: `pc.local_description()` grows with every gathered candidate
     // and this must not (why: `UDP_ENDPOINT_BUDGET`). Shared so cloning the struct stays cheap.
     local_endpoint: Arc<String>,
+    rendezvous_endpoint: Option<Arc<RendezvousEndpoint>>,
     // Counts arriving fragments, which `recv_state` cannot answer for: that lock is deliberately
     // held across the whole reassembly (see the field), so a sampler would block on it.
     rx_probe: RxProbe,
@@ -250,6 +255,7 @@ impl Clone for WebRTCStream {
             peer_verified: self.peer_verified.clone(),
             handoff: self.handoff.clone(),
             local_endpoint: self.local_endpoint.clone(),
+            rendezvous_endpoint: self.rendezvous_endpoint.clone(),
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
         }
@@ -692,25 +698,37 @@ impl WebRTCStream {
         // ICE restart, which nothing here does, so the sender goes with it and the forwarder ends
         // there rather than with the session; the terminal-state handler below drops this closure
         // for a pc that dies before it gets that far.
+        let rendezvous_endpoint =
+            (policy == IcePolicy::Direct).then(|| Arc::new(RendezvousEndpoint::new()));
+        let initial_candidates = rendezvous_endpoint.clone();
         let mut local_ice_tx = Some(ice_tx);
         pc.on_ice_candidate(Box::new(move |candidate| {
             let Some(candidate) = candidate else {
+                if let Some(initial) = &initial_candidates {
+                    initial.finish();
+                }
                 local_ice_tx = None;
                 return Box::pin(async {});
             };
             let Some(local_ice_tx) = local_ice_tx.clone() else {
                 return Box::pin(async {});
             };
+            let initial = initial_candidates.clone();
             Box::pin(async move {
                 match candidate.to_json() {
-                    Ok(candidate) => match serde_json::to_string(&candidate) {
-                        Ok(candidate_json) => {
-                            let _ = local_ice_tx.send(candidate_json);
+                    Ok(init) => {
+                        if let Some(initial) = initial {
+                            initial.observe(&candidate, &init.candidate);
                         }
-                        Err(err) => {
-                            log::warn!("failed to serialize local ICE candidate: {}", err);
+                        match serde_json::to_string(&init) {
+                            Ok(candidate_json) => {
+                                let _ = local_ice_tx.send(candidate_json);
+                            }
+                            Err(err) => {
+                                log::warn!("failed to serialize local ICE candidate: {}", err);
+                            }
                         }
-                    },
+                    }
                     Err(err) => {
                         log::warn!("failed to convert local ICE candidate to JSON: {}", err);
                     }
@@ -919,6 +937,7 @@ impl WebRTCStream {
             peer_verified: Arc::new(AtomicBool::new(false)),
             handoff: Default::default(),
             local_endpoint: Arc::new(local_endpoint),
+            rendezvous_endpoint,
             rx_probe: RxProbe::new(),
             disconnected,
         };
@@ -985,17 +1004,24 @@ impl WebRTCStream {
         self.local_endpoint.as_str()
     }
 
+    /// The direct rendezvous handshake can carry early ICE candidates alongside its SDP.
+    /// Other signaling users keep the original trickle or complete-gathering contracts.
+    pub async fn rendezvous_endpoint(&self) -> &str {
+        match &self.rendezvous_endpoint {
+            Some(initial) => initial.get(self.local_endpoint()).await,
+            None => self.local_endpoint(),
+        }
+    }
+
     /// The size a trickle endpoint must stay under for the UDP leg of its route to be safe. It is
     /// the one signaling message that can grow: a peer registered over UDP receives it inside
     /// `PunchHole` — with the mangled addresses and the permission blobs — as a single datagram,
     /// and one that needs IP fragmentation is dropped without a trace on paths that discard
     /// fragments. The candidates that follow are one small message each and never approach it.
     ///
-    /// Not an MTU calculation: `PunchHole`'s other fields are not bounded here, so a value near
-    /// this number could still fragment. It is a tripwire on a quantity `trickle_endpoint` pins at
-    /// ~700 bytes, sized to leave that headroom while still catching a regression that lets
-    /// candidates back in — as a log line rather than another silent drop. Nothing enforces it: a
-    /// TCP/WS leg has no packet ceiling.
+    /// The bare trickle SDP is normally ~700 bytes. The direct handshake leaves an additional
+    /// margin below this budget when embedding candidates because the containing protobuf also
+    /// carries peer addresses and permissions. TCP and WebSocket do not impose this limit.
     const UDP_ENDPOINT_BUDGET: usize = 1024;
 
     /// The endpoint a trickling peer signals: the session parameters needed to start ICE and DTLS

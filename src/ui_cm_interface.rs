@@ -1,3 +1,4 @@
+mod transfer_flow;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::ipc::Connection;
 #[cfg(not(any(target_os = "ios")))]
@@ -136,6 +137,7 @@ pub struct Client {
     pub is_terminal: bool,
     pub port_forward: String,
     pub name: String,
+    pub hostname: String,
     pub avatar: String,
     pub peer_id: String,
     pub keyboard: bool,
@@ -160,6 +162,7 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     cm: ConnectionManager<T>,
     tx: mpsc::UnboundedSender<Data>,
     rx: mpsc::UnboundedReceiver<Data>,
+    conversation: crate::conversation::contacts::CmHistory,
     close: bool,
     running: bool,
     conn_id: i32,
@@ -224,6 +227,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         port_forward: String,
         peer_id: String,
         name: String,
+        hostname: String,
         avatar: String,
         authorized: bool,
         keyboard: bool,
@@ -246,6 +250,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             is_terminal,
             port_forward,
             name: name.clone(),
+            hostname,
             avatar,
             peer_id: peer_id.clone(),
             keyboard,
@@ -541,7 +546,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 );
             }
         }
-        let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
+        let mut read_flight = transfer_flow::ReadFlight::default();
+        let mut progress_timer = time::interval(Duration::from_millis(200));
+        progress_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut write_progress_dirty = false;
+        let mut last_file_sample = Instant::now();
+        let mut read_progress_dirty = false;
+        let mut remote_progress = None;
+
 
         self.running = false;
         loop {
@@ -553,10 +565,31 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             break;
                         }
                         Ok(Some(data)) => {
+                            self.conversation.incoming(&data);
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
+                                Data::ContactReceiveSpeeds(peer, None) if self.conn_id == 0 => {
+                                    if peer.is_empty() || peer.len() > 512 { break; }
+                                    let rates = crate::conversation::contacts::receive_progress(&peer)
+                                        .into_iter().map(|(id, progress)| (id, progress.bps)).collect();
+                                    if self.stream.send(&Data::ContactReceiveSpeeds(peer, Some(rates))).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Data::ContactReceiveProgress(peer, None) if self.conn_id == 0 => {
+                                    if peer.is_empty() || peer.len() > 512 { break; }
+                                    let progress = crate::conversation::contacts::receive_progress(&peer);
+                                    if self.stream.send(&Data::ContactReceiveProgress(peer, Some(progress))).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Data::LanChat(delivery) => {
+                                    let (id, error) = crate::conversation::lan_chat::receive(delivery);
+                                    allow_err!(self.stream.send(&Data::LanChatAck(id, error)).await);
+                                    break;
+                                }
+                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, ..} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -605,13 +638,36 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     }
                                 }
                                 Data::FS(mut fs) => {
+                                    let write_ack = match &fs {
+                                        ipc::FS::WriteBlock { id, .. } | ipc::FS::WriteDone { id, .. } => Some(*id),
+                                        _ => None,
+                                    };
+                                    self.conversation.capture_file_destinations(&write_jobs);
+                                    let receiving = matches!(&fs, ipc::FS::WriteBlock { .. } | ipc::FS::WriteDone { .. }
+                                        | ipc::FS::WriteError { .. } | ipc::FS::CancelWrite { .. });
+                                    let mut completion = None;
+                                    let report = |job: &fs::TransferJob, done, cancel, error: &str| {
+                                        completion = Some((job.id(), done, cancel, serialize_transfer_job(job, done, cancel, error)));
+                                    };
                                     if let ipc::FS::WriteBlock { id, file_num, data: _, compressed } = fs {
                                         if let Ok(bytes) = self.stream.next_raw().await {
                                             fs = ipc::FS::WriteBlock{id, file_num, data:bytes.into(), compressed};
-                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id).await;
                                         }
                                     } else {
-                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id).await;
+                                    }
+                                    if let Some((id, done, cancel, log)) = completion {
+                                        if receiving {
+                                            self.conversation.finish_write(id, done, cancel);
+                                        }
+                                        self.cm.ui_handler.file_transfer_log("transfer", &log);
+                                    }
+                                    self.conversation.capture_file_destinations(&write_jobs);
+                                    if let Some(id) = write_ack {
+                                        if let Err(error) = self.tx.send(Data::FileWriteAck { id }) {
+                                            log::error!("Failed to acknowledge disk write: {error}");
+                                        }
                                     }
                                     // Activate fast timer immediately when read jobs exist.
                                     // This ensures new jobs start processing without waiting for the slow 30s timer.
@@ -619,11 +675,42 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     if !self.read_jobs.is_empty() {
                                         file_timer = crate::rustdesk_interval(time::interval(MILLI5));
                                     }
-                                    let log = fs::serialize_transfer_jobs(&write_jobs);
-                                    self.cm.ui_handler.file_transfer_log("transfer", &log);
+                                    write_progress_dirty = true;
+                                }
+                                Data::FileReadAck { id, error } => {
+                                    if let Some(terminal) = read_flight.acknowledge(id) {
+                                        if !error.is_empty() {
+                                            let terminal = fs::remove_job(id, &mut self.read_jobs)
+                                                .map(|job| serialize_transfer_job(&job, false, false, &error))
+                                                .or_else(|| terminal.map(|log| {
+                                                    // This log was serialized locally for the pending job.
+                                                    match serde_json::from_str::<serde_json::Value>(&log) {
+                                                        Ok(mut value) => {
+                                                            value["done"] = serde_json::json!(false);
+                                                            value["error"] = serde_json::json!(error);
+                                                            value.to_string()
+                                                        }
+                                                        Err(parse_error) => {
+                                                            log::error!("Invalid pending transfer log: {parse_error}");
+                                                            serde_json::json!({"id": id, "connId": self.conn_id,
+                                                                "done": false, "error": error}).to_string()
+                                                        }
+                                                    }
+                                                }));
+                                            if let Some(log) = terminal {
+                                                self.cm.ui_handler.file_transfer_log("transfer", &log);
+                                            }
+                                        } else if let Some(log) = terminal {
+                                            self.cm.ui_handler.file_transfer_log("transfer", &log);
+                                        }
+                                    }
                                 }
                                 Data::FileTransferLog((action, log)) => {
-                                    self.cm.ui_handler.file_transfer_log(&action, &log);
+                                    if action == "transfer" && log.starts_with('[') {
+                                        remote_progress = Some(log);
+                                    } else {
+                                        self.cm.ui_handler.file_transfer_log(&action, &log);
+                                    }
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardFile(_clip) => {
@@ -750,6 +837,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         log::error!("error encountered in IPC task, quitting: {}", e);
                         break;
                     }
+                    self.conversation.outgoing(&data);
                     match &data {
                         Data::SwitchPermission{name: _name, enabled: _enabled} => {
                             #[cfg(target_os = "windows")]
@@ -793,17 +881,33 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         //
                     }
                 },
-                Some(job_log) = rx_log.recv() => {
-                    self.cm.ui_handler.file_transfer_log("transfer", &job_log);
+                _ = progress_timer.tick() => {
+                    self.conversation.sample_receive_speeds(&write_jobs);
+                    let heartbeat = last_file_sample.elapsed() >= Duration::from_secs(1);
+                    if heartbeat { last_file_sample = Instant::now(); }
+                    if write_progress_dirty || heartbeat {
+                        write_progress_dirty = false;
+                        if !write_jobs.is_empty() {
+                            self.cm.ui_handler.file_transfer_log("transfer", &fs::serialize_transfer_jobs(&write_jobs));
+                        }
+                    }
+                    if read_progress_dirty || heartbeat {
+                        read_progress_dirty = false;
+                        if !self.read_jobs.is_empty() {
+                            self.cm.ui_handler.file_transfer_log("transfer", &fs::serialize_transfer_jobs(&self.read_jobs));
+                        }
+                    }
+                    if let Some(log) = remote_progress.take() {
+                        self.cm.ui_handler.file_transfer_log("transfer", &log);
+                    }
                 }
-                _ = file_timer.tick() => {
+                _ = file_timer.tick(), if read_flight.is_idle() => {
                     if !self.read_jobs.is_empty() {
                         let conn_id = self.conn_id;
-                        if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id).await {
+                        if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id, &mut read_flight).await {
                             log::error!("Error processing read jobs: {}", e);
                         }
-                        let log = fs::serialize_transfer_jobs(&self.read_jobs);
-                        self.cm.ui_handler.file_transfer_log("transfer", &log);
+                        read_progress_dirty = true;
                     } else {
                         file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
@@ -821,6 +925,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             tx,
             rx,
             close: true,
+            conversation: Default::default(),
             running: true,
             conn_id: 0,
             #[cfg(target_os = "windows")]
@@ -854,25 +959,32 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         ContextSend::enable(enabled);
         *lock = Some(enabled);
     }
-    match ipc::new_listener("_cm").await {
-        Ok(mut incoming) => {
-            while let Some(result) = incoming.next().await {
-                match result {
-                    Ok(stream) => {
-                        log::debug!("Got new connection");
-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                            Connection::new(stream),
-                            cm.clone(),
-                        ));
-                    }
-                    Err(err) => {
-                        log::error!("Couldn't get cm client: {:?}", err);
+    loop {
+        match ipc::new_listener("_cm").await {
+            Ok(mut incoming) => {
+                while let Some(result) = incoming.next().await {
+                    match result {
+                        Ok(stream) => {
+                            log::debug!("Got new connection");
+                            tokio::spawn(IpcTaskRunner::<T>::ipc_task(
+                                Connection::new(stream),
+                                cm.clone(),
+                            ));
+                        }
+                        Err(err) => {
+                            log::error!("Couldn't get cm client: {:?}", err);
+                        }
                     }
                 }
+                break;
             }
-        }
-        Err(err) => {
-            log::error!("Failed to start cm ipc server: {}", err);
+            Err(err) => {
+                // The main window owns the connection manager. Another user
+                // session's main process, or a stale instance, may hold the pipe;
+                // keep trying so this window takes over once that one exits.
+                log::error!("Failed to start cm ipc server: {}", err);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
         }
     }
     quit_cm();
@@ -897,6 +1009,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                 port_forward,
                 peer_id,
                 name,
+                hostname,
                 avatar,
                 authorized,
                 keyboard,
@@ -919,6 +1032,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     port_forward,
                     peer_id,
                     name,
+                    hostname,
                     avatar,
                     authorized,
                     keyboard,
@@ -944,7 +1058,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     &mut write_jobs,
                     &mut read_jobs_placeholder,
                     &tx,
-                    None,
+                    |_, _, _, _| {},
                     current_id,
                 )
                 .await;
@@ -976,7 +1090,7 @@ async fn handle_fs(
     write_jobs: &mut Vec<fs::TransferJob>,
     read_jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
-    tx_log: Option<&UnboundedSender<String>>,
+    mut report: impl FnMut(&fs::TransferJob, bool, bool, &str),
     _conn_id: i32,
 ) {
     // Android is scoped-storage only, so every peer supplied path has to stay inside the
@@ -1035,6 +1149,32 @@ async fn handle_fs(
         }
     }
     match fs {
+        ipc::FS::WorkspaceIndex { id, root, accepts_unreadable_paths } => {
+            let tx = tx.clone();
+            tokio::spawn(async move { send_raw(crate::sync::workspace::index_response(id, root, accepts_unreadable_paths).await, &tx); });
+        }
+        ipc::FS::WorkspaceBlock { id, root, path, block } => {
+            let tx = tx.clone();
+            tokio::spawn(async move { send_raw(crate::sync::workspace::block_response(id, root, path, block).await, &tx); });
+        }
+        ipc::FS::WorkspaceMutation { id, command, data, sender } => {
+            #[cfg(windows)]
+            if let Some(op) = crate::auto_update::contact_source::command(&command) {
+                // Limit each authenticated file connection to one update request in flight.
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::auto_update::contact_source::serve(&op, &data, sender.as_ref())
+                        .map_err(|error| error.to_string())
+                }).await.map_err(|error| error.to_string()).and_then(|result| result);
+                send_raw(crate::sync::workspace::response(id, outcome), tx);
+                return;
+            }
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let outcome = tokio::task::spawn_blocking(move || crate::sync::workspace::receive(&command, &data, sender.as_ref()))
+                    .await.map_err(|e| e.to_string()).and_then(|r| r);
+                send_raw(crate::sync::workspace::response(id, outcome), &tx);
+            });
+        }
         ipc::FS::ReadEmptyDirs {
             dir,
             include_hidden,
@@ -1070,6 +1210,12 @@ async fn handle_fs(
             total_size,
             conn_id,
         } => {
+            let path = if auto_dedup && path.starts_with(fs::QUICK_INBOX) {
+                match crate::sync::workspace::resolve_inbox(&path) {
+                    Ok(path) => path,
+                    Err(error) => { send_raw(fs::new_error(id, error, file_num), tx); return; }
+                }
+            } else { path };
             // Convert files to FileEntry
             let file_entries: Vec<FileEntry> = files
                 .drain(..)
@@ -1105,23 +1251,27 @@ async fn handle_fs(
         ipc::FS::CancelWrite { id } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
                 job.remove_download_file();
-                if let Some(tx) = tx_log {
-                    if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
-                        log::error!("error sending transfer job log via IPC: {}", e);
+                report(&job, false, true, "");
+            }
+        }
+        ipc::FS::WriteDone { id, file_num } => {
+            if let Some(mut job) = fs::remove_job(id, write_jobs) {
+                match job.finish_write().await {
+                    Ok(()) => {
+                        send_raw(fs::new_done(id, file_num), tx);
+                        report(&job, true, false, "");
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        send_raw(fs::new_error(id, &error, file_num), tx);
+                        report(&job, false, false, &error);
                     }
                 }
             }
         }
-        ipc::FS::WriteDone { id, file_num } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                job.modify_time();
-                send_raw(fs::new_done(id, file_num), tx);
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
-            }
-        }
         ipc::FS::WriteError { id, file_num, err } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
+                report(&job, false, false, &err);
                 send_raw(fs::new_error(job.id(), err, file_num), tx);
             }
         }
@@ -1142,7 +1292,11 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    send_raw(fs::new_error(id, err, file_num), &tx);
+                    let error = err.to_string();
+                    send_raw(fs::new_error(id, &error, file_num), &tx);
+                    if let Some(job) = fs::remove_job(id, write_jobs) {
+                        report(&job, false, false, &error);
+                    }
                 }
             }
         }
@@ -1239,11 +1393,7 @@ async fn handle_fs(
         // have persistent job tracking.
         ipc::FS::CancelRead { id, conn_id: _ } => {
             if let Some(job) = fs::remove_job(id, read_jobs) {
-                if let Some(tx) = tx_log {
-                    if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
-                        log::error!("error sending transfer job log via IPC: {}", e);
-                    }
-                }
+                report(&job, false, true, "");
             }
         }
         ipc::FS::SendConfirmForRead {
@@ -1412,7 +1562,9 @@ async fn handle_read_jobs_tick(
     jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
     conn_id: i32,
+    flight: &mut transfer_flow::ReadFlight,
 ) -> ResultType<()> {
+    if !flight.is_idle() { return Ok(()); }
     let mut finished = Vec::new();
 
     for job in jobs.iter_mut() {
@@ -1429,9 +1581,11 @@ async fn handle_read_jobs_tick(
                 conn_id,
             }) {
                 log::error!("error sending FileReadError via IPC: {}", e);
+                return Err(hbb_common::anyhow::anyhow!(e.to_string()));
             }
+            flight.start(job.id, Some(serialize_transfer_job(job, false, false, &err.to_string())))?;
             finished.push(job.id);
-            continue;
+            break;
         }
 
         // Read a block from the file
@@ -1444,7 +1598,9 @@ async fn handle_read_jobs_tick(
                     conn_id,
                 }) {
                     log::error!("error sending FileReadError via IPC: {}", e);
+                    return Err(hbb_common::anyhow::anyhow!(e.to_string()));
                 }
+                flight.start(job.id, Some(serialize_transfer_job(job, false, false, &err.to_string())))?;
                 // Mark job as finished to prevent infinite retries.
                 // Connection side will have already removed cm_read_job_ids
                 // after receiving FileReadError, so continuing would be pointless.
@@ -1459,12 +1615,17 @@ async fn handle_read_jobs_tick(
                     conn_id,
                 }) {
                     log::error!("error sending FileBlockFromCM via IPC: {}", e);
+                    return Err(hbb_common::anyhow::anyhow!(e.to_string()));
                 }
+                flight.start(job.id, None)?;
             }
             Ok(None) => {
                 if job.job_completed() {
                     finished.push(job.id);
-                    match job.job_error() {
+                    let error = job.job_error();
+                    let terminal = serialize_transfer_job(job, error.is_none(), false,
+                        error.as_deref().unwrap_or_default());
+                    match error {
                         Some(err) => {
                             if let Err(e) = tx.send(Data::FileReadError {
                                 id: job.id,
@@ -1473,6 +1634,7 @@ async fn handle_read_jobs_tick(
                                 conn_id,
                             }) {
                                 log::error!("error sending FileReadError via IPC: {}", e);
+                                return Err(hbb_common::anyhow::anyhow!(e.to_string()));
                             }
                         }
                         None => {
@@ -1482,9 +1644,11 @@ async fn handle_read_jobs_tick(
                                 conn_id,
                             }) {
                                 log::error!("error sending FileReadDone via IPC: {}", e);
+                                return Err(hbb_common::anyhow::anyhow!(e.to_string()));
                             }
                         }
                     }
+                    flight.start(job.id, Some(terminal))?;
                 }
                 // else: waiting for confirmation from peer
             }
@@ -1784,6 +1948,32 @@ mod tests {
     use base::message_proto::{FileDirectory, Message};
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
+
+    #[test]
+    #[cfg(not(any(target_os = "ios")))]
+    fn write_completion_is_reported_after_the_file_is_committed_even_if_ipc_closed() {
+        use base::fs::{DataSource, JobType, TransferJob};
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("delivered");
+        let mut job = TransferJob::new_write(7, JobType::Generic, String::new(),
+            DataSource::FilePath(output.clone()), 0, false, false, false);
+        job.set_files(vec![FileEntry::default()]).unwrap();
+        let mut jobs = vec![job];
+        let (tx, rx) = unbounded_channel();
+        drop(rx);
+        let mut results = Vec::new();
+        Runtime::new().unwrap().block_on(async {
+            handle_fs(ipc::FS::WriteBlock { id: 7, file_num: 0, data: bytes::Bytes::from_static(b"sample"), compressed: false },
+                &mut jobs, &mut Vec::new(), &tx, |_, _, _, _| panic!("premature completion"), 1).await;
+            handle_fs(ipc::FS::WriteDone { id: 7, file_num: 0 },
+                &mut jobs, &mut Vec::new(), &tx, |job, done, cancel, error| {
+                    assert_eq!(fs::read(&output).unwrap(), b"sample");
+                    results.push((job.id(), done, cancel, error.to_owned()));
+                }, 1).await;
+        });
+        assert_eq!(results, vec![(7, true, false, String::new())]);
+        assert!(jobs.is_empty());
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]

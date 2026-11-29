@@ -15,9 +15,12 @@ class ContactWorkspaceOwner extends ChangeNotifier {
   final Future<void> Function(WorkspaceHost, WorkspaceAction) open;
   final Future<void> Function() refreshHosts;
   final Future<void> Function(String) verifyContact;
+  final Future<String> Function(List<String>) readInbox;
   final Future<void> Function(WorkspaceHost, ContactConnectionAction)
       openConnection;
-  final summaries = <String, ContactSummary>{};
+  Map<String, ContactSummary> _summaries = const {};
+  Map<String, ContactSummary> get summaries => _summaries;
+  String? _lastInbox;
   Timer? _timer;
   bool _polling = false, _disposed = false;
   String? _recordError, _pollError;
@@ -28,7 +31,8 @@ class ContactWorkspaceOwner extends ChangeNotifier {
       required this.open,
       required this.openConnection,
       required this.verifyContact,
-      required this.refreshHosts}) {
+      required this.refreshHosts,
+      this.readInbox = _readInbox}) {
     ContactWorkspaceBridge.handler = handle;
     QuickTransferManager.instance.onTransferEnded = _notifyPeer;
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => refresh());
@@ -38,28 +42,46 @@ class ContactWorkspaceOwner extends ChangeNotifier {
       hosts().where((h) => h.id == peer).firstOrNull ??
       WorkspaceHost(id: peer, name: peer, requiresVerification: true);
 
+  static Future<String> _readInbox(List<String> ids) =>
+      bind.mainGetCommon(key: 'contact-inbox:${jsonEncode(ids)}');
+
   Future<void> refresh() async {
     if (_disposed || _polling) return;
     _polling = true;
     try {
       final ids = hosts().map((h) => h.id).take(500).toList();
-      final response = jsonDecode(
-              await bind.mainGetCommon(key: 'contact-inbox:${jsonEncode(ids)}'))
-          as Map;
+      final raw = await readInbox(ids);
+      if (_disposed) return;
+      if (raw == _lastInbox) return;
+      final response = jsonDecode(raw) as Map;
       if (response['error'] != null) {
         throw ContactRequestException(response['error'].toString());
       }
-      if (_disposed) return;
-      _pollError = null;
-      summaries.clear();
-      for (final raw in response['contacts'] as List) {
-        final value = Map<String, dynamic>.from(raw);
-        summaries[value['peer'] as String] = ContactSummary.fromJson(value);
+      final next = <String, ContactSummary>{};
+      final unreadable = <String>[];
+      for (final row in response['contacts'] as List) {
+        final value = Map<String, dynamic>.from(row);
+        final peer = value['peer'] as String;
+        if (value['error'] != null) {
+          unreadable.add(peer);
+          final previous = _summaries[peer];
+          if (previous != null) next[peer] = previous;
+        } else {
+          next[peer] = ContactSummary.fromJson(value);
+        }
       }
+      final error = unreadable.isEmpty
+          ? null
+          : '无法读取联系人动态：${unreadable.join('、')}';
+      _summaries = next;
+      _lastInbox = raw;
+      _pollError = error;
       notifyListeners();
     } catch (e) {
-      if (!_disposed) {
-        _pollError = '无法读取联系人动态：$e';
+      _lastInbox = null;
+      final error = '无法读取联系人动态：$e';
+      if (!_disposed && error != _pollError) {
+        _pollError = error;
         notifyListeners();
       }
     } finally {
@@ -108,33 +130,35 @@ class ContactWorkspaceOwner extends ChangeNotifier {
         if (thread['error'] != null) {
           throw ContactRequestException(thread['error'].toString());
         }
+        final transfers = QuickTransferManager.instance.items
+            .where((item) => item.peer == peer).toList(growable: false);
         return {
           'host': contactHostJson(_host(peer)),
           'thread': thread,
           if (request['terminal'] == true) 'ssh_profiles': bind.mainGetPeerOptionSync(id: peer, key: 'ssh-published-profiles'),
           'transfers': {
-            for (final item in QuickTransferManager.instance.items)
-              if (item.peer == peer && !item.done) item.id: item.status,
+            for (final item in transfers)
+              if (!item.done || item.failed) item.id: item.status,
           },
           'transfer_bytes': {
-            for (final item in QuickTransferManager.instance.items)
-              if (item.peer == peer && item.totalBytes != null)
+            for (final item in transfers)
+              if (item.totalBytes != null)
                 item.id: {'finished': item.finishedBytes, 'total': item.totalBytes},
           },
           'transfer_results': {
-            for (final item in QuickTransferManager.instance.items)
-              if (item.peer == peer && item.done)
+            for (final item in transfers)
+              if (item.done)
                 item.id: item.canceled
                     ? kConvStatusCanceled
                     : item.failed ? kConvStatusFailed : kConvStatusSent,
           },
           'transfer_paused': {
-            for (final item in QuickTransferManager.instance.items)
-              if (item.peer == peer && !item.done) item.id: item.paused,
+            for (final item in transfers)
+              if (!item.done) item.id: item.paused,
           },
           'transfer_averages': {
-            for (final item in QuickTransferManager.instance.items)
-              if (item.peer == peer && item.done && item.averageLabel != null) item.id: item.averageLabel,
+            for (final item in transfers)
+              if (item.done && item.averageLabel != null) item.id: item.averageLabel,
           },
         };
       case 'read':

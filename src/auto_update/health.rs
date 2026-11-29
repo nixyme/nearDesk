@@ -30,22 +30,27 @@ fn start_reporter() {
     }
     if let Err(error) = std::thread::Builder::new()
         .name("update-startup-health".into())
-        .spawn(|| {
-            // A bounded startup probe must not depend on a worker that may be downloading a
-            // subsequent release. Missing/expired challenges stop the probe immediately.
-            for _ in 0..12 {
-                match record() {
-                    Ok(true) => std::thread::sleep(Duration::from_secs(5)),
-                    Ok(false) => break,
-                    Err(error) => {
-                        log::warn!("host update startup receipt: {error}");
-                        break;
-                    }
-                }
-            }
-        })
+        .spawn(|| report_until_complete(record, || std::thread::sleep(Duration::from_secs(5))))
     {
         log::warn!("cannot start update health reporter: {error}");
+    }
+}
+
+// Stay within the existing one-minute challenge. A file that Windows temporarily
+// cannot open or replace can yield a valid heartbeat on the next sample.
+fn report_until_complete(mut record: impl FnMut() -> Result<bool>, mut wait: impl FnMut()) {
+    let mut warned = false;
+    for _ in 0..12 {
+        match record() {
+            Ok(false) => break,
+            Ok(true) => warned = false,
+            Err(error) if !warned => {
+                log::warn!("host update startup receipt: {error}");
+                warned = true;
+            }
+            Err(_) => {}
+        }
+        wait();
     }
 }
 
@@ -83,4 +88,18 @@ fn record() -> Result<bool> {
         &serde_json::to_vec(&receipt)?,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_write_failure_does_not_end_the_health_challenge() {
+        let mut samples = [Ok(true), Err("sharing violation".into()), Ok(true), Ok(false)].into_iter();
+        let mut waits = 0;
+        report_until_complete(|| samples.next().unwrap(), || waits += 1);
+        assert_eq!(waits, 3);
+        assert!(samples.next().is_none());
+    }
 }

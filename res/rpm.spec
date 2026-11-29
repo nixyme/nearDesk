@@ -29,68 +29,43 @@ mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps/
 install -m 755 $HBB/target/release/rustdesk %{buildroot}/usr/bin/rustdesk
 install $HBB/libsciter-gtk.so %{buildroot}/usr/share/rustdesk/libsciter-gtk.so
-install $HBB/res/rustdesk.service %{buildroot}/usr/share/rustdesk/files/
+install -Dm 755 "$HBB/res/linux-service-lifecycle" "%{buildroot}/usr/share/rustdesk/files/linux-service-lifecycle"
+install -Dm 644 "$HBB/res/rustdesk.service" "%{buildroot}/usr/lib/systemd/system/rustdesk.service"
 install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/rustdesk.png
 install $HBB/res/scalable.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-install $HBB/res/rustdesk.desktop %{buildroot}/usr/share/rustdesk/files/
-install $HBB/res/rustdesk-link.desktop %{buildroot}/usr/share/rustdesk/files/
+install -Dm 644 "$HBB/res/rustdesk.desktop" "%{buildroot}/usr/share/applications/rustdesk.desktop"
+install -Dm 644 "$HBB/res/rustdesk-link.desktop" "%{buildroot}/usr/share/applications/rustdesk-link.desktop"
 
 %files
+/usr/share/rustdesk/files/linux-service-lifecycle
 /usr/bin/rustdesk
 /usr/share/rustdesk/libsciter-gtk.so
-/usr/share/rustdesk/files/rustdesk.service
+/usr/lib/systemd/system/rustdesk.service
 /usr/share/icons/hicolor/256x256/apps/rustdesk.png
 /usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-/usr/share/rustdesk/files/rustdesk.desktop
-/usr/share/rustdesk/files/rustdesk-link.desktop
-/usr/share/rustdesk/files/__pycache__/*
+/usr/share/applications/rustdesk.desktop
+/usr/share/applications/rustdesk-link.desktop
 
 %changelog
 # let's skip this for now
 
-%pre
-# can do something for centos7
-case "$1" in
-  1)
-    # for install
-  ;;
-  2)
-    # for upgrade
-    systemctl stop rustdesk || true
-  ;;
-esac
-
 %post
-cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
-systemctl daemon-reload
-systemctl enable rustdesk
-systemctl start rustdesk
+set -e
+if [ "$1" -eq 1 ]; then
+    /usr/share/rustdesk/files/linux-service-lifecycle install rpm
+else
+    /usr/share/rustdesk/files/linux-service-lifecycle upgrade rpm
+fi
 update-desktop-database
 
 %preun
-case "$1" in
-  0)
-    # for uninstall
-    systemctl stop rustdesk || true
-    systemctl disable rustdesk || true
-    rm /etc/systemd/system/rustdesk.service || true
-  ;;
-  1)
-    # for upgrade
-  ;;
-esac
+set -e
+if [ "$1" -eq 0 ]; then
+    /usr/share/rustdesk/files/linux-service-lifecycle remove rpm
+fi
 
 %postun
-case "$1" in
-  0)
-    # for uninstall
-    rm /usr/share/applications/rustdesk.desktop || true
-    rm /usr/share/applications/rustdesk-link.desktop || true
+if [ "$1" -eq 0 ]; then
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
     update-desktop-database
-  ;;
-  1)
-    # for upgrade
-  ;;
-esac
+fi

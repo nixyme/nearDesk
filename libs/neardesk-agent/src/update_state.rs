@@ -1,8 +1,8 @@
 //! Read-only view of the update files this machine's update worker publishes.
 //!
 //! The store and the worker belong to the desktop crate; the agent only reads the directories
-//! next to its identity file — the same configuration directory the push receiver writes
-//! `updates-incoming` into. Nothing here writes, verifies a signature, or guesses:
+//! in the update base supplied by the client (or beside the identity for a standalone host),
+//! the same directory the push receiver writes `updates-incoming` into. Nothing here writes, verifies a signature, or guesses:
 //! an absent or unreadable file becomes an explicit status (`not_configured`/`unknown`/
 //! `null`), never a fabricated release identity.
 
@@ -17,6 +17,7 @@ use std::{
 /// The inbox the push receiver writes and the update worker scans.
 const INCOMING: &str = "updates-incoming";
 /// The per-user store the client opens (`Config::path("updates")`).
+#[cfg(test)]
 const STORE: &str = "updates";
 /// Where a follower process records the generation it is running.
 const RUNTIME: &str = "updates-runtime";
@@ -31,35 +32,42 @@ const MAX_VERDICT_CHARS: usize = 200;
 
 /// Answers the read-only `update.state` request. Only this operation exists in the domain;
 /// the update subsystem is not a fleet capability a policy could grant or deny.
-pub(super) fn respond(base: &Path, request: &Request) -> Response {
+pub(super) fn respond(base: &Path, store_directory: &Path, request: &Request) -> Response {
     if request.op != "state" {
         return Response::error(
             code::UNSUPPORTED_OP,
             format!("update does not implement {:?} (known: state)", request.op),
         );
     }
-    Response::success(read(base))
+    Response::success(read_at(base, store_directory))
 }
 
 /// Reads what is on disk under `base`. The result is always a JSON object: an
 /// unreadable file is reported inside a status, not by failing the whole request, because the
 /// controller needs the rest of the machine's state to explain the failed gate.
-pub(super) fn read(base: &Path) -> Value {
+#[cfg(test)]
+fn read(base: &Path) -> Value {
+    read_at(base, &base.join(STORE))
+}
+
+fn read_at(base: &Path, store_directory: &Path) -> Value {
     json!({
         "base": display(base),
-        "store": store(base),
-        "runtime": runtime(base),
+        "capabilities": {"plugin_delta": 1, "max_plugin_object_bytes": crate::plugin_transfer::MAX_OBJECT_BYTES},
+        "store": store(store_directory),
+        "runtime": runtime(base, store_directory),
         "inbox": inbox(base),
     })
 }
 
-fn store(base: &Path) -> Value {
-    let directory = base.join(STORE);
+fn store(directory: &Path) -> Value {
     let mut row = json!({
         "path": display(&directory),
         "status": "not_configured",
         "active": Value::Null,
         "staged": Value::Null,
+        "rejected": Value::Null,
+        "automatic_hold": 0,
     });
     match existing_directory(&directory) {
         Ok(false) => return row,
@@ -80,6 +88,18 @@ fn store(base: &Path) -> Value {
     match staged {
         Ok(pointer) => row["staged"] = pointer.unwrap_or(Value::Null),
         Err(message) => error = Some(message),
+    }
+    match pointer(directory, "rejected.json") {
+        Ok(pointer) => row["rejected"] = pointer.unwrap_or(Value::Null),
+        Err(message) => error = Some(message),
+    }
+    match read_bounded(&directory.join("automatic-hold.json"), MAX_POINTER_BYTES) {
+        Ok(Some(bytes)) => match serde_json::from_slice::<u64>(&bytes) {
+            Ok(held) => row["automatic_hold"] = json!(held),
+            Err(problem) => error = Some(format!("automatic update hold: {problem}")),
+        },
+        Ok(None) => (),
+        Err(problem) => error = Some(problem),
     }
     match error {
         Some(error) => {
@@ -148,8 +168,8 @@ fn version(store: &Path, directory: &str, sequence: u64) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn runtime(base: &Path) -> Value {
-    let candidates = [base.join(STORE), base.join(RUNTIME)];
+fn runtime(base: &Path, store_directory: &Path) -> Value {
+    let candidates = [store_directory.to_path_buf(), base.join(RUNTIME)];
     let mut receipts = Vec::new();
     let mut errors = Vec::new();
     let mut scanned = false;
@@ -209,6 +229,21 @@ fn runtime(base: &Path) -> Value {
                             row[field] = value.clone();
                         }
                     }
+                    let live = value.get("pid").and_then(Value::as_u64)
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .zip(value.get("process_start").and_then(Value::as_str))
+                        .is_some_and(|(pid, expected)| crate::process_identity::running(pid)
+                            .is_ok_and(|actual| actual == expected));
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map(|time| time.as_secs()).unwrap_or(0);
+                    let fresh = value.get("reported_unix").and_then(Value::as_u64)
+                        .is_some_and(|reported| reported <= now && now - reported <= 30);
+                    row["live"] = json!(live);
+                    row["fresh"] = json!(fresh);
+                    row["reported_unix"] = value.get("reported_unix").cloned().unwrap_or(Value::Null);
+                    row["generation_digest"] = value.get("generation_digest").cloned().unwrap_or(Value::Null);
+                    row["process_start"] = value.get("process_start").cloned().unwrap_or(Value::Null);
+                    row["host_release"] = value.get("host_release").cloned().unwrap_or(Value::Null);
                     receipts.push(row);
                 }
                 Err(error) => errors.push(error),
@@ -594,13 +629,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn a_receipt_must_match_the_live_process_incarnation() {
+        let base = scratch("process-incarnation");
+        let runtime = base.join(RUNTIME);
+        fs::create_dir_all(&runtime).unwrap();
+        let pid = std::process::id();
+        let path = runtime.join(format!("runtime-{pid}.json"));
+        let mut receipt = json!({"pid":pid,"sequence":11,"release_version":"1.5.34"});
+        fs::write(&path, receipt.to_string()).unwrap();
+        assert_eq!(read(&base)["runtime"]["receipts"][0]["live"], false);
+        receipt["process_start"] = json!(crate::process_identity::running(pid).unwrap());
+        fs::write(&path, receipt.to_string()).unwrap();
+        assert_eq!(read(&base)["runtime"]["receipts"][0]["live"], true);
+        receipt["process_start"] = json!("a previous incarnation of the same PID");
+        fs::write(&path, receipt.to_string()).unwrap();
+        assert_eq!(read(&base)["runtime"]["receipts"][0]["live"], false);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_state_request_only_serves_the_state_operation() {
         let base = scratch("request");
-        let refusal = respond(&base, &Request::new("update", "list", Value::Null));
+        let refusal = respond(&base, &base.join(STORE), &Request::new("update", "list", Value::Null));
         assert!(!refusal.ok);
         assert_eq!(refusal.error.unwrap().code, code::UNSUPPORTED_OP);
 
-        let answer = respond(&base, &Request::new("update", "state", Value::Null));
+        let answer = respond(&base, &base.join(STORE), &Request::new("update", "state", Value::Null));
         assert!(answer.ok);
         let state = answer.data.unwrap();
         assert_eq!(state["store"]["status"], "not_configured");

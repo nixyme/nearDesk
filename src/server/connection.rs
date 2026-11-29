@@ -77,20 +77,17 @@ use crate::virtual_display_manager;
 mod video_receipts;
 
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
+type VideoTx = mpsc::UnboundedSender<crate::latest_desktop::VideoItem>;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
 // throttles enumeration harder; shorter limits collateral on whitelisted neighbours.
 const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 
-// 开发期（2026-10-02 起）被控端免批准：入站登录一律按已授权处理，跳过密码与
-// 点击确认弹窗，免去开发/验收时每次手动批准。IP/ID 白名单与用量限制仍然生效。
-// 2026-10-06 起改为环境变量开关、默认关（原为编译期常量 true，出包前要手工改回，
-// 忘了就是安全事故）：出厂构建天然安全；开发/测试机通过服务 Environment 或启动
-// 环境显式设 DEV_AUTO_ACCEPT_INCOMING=1 开启（工具/test-deploy/install-test-build.ps1
-// 已为测试服务钉上该变量）。日志里的 WARN 行保持不变，是它开着的唯一取证。
-pub fn dev_auto_accept_incoming() -> bool {
-    std::env::var("DEV_AUTO_ACCEPT_INCOMING").map_or(false, |v| v == "1")
+// Only the isolated acceptance service may use its development switch.
+fn dev_auto_accept_incoming(application: &str) -> bool {
+    application == "NearDeskTest"
+        && std::env::var("DEV_AUTO_ACCEPT_INCOMING").as_deref() == Ok("1")
 }
 
 /// A connection not authorized within this long of starting is closed, however alive it
@@ -246,13 +243,16 @@ pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
-    tx_video: Option<Sender>,
+    tx_video: Option<VideoTx>,
+    pub(super) supports_latest_desktop: bool,
+    latest_pictures: Arc<std::sync::Mutex<crate::latest_desktop::Mailbox>>,
     /// Bounds what this connection's video queue may hold, and remembers to ask for a refresh when a
     /// frame had to be dropped. Lives here, on the object that is registered as the video service's
     /// subscriber, so the producer (`send` below, called by the video service) and the consumer (the
     /// connection loop, via `conn.inner.video_backlog`) are the *same* budget by construction -- a
     /// drop can never be recorded where nothing will notice it. See `video_backlog.rs`.
     video_backlog: Arc<super::video_backlog::VideoBacklog>,
+    desktop_blocks: Arc<std::sync::Mutex<crate::desktop_blocks::Pending>>,
 }
 
 struct InputMouse {
@@ -324,6 +324,7 @@ enum ConnAuditPrimaryAuth {
     TemporaryPassword = 2,
     PermanentPassword = 3,
     SwitchSides = 4,
+    SshDevice = 5,
 }
 
 impl ConnAuditPrimaryAuth {
@@ -368,6 +369,7 @@ pub struct Connection {
     inner: ConnInner,
     display_idx: usize,
     stream: super::Stream,
+    desktop_pacing: Option<Arc<AtomicBool>>,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -383,6 +385,8 @@ pub struct Connection {
     authorized: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
+    #[cfg(windows)]
+    update_activity: Option<neardesk_update::ActivityGuard>,
     // Held while this is a billed remote-control session (需求4: free daily limit).
     usage_guard: Option<super::usage_limit::ActiveSessionGuard>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -425,6 +429,7 @@ pub struct Connection {
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
     lr: LoginRequest,
+    contact_access: crate::contact_access::Session,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
     login_scope: Option<[u8; 32]>,
@@ -466,6 +471,7 @@ pub struct Connection {
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
     // cancelled or unknown jobs.
     cm_read_job_ids: HashSet<i32>,
+    pending_cm_write: Option<i32>,
     terminal_service_id: String,
     terminal_persistent: bool,
     // Used to avoid too many repeated scope violation warnings.
@@ -479,12 +485,30 @@ pub struct Connection {
 }
 
 impl ConnInner {
-    pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
+    pub(crate) fn new(id: i32, tx: Option<Sender>, tx_video: Option<VideoTx>) -> Self {
         Self {
             id,
             tx,
             tx_video,
+            supports_latest_desktop: false,
+            latest_pictures: Default::default(),
             video_backlog: Arc::new(super::video_backlog::VideoBacklog::default()),
+            desktop_blocks: Default::default(),
+        }
+    }
+
+    fn queue_video(&self, message: Arc<Message>) {
+        if let Some(tx) = &self.tx_video {
+            let at = Instant::now();
+            if self.supports_latest_desktop {
+                // Serialize replacing/sealing the slot and publishing its wake.
+                let mut mailbox = self.latest_pictures.lock().unwrap();
+                if let Some(item) = mailbox.offer(at, message) {
+                    allow_err!(tx.send(item));
+                }
+            } else {
+                allow_err!(tx.send(crate::latest_desktop::VideoItem::Ordered(at, message)));
+            }
         }
     }
 }
@@ -496,7 +520,34 @@ impl Subscriber for ConnInner {
     }
 
     #[inline]
-    fn send(&mut self, msg: Arc<Message>) {
+    fn send(&mut self, mut msg: Arc<Message>) {
+        if !self.supports_latest_desktop && matches!(&msg.union, Some(message::Union::VideoFrame(v)) if v.latest_desktop) {
+            if let Some(message::Union::VideoFrame(vf)) = &mut Arc::make_mut(&mut msg).union {
+                vf.latest_desktop = false;
+            }
+        }
+        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
+            if let Some(update) = crate::desktop_blocks::blocks(vf) {
+                match self.desktop_blocks.lock().unwrap().push(vf.display, update) {
+                    Ok(false) => return,
+                    Ok(true) => {
+                        let mut token = vf.clone();
+                        if let Some(video_frame::Union::DesktopBlocks(blocks)) = &mut token.union { blocks.blocks.clear(); }
+                        let mut wake = Message::new(); wake.set_video_frame(token);
+                        self.queue_video(Arc::new(wake));
+                    }
+                    Err(error) => log::error!("desktop update admission failed: {error}"),
+                }
+                return;
+            }
+        }
+        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
+            self.desktop_blocks.lock().unwrap().forget(vf.display);
+            if vf.latest_desktop {
+                self.queue_video(msg);
+                return;
+            }
+        }
         // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
         let tx_by_video = match &msg.union {
             Some(message::Union::VideoFrame(_)) => true,
@@ -505,11 +556,6 @@ impl Subscriber for ConnInner {
                 _ => false,
             },
             _ => false,
-        };
-        let tx = if tx_by_video {
-            self.tx_video.as_mut()
-        } else {
-            self.tx.as_mut()
         };
         // Bound the video queue. This runs on the video service thread for every subscriber, so it
         // must never block: refusing the frame is the only option that keeps one unresponsive
@@ -524,9 +570,11 @@ impl Subscriber for ConnInner {
         {
             return;
         }
-        tx.map(|tx| {
+        if tx_by_video {
+            self.queue_video(msg);
+        } else if let Some(tx) = &self.tx {
             allow_err!(tx.send((Instant::now(), msg)));
-        });
+        }
     }
 }
 
@@ -560,15 +608,26 @@ impl Connection {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        desktop_pacing: Option<Arc<AtomicBool>>,
     ) {
-        #[cfg(windows)]
-        let _update_activity = match crate::auto_update::activity::enter_operation() {
-            Ok(guard) => guard,
-            Err(error) => {
-                log::info!("connection deferred during update: {error}");
+        // The tray's main process owns every UI-visible function. With it gone the
+        // product is closed: refuse the connection instead of serving a session
+        // nobody can see or control, or starting a window on demand. The prelogin
+        // wait keeps the existing "wait until a user is logged on" behaviour; the
+        // tray and its main process start at logon.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            while crate::platform::is_prelogin() {
+                sleep(1.).await;
+            }
+            if crate::ipc::connect(1000, "_cm").await.is_err() {
+                log::warn!(
+                    "connection {} refused: the NearDesk main process is not running",
+                    id
+                );
                 return;
             }
-        };
+        }
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
@@ -590,7 +649,7 @@ impl Connection {
         let tx_from_cm = tx_from_cm_holder.clone();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
-        let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        let (tx_video, mut rx_video) = mpsc::unbounded_channel();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
@@ -606,12 +665,15 @@ impl Connection {
                 id,
                 tx: Some(tx),
                 tx_video: Some(tx_video),
+                supports_latest_desktop: false,
+                latest_pictures: Default::default(),
                 // The one budget for this connection: the video service records a drop here through
                 // `ConnInner::send`, and the loop below reads the same object through `conn.inner`
                 // to drain the backlog and request the refresh that repairs the drop. Built here
                 // rather than in `ConnInner::new` only because this is the connection that owns a
                 // real video queue.
                 video_backlog: Arc::new(super::video_backlog::VideoBacklog::default()),
+                desktop_blocks: Default::default(),
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -619,6 +681,7 @@ impl Connection {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            desktop_pacing,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -633,6 +696,8 @@ impl Connection {
             tx_to_cm,
             authorized: false,
             unauthorized_id: Some(unauthorized),
+            #[cfg(windows)]
+            update_activity: None,
             usage_guard: None,
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -666,6 +731,7 @@ impl Connection {
             server_audit_file: "".to_owned(),
             controlled_context,
             lr: Default::default(),
+            contact_access: crate::contact_access::Session::default(),
             login_scope: None,
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -698,6 +764,7 @@ impl Connection {
             printer_data: Vec::new(),
             tx_post_seq,
             cm_read_job_ids: HashSet::new(),
+            pending_cm_write: None,
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
             scope_violation_messages: HashSet::new(),
@@ -780,11 +847,15 @@ impl Connection {
         }
 
         let mut video_sender = video_sender::VideoSender::default();
+        let mut next_video: Option<crate::latest_desktop::VideoItem> = None;
         // A clone of the same budget `conn.inner` hands the video service, so a refusal recorded by
         // the producer is always visible to the loop below. Cloned only to keep `select!`'s borrow of
         // this future off `conn`.
         let video_backlog = conn.inner.video_backlog.clone();
         loop {
+            let credit = conn.video_receipts.as_ref().map_or(true, |window| window.can_send());
+            let read_video = credit || next_video.as_ref().is_none_or(|item| !item.needs_receipt());
+            let video_ready = read_video && (next_video.is_some() || !rx_video.is_empty());
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -799,7 +870,7 @@ impl Connection {
                 // against video, and a video backlog must not be able to throw it away -- so the
                 // decision has to be made per message, at the only point where the type is known.
                 _ = video_backlog.notified() => {
-                    if video_backlog.take_overflow() {
+                    if video_backlog.take_recovery() {
                         // The drop is already a fact; whether the refresh is granted now or on the
                         // next window only changes when the picture heals, not whether it is wrong.
                         //
@@ -809,7 +880,7 @@ impl Connection {
                         let is_render = conn.should_handle_render_broadcast_message();
                         let granted = is_render && video_backlog.claim_refresh(Instant::now());
                         log::warn!(
-                            "#{} video queue overflow ({}); refresh {}",
+                            "#{} video backlog recovery ({}); refresh {}",
                             conn.inner.id,
                             video_backlog.summary(),
                             if !is_render {
@@ -890,6 +961,7 @@ impl Connection {
                             conn.chat_unanswered = false;
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
+                            let enabled = enabled && conn.contact_access.allows(&name.replace('_', "-"));
                             log::info!("Change permission {} -> {}", name, enabled);
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
@@ -1078,6 +1150,11 @@ impl Connection {
                                 conn.handle_read_job_init_result(id, file_num, include_hidden, result).await;
                             }
                         }
+                        ipc::Data::FileWriteAck { id } => {
+                            if conn.pending_cm_write == Some(id) {
+                                conn.pending_cm_write = None;
+                            }
+                        }
                         ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_file_block_from_cm(id, file_num, data, compressed).await;
@@ -1106,7 +1183,9 @@ impl Connection {
                         _ => {}
                     }
                 },
-                event = video_sender.next(&mut conn.stream) => {
+                // Dedicated file sessions apply TCP backpressure while CM writes.
+                // Desktop/control sessions never enter this wait.
+                event = video_sender.next(&mut conn.stream), if conn.pending_cm_write.is_none() => {
                     let res = match event {
                         video_sender::Event::Received(res) => res,
                         video_sender::Event::Sent(Ok(())) => continue,
@@ -1168,8 +1247,41 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, mut value)) = rx_video.recv(), if video_sender.can_start_video(!rx.is_empty()) && conn.video_receipts.as_ref().map_or(true, |window| window.can_send()) => {
+                Some(item) = async {
+                    match next_video.take() {
+                        Some(item) => Some(item),
+                        None => rx_video.recv().await,
+                    }
+                }, if read_video && video_sender.can_start_video(!rx.is_empty()) => {
+                    // Only an actual ordered picture consumes credit. Late receipts from
+                    // the previous mode cannot stall a live picture or a display switch.
+                    if !credit && item.needs_receipt() {
+                        next_video = Some(item);
+                        continue;
+                    }
+                    let (instant, mut value) = item.take();
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        if let Some(token) = crate::desktop_blocks::blocks(vf) {
+                            let update = conn.inner.desktop_blocks.lock().unwrap().take(vf.display, token.generation);
+                            let Some(update) = update else { continue; };
+                            let mut frame = VideoFrame::new(); frame.display = vf.display;
+                            frame.latest_desktop = vf.latest_desktop;
+                            frame.set_desktop_blocks(update);
+                            let mut message = Message::new(); message.set_video_frame(frame);
+                            value = Arc::new(message);
+                        }
+                    }
+                    // These updates were never charged to the ordered backlog. The transport
+                    // polls first transmission alongside input; the viewer owes no receipt.
+                    if matches!(&value.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop) {
+                        if let Err(err) = video_sender.start(&mut conn.stream, value).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        continue;
+                    }
                     let bytes = super::video_backlog::encoded_video_bytes(&value);
+                    video_backlog.expire_stale_video(instant, Instant::now(), &value, &mut next_video, &mut rx_video);
                     // Control messages remain ordered and do not repair prediction references.
                     if video_backlog.should_discard_video(instant, &mut value) {
                         video_backlog.release(bytes);
@@ -1188,12 +1300,12 @@ impl Connection {
                         video_backlog.release(bytes);
                         if let Some(window) = conn.video_receipts.as_mut() {
                             if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                                if !window.try_send(vf.display as usize) {
+                                if !window.try_send(vf.display as usize, bytes, std::time::Instant::now()) {
                                     conn.on_close("video receipt window exhausted", false).await;
                                     break;
                                 }
-                                if window.can_send() {
-                                    video_service::notify_video_frame_fetched(vf.display as usize, id, Some(Instant::now().into()));
+                                if let Some(display) = window.release_capture_if_ready() {
+                                    video_service::notify_video_frame_fetched(display, id, Some(Instant::now().into()));
                                 }
                             }
                         } else if !conn.video_ack_required {
@@ -1207,7 +1319,7 @@ impl Connection {
                         }
                     }
                 },
-                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(!rx_video.is_empty() && conn.video_receipts.as_ref().map_or(true, |window| window.can_send())) => {
+                Some((instant, value)) = rx.recv(), if video_sender.can_start_other(video_ready) => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1273,7 +1385,7 @@ impl Connection {
                     match data {
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
-                            if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
+                            if conn.contact_access.allows("printer") && Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
                                 conn.send_printer_request(data).await;
                             } else {
                                 conn.send_remote_printing_disallowed().await;
@@ -1283,6 +1395,11 @@ impl Connection {
                     }
                 }
                 _ = second_timer.tick() => {
+                    if conn.contact_access.changed(&conn.lr, &conn.hash) {
+                        conn.send_close_reason_no_retry("Contact permissions changed; reconnect to apply").await;
+                        conn.on_close("contact permissions changed", true).await;
+                        break;
+                    }
                     #[cfg(windows)]
                     conn.portable_check();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
@@ -1375,9 +1492,6 @@ impl Connection {
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
-        if conn.authorized {
-            password::update_temporary_password();
-        }
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -1410,11 +1524,7 @@ impl Connection {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
-                        // P0(输入实时性)：交互窗口信号，视频编码自适应据此让路。
-                        super::video_service::VIDEO_QOS
-                            .lock()
-                            .unwrap()
-                            .qf_note_input_activity();
+                        super::video_service::INPUT_ACTIVITY.note();
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1425,10 +1535,7 @@ impl Connection {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
-                        super::video_service::VIDEO_QOS
-                            .lock()
-                            .unwrap()
-                            .qf_note_input_activity();
+                        super::video_service::INPUT_ACTIVITY.note();
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1499,6 +1606,7 @@ impl Connection {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+            let mut access_timer = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
                     Some(data) = rx_from_cm.recv() => {
@@ -1519,6 +1627,9 @@ impl Connection {
                             }
                             _ => {}
                         }
+                    }
+                    _ = access_timer.tick() => {
+                        if self.contact_access.changed(&self.lr, &self.hash) { bail!("Contact permissions changed; reconnect to apply"); }
                     }
                     res = forward.next() => {
                         if let Some(res) = res {
@@ -2049,6 +2160,21 @@ impl Connection {
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
+        // A prelogin socket or a password/2FA prompt owns no user work. Take the
+        // session lease before opening a tunnel, billing or reporting a successful login.
+        #[cfg(windows)]
+        {
+            match crate::auto_update::activity::enter_session() {
+                Ok(guard) => self.update_activity = guard,
+                Err(error) => {
+                    log::info!("connection deferred during update: {error}");
+                    // Older paired updaters permanently hold credentials on a LoginResponse
+                    // error. Closing for maintenance leaves their next poll eligible.
+                    self.send_close_reason_no_retry("NearDesk is updating; please reconnect shortly").await;
+                    return false;
+                }
+            }
+        }
         if !self.connect_port_forward_if_needed().await {
             return false;
         }
@@ -2081,6 +2207,12 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        if let Some(pacing) = &self.desktop_pacing {
+            pacing.store(conn_type == 0, Ordering::Relaxed);
+            if conn_type == 0 {
+                log::info!("#{} Nearlink desktop pacing enabled", self.inner.id());
+            }
+        }
         if conn_type == 0 {
             self.usage_guard = Some(super::usage_limit::ActiveSessionGuard::new());
         }
@@ -2091,6 +2223,9 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
+        if cfg!(windows) && conn_type == 0 && self.video_receipts.is_some() && !self.inner.supports_latest_desktop {
+            video_service::VIDEO_QOS.lock().unwrap().enable_desktop_receipts(self.inner.id());
+        }
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2184,6 +2319,31 @@ impl Connection {
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        crate::peer_history::announce(&mut platform_additions,
+            self.contact_access.allows("tunnel") && Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions));
+        #[cfg(windows)]
+        if crate::get_app_name() == "NearDesk" {
+            platform_additions.insert("neardesk-release-version".into(), json!(crate::auto_update::host_version()));
+        }
+        #[cfg(windows)]
+        if self.stream.is_secured()
+            && Self::permission(keys::OPTION_ENABLE_TERMINAL, &self.control_permissions)
+            && Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions) {
+            let identity = self.contact_access.ssh_identity(&self.lr, &self.hash);
+            if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
+                if let Err(error) = crate::agent_bridge::ssh_trust::accept_pair(&self.lr, identity.clone()) {
+                    log::warn!("NearDesk SSH pairing: {error}");
+                }
+            }
+            if let Some(report) = platform_additions.get_mut(crate::agent_bridge::ssh::REPORT) {
+                if !self.lr.ssh_login_key.is_empty() {
+                    let trusted = crate::agent_bridge::ssh_trust::trusted_login(&self.lr, identity.as_deref());
+                    crate::agent_bridge::ssh_trust::answer(report, self.lr.ssh_login_key.clone(), trusted).await;
+                }
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
         }
@@ -2249,6 +2409,7 @@ impl Connection {
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            terminal_profiles: cfg!(windows) && terminal,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             ..Default::default()
@@ -2524,6 +2685,9 @@ impl Connection {
             port_forward: self.port_forward_address.clone(),
             peer_id,
             name,
+            hostname: self.lr.my_hostname.clone(),
+            peer_platform: self.lr.my_platform.clone(),
+            peer_ip: self.ip.clone(),
             avatar: self.lr.avatar.clone(),
             authorized,
             keyboard: self.keyboard,
@@ -2550,7 +2714,7 @@ impl Connection {
             return;
         };
         mux.handle(ch, || {
-            Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions)
+            self.contact_access.allows("tunnel") && Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions)
         });
     }
 
@@ -2675,58 +2839,6 @@ impl Connection {
         self.verify_h1(&h1[..])
     }
 
-    // This is coarse brute-force protection for the current temporary password value.
-    // We only care whether the active temporary password itself was presented correctly,
-    // not whether later authorization steps succeed. A successful temporary-password
-    // match clears this state immediately, and the counter also resets whenever the
-    // temporary password changes or is rotated.
-    fn check_update_temporary_password(&self, temporary_password_success: bool) {
-        const MAX_CONSECUTIVE_FAILURES: i32 = 10;
-        #[derive(Default)]
-        struct State {
-            password: String,
-            failures: i32,
-        }
-        lazy_static::lazy_static! {
-            static ref TEMPORARY_PASSWORD_FAILURES: Mutex<State> =
-                Mutex::new(State::default());
-        }
-
-        if !password::temporary_enabled() {
-            return;
-        }
-
-        let mut state = TEMPORARY_PASSWORD_FAILURES.lock().unwrap();
-        let current_password = password::temporary_password();
-        if current_password.is_empty() {
-            return;
-        }
-        if state.password != current_password {
-            state.password = current_password;
-            state.failures = 0;
-        }
-
-        if temporary_password_success {
-            state.failures = 0;
-            return;
-        }
-        state.failures += 1;
-
-        if state.failures < MAX_CONSECUTIVE_FAILURES {
-            return;
-        }
-
-        password::update_temporary_password();
-        let new_password = password::temporary_password();
-        log::warn!(
-            "Temporary password rotated after too many consecutive wrong attempts: failures={}, ip={}",
-            state.failures,
-            self.ip,
-        );
-        state.password = new_password;
-        state.failures = 0;
-    }
-
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
         if password::temporary_enabled() {
             let password = password::temporary_password();
@@ -2737,7 +2849,6 @@ impl Connection {
                     Some(password),
                     Some(false),
                 );
-                self.check_update_temporary_password(true);
                 return true;
             }
         }
@@ -2787,7 +2898,10 @@ impl Connection {
         if let Some(session) = session {
             if !self.lr.password.is_empty()
                 && (tfa && session.tfa
-                    || !tfa && self.validate_password_plain(&session.random_password))
+                    || !tfa
+                        && password::temporary_enabled()
+                        && session.random_password == password::temporary_password()
+                        && self.validate_password_plain(&session.random_password))
             {
                 if tfa {
                     self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
@@ -2966,6 +3080,27 @@ impl Connection {
         }
     }
 
+    async fn apply_contact_permissions(&mut self) {
+        // Per-contact rules can only reduce machine-wide and rendezvous permissions.
+        for (name, permission) in [
+            ("keyboard", Permission::Keyboard), ("clipboard", Permission::Clipboard),
+            ("audio", Permission::Audio), ("file", Permission::File),
+            ("restart", Permission::Restart), ("recording", Permission::Recording),
+            ("block-input", Permission::BlockInput), ("privacy-mode", Permission::PrivacyMode),
+        ] {
+            if !self.contact_access.allows(name) {
+                match name {
+                    "keyboard" => self.keyboard = false, "clipboard" => self.clipboard = false,
+                    "audio" => self.audio = false, "file" => self.file = false,
+                    "restart" => self.restart = false, "recording" => self.recording = false,
+                    "block-input" => self.block_input = false, "privacy-mode" => self.privacy_mode = false,
+                    _ => (),
+                }
+                self.send_permission(permission, false).await;
+            }
+        }
+    }
+
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -2988,6 +3123,9 @@ impl Connection {
         }
         if !self.authorized {
             self.video_ack_required = lr.video_ack_required;
+            self.inner.supports_latest_desktop = cfg!(all(windows, feature = "flutter"))
+                && matches!(&self.stream, Stream::Nearlink(_)) && lr.supports_latest_desktop
+                && lr.my_platform == "Windows" && lr.union.is_none();
             // Native Windows KCP/WebRTC/Nearlink clients acknowledge each complete VideoFrame in wire order.
             // Web clients keep their existing receipt semantics and stop-and-wait behavior.
             self.video_receipts = (lr.video_ack_required && lr.my_platform == "Windows")
@@ -2997,6 +3135,13 @@ impl Connection {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
+        // A port-forward connection is a tunnel, not a session: its user-facing UI lives on
+        // the side that opened it. The nearDesk agent re-opens its tunnel on a poll cadence,
+        // so it must not surface in the main window's session list.
+        if matches!(&self.lr.union, Some(login_request::Union::PortForward(_))) {
+            self.start_cm_ipc_para = None;
+            return;
+        }
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
                 #[cfg(windows)]
@@ -3013,16 +3158,18 @@ impl Connection {
                     }
                 }
             });
-            #[cfg(all(windows, feature = "flutter"))]
-            std::thread::spawn(move || {
-                if crate::is_server() && !crate::check_process("--tray", false) {
-                    crate::platform::run_as_user(vec!["--tray"]).ok();
-                }
-            });
         }
     }
 
     async fn on_message(&mut self, msg: Message) -> bool {
+        #[cfg(windows)]
+        if crate::agent_bridge::standby::CERTIFICATE_ONLY.try_with(|_| ()).is_ok() {
+            if self.authorized || !crate::agent_bridge::standby::certificate_message(&msg) { return false; }
+            if let Some(message::Union::LoginRequest(lr)) = &msg.union {
+                let proof = self.contact_access.ssh_identity(lr, &self.hash);
+                if !crate::agent_bridge::ssh_trust::trusted_login(lr, proof.as_deref()) { return false; }
+            }
+        }
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3051,6 +3198,11 @@ impl Connection {
                 return true;
             }
             self.reset_session_scope_for_login();
+            if let Err(error) = self.contact_access.login(&lr, &self.hash).await {
+                self.send_login_error(error).await;
+                return false;
+            }
+            self.apply_contact_permissions().await;
             if !self.check_id_whitelist().await {
                 return false;
             }
@@ -3175,7 +3327,7 @@ impl Connection {
 
             // 开发期免批准：走与「密码校验通过」完全相同的放行路径（用量/审计照常），
             // 仅跳过密码与确认弹窗这两个门槛。
-            if dev_auto_accept_incoming() {
+            if !self.contact_access.requires_approval() && dev_auto_accept_incoming(&crate::get_app_name()) {
                 log::warn!(
                     "DEV_AUTO_ACCEPT_INCOMING: auto-accepting login from {} (peer {} [{}], {})",
                     self.ip,
@@ -3193,7 +3345,19 @@ impl Connection {
                 self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), true);
                 return true;
             }
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            #[cfg(windows)]
+            if self.stream.is_secured()
+                && !self.contact_access.requires_approval()
+                && Self::permission(keys::OPTION_ENABLE_TERMINAL, &self.control_permissions)
+                && Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions)
+                && crate::agent_bridge::ssh_trust::trusted_login(&self.lr, self.contact_access.ssh_identity(&self.lr, &self.hash).as_deref()) {
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SshDevice);
+                if !self.send_logon_response_and_keep_alive().await { return false; }
+                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                return true;
+            }
+            if self.contact_access.requires_approval()
+                || (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3232,7 +3396,6 @@ impl Connection {
                 }
                 if !self.validate_password(allow_logon_screen_password) {
                     self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
-                    self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
                     self.try_start_cm(lr.my_id, lr.my_name, false);
@@ -3933,7 +4096,9 @@ impl Connection {
                                     &self.lr.version,
                                 ));
                                 self.send_fs(ipc::FS::NewWrite {
-                                    path: quick_dest.clone().unwrap_or_else(|| r.path.clone()),
+                                    path: if cfg!(target_os = "android") {
+                                        quick_dest.clone().unwrap_or_else(|| r.path.clone())
+                                    } else { r.path.clone() },
                                     id: r.id,
                                     file_num: r.file_num,
                                     files: r
@@ -3957,6 +4122,7 @@ impl Connection {
                                 // dedups collisions on its own). Names: the file list when it
                                 // carries them, else the name the marker path ends with.
                                 // Collected before the audit below, which moves the list.
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
                                 let quick_names: Option<Vec<String>> = quick_dest.as_ref().map(|dest| {
                                     let names: Vec<String> = r
                                         .files
@@ -3980,6 +4146,7 @@ impl Connection {
                                     json!({}),
                                 );
                                 self.file_transferred = true;
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
                                 if let Some(items) = quick_names {
                                     let kind = if items
                                         .first()
@@ -4036,37 +4203,40 @@ impl Connection {
                                     .unwrap_or_default(),
                                 )));
                             }
-                            Some(file_action::Union::SyncIndexRequest(r)) => {
-                                // Task 20 S2: the peer asks for this folder's sync index.
-                                // Scan off the async loop (big folders walk slowly); the
-                                // S1 fingerprint cache inside the folder keeps it cheap
-                                // after the first exchange. Same trust model as every
-                                // other FS message: the session is authenticated.
-                                let mut resp = FileResponse::new();
-                                match tokio::task::spawn_blocking(move || {
-                                    crate::sync::wire::scan_wire_index(&r.path)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(index)) => {
-                                        resp.set_sync_index(crate::sync::wire::to_wire(
-                                            r.id, &index,
-                                        ));
+                            Some(file_action::Union::SyncMutationRequest(r)) => {
+                                #[cfg(windows)]
+                                let release_command = crate::auto_update::contact_source::command(&r.command);
+                                #[cfg(windows)]
+                                let data_limit = match release_command.as_ref() {
+                                    Some(_) if !self.stream.is_secured() || self.contact_access.file_device_key.is_none() => {
+                                        self.send(crate::sync::workspace::response(r.id, Err("update exchange requires an authenticated file contact".into()))).await;
+                                        return true;
                                     }
-                                    Ok(Err(e)) => {
-                                        let mut wire = crate::sync::wire::to_wire(r.id, &Default::default());
-                                        wire.error = e.to_string();
-                                        resp.set_sync_index(wire);
-                                    }
-                                    Err(e) => {
-                                        let mut wire = crate::sync::wire::to_wire(r.id, &Default::default());
-                                        wire.error = format!("scan task failed: {e}");
-                                        resp.set_sync_index(wire);
-                                    }
+                                    Some(command) => crate::auto_update::contact_source::data_limit(command),
+                                    None => crate::sync::BLOCK_SIZE,
+                                };
+                                #[cfg(not(windows))]
+                                let data_limit = crate::sync::BLOCK_SIZE;
+                                if crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
+                                    self.inner.send(crate::sync::workspace::response(r.id, Err("folder synchronization is disabled by one-way file-transfer policy".into())).into());
+                                } else if r.command.len() > 64 * 1024 * 1024 || r.data.len() > data_limit {
+                                    self.inner.send(crate::sync::workspace::response(r.id, Err("workspace request exceeds limits".into())).into());
+                                } else {
+                                    // As with ordinary file writes, run in the connection manager's
+                                    // user context, never the installed service's SYSTEM context.
+                                    let sender = crate::sync::workspace::WorkspaceSender {
+                                        peer: self.lr.my_id.clone(),
+                                        recipient: Config::get_id(),
+                                        verified_key: self.contact_access.file_device_key.clone(),
+                                    };
+                                    self.send_fs(ipc::FS::WorkspaceMutation { id: r.id, command: r.command, data: r.data.to_vec(), sender: Some(sender) });
                                 }
-                                let mut msg_out = Message::new();
-                                msg_out.set_file_response(resp);
-                                self.inner.send(msg_out.into());
+                            }
+                            Some(file_action::Union::SyncIndexRequest(r)) => {
+                                self.send_fs(ipc::FS::WorkspaceIndex { id: r.id, root: r.path, accepts_unreadable_paths: r.accepts_unreadable_paths });
+                            }
+                            Some(file_action::Union::SyncBlockRequest(r)) => {
+                                self.send_fs(ipc::FS::WorkspaceBlock { id: r.id, root: r.root, path: r.path, block: r.block_id });
                             }
                             Some(file_action::Union::Cancel(c)) => {
                                 self.send_fs(ipc::FS::CancelWrite { id: c.id });
@@ -4122,6 +4292,8 @@ impl Connection {
                 }
                 Some(message::Union::FileResponse(fr)) => match fr.union {
                     Some(file_response::Union::Block(block)) => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if self.file_transfer.is_some() { self.pending_cm_write = Some(block.id); }
                         self.send_fs(ipc::FS::WriteBlock {
                             id: block.id,
                             file_num: block.file_num,
@@ -4130,6 +4302,8 @@ impl Connection {
                         });
                     }
                     Some(file_response::Union::Done(d)) => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if self.file_transfer.is_some() { self.pending_cm_write = Some(d.id); }
                         self.send_fs(ipc::FS::WriteDone {
                             id: d.id,
                             file_num: d.file_num,
@@ -4175,10 +4349,8 @@ impl Connection {
                     }
                     Some(misc::Union::ChatMessage(c)) => {
                         self.send_to_cm(ipc::Data::ChatMessage { text: c.text.clone() });
-                        // The conversation's other half: text arriving over a quick-transfer
-                        // session is history the conversation window will show, so it is
-                        // recorded where the window reads from. Failures are noise, not
-                        // errors — the chat itself was already delivered to the CM.
+                        // Desktop history belongs to the user's CM, not the privileged server.
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
                         let _ = crate::conversation::append(
                             &self.lr.my_id,
                             crate::conversation::ConversationRecord {
@@ -4209,6 +4381,19 @@ impl Connection {
                             self.update_auto_disconnect_timer();
                         }
                     }
+                    Some(misc::Union::DesktopBlockRequest(request)) => {
+                        if self.should_handle_render_broadcast_message() && !self.video_source().is_camera() {
+                            let update = self.inner.desktop_blocks.lock().unwrap()
+                                .repair(&request);
+                            if let Some(update) = update {
+                                let mut frame = VideoFrame::new(); frame.display = request.display;
+                                frame.latest_desktop = self.inner.supports_latest_desktop;
+                                frame.set_desktop_blocks(update);
+                                let mut message = Message::new(); message.set_video_frame(frame);
+                                self.inner.send(Arc::new(message));
+                            }
+                        }
+                    }
                     Some(misc::Union::RefreshVideoDisplay(display)) => {
                         if self.should_handle_render_broadcast_message() {
                             self.refresh_video_display(Some(display as usize));
@@ -4217,10 +4402,14 @@ impl Connection {
                     }
                     Some(misc::Union::VideoReceived(_)) => {
                         if let Some(window) = self.video_receipts.as_mut() {
-                            if let Some(display) = window.received() {
-                                video_service::notify_video_frame_fetched(
-                                    display, self.inner.id, Some(Instant::now().into()),
-                                );
+                            if let Some(receipt) = window.acknowledge(std::time::Instant::now()) {
+                                video_service::VIDEO_QOS.lock().unwrap()
+                                    .desktop_receipt(self.inner.id, receipt.bytes, receipt.elapsed);
+                                if let Some(display) = receipt.wake_display {
+                                    video_service::notify_video_frame_fetched(
+                                        display, self.inner.id, Some(Instant::now().into()),
+                                    );
+                                }
                             }
                         } else {
                             video_service::notify_video_frame_fetched_by_conn_id(
@@ -4305,10 +4494,13 @@ impl Connection {
                         .lock()
                         .unwrap()
                         .user_auto_adjust_fps(self.inner.id(), fps),
-                    Some(misc::Union::ClientRecordStatus(status)) => video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_record(self.inner.id(), status),
+                    Some(misc::Union::ClientRecordStatus(status)) => {
+                        video_service::VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .user_record(self.inner.id(), status);
+                        self.inner.video_backlog.set_recording(status);
+                    }
                     #[cfg(windows)]
                     Some(misc::Union::SelectedSid(sid)) => {
                         if let Some(current_process_sid) =
@@ -5688,6 +5880,9 @@ impl Connection {
                 id,
                 file_num
             );
+            self.send_to_cm(ipc::Data::FileReadAck {
+                id, error: "File transfer was cancelled".into(),
+            });
             return;
         }
 
@@ -5702,7 +5897,7 @@ impl Connection {
         let mut fr = FileResponse::new();
         fr.set_block(block);
         msg.set_file_response(fr);
-        self.send(msg).await;
+        self.send_cm_file_message(id, msg).await;
     }
 
     async fn handle_file_read_done(&mut self, id: i32, file_num: i32) {
@@ -5713,6 +5908,9 @@ impl Connection {
                 id,
                 file_num
             );
+            self.send_to_cm(ipc::Data::FileReadAck {
+                id, error: "File transfer was cancelled".into(),
+            });
             return;
         }
 
@@ -5725,7 +5923,7 @@ impl Connection {
         let mut fr = FileResponse::new();
         fr.set_done(done);
         msg.set_file_response(fr);
-        self.send(msg).await;
+        self.send_cm_file_message(id, msg).await;
     }
 
     async fn handle_file_read_error(&mut self, id: i32, file_num: i32, err: String) {
@@ -5736,11 +5934,23 @@ impl Connection {
                 id,
                 file_num
             );
+            self.send_to_cm(ipc::Data::FileReadAck {
+                id, error: "File transfer was cancelled".into(),
+            });
             return;
         }
 
         // Forward error to client
-        self.send(fs::new_error(id, err, file_num)).await;
+        self.send_cm_file_message(id, fs::new_error(id, err, file_num)).await;
+    }
+
+    async fn send_cm_file_message(&mut self, id: i32, message: Message) {
+        let error = self.stream.send(&message).await.err()
+            .map(|e| e.to_string()).unwrap_or_default();
+        if !error.is_empty() {
+            self.cm_read_job_ids.remove(&id);
+        }
+        self.send_to_cm(ipc::Data::FileReadAck { id, error });
     }
 
     async fn handle_file_digest_from_cm(
@@ -6574,6 +6784,9 @@ impl Connection {
             Err(err) => {
                 let mut response = TerminalResponse::new();
                 let mut error = TerminalError::new();
+                if let Some(terminal_action::Union::Open(open)) = &action.union {
+                    error.terminal_id = open.terminal_id;
+                }
                 error.message = format!("Failed to handle action: {}", err);
                 response.set_error(error);
                 let mut msg_out = Message::new();
@@ -6635,8 +6848,10 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
-// - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
-async fn start_ipc(
+// - The main window process hosts the connection-manager IPC under `_cm`, and
+//   this task bridges messages between the server and that process. Without it
+//   the connection is refused; no window is started on demand.
+pub(crate) async fn start_ipc(
     mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
 ) -> ResultType<()> {
@@ -6648,59 +6863,12 @@ async fn start_ipc(
         }
         sleep(1.).await;
     }
-    let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-        stream = Some(s);
-    }
-    if stream.is_none() {
-        let args = vec!["--cm"];
-        let run_done;
-        if crate::platform::is_root() {
-            let mut res = Ok(None);
-            for _ in 0..10 {
-                #[cfg(not(any(target_os = "linux")))]
-                {
-                    log::debug!("Start cm");
-                    res = crate::platform::run_as_user(args.clone());
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    log::debug!("Start cm");
-                    res = crate::platform::run_as_user(args.clone(), None, None::<(&str, &str)>);
-                }
-                if res.is_ok() {
-                    break;
-                }
-                log::error!("Failed to run cm: {res:?}");
-                sleep(1.).await;
-            }
-            if let Some(task) = res? {
-                super::CHILD_PROCESS.lock().unwrap().push(task);
-            }
-            run_done = true;
-        } else {
-            run_done = false;
-        }
-        if !run_done {
-            log::debug!("Start cm");
-            super::CHILD_PROCESS
-                .lock()
-                .unwrap()
-                .push(crate::run_me(args)?);
-        }
-        for _ in 0..20 {
-            sleep(0.3).await;
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-                stream = Some(s);
-                break;
-            }
-        }
-    }
-    if stream.is_none() {
-        bail!("Failed to connect to connection manager");
-    }
-
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    // The tray's main process is the only connection manager. Never start a
+    // --cm window as a fallback: if nothing is listening, the product is closed
+    // and the connection has to be refused.
+    let mut stream = crate::ipc::connect(1000, "_cm")
+        .await
+        .map_err(|_| anyhow!("NearDesk main process is not running"))?;
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -7448,9 +7616,83 @@ mod test {
     #[allow(unused)]
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn mouse_dispatch_finishes_while_encoder_qos_is_locked() {
+        let busy = crate::server::video_service::VIDEO_QOS.lock().unwrap();
+        let (input, events) = std_mpsc::channel();
+        let (output, _messages) = mpsc::unbounded_channel();
+        let (finished, done) = std_mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            Connection::handle_input(events, output);
+            finished.send(()).unwrap();
+        });
+        // Exercise the input worker without moving or drawing the system cursor.
+        input
+            .send(MessageInput::Mouse(InputMouse {
+                msg: MouseEvent::default(),
+                conn_id: 0,
+                username: String::new(),
+                argb: 0,
+                simulate: false,
+                show_cursor: false,
+            }))
+            .unwrap();
+        drop(input);
+        let dispatched = done.recv_timeout(std::time::Duration::from_secs(2));
+        drop(busy);
+        worker.join().unwrap();
+        assert!(dispatched.is_ok(), "input worker waited for the encoder");
+    }
+
+    #[test]
+    fn production_identities_always_require_normal_approval() {
+        for application in ["NearDesk", "RustDesk", "NearDeskTesting", ""] {
+            assert!(!dev_auto_accept_incoming(application));
+        }
+    }
+
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
     static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn desktop_blocks_slow_subscriber_and_control_are_independent() {
+        let (fast_tx, mut fast_rx) = mpsc::unbounded_channel();
+        let (slow_tx, mut slow_rx) = mpsc::unbounded_channel();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let mut fast = ConnInner::new(1, None, Some(fast_tx));
+        let mut slow = ConnInner::new(2, Some(control_tx), Some(slow_tx));
+        let mut encoder = crate::desktop_blocks::Encoder::new(256,128).unwrap();
+        let mut pixels = vec![0;256*128*4];
+        let mut fast_decoder = crate::desktop_blocks::Decoder::default();
+        let mut generation = 0;
+        for n in 0..20 {
+            pixels[n*4] = n as u8;
+            let update = encoder.encode(pixels.clone(),n as i64).unwrap().unwrap();
+            generation = update.generation;
+            let mut frame=VideoFrame::new(); frame.set_desktop_blocks(update);
+            let mut message=Message::new(); message.set_video_frame(frame);
+            let message=Arc::new(message); fast.send(message.clone()); slow.send(message);
+            assert!(fast_rx.try_recv().is_ok());
+            let update=fast.desktop_blocks.lock().unwrap().take(0,generation).unwrap();
+            fast_decoder.apply(&update).unwrap();
+            assert_eq!(fast_decoder.image().raw, pixels);
+        }
+        assert!(slow_rx.try_recv().is_ok()); assert!(slow_rx.try_recv().is_err(), "one wake token, not twenty old frames");
+        let update=slow.desktop_blocks.lock().unwrap().take(0,generation).unwrap();
+        let mut slow_decoder = crate::desktop_blocks::Decoder::default();
+        slow_decoder.apply(&update).unwrap();
+        assert_eq!(slow_decoder.image().raw, pixels);
+        slow.send(Arc::new(Message::new())); assert!(control_rx.try_recv().is_ok());
+        let request=DesktopBlockRequest { display:0,generation,indices:vec![0],..Default::default() };
+        let mut misc=Misc::new(); misc.set_desktop_block_request(request);
+        let mut message=Message::new(); message.set_misc(misc);
+        assert!(Connection::authorized_message_scope_violation(AuthConnType::Remote,&message).is_none());
+        for kind in [AuthConnType::FileTransfer,AuthConnType::Terminal,AuthConnType::PortForward,AuthConnType::ViewCamera] {
+            assert!(Connection::authorized_message_scope_violation(kind,&message).is_some());
+        }
+    }
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()

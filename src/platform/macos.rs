@@ -28,7 +28,6 @@ use objc::rc::autoreleasepool;
 use objc::{class, msg_send, sel, sel_impl};
 use scrap::{libc::c_void, quartz::ffi::*};
 use std::{
-    collections::HashMap,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -41,17 +40,6 @@ type BooleanT = hbb_common::libc::c_int;
 static PRIVILEGES_SCRIPTS_DIR: Dir =
     include_dir!("$CARGO_MANIFEST_DIR/src/platform/privileges_scripts");
 static mut LATEST_SEED: i32 = 0;
-
-#[inline]
-fn get_update_temp_dir() -> PathBuf {
-    let euid = unsafe { hbb_common::libc::geteuid() };
-    Path::new("/tmp").join(format!(".rustdeskupdate-{}", euid))
-}
-
-#[inline]
-fn get_update_temp_dir_string() -> String {
-    get_update_temp_dir().to_string_lossy().into_owned()
-}
 
 /// Global mutex to serialize CoreGraphics cursor operations.
 /// This prevents race conditions between cursor visibility (hide depth tracking)
@@ -183,9 +171,6 @@ pub fn install_service() -> bool {
     is_installed_daemon(false)
 }
 
-// Remember to check if `update_daemon_agent()` need to be changed if changing `is_installed_daemon()`.
-// No need to merge the existing dup code, because the code in these two functions are too critical.
-// New code should be written in a common function.
 pub fn is_installed_daemon(prompt: bool) -> bool {
     let daemon = format!("{}_service.plist", crate::get_full_name());
     let agent = format!("{}_server.plist", crate::get_full_name());
@@ -248,58 +233,6 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
         }
     });
     false
-}
-
-fn update_daemon_agent(agent_plist_file: String, update_source_dir: String, sync: bool) {
-    let update_script_file = "update.scpt";
-    let Some(update_script) = PRIVILEGES_SCRIPTS_DIR.get_file(update_script_file) else {
-        return;
-    };
-    let Some(update_script_body) = update_script.contents_utf8().map(correct_app_name) else {
-        return;
-    };
-
-    let Some(daemon_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("daemon.plist") else {
-        return;
-    };
-    let Some(daemon_plist_body) = daemon_plist.contents_utf8().map(correct_app_name) else {
-        return;
-    };
-    let Some(agent_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("agent.plist") else {
-        return;
-    };
-    let Some(agent_plist_body) = agent_plist.contents_utf8().map(correct_app_name) else {
-        return;
-    };
-
-    let func = move || {
-        let mut binding = std::process::Command::new("osascript");
-        let cmd = binding
-            .arg("-e")
-            .arg(update_script_body)
-            .arg(daemon_plist_body)
-            .arg(agent_plist_body)
-            .arg(&get_active_username())
-            .arg(std::process::id().to_string())
-            .arg(update_source_dir);
-        match cmd.status() {
-            Err(e) => {
-                log::error!("run osascript failed: {}", e);
-            }
-            Ok(status) if !status.success() => {
-                log::warn!("run osascript failed with status: {}", status);
-            }
-            _ => {
-                let installed = std::path::Path::new(&agent_plist_file).exists();
-                log::info!("Agent file {} installed: {}", &agent_plist_file, installed);
-            }
-        }
-    };
-    if sync {
-        func();
-    } else {
-        std::thread::spawn(func);
-    }
 }
 
 fn correct_app_name(s: &str) -> String {
@@ -925,23 +858,7 @@ pub fn quit_gui() {
     };
 }
 
-#[inline]
-pub fn try_remove_temp_update_dir(dir: Option<&str>) {
-    let target_path_buf = dir.map(PathBuf::from).unwrap_or_else(get_update_temp_dir);
-    let target_path = target_path_buf.as_path();
-    if target_path.exists() {
-        std::fs::remove_dir_all(target_path).ok();
-    }
-}
-
 pub fn update_me() -> ResultType<()> {
-    let is_installed_daemon = is_installed_daemon(false);
-    let option_stop_service = "stop-service";
-    let is_service_stopped = hbb_common::config::option2bool(
-        option_stop_service,
-        &crate::ui_interface::get_option(option_stop_service),
-    );
-
     let cmd = std::env::current_exe()?;
     // RustDesk.app/Contents/MacOS/RustDesk
     let app_dir = cmd
@@ -953,71 +870,127 @@ pub fn update_me() -> ResultType<()> {
         bail!("Unknown app directory of current exe file: {:?}", cmd);
     };
 
+    replace_and_relaunch(Path::new(&app_dir))
+}
+
+// Capture native application handles before the bundle is renamed. Only
+// ordinary windows for the installed executable should close after success.
+fn running_update_windows(exe: &Path) -> Vec<(i32, objc::rc::StrongPtr)> {
+    let Ok(exe) = exe.canonicalize() else {
+        return Vec::new();
+    };
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessRefreshKind::new().with_user());
+    let uid = unsafe { hbb_common::libc::geteuid() };
+    system.processes().values().filter_map(|process| {
+        let pid = process.pid().as_u32() as i32;
+        if pid == std::process::id() as i32 || process.user_id().map(|owner| **owner) != Some(uid)
+            || process.cmd().len() != 1
+            || process.exe().canonicalize().ok().as_ref() != Some(&exe) {
+            return None;
+        }
+        unsafe {
+            let app: id = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+            if app.is_null() { return None; }
+            let policy: isize = msg_send![app, activationPolicy];
+            if policy != 0 { return None; }
+            Some((pid, objc::rc::StrongPtr::retain(app)))
+        }
+    }).collect()
+}
+
+fn replace_and_relaunch(app_dir: &Path) -> ResultType<()> {
     let app_name = crate::get_app_name();
-    if is_installed_daemon && !is_service_stopped {
-        let agent = format!("{}_server.plist", crate::get_full_name());
-        let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
-        update_daemon_agent(agent_plist_file, app_dir, true);
-    } else {
-        // `kill -9` may not work without "administrator privileges"
-        let update_body = r#"
-on run {app_name, cur_pid, app_dir, user_name}
-    set app_bundle to "/Applications/" & app_name & ".app"
-    set app_bundle_q to quoted form of app_bundle
-    set app_dir_q to quoted form of app_dir
-    set user_name_q to quoted form of user_name
-
-    set check_source to "test -d " & app_dir_q & " || exit 1;"
-    set kill_others to "pids=$(pgrep -x '" & app_name & "' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
-    set copy_files to "rm -rf " & app_bundle_q & " && ditto " & app_dir_q & " " & app_bundle_q & " && chown -R " & user_name_q & ":staff " & app_bundle_q & " && (xattr -r -d com.apple.quarantine " & app_bundle_q & " || true);"
-    set sh to "set -e;" & check_source & kill_others & copy_files
-
-    do shell script sh with prompt app_name & " wants to update itself" with administrator privileges
-end run
-        "#;
-        let active_user = get_active_username();
-        let status = Command::new("osascript")
-            .arg("-e")
-            .arg(update_body)
-            .arg(app_name.to_string())
-            .arg(std::process::id().to_string())
-            .arg(app_dir)
-            .arg(active_user)
-            .status();
-        match status {
-            Ok(status) if !status.success() => {
-                log::error!("osascript execution failed with status: {}", status);
+    if Path::new(&app_name).file_name() != Some(std::ffi::OsStr::new(&app_name))
+        || app_name.contains(['\n', '\r'])
+    {
+        bail!("Invalid application bundle name");
+    }
+    let installed = PathBuf::from("/Applications").join(format!("{app_name}.app"));
+    if installed.exists() && std::fs::canonicalize(&installed)? == std::fs::canonicalize(app_dir)? {
+        bail!("Start the update from the new application bundle");
+    }
+    let windows = running_update_windows(&installed.join("Contents/MacOS").join(&app_name));
+    let option = "stop-service";
+    let stopped = hbb_common::config::option2bool(option, &crate::ui_interface::get_option(option));
+    let manage_service = is_installed_daemon(false) && !stopped;
+    let status = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(include_str!("privileges_scripts/update.scpt"))
+        .arg(include_str!("privileges_scripts/replace_bundle.sh"))
+        .arg(&app_dir)
+        .arg(&installed)
+        .arg(&app_name)
+        .arg(if manage_service { "1" } else { "0" })
+        .arg(crate::get_full_name())
+        .arg(
+            get_logged_in_uids()
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+        .arg(correct_app_name(include_str!(
+            "privileges_scripts/daemon.plist"
+        )))
+        .arg(correct_app_name(include_str!(
+            "privileges_scripts/agent.plist"
+        )))
+        .output()?;
+    if !status.status.success() {
+        bail!(
+            "Application update was cancelled or failed ({}): {}",
+            status.status,
+            String::from_utf8_lossy(&status.stderr).trim()
+        );
+    }
+    // The initiating GUI relinquishes its own window after open succeeds.
+    // A standalone updater may instead have an older UI from the same bundle.
+    for (pid, app) in windows {
+        unsafe {
+            if hbb_common::libc::kill(pid, 0) != 0 {
+                continue;
             }
-            Err(e) => {
-                log::error!("run osascript failed: {}", e);
+            let accepted: BOOL = msg_send![*app, terminate];
+            if accepted == NO {
+                bail!("Application replaced. Close the previous window and reopen {app_name}.");
             }
-            _ => {}
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unsafe { hbb_common::libc::kill(pid, 0) } == 0 {
+            if std::time::Instant::now() >= deadline {
+                bail!("Application replaced. Close the previous window and reopen {app_name}.");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    std::process::Command::new("open")
+    let status = Command::new("/usr/bin/open")
         .arg("-n")
-        .arg(&format!("/Applications/{}.app", app_name))
-        .spawn()
-        .ok();
-    // leave open a little time
-    std::thread::sleep(std::time::Duration::from_millis(300));
+        .arg(&installed)
+        .status()?;
+    if !status.success() {
+        bail!("Updated application could not be opened ({status})");
+    }
     Ok(())
 }
 
 pub fn update_from_dmg(dmg_path: &str) -> ResultType<()> {
-    let update_temp_dir = get_update_temp_dir_string();
-    println!("Starting update from DMG: {}", dmg_path);
-    extract_dmg(dmg_path, &update_temp_dir)?;
-    println!("DMG extracted");
-    update_extracted(&update_temp_dir)?;
-    println!("Update process started");
-    Ok(())
+    let stage = tempfile::Builder::new()
+        .prefix("neardesk-update-")
+        .tempdir()?;
+    let dir = stage
+        .path()
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid update directory"))?;
+    extract_dmg_inner(dmg_path, dir)?;
+    replace_and_relaunch(&stage.path().join(format!("{}.app", crate::get_app_name())))
 }
 
-pub fn update_to(_file: &str) -> ResultType<()> {
-    let update_temp_dir = get_update_temp_dir_string();
-    update_extracted(&update_temp_dir)?;
-    Ok(())
+pub fn update_to(file: &str) -> ResultType<()> {
+    update_from_dmg(file)?;
+    // This entry point belongs to the currently installed Flutter GUI. Its
+    // replacement is already open and all temporary update handles were dropped.
+    std::process::exit(0)
 }
 
 fn backup_update_plist(source: &str, backup: &str) -> ResultType<()> {
@@ -1774,33 +1747,6 @@ rm -rf {tmp_dir}
     Ok(())
 }
 
-pub fn extract_update_dmg(file: &str) {
-    let update_temp_dir = get_update_temp_dir_string();
-    let mut evt: HashMap<&str, String> =
-        HashMap::from([("name", "extract-update-dmg".to_string())]);
-    match extract_dmg(file, &update_temp_dir) {
-        Ok(_) => {
-            log::info!("Extracted dmg file to {}", update_temp_dir);
-        }
-        Err(e) => {
-            evt.insert("err", e.to_string());
-            log::error!("Failed to extract dmg file {}: {}", file, e);
-        }
-    }
-    let evt = serde_json::ser::to_string(&evt).unwrap_or("".to_owned());
-    #[cfg(feature = "flutter")]
-    crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
-}
-
-fn extract_dmg(dmg_path: &str, target_dir: &str) -> ResultType<()> {
-    let target_path = Path::new(target_dir);
-    if target_path.exists() {
-        std::fs::remove_dir_all(target_path)?;
-    }
-    std::fs::create_dir_all(target_path)?;
-    extract_dmg_inner(dmg_path, target_dir)
-}
-
 fn extract_dmg_into_existing_dir(dmg_path: &str, target_dir: &str) -> ResultType<()> {
     let target_path = Path::new(target_dir);
     if !target_path.exists() {
@@ -1869,31 +1815,6 @@ fn extract_dmg_inner(dmg_path: &str, target_dir: &str) -> ResultType<()> {
         );
     }
 
-    Ok(())
-}
-
-fn update_extracted(target_dir: &str) -> ResultType<()> {
-    let app_name = crate::get_app_name();
-    let exe_path = format!(
-        "{}/{}.app/Contents/MacOS/{}",
-        target_dir, app_name, app_name
-    );
-    let _child = unsafe {
-        if let Err(e) = Command::new(&exe_path)
-            .arg("--update")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .pre_exec(|| {
-                hbb_common::libc::setsid();
-                Ok(())
-            })
-            .spawn()
-        {
-            try_remove_temp_update_dir(Some(target_dir));
-            bail!(e);
-        }
-    };
     Ok(())
 }
 

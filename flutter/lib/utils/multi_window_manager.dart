@@ -1,3 +1,4 @@
+import 'conversation_window_registry.dart';
 import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -19,6 +20,7 @@ enum WindowType {
   PortForward,
   Terminal,
   Conversation,
+  Ssh,
   Unknown
 }
 
@@ -39,6 +41,8 @@ extension Index on int {
         return WindowType.Terminal;
       case 6:
         return WindowType.Conversation;
+      case 7:
+        return WindowType.Ssh;
       default:
         return WindowType.Unknown;
     }
@@ -49,22 +53,55 @@ class MultiWindowCallResult {
   int windowId;
   dynamic result;
 
-  MultiWindowCallResult(this.windowId, this.result);
+  final bool created;
+  MultiWindowCallResult(this.windowId, this.result, {this.created = false});
 }
 
-/// Opens the per-peer conversation window (drop-to-send history + composer). One window per
-/// call for v1 — the conversation is also reachable from every peer card's menu.
+final _conversationWindows = ConversationWindowRegistry(
+  create: (peerId) async {
+    final window = await DesktopMultiWindow.createWindow(
+        jsonEncode({'type': WindowType.Conversation.index, 'id': peerId}));
+    if (isWindows) await window.setInitBackgroundColor(Colors.white);
+    await window.setFrame(const Offset(0, 0) & const Size(900, 760));
+    await window.center();
+    await window.setTitle(getWindowNameWithId(peerId, overrideType: WindowType.Conversation));
+    await window.show();
+    return window.windowId;
+  },
+  exists: (id) async => (await DesktopMultiWindow.getAllSubWindowIds()).contains(id),
+  focus: (id) async {
+    final window = WindowController.fromWindowId(id);
+    await window.show();
+    await window.focus();
+  },
+);
+
+int? conversationWindowFor(String peerId) => _conversationWindows.windowFor(peerId);
+
 Future<void> openConversationWindow(String peerId) async {
-  final msg = jsonEncode({'type': WindowType.Conversation.index, 'id': peerId});
-  final window = await DesktopMultiWindow.createWindow(msg);
-  if (isWindows) {
-    window.setInitBackgroundColor(Colors.white);
-  }
-  window
-    ..setFrame(const Offset(0, 0) & const Size(460, 580))
-    ..center()
-    ..setTitle(getWindowNameWithId(peerId, overrideType: WindowType.Conversation));
-  window.show();
+  await _conversationWindows.open(peerId);
+}
+
+final _sshWindow = ConversationWindowRegistry(
+  create: (_) async {
+    final window = await DesktopMultiWindow.createWindow(
+        jsonEncode({'type': WindowType.Ssh.index}));
+    await window.setFrame(const Offset(0, 0) & const Size(740, 670));
+    await window.center();
+    await window.setTitle('SSH / WSL');
+    await window.show();
+    return window.windowId;
+  },
+  exists: (id) async => (await DesktopMultiWindow.getAllSubWindowIds()).contains(id),
+  focus: (id) async {
+    final window = WindowController.fromWindowId(id);
+    await window.show();
+    await window.focus();
+  },
+);
+
+Future<void> openSshWindow() async {
+  await _sshWindow.open('ssh');
 }
 
 /// Window Manager
@@ -210,7 +247,7 @@ class RustDeskMultiWindowManager {
       if (windows.isEmpty) {
         final windowId = await newSessionWindow(
             type, remoteId, msg, windows, screenRect != null);
-        return MultiWindowCallResult(windowId, null);
+        return MultiWindowCallResult(windowId, null, created: true);
       } else {
         return call(type, methodName, msg);
       }
@@ -233,7 +270,7 @@ class RustDeskMultiWindowManager {
       }
       final windowId = await newSessionWindow(
           type, remoteId, msg, windows, screenRect != null);
-      return MultiWindowCallResult(windowId, null);
+      return MultiWindowCallResult(windowId, null, created: true);
     }
   }
 
@@ -242,12 +279,14 @@ class RustDeskMultiWindowManager {
     String methodName,
     String remoteId,
     List<int> windows, {
+    String? pairingPassword,
     String? password,
     bool? forceRelay,
     String? switchUuid,
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    String? remoteFolder,
   }) async {
     var params = {
       "type": type.index,
@@ -255,6 +294,12 @@ class RustDeskMultiWindowManager {
       "password": password,
       "forceRelay": forceRelay
     };
+    if (remoteFolder != null) {
+      params['remoteFolder'] = remoteFolder;
+    }
+    if (pairingPassword != null) {
+      params['pairingPassword'] = pairingPassword;
+    }
     if (switchUuid != null) {
       params['switch_uuid'] = switchUuid;
     }
@@ -273,10 +318,18 @@ class RustDeskMultiWindowManager {
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
+    if (pairingPassword != null || windows.length > 1 || !openInTabs) {
       for (final windowId in windows) {
         if (await DesktopMultiWindow.invokeMethod(
             windowId, kWindowEventActiveSession, remoteId)) {
+          if (pairingPassword != null) {
+            final result = await DesktopMultiWindow.invokeMethod(
+                windowId, 'pair-contact-password', {'id': remoteId, 'password': pairingPassword});
+            return MultiWindowCallResult(windowId, result);
+          }
+          if (remoteFolder != null) {
+            await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
+          }
           return MultiWindowCallResult(windowId, null);
         }
       }
@@ -287,6 +340,7 @@ class RustDeskMultiWindowManager {
 
   Future<MultiWindowCallResult> newRemoteDesktop(
     String remoteId, {
+    String? pairingPassword,
     String? password,
     bool? isSharedPassword,
     String? switchUuid,
@@ -297,6 +351,7 @@ class RustDeskMultiWindowManager {
       kWindowEventNewRemoteDesktop,
       remoteId,
       _remoteDesktopWindows,
+      pairingPassword: pairingPassword,
       password: password,
       forceRelay: forceRelay,
       switchUuid: switchUuid,
@@ -306,6 +361,7 @@ class RustDeskMultiWindowManager {
 
   Future<MultiWindowCallResult> newFileTransfer(
     String remoteId, {
+    String? remoteFolder,
     String? password,
     bool? isSharedPassword,
     bool? forceRelay,
@@ -316,6 +372,7 @@ class RustDeskMultiWindowManager {
       kWindowEventNewFileTransfer,
       remoteId,
       _fileTransferWindows,
+      remoteFolder: remoteFolder,
       password: password,
       forceRelay: forceRelay,
       isSharedPassword: isSharedPassword,
@@ -367,6 +424,7 @@ class RustDeskMultiWindowManager {
 
   Future<MultiWindowCallResult> newTerminal(
     String remoteId, {
+    bool openWsl = false,
     String? password,
     bool? isSharedPassword,
     bool? forceRelay,
@@ -378,6 +436,9 @@ class RustDeskMultiWindowManager {
     for (final windowId in _terminalWindows.reversed) {
       if (await DesktopMultiWindow.invokeMethod(
           windowId, kWindowEventActiveSession, remoteId)) {
+        if (openWsl) {
+          await DesktopMultiWindow.invokeMethod(windowId, 'open-wsl-tab', remoteId);
+        }
         return MultiWindowCallResult(windowId, null);
       }
     }
@@ -387,6 +448,7 @@ class RustDeskMultiWindowManager {
     // new_terminal on an inactive window
     var params = {
       "type": WindowType.Terminal.index,
+      if (openWsl) "openWsl": true,
       "id": remoteId,
       "password": password,
       "forceRelay": forceRelay,
@@ -398,7 +460,7 @@ class RustDeskMultiWindowManager {
     // Always create a new window for terminal
     final windowId = await newSessionWindow(
         WindowType.Terminal, remoteId, msg, _terminalWindows, false);
-    return MultiWindowCallResult(windowId, null);
+    return MultiWindowCallResult(windowId, null, created: true);
   }
 
   Future<MultiWindowCallResult> call(
@@ -433,38 +495,14 @@ class RustDeskMultiWindowManager {
         return _portForwardWindows;
       case WindowType.Terminal:
         return _terminalWindows;
-      // Conversation windows are not session-tracked (v1): each open is its own window.
       case WindowType.Conversation:
-        return [];
+        return _conversationWindows.ids;
+      case WindowType.Ssh:
+        return _sshWindow.ids;
       case WindowType.Unknown:
         break;
     }
     return [];
-  }
-
-  void clearWindowType(WindowType type) {
-    switch (type) {
-      case WindowType.Main:
-        return;
-      case WindowType.RemoteDesktop:
-        _remoteDesktopWindows.clear();
-        break;
-      case WindowType.FileTransfer:
-        _fileTransferWindows.clear();
-        break;
-      case WindowType.ViewCamera:
-        _viewCameraWindows.clear();
-        break;
-      case WindowType.PortForward:
-        _portForwardWindows.clear();
-        break;
-      case WindowType.Terminal:
-        _terminalWindows.clear();
-      case WindowType.Conversation:
-        break;
-      case WindowType.Unknown:
-        break;
-    }
   }
 
   void setMethodHandler(
@@ -482,19 +520,23 @@ class RustDeskMultiWindowManager {
       return;
     }
 
-    List<int> windows = [];
-    try {
-      windows = _findWindowsByType(type);
-    } catch (e) {
-      debugPrint('Failed to getAllSubWindowIds of $type, $e');
-      return;
-    }
-
+    final windows = List.of(_findWindowsByType(type));
     if (windows.isEmpty) {
       return;
     }
     for (int i = 0; i < windows.length; i++) {
       final wId = windows[i];
+      if (type == WindowType.Ssh) {
+        if (!(await DesktopMultiWindow.getAllSubWindowIds()).contains(wId)) continue;
+        try {
+          if (await DesktopMultiWindow.invokeMethod(wId, 'stop-ssh') != true) {
+            throw StateError('SSH window did not confirm shutdown');
+          }
+        } catch (e) {
+          if ((await DesktopMultiWindow.getAllSubWindowIds()).contains(wId)) rethrow;
+          continue;
+        }
+      }
       final shouldSavePos = type != WindowType.Terminal || i == windows.length - 1;
       if (shouldSavePos) {
         debugPrint("closing multi window, type: ${type.toString()} id: $wId");
@@ -509,11 +551,18 @@ class RustDeskMultiWindowManager {
         await WindowController.fromWindowId(wId).close();
         _activeWindows.remove(wId);
       } catch (e) {
-        debugPrint("$e");
-        return;
+        if ((await DesktopMultiWindow.getAllSubWindowIds()).contains(wId)) rethrow;
       }
     }
-    clearWindowType(type);
+    if (type == WindowType.Conversation) {
+      _conversationWindows.forget(windows);
+    } else if (type == WindowType.Ssh) {
+      _sshWindow.forget(windows);
+    } else {
+      _findWindowsByType(type).removeWhere(windows.contains);
+    }
+    _inactiveWindows.removeAll(windows);
+    _activeWindows.removeAll(windows);
   }
 
   Future<List<int>> getAllSubWindowIds() async {

@@ -5,6 +5,7 @@
 //! socket unconnected until a challenge or the peer's KCP handshake proves the candidate.
 
 use super::{punch_packet, punch_tid, PUNCH_ACK, PUNCH_PROBE};
+use crate::nearlink_transport::{mapped_udp, Mode};
 use hbb_common::{
     anyhow::bail,
     bytes::BytesMut,
@@ -17,11 +18,25 @@ use hbb_common::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
-const RADIUS: usize = 2048;
+/// How far the controller's port sweep may stray from the signaled port.
+///
+/// Every swept port is a distinct NAT mapping when the router is symmetric-NAT. The sweep
+/// used to span 4097 ports; measured on 2026-11-26 against the 9950 host, a punch request
+/// whose peer did not dial made the listener sweep that whole span, after which every
+/// later punch answer (UDP and TCP alike) was lost for one to two minutes - the router's
+/// mapping table was full. Even 257 ports per listener sweep still exhausted the table after
+/// about eight burst requests, so the sweeps are now sized to the measured mapping budget.
+const RADIUS: usize = 32;
+
+/// The listener's sweep starts only after the controller's dial budget has elapsed, so it
+/// covers late retries rather than the primary dial. Keep it small: it is the side that
+/// accumulated mappings in the measured burst, and a large offset on the controller's port
+/// is the controller's sweep's job to cover.
+const LISTEN_RADIUS: usize = 8;
 const BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(20);
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
-const SEARCH_WINDOW: Duration = Duration::from_secs(6);
+pub(crate) const SEARCH_WINDOW: Duration = Duration::from_secs(6);
 const BUDGET: Duration = Duration::from_secs(14);
 
 pub(crate) fn needs_candidate_search(peer: SocketAddr) -> bool {
@@ -54,30 +69,44 @@ fn candidate_port(base: u16, index: usize) -> Option<u16> {
     (1024..=65535).contains(&port).then_some(port as u16)
 }
 
+#[derive(Debug)]
+pub(crate) enum Transport {
+    Kcp(Option<BytesMut>),
+    Nearlink,
+}
+
 /// The controller searches first while the listener keeps its destination fixed, so both NAT
 /// mappings do not move simultaneously from the outset. In the second window the listener
 /// searches and the controller revisits its candidates: earlier NAT filters may have expired.
-/// Search at most 4097 distinct ports on the signaled IP, with two passes for the controller and
-/// one for the listener, plus bounded keepalives. Session authentication follows unchanged:
-/// a punch response establishes reachability, never the identity of the peer.
+/// Search at most `RADIUS * 2 + 1` distinct ports on the signaled IP, with two passes for the
+/// controller and one for the listener, plus bounded keepalives. Session authentication follows
+/// unchanged: a punch response establishes reachability, never the identity of the peer.
 pub(crate) async fn punch(
     socket: Arc<UdpSocket>,
     advertised: SocketAddr,
     listen: bool,
-) -> ResultType<Option<BytesMut>> {
-    punch_with_budget(socket, advertised, listen, BUDGET).await
+    mode: Mode,
+) -> ResultType<Transport> {
+    // IPv6 already has a signaled socket at both ends. Allow the normal connected
+    // UDP handshake budget and send only to that endpoint.
+    let budget = if advertised.is_ipv6() { Duration::from_secs(3) } else { BUDGET };
+    punch_with_budget(socket, advertised, listen, mode, budget).await
 }
 
 async fn punch_with_budget(
     socket: Arc<UdpSocket>,
     advertised: SocketAddr,
     listen: bool,
+    mode: Mode,
     budget: Duration,
-) -> ResultType<Option<BytesMut>> {
+) -> ResultType<Transport> {
     let tid = rand::random::<u64>();
     let probe = punch_packet(&PUNCH_PROBE, tid);
     let start = Instant::now();
     let deadline = start + budget;
+    // A listener's sweep starts after the dial window and only covers the small offsets a
+    // late retry can still need; the controller sweeps wider because it opens the path.
+    let radius = if listen { LISTEN_RADIUS } else { RADIUS };
     let search_start = start
         + SEARCH_DELAY
         + if listen {
@@ -125,9 +154,9 @@ async fn punch_with_budget(
                     index = 0;
                     retried = true;
                 }
-                if candidate.is_none() && now >= search_start && now < search_end {
+                if advertised.is_ipv4() && candidate.is_none() && now >= search_start && now < search_end {
                     for _ in 0..BATCH {
-                        if index > RADIUS * 2 { break; }
+                        if index > radius * 2 { break; }
                         if let Some(port) = candidate_port(advertised.port(), index) {
                             let target = SocketAddr::new(advertised.ip(), port);
                             match socket.send_to(&probe, target).await {
@@ -154,13 +183,29 @@ async fn punch_with_budget(
                     }
                 };
                 // Ignore delayed NAT-test responses and packets unrelated to the signaled peer.
-                if from.ip() != advertised.ip() { continue; }
-                if punch_tid(&data[..n], &PUNCH_ACK) == Some(tid) {
+                // A peer on the same LAN is signaled with the address the server observed (its
+                // public address), but its packets arrive from its private LAN address. The
+                // handshake above this layer is authenticated, so a local source is a valid
+                // candidate even when it differs from the signaled address; dropping it breaks
+                // the same-LAN direct path (measured 2026-11-27: the host answered the punch and
+                // the client dialed, but the host discarded every LAN packet).
+                let local_source = match from.ip() {
+                    std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                    std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+                };
+                if (from.ip() != advertised.ip() && !local_source)
+                    || (advertised.is_ipv6() && from.port() != advertised.port())
+                {
+                    continue;
+                }
+                let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                let native = !listen && mode != Mode::Off && ack == Some(mapped_udp::offer_ack(tid));
+                if native || ack == Some(tid) {
                     candidate = Some(from);
-                    if !listen {
+                    if !listen && (native || mode != Mode::Only) {
                         socket.connect(from).await?;
                         log::info!("UDP candidate confirmed: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
-                        return Ok(None);
+                        return Ok(if native { Transport::Nearlink } else { Transport::Kcp(None) });
                     }
                 } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                     // A hairpin/loopback reflection of our probe cannot establish a peer path.
@@ -169,19 +214,36 @@ async fn punch_with_budget(
                     }
                     received += 1;
                     // Keep answering until KCP starts: otherwise one lost ACK strands the other end.
+                    if listen && mode != Mode::Off {
+                        // An old controller ignores this unmatched ACK and uses the ordinary one.
+                        let offer = punch_packet(&PUNCH_ACK, mapped_udp::offer_ack(peer_tid));
+                        if let Err(error) = socket.send_to(&offer, from).await {
+                            log::debug!("NearLink capability reply failed: {error}");
+                        }
+                    }
                     socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), from).await?;
                     if candidate.is_none() {
                         candidate = Some(from);
                         socket.send_to(&probe, from).await?;
                         sent += 1;
                     }
-                } else if listen && candidate == Some(from)
+                } else if listen
+                    && (candidate == Some(from) || (advertised.is_ipv6() && mode != Mode::Only))
                     && n >= std::mem::size_of::<kcp_sys::packet_def::KcpPacketHeader>()
                     && punch_tid(&data[..n], &PUNCH_ACK).is_none()
                 {
                     socket.connect(from).await?;
                     log::info!("UDP candidate accepted: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
-                    return Ok(Some(BytesMut::from(&data[..n])));
+                    if mode != Mode::Off && candidate == Some(from) {
+                        if let Some(ack) = mapped_udp::initial_ack(&data[..n]) {
+                            socket.send(&ack).await?;
+                            return Ok(Transport::Nearlink);
+                        }
+                    }
+                    if mode == Mode::Only {
+                        bail!("NearLink-only peer did not select NearLink on the confirmed UDP path");
+                    }
+                    return Ok(Transport::Kcp(Some(BytesMut::from(&data[..n]))));
                 }
             }
         }
@@ -232,7 +294,7 @@ mod tests {
         let expected = syn.clone();
         let c = controller.clone();
         let connect = async move {
-            punch_with_budget(c.clone(), advertised, false, Duration::from_secs(2))
+            punch_with_budget(c.clone(), advertised, false, Mode::Off, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert_eq!(c.peer_addr().unwrap(), listener_addr);
@@ -240,11 +302,11 @@ mod tests {
         };
         let l = listener.clone();
         let accept = async move {
-            let first = punch_with_budget(l.clone(), controller_addr, true, Duration::from_secs(2))
+            let first = punch_with_budget(l.clone(), controller_addr, true, Mode::Off, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert_eq!(l.peer_addr().unwrap(), controller_addr);
-            assert_eq!(first.unwrap(), expected);
+            assert!(matches!(first, Transport::Kcp(Some(packet)) if packet == expected));
         };
         tokio::join!(connect, accept);
     }
@@ -275,7 +337,7 @@ mod tests {
             // A discovered port is retained and retried after the peer's probe, even if its ACK is lost.
             // Send that probe after the first search packet, as an actual punching peer would.
             let connector =
-                punch_with_budget(socket.clone(), advertised, false, Duration::from_secs(6));
+                punch_with_budget(socket.clone(), advertised, false, Mode::Off, Duration::from_secs(6));
             let (result, ()) = tokio::time::timeout(Duration::from_secs(7), async {
                 tokio::join!(connector, responder)
             })
@@ -300,6 +362,7 @@ mod tests {
             socket.clone(),
             peer.local_addr().unwrap(),
             true,
+            Mode::Off,
             Duration::from_millis(150),
         )
         .await;
@@ -326,7 +389,7 @@ mod tests {
             }
         };
         let result = tokio::time::timeout(BUDGET + Duration::from_secs(1), async {
-            let (result, ()) = tokio::join!(punch(socket.clone(), advertised, false), responder);
+            let (result, ()) = tokio::join!(punch(socket.clone(), advertised, false, Mode::Off), responder);
             result
         }).await;
         assert!(matches!(result, Ok(Ok(_))), "candidate was not retried after peer filter opened: {result:?}");

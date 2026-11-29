@@ -640,6 +640,7 @@ fn verdict_matrix_maps_each_failure_class_distinctly() {
     // cannot be fixed from this machine at all.
     let cases = [
         (ProbeFailure::StackUnavailable, Ipv6State::OsDisabled),
+        (ProbeFailure::NoRoute, Ipv6State::NoRoute),
         (ProbeFailure::NoGlobalPrefix, Ipv6State::NoPrefix),
         (ProbeFailure::OutboundBlocked, Ipv6State::Blocked),
     ];
@@ -649,6 +650,19 @@ fn verdict_matrix_maps_each_failure_class_distinctly() {
     }
     // An error we do not recognise must not be promoted to a fault.
     assert_eq!(verdict_for(&anyhow::anyhow!("unrelated")), Ipv6State::Unverified);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn unreachable_route_does_not_report_a_disabled_stack() {
+    #[cfg(windows)]
+    let (route, family) = (10051, 10047);
+    #[cfg(unix)]
+    let (route, family) = (hbb_common::libc::ENETUNREACH, hbb_common::libc::EAFNOSUPPORT);
+    let verdict = |code| verdict_for(&socket_failure(std::io::Error::from_raw_os_error(code)));
+    assert_eq!(verdict(route), Ipv6State::NoRoute);
+    assert_eq!(verdict(family), Ipv6State::OsDisabled);
+    assert_eq!(verdict_for(&socket_failure(std::io::ErrorKind::PermissionDenied.into())), Ipv6State::Unverified);
 }
 
 #[test]

@@ -9,6 +9,7 @@ description = "NearDesk Remote Desktop"
 build = "build.rs"
 
 [dependencies]
+tempfile = "3"
 brotli = "3.4"
 dirs = "5.0"
 md5 = "0.7"

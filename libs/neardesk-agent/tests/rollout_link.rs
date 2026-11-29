@@ -11,8 +11,7 @@
 use neardesk_agent::ControllerSettings;
 use nearlink_fleet::{
     access::public_key_hex,
-    runtime::{ControllerConfig, HostConfig, PeerConfig},
-    Policy,
+    runtime::{ControllerConfig, PeerConfig},
 };
 use nearlink_sdk::Identity;
 use serde_json::{json, Value};
@@ -114,11 +113,13 @@ fn a_rollout_pushes_for_real_and_never_calls_an_unswapped_machine_healthy() {
     let downloads = desktop.join("downloads").canonicalize().unwrap();
     let receiver = Identity::generate();
     let controller = Identity::generate();
-    let receiver_path = laptop.join("identity.pk8");
+    std::fs::create_dir(laptop.join("keys")).unwrap();
+    let receiver_path = laptop.join("keys/identity.pk8");
     let controller_path = desktop.join("identity.pk8");
     std::fs::write(&receiver_path, receiver.to_pkcs8()).unwrap();
     std::fs::write(&controller_path, controller.to_pkcs8()).unwrap();
 
+    let store_directory = scratch.0.join("protected-install/downloads");
     let release_name = "release-1.5.34";
     let (release, envelope, payload) = release(&scratch.0, release_name);
 
@@ -129,17 +130,15 @@ fn a_rollout_pushes_for_real_and_never_calls_an_unswapped_machine_healthy() {
     drop(bind);
     let host = {
         let stop = stop.clone();
-        let config = HostConfig {
-            local_id: "rollout-laptop".into(),
-            identity_file: receiver_path,
-            signaling_server: server,
-            controllers: BTreeMap::from([(
-                public_key_hex(&controller.public_key()),
-                Policy::default(),
-            )]),
-            local_port: host_port,
-        };
-        std::thread::spawn(move || neardesk_agent::serve_host(config, &stop))
+        let config_path = laptop.join("agent-host.json");
+        std::fs::write(&config_path, json!({
+            "local_id":"rollout-laptop", "identity_file":receiver_path,
+            "signaling_server":server, "local_port":host_port,
+            "controllers":{public_key_hex(&controller.public_key()):{}}
+        }).to_string()).unwrap();
+        let update_base = laptop.clone();
+        let update_store = store_directory.clone();
+        std::thread::spawn(move || neardesk_agent::run_client_host(&config_path, &update_base, &update_store, None, &stop))
     };
     std::thread::sleep(Duration::from_millis(300));
 
@@ -234,7 +233,7 @@ fn a_rollout_pushes_for_real_and_never_calls_an_unswapped_machine_healthy() {
 
     // The positive path: publish exactly the files the desktop update worker writes after a swap.
     let digest = hex::encode(Sha256::digest(payload.as_bytes()));
-    let store = laptop.join("updates");
+    let store = store_directory;
     let stored = store.join("releases").join(format!("11-{digest}"));
     std::fs::create_dir_all(&stored).unwrap();
     std::fs::write(stored.join("manifest.json"), envelope.as_bytes()).unwrap();
@@ -247,8 +246,12 @@ fn a_rollout_pushes_for_real_and_never_calls_an_unswapped_machine_healthy() {
     let runtime = laptop.join("updates-runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     std::fs::write(
-        runtime.join("runtime-4242.json"),
-        json!({"pid": 4242, "host_version": "1.5.0", "sequence": 11,
+        runtime.join(format!("runtime-{}.json", std::process::id())),
+        json!({"pid": std::process::id(),
+            "process_start": neardesk_agent::process_identity::running(std::process::id()).unwrap(),
+            "reported_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            "generation_digest": digest,
+            "host_version": "1.5.0", "sequence": 11,
             "release_version": "1.5.34", "component_version": "1.5.34", "activated_unix": 1})
         .to_string(),
     )

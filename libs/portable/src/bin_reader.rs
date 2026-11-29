@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self},
-    io::{Cursor, Read},
+    io::{self, Cursor, Read, Write},
     path::Path,
 };
 
@@ -31,23 +31,13 @@ pub(crate) struct BinaryData {
 pub(crate) struct BinaryReader {
     pub files: Vec<BinaryData>,
     pub exe: String,
-    // Paths supplied by the per-customer package. Recorded so that a file dropped
-    // from a later package -- a logo the customer removed, say -- can be deleted
-    // from an existing extraction, which the timestamp wipe no longer covers now
-    // that the packer is built once per release rather than once per customer.
-    pub package_paths: Vec<String>,
 }
 
 impl BinaryReader {
     pub fn new() -> Result<Self, String> {
         let package = read_package()?;
-        let package_paths = package.0.iter().map(|f| f.path.clone()).collect();
         let (files, exe) = merge(read_embedded()?, package);
-        Ok(Self {
-            files,
-            exe,
-            package_paths,
-        })
+        Ok(Self { files, exe })
     }
 }
 
@@ -201,54 +191,39 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
-        let cursor = Cursor::new(self.raw);
-        let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
-    }
-
-    pub fn write_to_file(&self, prefix: &Path) {
-        let p = prefix.join(&self.path);
-        if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
+    pub fn write_to_file(&self, prefix: &Path) -> io::Result<()> {
+        let destination = crate::resolve_within(prefix, &self.path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid package path"))?;
+        let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(parent)?;
+        if let Ok(mut existing) = fs::File::open(&destination) {
+            let mut digest = md5::Context::new();
+            io::copy(&mut existing, &mut digest)?;
+            if format!("{:x}", digest.compute()).as_bytes() == self.md5_code {
+                return Ok(());
             }
         }
-        if p.exists() {
-            // check md5
-            let f = fs::read(p.clone()).unwrap_or_default();
-            let digest = format!("{:x}", md5::compute(&f));
-            let md5_record = String::from_utf8_lossy(self.md5_code);
-            if digest == md5_record {
-                // same, skip this file
-                println!("skip {}", &self.path);
-                return;
-            } else {
-                println!("writing {}", p.display());
-                println!("{} -> {}", md5_record, digest)
+        // Publish only complete files, including when another wrapper is extracting.
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        let mut digest = md5::Context::new();
+        let mut decoder = brotli::Decompressor::new(Cursor::new(self.raw), BUF_SIZE);
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let size = decoder.read(&mut buffer)?;
+            if size == 0 {
+                break;
             }
+            temporary.write_all(&buffer[..size])?;
+            digest.consume(&buffer[..size]);
         }
-        let _ = fs::write(p, self.decompress());
-    }
-}
-
-impl BinaryReader {
-    #[cfg(linux)]
-    pub fn configure_permission(&self, prefix: &Path) {
-        use std::os::unix::prelude::PermissionsExt;
-
-        let exe_path = prefix.join(&self.exe);
-        if exe_path.exists() {
-            if let Ok(f) = File::open(exe_path) {
-                if let Ok(meta) = f.metadata() {
-                    let mut permissions = meta.permissions();
-                    permissions.set_mode(0o755);
-                    f.set_permissions(permissions).ok();
-                }
-            }
+        if format!("{:x}", digest.compute()).as_bytes() != self.md5_code {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Damaged package file: {}", self.path),
+            ));
         }
+        temporary.persist(destination)?;
+        Ok(())
     }
 }
 
@@ -374,20 +349,22 @@ mod tests {
     }
 
     #[test]
-    fn package_paths_are_recorded_for_the_dropped_file_sweep() {
-        let package = parse(blob(
-            &[("./custom.txt", b"cfg"), ("./data/logo.png", b"img")],
-            "./acme.exe",
-        ))
-        .unwrap();
-        let mut paths: Vec<String> = package.0.iter().map(|f| f.path.clone()).collect();
-        paths.sort();
-        assert_eq!(paths, vec!["./custom.txt", "./data/logo.png"]);
-
-        // Merging must not disturb them: the generic payload contributes none.
-        let embedded = parse(blob(&[("./librustdesk.dll", b"core")], "./rustdesk.exe")).unwrap();
-        let (files, _) = merge(embedded, package);
-        assert!(entry(&files, "./data/logo.png").is_some());
+    fn failed_extraction_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.exe");
+        fs::write(&path, b"previous").unwrap();
+        let file = BinaryData {
+            path: "app.exe".into(),
+            raw: b"damaged",
+            md5_code: &[b'0'; MD5_LENGTH],
+        };
+        assert!(file.write_to_file(dir.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"previous");
+        let escape = BinaryData {
+            path: "../escape".into(),
+            ..file
+        };
+        assert!(escape.write_to_file(dir.path()).is_err());
     }
 
     #[test]

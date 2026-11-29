@@ -52,8 +52,10 @@ pub(crate) enum Ipv6State {
     NoPrefix,
     /// A global address exists but outbound traffic goes unanswered: binding or firewall.
     Blocked,
-    /// The IPv6 stack, or its binding on every adapter, is unavailable.
+    /// The operating system reported that this addressing family is unsupported.
     OsDisabled,
+    /// The socket could not select an IPv6 source or route for the destination.
+    NoRoute,
 }
 
 /// Why a single probe attempt produced no candidate.
@@ -62,8 +64,9 @@ pub(crate) enum Ipv6State {
 /// entirely from the difference between them — from the outside, all three look like "no address".
 #[derive(Debug, Clone, Copy)]
 enum ProbeFailure {
-    /// Could not bind or route at all: the stack or its adapter binding is unavailable.
+    /// The operating system does not support this address family.
     StackUnavailable,
+    NoRoute,
     /// Bound and routed, but the chosen source address is not globally routable.
     NoGlobalPrefix,
     /// A global source address exists, but the STUN transaction went unanswered.
@@ -73,7 +76,8 @@ enum ProbeFailure {
 impl std::fmt::Display for ProbeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::StackUnavailable => "IPv6 stack or adapter binding unavailable",
+            Self::StackUnavailable => "IPv6 address family unavailable",
+            Self::NoRoute => "no usable IPv6 source or route to the destination",
             Self::NoGlobalPrefix => "no globally routable IPv6 source address",
             Self::OutboundBlocked => "outbound IPv6 UDP got no response",
         })
@@ -204,6 +208,7 @@ fn start_probe(
 fn verdict_for(error: &anyhow::Error) -> Ipv6State {
     match error.downcast_ref::<ProbeFailure>() {
         Some(ProbeFailure::StackUnavailable) => Ipv6State::OsDisabled,
+        Some(ProbeFailure::NoRoute) => Ipv6State::NoRoute,
         Some(ProbeFailure::NoGlobalPrefix) => Ipv6State::NoPrefix,
         Some(ProbeFailure::OutboundBlocked) => Ipv6State::Blocked,
         None => Ipv6State::Unverified,
@@ -347,14 +352,34 @@ async fn probe_server(server: String) -> ResultType<SocketAddr> {
     select_ok(probes).await.map(|(addr, _)| addr)
 }
 
+fn socket_failure(error: std::io::Error) -> anyhow::Error {
+    #[cfg(windows)]
+    use winapi::um::winsock2::{
+        WSAEADDRNOTAVAIL as NO_SOURCE, WSAEAFNOSUPPORT as NO_FAMILY,
+        WSAEHOSTUNREACH as NO_HOST, WSAENETUNREACH as NO_NETWORK,
+    };
+    #[cfg(unix)]
+    use hbb_common::libc::{
+        EADDRNOTAVAIL as NO_SOURCE, EAFNOSUPPORT as NO_FAMILY,
+        EHOSTUNREACH as NO_HOST, ENETUNREACH as NO_NETWORK,
+    };
+    #[cfg(any(windows, unix))]
+    match error.raw_os_error() {
+        Some(NO_FAMILY) => return ProbeFailure::StackUnavailable.into(),
+        Some(NO_SOURCE | NO_HOST | NO_NETWORK) => return ProbeFailure::NoRoute.into(),
+        _ => {}
+    }
+    error.into()
+}
+
 async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
     let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
         .await
-        .map_err(|_| ProbeFailure::StackUnavailable)?;
+        .map_err(socket_failure)?;
     socket
         .connect(server)
         .await
-        .map_err(|_| ProbeFailure::StackUnavailable)?;
+        .map_err(socket_failure)?;
     let local = socket.local_addr()?;
     if !usable_address(local) {
         return Err(ProbeFailure::NoGlobalPrefix.into());

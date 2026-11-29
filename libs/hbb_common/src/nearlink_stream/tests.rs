@@ -1,6 +1,55 @@
 use super::*;
 
 #[tokio::test]
+async fn desktop_paces_first_sends_and_repairs_across_standby_blocks() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    sender.desktop_pacing.store(true, Ordering::Relaxed);
+    let chunks = DESKTOP_PACING_BURST * 2;
+    let size = chunks * SEND_CHUNK;
+    let budget = SendBudget::new(2 * size, 2);
+    for _ in 0..2 {
+        let frame = budget.reserve(size as u32).await.frame(Bytes::from(vec![0; size]));
+        sender.handle(ToSender::Frame(frame));
+    }
+    for _ in 0..4 {
+        assert_eq!(sender.pace(), DESKTOP_PACING_BURST);
+    }
+    assert_eq!(sender.pace(), 0);
+
+    for frame in &mut sender.flight {
+        frame.last_activity = Instant::now() - RTO_CEILING * 2;
+    }
+    // The first timeout probes each block instead of duplicating both bodies.
+    assert_eq!(sender.check_rto(), 2);
+    let missing = vec![0xff; chunks.div_ceil(8)];
+    sender.on_ack(0, vec![(0, missing.clone()), (1, missing)]);
+    assert_eq!(sender.flight[0].repair.len(), chunks);
+    assert_eq!(sender.flight[1].repair.len(), chunks);
+    assert_eq!(sender.pace_large_repairs(), REPAIR_CHUNKS_PER_TICK);
+    sender.on_ack(2, vec![]);
+    assert_eq!(sender.pace_large_repairs(), 0);
+}
+
+#[tokio::test]
+async fn paced_desktop_completes_at_last_first_transmission_before_any_ack() {
+    use tokio::sync::oneshot;
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let bytes = SEND_CHUNK * (PACING_BURST + 1);
+    let budget = SendBudget::new(bytes, 1);
+    let mut frame = budget.reserve(bytes as u32).await.frame(Bytes::from(vec![0; bytes]));
+    let (sent, mut completion) = oneshot::channel();
+    frame.first_sent = Some(sent);
+    sender.handle(ToSender::Frame(frame));
+    assert_eq!(sender.pace(), PACING_BURST);
+    assert!(matches!(completion.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    assert_eq!(sender.pace(), 1);
+    assert!(completion.try_recv().is_ok());
+    assert_eq!(sender.flight.len(), 1, "transport still owns the unacknowledged bytes");
+}
+
+#[tokio::test]
 async fn moving_frames_to_flight_keeps_budget_until_acknowledged() {
     use futures::FutureExt;
     let (link, _peer) = loopback_link();
@@ -448,4 +497,242 @@ async fn bulk_transfer_benchmark_100mb() {
             b.metrics().rejected
         );
     }
+}
+
+#[test]
+fn an_in_flight_tail_needs_no_repair_until_a_later_frame_or_refresh() {
+    fn holes(packet: Vec<u8>) -> Vec<(u32, Vec<u8>)> {
+        match Segment::parse(&packet) {
+            Some(Segment::Ack { cum: 0, entries }) => entries,
+            _ => panic!("expected a cumulative ACK for frame zero"),
+        }
+    }
+
+    let mut r = Reassembler::new();
+    assert!(!r.feed(0, 0, 12, vec![0]).gap);
+    assert!(!r.feed(0, 1, 12, vec![1]).gap);
+    assert!(holes(r.ack_packet(AckReason::Arrival)).is_empty());
+    assert!(r.feed(0, 4, 12, vec![4]).gap);
+    // Only chunks two and three have been overtaken. The second byte still exists on the wire.
+    assert_eq!(holes(r.ack_packet(AckReason::Arrival)), vec![(0, vec![0x30, 0])]);
+    assert_eq!(holes(r.ack_packet(AckReason::Refresh)), vec![(0, vec![0x37, 0xf0])]);
+    // A later message proves that the sender has already transmitted the first one's tail.
+    assert!(r.feed(1, 0, 8, vec![0]).gap);
+    assert_eq!(holes(r.ack_packet(AckReason::Arrival)), vec![(0, vec![0x37, 0xf0])]);
+    r.feed(1, 2, 8, vec![2]);
+    assert_eq!(holes(r.ack_packet(AckReason::Arrival)), vec![(0, vec![0x37, 0xf0]), (1, vec![0x40])]);
+    for i in 0..12 {
+        r.feed(0, i, 12, vec![i as u8]);
+    }
+    assert_eq!(r.next_delivered().unwrap().as_ref(), &(0..12).collect::<Vec<u8>>()[..]);
+    assert!(matches!(Segment::parse(&r.ack_packet(AckReason::Refresh)),
+        Some(Segment::Ack { cum: 1, entries }) if entries == vec![(1, vec![0x5f])]));
+}
+
+#[test]
+fn large_video_repair_maps_fit_one_link_packet_and_prioritize_earlier_frames() {
+    let mut r = Reassembler::new();
+    let chunks = 1024; // A little over one MiB per encoded frame.
+    for frame in 0..12 {
+        r.feed(frame, 1, chunks, vec![1]);
+    }
+    let packet = r.ack_packet(AckReason::Refresh);
+    assert!(packet.len() <= SEND_CHUNK);
+    let Some(Segment::Ack { cum: 0, entries }) = Segment::parse(&packet) else {
+        panic!("expected a repair ACK");
+    };
+    assert_eq!(entries.len(), (SEND_CHUNK - 7) / (6 + 128));
+    for (id, (frame, bitmap)) in entries.iter().enumerate() {
+        assert_eq!(*frame, id as u32);
+        assert_eq!(bitmap.len(), 128);
+        assert_eq!(bitmap[0], 0xbf);
+    }
+    // Advancing the cumulative ACK makes room to report the previously deferred frames.
+    for i in 0..chunks {
+        r.feed(0, i, chunks, vec![0]);
+    }
+    assert!(matches!(Segment::parse(&r.ack_packet(AckReason::Refresh)),
+        Some(Segment::Ack { cum: 1, entries: next }) if next.last().unwrap().0 == entries.len() as u32));
+}
+
+#[test]
+fn a_wholly_missing_head_is_refreshed_without_nacking_brief_reordering() {
+    let mut r = Reassembler::new();
+    fn requests_head(r: &Reassembler, reason: AckReason) -> bool {
+        let Some(Segment::Ack { cum, entries }) = Segment::parse(&r.ack_packet(reason)) else {
+            panic!("expected ACK");
+        };
+        entries.iter().any(|(id, bitmap)| *id == cum && bitmap == &[0xff])
+    }
+
+    assert!(!r.in_progress());
+    r.feed(1, 0, 4, vec![10]);
+    r.feed(1, 0, 4, vec![10]);
+    assert!(r.in_progress());
+    assert!(!requests_head(&r, AckReason::Arrival));
+    assert!(requests_head(&r, AckReason::Refresh));
+    r.feed(1, 1, 4, vec![11]);
+    assert!(!requests_head(&r, AckReason::Arrival));
+    assert!(r.feed(2, 0, 1, vec![20]).gap);
+    assert!(requests_head(&r, AckReason::Arrival));
+
+    r.feed(0, 0, 1, vec![0]);
+    assert_eq!(&r.next_delivered().unwrap()[..], &[0]);
+    assert!(!requests_head(&r, AckReason::Refresh));
+    r.feed(1, 2, 4, vec![12]);
+    r.feed(1, 3, 4, vec![13]);
+    assert_eq!(&r.next_delivered().unwrap()[..], &[10, 11, 12, 13]);
+    assert_eq!(&r.next_delivered().unwrap()[..], &[20]);
+    assert!(!r.in_progress());
+    assert!(!requests_head(&r, AckReason::Refresh));
+}
+
+#[tokio::test]
+async fn a_missing_head_request_resends_at_most_the_first_eight_sent_chunks() {
+    for chunks in [1, 5, 12, 72] {
+        let (link, peer) = loopback_link();
+        let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+        let size = chunks * SEND_CHUNK;
+        let budget = SendBudget::new(size, 1);
+        let frame = budget.reserve(size as u32).await.frame(Bytes::from(vec![0; size]));
+        sender.handle(ToSender::Frame(frame));
+        assert_eq!(sender.pace(), chunks);
+        for _ in 0..chunks {
+            peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+        }
+
+        let sent = sender.link.metrics().sent;
+        sender.on_ack(0, vec![(0, vec![0xff])]);
+        let repaired = chunks.min(8);
+        assert_eq!(sender.link.metrics().sent - sent, repaired as u64);
+        for idx in 0..repaired {
+            let packet = peer.recv(Duration::from_secs(1)).unwrap().unwrap();
+            assert!(matches!(Segment::parse(&packet), Some(Segment::Data { frame: 0, idx: i, .. }) if i == idx as u16));
+        }
+        assert_eq!(sender.unacked, size);
+    }
+}
+
+#[tokio::test]
+async fn a_single_packet_probe_uses_clean_acks_and_preserves_bulk_recovery() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let budget = SendBudget::new(2 * SEND_CHUNK, 2);
+    let pool = &budget;
+    let queue = |size| async move {
+        pool.reserve(size as u32).await.frame(Bytes::from(vec![0; size]))
+    };
+    sender.handle(ToSender::Frame(queue(32).await));
+    assert_eq!(sender.pace(), 1);
+    sender.flight.front_mut().unwrap().last_activity = Instant::now() - Duration::from_millis(20);
+    sender.on_ack(1, Vec::new());
+
+    sender.handle(ToSender::Frame(queue(32).await));
+    assert_eq!(sender.pace(), 1);
+    let rto = sender.rto;
+    assert!(rto < Duration::from_millis(200));
+    let cwnd = sender.cwnd;
+    sender.flight.front_mut().unwrap().last_activity = Instant::now() - Duration::from_millis(50);
+    assert_eq!(sender.check_rto(), 1);
+    assert_eq!(sender.check_rto(), 0);
+    assert_eq!((sender.rto, sender.cwnd, sender.unacked), (rto, cwnd, 32));
+    sender.on_ack(2, Vec::new());
+
+    sender.handle(ToSender::Frame(queue(2 * SEND_CHUNK).await));
+    assert_eq!(sender.pace(), 2);
+    sender.flight.front_mut().unwrap().last_activity = Instant::now() - Duration::from_millis(50);
+    assert_eq!(sender.check_rto(), 0);
+    sender.flight.front_mut().unwrap().last_activity = Instant::now() - rto - Duration::from_millis(1);
+    assert_eq!(sender.check_rto(), 2);
+}
+
+#[tokio::test]
+async fn a_small_receipt_recovers_when_its_first_probe_is_lost() {
+    let (link, peer) = loopback_link();
+    let mut stream = NearlinkStream::open(link).unwrap();
+    stream.set_raw();
+    let mut received = Reassembler::new();
+
+    async fn receive(
+        stream: &mut NearlinkStream,
+        peer: &nearlink_engine::Link,
+        received: &mut Reassembler,
+        message: &'static [u8],
+        drop_copies: usize,
+    ) -> Duration {
+        stream.send_bytes(Bytes::from_static(message)).await.unwrap();
+        let started = Instant::now();
+        for copy in 0..=drop_copies {
+            let packet = peer.recv(Duration::from_secs(3)).unwrap().expect("receipt arrived");
+            let Some(Segment::Data { frame, idx: 0, count: 1, payload }) = Segment::parse(&packet) else {
+                panic!("expected a one-datagram receipt");
+            };
+            assert_eq!(frame, received.next_id);
+            assert_eq!(payload, message);
+            if copy == drop_copies {
+                assert!(received.feed(frame, 0, 1, payload.to_vec()).completed);
+                if drop_copies == 0 {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                peer.send(&received.ack_packet(AckReason::Arrival)).unwrap();
+            }
+        }
+        started.elapsed()
+    }
+
+    receive(&mut stream, &peer, &mut received, b"sample", 0).await;
+    let elapsed = receive(&mut stream, &peer, &mut received, b"receipt", 2).await;
+    assert!(elapsed < Duration::from_millis(750), "two losses stalled the receipt for {:?}", elapsed);
+}
+
+#[tokio::test]
+async fn a_large_repair_shares_one_tick_budget_and_stops_on_ack() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let chunks = LARGE_FRAME_CHUNKS + 8;
+    let size = usize::from(chunks) * SEND_CHUNK;
+    let budget = SendBudget::new(size * 2, 2);
+    for _ in 0..2 {
+        let frame = budget.reserve(size as u32).await.frame(Bytes::from(vec![0; size]));
+        sender.handle(ToSender::Frame(frame));
+    }
+    assert_eq!(sender.pace(), usize::from(chunks) * 2);
+    let bitmap = vec![0xff; usize::from(chunks).div_ceil(8)];
+    sender.on_ack(0, vec![(0, bitmap.clone()), (1, bitmap.clone())]);
+    assert_eq!(sender.pace_large_repairs(), REPAIR_CHUNKS_PER_TICK);
+    assert_eq!(sender.flight[0].repair.front().copied(), Some(REPAIR_CHUNKS_PER_TICK as u16));
+    assert_eq!(sender.flight[1].repair.len(), usize::from(chunks));
+    sender.flight[0].last_bitmap_retx = Instant::now() - RETRANSMIT_MIN_INTERVAL;
+    sender.on_ack(0, vec![(0, bitmap)]);
+    assert_eq!(sender.flight[0].repair.len(), usize::from(chunks) - REPAIR_CHUNKS_PER_TICK);
+    sender.on_ack(2, Vec::new());
+    assert_eq!(sender.pace_large_repairs(), 0);
+    assert_eq!(sender.unacked, 0);
+}
+
+#[tokio::test]
+async fn a_large_frame_recovers_when_the_peer_only_sends_cumulative_acks() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    let chunks = LARGE_FRAME_CHUNKS + 1;
+    let size = usize::from(chunks) * SEND_CHUNK;
+    let budget = SendBudget::new(size, 1);
+    let frame = budget.reserve(size as u32).await.frame(Bytes::from(vec![0; size]));
+    sender.handle(ToSender::Frame(frame));
+    assert_eq!(sender.pace(), usize::from(chunks));
+    sender.flight[0].last_activity = Instant::now() - RTO_CEILING * 2;
+    assert_eq!(sender.check_rto(), 1);
+    assert!(sender.flight[0].repair.is_empty());
+    sender.flight[0].last_activity = Instant::now() - RTO_CEILING * 2;
+    assert_eq!(sender.check_rto(), 0);
+    assert!(sender.flight[0].repair.iter().copied().eq(0..chunks));
+    let mut retried = 0;
+    while !sender.flight[0].repair.is_empty() {
+        let sent = sender.pace_large_repairs();
+        assert!((1..=REPAIR_CHUNKS_PER_TICK).contains(&sent));
+        retried += sent;
+    }
+    assert_eq!(retried, usize::from(chunks));
+    sender.on_ack(1, Vec::new());
+    assert_eq!(sender.unacked, 0);
 }

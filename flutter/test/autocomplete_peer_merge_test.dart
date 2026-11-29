@@ -57,14 +57,28 @@ void main() {
   test('online callbacks update autocomplete-only peers', () {
     final peers = mergeAutocompletePeers(restRecentPeerIds: ['112233445']);
 
-    final changed = updateAutocompletePeerOnlineStates(
-      peers,
-      onlines: {'112233445'},
-      offlines: {},
-    );
+    final changed = PeerOnlineUpdate.fromEvent({
+      'onlines': '112233445',
+      'offlines': '',
+    }).applyTo(peers);
 
     expect(changed, isTrue);
     expect(peers.single.online, isTrue);
+  });
+
+  test('partial presence updates preserve other peers and report real changes', () {
+    final peers = [
+      _peer(id: 'a', online: true),
+      _peer(id: 'b'),
+      _peer(id: 'b'),
+      _peer(id: 'c', online: true),
+      _peer(id: '', online: true),
+    ];
+    final update = PeerOnlineUpdate.fromEvent({'onlines': 'b,b,', 'offlines': 'a'});
+    expect(update.applyTo(peers), isTrue);
+    expect(peers.map((p) => p.online), [false, true, true, true, true]);
+    expect(update.applyTo(peers), isFalse);
+    expect(PeerOnlineUpdate.fromEvent({}).applyTo(peers), isFalse);
   });
 
   test('online query ids are deduplicated and limited', () {

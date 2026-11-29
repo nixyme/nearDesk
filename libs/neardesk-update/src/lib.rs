@@ -4,6 +4,25 @@
 //! admission and the decision whether a component can be activated without a process restart.
 //! In particular, a publisher cannot grant hot-loading capability by putting a flag in JSON.
 
+/// Windows ERROR_IO_PENDING. A verified install request is queued for the recovery task.
+pub const INSTALL_UPDATE_PENDING: i32 = 997;
+
+/// An installer could not acquire its leases before admitting a request.
+#[derive(Debug)]
+pub struct InstallUpdateBusy(pub &'static str);
+
+impl InstallUpdateBusy {
+    pub const EXIT_CODE: i32 = 170; // Windows ERROR_BUSY
+}
+
+impl std::fmt::Display for InstallUpdateBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Another installation or download is in progress. Please try again shortly. ({})", self.0)
+    }
+}
+
+impl std::error::Error for InstallUpdateBusy {}
+
 mod activity;
 mod disk;
 mod host;
@@ -11,21 +30,27 @@ mod local_source;
 mod manifest;
 mod managed;
 mod plugin;
+mod plugin_bundle;
 mod poll;
 mod push;
+mod ipc_push;
 mod store;
 
 pub use activity::{ActivityGate, ActivityGuard, QuiescenceGuard};
 pub use disk::{atomic_write, checked_path, Lease};
 pub use host::{HostInstallation, HostPhase};
 pub use local_source::DirectorySource;
+#[cfg(windows)]
+pub use managed::start_recovery_task;
 pub use managed::{HostHealthChallenge, HostHealthReceipt, HostRequest, ManagedHost};
 pub use manifest::{
     sha256, Component, ComponentKind, FileEntry, Manifest, VerifiedRelease, MAX_MANIFEST_BYTES,
 };
 pub use plugin::{EncoderInput, EncoderPolicy, HotGeneration, HotSlot};
+pub use plugin_bundle::{export_active_plugins, MAX_PLUGIN_OBJECT_BYTES};
 pub use poll::PollPermit;
 pub use push::{mark_arrived, Arrival};
+pub use ipc_push::{append_object_block, receive_ipc_push, IpcPush, IPC_PUSH_BLOCK};
 pub use store::{Activation, Store};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

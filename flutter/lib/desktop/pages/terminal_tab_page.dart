@@ -17,6 +17,8 @@ import 'package:get/get.dart';
 
 import '../../models/platform_model.dart';
 import 'terminal_page.dart';
+import 'terminal_profile_dialog.dart';
+import '../../models/terminal_launch_profile.dart';
 import 'terminal_connection_manager.dart';
 import '../widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../widgets/popup_menu.dart';
@@ -78,6 +80,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     tabController.add(_createTerminalTab(
       peerId: params['id'],
       terminalId: terminalId,
+      launchProfile: params['openWsl'] == true ? const TerminalLaunchProfile.wsl(contactFallback: true) : null,
       password: params['password'],
       isSharedPassword: params['isSharedPassword'],
       forceRelay: params['forceRelay'],
@@ -92,6 +95,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     bool? isSharedPassword,
     bool? forceRelay,
     String? connToken,
+    TerminalLaunchProfile? launchProfile,
   }) {
     final tabKey = '${peerId}_$terminalId';
     final alias = bind.mainGetPeerOptionSync(id: peerId, key: 'alias');
@@ -104,7 +108,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     );
     return TabInfo(
       key: tabKey,
-      label: tabLabel,
+      label: launchProfile == null ? tabLabel : '$tabLabel · ${launchProfile.label}',
       selectedIcon: selectedIcon,
       unselectedIcon: unselectedIcon,
       onTabCloseButton: () => _closeTab(tabKey),
@@ -112,6 +116,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
         key: ValueKey(tabKey),
         id: peerId,
         terminalId: terminalId,
+        launchProfile: launchProfile,
         tabKey: tabKey,
         password: password,
         isSharedPassword: isSharedPassword,
@@ -504,7 +509,9 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
       print(
           "[Remote Terminal] call ${call.method} with args ${call.arguments} from window $fromWindowId");
-      if (call.method == kWindowEventNewTerminal) {
+      if (call.method == 'open-wsl-tab' && fromWindowId == 0) {
+        _addNewTerminal(call.arguments as String, launchProfile: const TerminalLaunchProfile.wsl(contactFallback: true));
+      } else if (call.method == kWindowEventNewTerminal) {
         final args = jsonDecode(call.arguments);
         final id = args['id'];
         windowOnTop(windowId());
@@ -695,7 +702,8 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     return false;
   }
 
-  void _addNewTerminal(String peerId, {int? terminalId}) {
+  void _addNewTerminal(String peerId,
+      {int? terminalId, TerminalLaunchProfile? launchProfile}) {
     // Find first tab for this peer to get connection parameters
     final firstTab = tabController.state.value.tabs.firstWhere(
       (tab) {
@@ -712,6 +720,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       tabController.add(_createTerminalTab(
         peerId: peerId,
         terminalId: newTerminalId,
+        launchProfile: launchProfile,
         password: page.password,
         isSharedPassword: page.isSharedPassword,
         forceRelay: page.forceRelay,
@@ -736,7 +745,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
           controller: tabController,
           onWindowCloseButton: handleWindowCloseButton,
           tail: _buildAddButton(),
-          selectedBorderColor: MyTheme.accent,
+          selectedBorderColor: Theme.of(context).colorScheme.primary,
           labelGetter: DesktopTab.tablabelGetter,
           tabMenuBuilder: (key) {
             final parsed = _parseTabKey(key);
@@ -780,14 +789,60 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   }
 
   Widget _buildAddButton() {
-    return ActionIcon(
-      message: 'New tab',
-      icon: IconFont.add,
-      onTap: () {
-        _addNewTerminalForCurrentPeer();
-      },
-      isClose: false,
-    );
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      ActionIcon(
+        message: 'New tab',
+        icon: IconFont.add,
+        onTap: () => _addNewTerminalForCurrentPeer(),
+        isClose: false,
+      ),
+      ActionIcon(
+        key: const ValueKey('terminal-select-environment'),
+        message: '选择终端环境（Windows SSH / WSL）',
+        icon: Icons.expand_more_rounded,
+        onTap: _selectTerminalEnvironment,
+        isClose: false,
+      ),
+    ]);
+  }
+
+  Future<void> _selectTerminalEnvironment() async {
+    final parsed = _parseTabKey(tabController.state.value.selectedTabInfo.key);
+    if (parsed == null) return;
+    final (peerId, _) = parsed;
+    final ffi = TerminalConnectionManager.getExistingConnection(peerId);
+    try {
+      if (ffi == null || ffi.closed) {
+        throw StateError('请先连接对方终端');
+      }
+      final supported = await bind.sessionGetCommon(
+        sessionId: ffi.sessionId,
+        key: 'terminal-profiles-supported',
+        param: '',
+      ).timeout(const Duration(seconds: 5));
+      if (!mounted) return;
+      if (supported != 'true') {
+        throw StateError('请等待终端连接完成，并确认对方为 Windows 且已升级 $appDisplayName。');
+      }
+      final profile = await showTerminalProfileDialog(context);
+      if (!mounted || profile == null) return;
+      // A dialog may outlive a tab switch or closure; keep the original target.
+      if (!TerminalConnectionManager.hasConnection(peerId) ||
+          !tabController.state.value.tabs.any(
+              (tab) => _parseTabKey(tab.key)?.$1 == peerId)) return;
+      _addNewTerminal(peerId, launchProfile: profile);
+    } catch (error) {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('无法新建终端'),
+          content: Text(error.toString()),
+          actions: [TextButton(onPressed: () => Navigator.pop(context),
+              child: const Text('确定'))],
+        ),
+      );
+    }
   }
 
   Future<bool> handleWindowCloseButton() async {

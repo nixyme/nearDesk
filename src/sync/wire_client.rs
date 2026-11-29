@@ -1,149 +1,386 @@
-//! The live-network half of the sync peer (task 20 S2).
-//!
-//! io_loop routes sync-id traffic here: the index exchange is complete end to end
-//! (request over FileAction, answer over FileResponse, converted back to a
-//! [`FolderIndex`]); block streaming over file-transfer jobs is the remaining piece and
-//! [`WireSyncPeer::read_block`] says so honestly until it lands.
+//! Session-owned routing for index and block replies. The synchronous SyncPeer API
+//! must run on a dedicated thread (or spawn_blocking), never an async I/O worker.
+#[path = "replies.rs"]
+mod replies;
+use replies::{Kind, Pending, Replies, Requests};
+use base::message_proto::{FileAction, Message, SyncBlock as WireBlock, SyncIndex as WireIndex};
+use hbb_common::{anyhow::anyhow, bail, ResultType};
+use std::time::{Duration, Instant};
+use std::sync::Arc;
+use super::progress::TransferProgress;
+use super::{scan::FolderIndex, session::SyncPeer, workspace::{Mutation, WorkspacePeer, STAGE_WINDOW}};
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock};
+const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(120);
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-use base::message_proto::{FileAction, Message, SyncIndex as WireIndex};
-use hbb_common::{bail, log, tokio, ResultType};
-use lazy_static::lazy_static;
+enum Reply { Index(WireIndex), Block(WireBlock), Mutation(base::message_proto::SyncMutationReply) }
 
-use super::scan::FolderIndex;
-use super::session::SyncPeer;
-
-/// Sync traffic never shares ids with UI file-transfer jobs: a dedicated high range
-/// keeps io_loop's job-table lookups from ever colliding with ours.
-const SYNC_ID_BASE: i32 = 9_000_000;
-
-fn next_id() -> i32 {
-    static SEQ: AtomicI32 = AtomicI32::new(0);
-    SYNC_ID_BASE + SEQ.fetch_add(1, Ordering::SeqCst)
+/// Owned by one live connection round. Dropping it immediately cancels every waiter.
+/// A WireSyncPeer holds only a weak request handle and cannot extend the connection's life.
+pub struct SessionReplies { replies: Replies<Reply> }
+impl SessionReplies {
+    pub fn new() -> Self { Self { replies: Replies::new() } }
+    pub fn peer(&self, progress: Arc<TransferProgress>, sink: Box<dyn Fn(Message) + Send + Sync>) -> WireSyncPeer {
+        WireSyncPeer { pair_agreement: false, progress, sink, requests: self.replies.requests(), index_timeout: INDEX_TIMEOUT, block_timeout: BLOCK_TIMEOUT }
+    }
+    pub fn route_mutation(&self, reply: base::message_proto::SyncMutationReply) -> bool {
+        self.replies.deliver(reply.id, Kind::Mutation, Reply::Mutation(reply))
+    }
+    pub fn route_index(&self, index: WireIndex) -> bool {
+        self.replies.deliver(index.id, Kind::Index, Reply::Index(index))
+    }
+    pub fn route_block(&self, block: WireBlock) -> bool {
+        self.replies.deliver(block.id, Kind::Block, Reply::Block(block))
+    }
 }
+impl Default for SessionReplies { fn default() -> Self { Self::new() } }
+pub fn is_sync_id(id: i32) -> bool { replies::is_sync_id(id) }
 
-pub fn is_sync_id(id: i32) -> bool {
-    (SYNC_ID_BASE..SYNC_ID_BASE + 1_000_000).contains(&id)
+pub struct WireSyncPeer {
+    pair_agreement: bool,
+    progress: Arc<TransferProgress>,
+    sink: Box<dyn Fn(Message) + Send + Sync>,
+    requests: Requests<Reply>,
+    index_timeout: Duration,
+    block_timeout: Duration,
 }
+impl WireSyncPeer {
+    fn request(&self, kind: Kind, action: impl FnOnce(i32) -> FileAction) -> ResultType<Pending<Reply>> {
+        let pending = self.requests.register(kind).map_err(|e| anyhow!(e))?;
+        let mut message = Message::new();
+        message.set_file_action(action(pending.id()));
+        (self.sink)(message);
+        Ok(pending)
+    }
 
-type Inbox = tokio::sync::mpsc::UnboundedSender<WireIndex>;
+    fn request_mutation(&self, command: &Mutation, data: &[u8]) -> ResultType<Pending<Reply>> {
+        self.request_json(serde_json::to_string(command)?, data)
+    }
 
-lazy_static! {
-    static ref PENDING: Mutex<HashMap<i32, Inbox>> = Mutex::new(HashMap::new());
-}
+    fn request_json(&self, command: String, data: &[u8]) -> ResultType<Pending<Reply>> {
+        self.request(Kind::Mutation, |id| {
+            let mut req = base::message_proto::SyncMutationRequest::new();
+            req.id = id; req.command = command; req.data = data.to_vec().into();
+            let mut action = FileAction::new(); action.set_sync_mutation_request(req); action
+        })
+    }
 
-/// The sender half io_loop needs to push answered indexes in. Returns false when nobody
-/// is waiting (a stray or very late answer — dropped with a log line, never a panic).
-pub fn route_index(index: WireIndex) -> bool {
-    let inbox = PENDING.lock().unwrap().remove(&index.id);
-    match inbox {
-        Some(tx) => tx.send(index).is_ok(),
-        None => {
-            log::warn!("sync index for unknown id {} dropped", index.id);
-            false
+    #[cfg(windows)]
+    pub(crate) fn host_update_request(&mut self, command: serde_json::Value, data: &[u8]) -> ResultType<Vec<u8>> {
+        use crate::auto_update::contact_source;
+        let json = serde_json::to_string(&command)?;
+        if contact_source::command(&json).is_none() || data.len() > contact_source::data_limit(&command) {
+            bail!("invalid contact update request");
+        }
+        let manifest = command["op"] == "host_update_manifest_v1";
+        let reply = Self::mutation_reply(self.request_json(json, data)?, self.block_timeout)?;
+        let limit = if manifest { neardesk_update::MAX_MANIFEST_BYTES as usize } else { contact_source::BLOCK_SIZE };
+        if reply.data.len() > limit {
+            bail!("oversized contact update response");
+        }
+        Ok(reply.data.to_vec())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn host_update_manifest(&mut self) -> ResultType<Vec<u8>> {
+        self.host_update_request(serde_json::json!({"op":"host_update_manifest_v1"}), &[])
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn host_update_object(&mut self, release: &str, object: &str, offset: u64) -> ResultType<Vec<u8>> {
+        self.host_update_request(serde_json::json!({
+            "op":"host_update_object_v1", "release":release, "object":object, "offset":offset
+        }), &[])
+    }
+
+    fn request_block(&self, root: &str, path: &str, block_id: usize) -> ResultType<Pending<Reply>> {
+        let block_id = u32::try_from(block_id).map_err(|_| anyhow!("sync block id exceeds u32"))?;
+        self.request(Kind::Block, |id| {
+            let mut req = base::message_proto::SyncBlockRequest::new();
+            req.id = id; req.root = root.to_owned(); req.path = path.to_owned(); req.block_id = block_id;
+            let mut action = FileAction::new(); action.set_sync_block_request(req); action
+        })
+    }
+
+    fn mutation_reply(pending: Pending<Reply>, timeout: Duration) -> ResultType<base::message_proto::SyncMutationReply> {
+        match pending.wait(timeout).map_err(|e| anyhow!(e))? {
+            Reply::Mutation(reply) if reply.error.is_empty() => Ok(reply),
+            Reply::Mutation(reply) => bail!("peer sync operation failed: {}",reply.error),
+            _ => bail!("unexpected sync mutation reply"),
+        }
+    }
+
+    fn block_reply(&self, pending: Pending<Reply>, timeout: Duration) -> ResultType<Vec<u8>> {
+        match pending.wait(timeout).map_err(|e| anyhow!(e))? {
+            Reply::Block(block) if !block.error.is_empty() => bail!("peer sync block read failed: {}", block.error),
+            Reply::Block(block) if block.data.len() > super::BLOCK_SIZE => bail!("sync block exceeds the block size"),
+            Reply::Block(block) => {
+                self.progress.download(block.data.len());
+                Ok(block.data.to_vec())
+            }
+            _ => bail!("unexpected sync block reply"),
         }
     }
 }
-
-/// The live peer: sends FileActions over the session's message sink and waits for the
-/// routed answers. `peer` is the post-box the client session owns (`Data::SyncSink`-style
-/// injection keeps this testable without a socket).
-pub struct WireSyncPeer {
-    pub sink: Box<dyn Fn(Message) + Send + Sync>,
-}
-
-impl WireSyncPeer {
-    pub fn new(sink: Box<dyn Fn(Message) + Send + Sync>) -> Self {
-        Self { sink }
+impl WorkspacePeer for WireSyncPeer {
+    fn transfer_progress(&self) -> Option<&TransferProgress> { Some(&self.progress) }
+    fn connected(&self) -> bool { self.requests.is_open() }
+    fn supports_pair_agreement(&self) -> bool { self.pair_agreement }
+    fn has_pair_agreement(&mut self, query: &Mutation) -> ResultType<bool> {
+        let response = Self::mutation_reply(self.request_mutation(query, &[])?, self.index_timeout)?;
+        match response.data.as_ref() {
+            [1] => Ok(true),
+            [0] => Ok(false),
+            _ => bail!("invalid sync agreement response"),
+        }
     }
 
-    fn send_file_action(&self, action: FileAction) {
-        let mut msg = Message::new();
-        msg.set_file_action(action);
-        (self.sink)(msg);
+    fn begin_folder_index<'a>(
+        &'a mut self,
+        root: &'a str,
+    ) -> ResultType<Box<dyn FnOnce() -> ResultType<FolderIndex> + 'a>> {
+        let deadline = Instant::now() + self.index_timeout;
+        let pending = self.request(Kind::Index, |id| {
+            let mut req = base::message_proto::SyncIndexRequest::new();
+            req.id = id;
+            req.path = root.to_owned();
+            req.accepts_unreadable_paths = true;
+            let mut action = FileAction::new();
+            action.set_sync_index_request(req);
+            action
+        })?;
+        Ok(Box::new(move || {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            match pending.wait(timeout).map_err(|e| anyhow!(e))? {
+                Reply::Index(index) => super::wire::from_wire(&index),
+                _ => bail!("unexpected sync index reply"),
+            }
+        }))
     }
-}
 
-impl SyncPeer for WireSyncPeer {
-    fn folder_index(&mut self, remote_root: &str) -> ResultType<FolderIndex> {
-        let id = next_id();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        PENDING.lock().unwrap().insert(id, tx);
-        let mut action = FileAction::new();
-        let mut req = base::message_proto::SyncIndexRequest::new();
-        req.id = id;
-        req.path = remote_root.to_string();
-        action.set_sync_index_request(req);
-        self.send_file_action(action);
+    fn mutate(&mut self, command: &Mutation, data: &[u8]) -> ResultType<()> {
+        let timeout = if matches!(command, Mutation::ArchiveVault { .. } | Mutation::Commit { .. } | Mutation::ProtectedDelete { .. } | Mutation::PairAgreement { .. }) { self.index_timeout } else { MUTATION_TIMEOUT };
+        Self::mutation_reply(self.request_mutation(command, data)?, timeout).map(drop)
+    }
 
-        // The session round-trip is seconds-scale (a first scan of a big folder walks
-        // the disk); block on a dedicated thread so SyncPeer's sync signature holds
-        // inside the async client without deadlocking the runtime.
-        let answered = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let idx = rx.blocking_recv();
-            let _ = answered.0.send(idx);
-            PENDING.lock().unwrap().remove(&id);
-        });
-        // A missing answer in ten minutes is a dead session, not a slow folder.
-        match answered
-            .1
-            .recv_timeout(std::time::Duration::from_secs(600))
-        {
-            Ok(Some(wire)) => super::wire::from_wire(&wire),
-            Ok(None) => bail!("session closed before the sync index arrived"),
-            Err(_) => {
-                PENDING.lock().unwrap().remove(&id);
-                bail!("timed out waiting for the sync index of {remote_root}")
+    fn try_lease(
+        &mut self,
+        key: &str,
+        holder: &str,
+        ttl: Duration,
+        release: bool,
+    ) -> ResultType<bool> {
+        let command = Mutation::SyncPairLease {
+            key: key.to_owned(),
+            holder: holder.to_owned(),
+            ttl_ms: ttl.as_millis() as u64,
+            release,
+        };
+        let reply = Self::mutation_reply(self.request_mutation(&command, &[])?, MUTATION_TIMEOUT)?;
+        if reply.data.len() > 1024 {
+            bail!("oversized sync lease response");
+        }
+        let value: serde_json::Value = serde_json::from_slice(&reply.data)?;
+        Ok(value
+            .get("granted")
+            .and_then(|item| item.as_bool())
+            .unwrap_or(false))
+    }
+
+    fn witnesses(&mut self, command: &Mutation) -> ResultType<Vec<Option<super::protection::Tombstone>>> {
+        let reply = Self::mutation_reply(self.request_mutation(command, &[])?, self.index_timeout)?;
+        if reply.data.len() > 8 * 1024 * 1024 { bail!("oversized sync evidence response"); }
+        Ok(serde_json::from_slice(&reply.data)?)
+    }
+
+    fn probe_block_reuse(&mut self) -> ResultType<bool> {
+        let reply = Self::mutation_reply(self.request_mutation(&Mutation::Probe, &[])?, MUTATION_TIMEOUT)?;
+        self.pair_agreement = reply.data.as_ref() == super::pair_agreement::CAPABILITY;
+        Ok(reply.block_reuse_v1)
+    }
+
+    fn delta_reply(&mut self, command: &Mutation) -> ResultType<Vec<u8>> {
+        let (timeout, max) = match command {
+            Mutation::PairHistory { .. } => (self.index_timeout, 8 * 1024 * 1024),
+            Mutation::ChunkSignatures { size, .. } => (self.index_timeout, super::chunks::signature_limit(*size)),
+            Mutation::CopyBlocks { copies, .. } => (self.block_timeout, copies.len()),
+            _ => bail!("unexpected sync delta request"),
+        };
+        let reply = Self::mutation_reply(self.request_mutation(command, &[])?, timeout)?;
+        if !reply.block_reuse_v1 || reply.data.len() > max {
+            bail!("invalid sync delta response");
+        }
+        Ok(reply.data.to_vec())
+    }
+
+    fn read_stage_blocks(&mut self, root: &str, path: &str, blocks: &[usize]) -> ResultType<Vec<Vec<u8>>> {
+        if blocks.len() > STAGE_WINDOW { bail!("too many sync blocks in flight"); }
+        let deadline = Instant::now() + self.block_timeout;
+        let pending = blocks.iter().map(|&id| self.request_block(root, path, id)).collect::<ResultType<Vec<_>>>()?;
+        pending.into_iter().map(|p| self.block_reply(p, deadline.saturating_duration_since(Instant::now()))).collect()
+    }
+
+    fn write_stage_blocks(&mut self, writes: &[(Mutation, Vec<u8>)]) -> ResultType<()> {
+        if writes.len() > STAGE_WINDOW || writes.iter().any(|(command, _)| !matches!(command, Mutation::Write { .. })) {
+            bail!("only a bounded window of partial file writes may be queued");
+        }
+        let deadline = Instant::now() + MUTATION_TIMEOUT;
+        let mut pending = Vec::with_capacity(writes.len());
+        let mut result = Ok(());
+        for (command, data) in writes {
+            match self.request_mutation(command, data) {
+                Ok(p) => pending.push((p, data.len())),
+                Err(error) => { result = Err(error); break; }
             }
         }
+        // Drain all submitted writes before returning, even after an error. Only the
+        // caller can publish a file, after every acknowledgement and content hash.
+        for (p, bytes) in pending {
+            let reply = Self::mutation_reply(p, deadline.saturating_duration_since(Instant::now())).map(drop);
+            if reply.is_ok() { self.progress.upload(bytes); }
+            if result.is_ok() { result = reply; }
+        }
+        result
     }
-
-    fn read_block(
-        &mut self,
-        _remote_root: &str,
-        _path: &str,
-        _block_id: usize,
-    ) -> ResultType<Vec<u8>> {
-        // Block streaming rides the file-transfer job machinery (send / digest /
-        // send_confirm tail-pull) — wired in the next S2 increment; until then sync
-        // rounds against a live peer stop after the index exchange rather than
-        // pretending to fetch.
-        bail!("sync block streaming is not wired to the network yet")
+}
+impl SyncPeer for WireSyncPeer {
+    fn folder_index(&mut self, remote_root: &str) -> ResultType<FolderIndex> {
+        let receive = self.begin_folder_index(remote_root)?;
+        receive()
+    }
+    fn read_block(&mut self, remote_root: &str, path: &str, block_id: usize) -> ResultType<Vec<u8>> {
+        self.block_reply(self.request_block(remote_root, path, block_id)?, self.block_timeout)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     #[test]
-    fn id_range_is_recognized_and_routed() {
-        assert!(is_sync_id(SYNC_ID_BASE));
-        assert!(!is_sync_id(42));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        PENDING.lock().unwrap().insert(SYNC_ID_BASE + 5, tx);
-        let mut wire = WireIndex::new();
-        wire.id = SYNC_ID_BASE + 5;
-        wire.entries.push({
-            let mut e = base::message_proto::SyncIndexEntry::new();
-            e.path = "a.txt".into();
-            e.size = 3;
-            e.mtime = 7;
-            e.blocks = vec!["deadbeefdeadbeefdeadbeefdeadbeef".into()];
-            e
-        });
-        assert!(route_index(wire));
-        let got = rx.blocking_recv().unwrap();
-        let index = crate::sync::wire::from_wire(&got).unwrap();
-        assert_eq!(index.files.len(), 1);
-        assert_eq!(index.files["a.txt"].size, 3);
-        // Unknown ids are dropped, not fatal.
-        let mut stray = WireIndex::new();
-        stray.id = SYNC_ID_BASE + 99;
-        assert!(!route_index(stray));
+    fn index_request_overlaps_local_work_and_a_dropped_scan_rejects_late_replies() {
+        let session = SessionReplies::new();
+        let (sent, requests) = std::sync::mpsc::channel();
+        let mut peer = session.peer(Default::default(), Box::new(move |message| {
+            let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!("expected file action") };
+            let Some(base::message_proto::file_action::Union::SyncIndexRequest(req)) = action.union else { panic!("expected index request") };
+            sent.send(req.id).unwrap();
+        }));
+        peer.index_timeout = Duration::ZERO;
+        let abandoned = peer.begin_folder_index("/remote").unwrap();
+        let mut late = WireIndex::new();
+        late.id = requests.try_recv().unwrap();
+        drop(abandoned);
+
+        let receive = peer.begin_folder_index("/remote").unwrap();
+        let mut ready = WireIndex::new();
+        ready.id = requests.try_recv().unwrap();
+        assert_ne!(late.id, ready.id);
+        assert!(!session.route_index(late));
+        assert!(session.route_index(ready));
+        assert!(receive().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn staged_reads_are_in_flight_together_and_return_in_requested_order() {
+        let replies = Arc::new(SessionReplies::new());
+        let target = replies.clone();
+        let waiting = std::sync::Mutex::new(Vec::new());
+        let mut peer = replies.peer(Default::default(), Box::new(move |message| {
+            let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!("expected file action") };
+            let Some(base::message_proto::file_action::Union::SyncBlockRequest(req)) = action.union else { panic!("expected block") };
+            let mut waiting = waiting.lock().unwrap();
+            waiting.push((req.id, req.block_id));
+            if waiting.len() == 3 {
+                for (id, block_id) in waiting.drain(..).rev() {
+                    let mut reply = WireBlock::new();
+                    reply.id = id;
+                    reply.data = vec![block_id as u8].into();
+                    assert!(target.route_block(reply));
+                }
+            }
+        }));
+        peer.block_timeout = Duration::from_millis(150);
+        assert_eq!(peer.read_stage_blocks("/test", "data", &[4, 1, 7]).unwrap(), vec![vec![4], vec![1], vec![7]]);
+        assert_eq!(peer.progress.totals(), (0, 3));
+        assert!(peer.read_stage_blocks("/test", "data", &[0; STAGE_WINDOW + 1]).is_err());
+    }
+
+    #[test]
+    fn staged_write_errors_are_propagated_and_final_operations_are_never_queued() {
+        let replies = Arc::new(SessionReplies::new());
+        let target = replies.clone();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let mut peer = replies.peer(Default::default(), Box::new(move |message| {
+            let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!("expected file action") };
+            let Some(base::message_proto::file_action::Union::SyncMutationRequest(req)) = action.union else { panic!("expected write") };
+            let mut ack = base::message_proto::SyncMutationReply::new();
+            ack.id = req.id;
+            if count.fetch_add(1, Ordering::SeqCst) == 1 { ack.error = "stage unavailable".into(); }
+            assert!(target.route_mutation(ack));
+        }));
+        let writes = (0..3).map(|block| (Mutation::Write {
+            root: "/test".into(), path: "data".into(), tag: "test".into(),
+            stage: None, block, size: 3 * super::super::BLOCK_SIZE as u64,
+        }, vec![block as u8])).collect::<Vec<_>>();
+        assert!(peer.write_stage_blocks(&writes).unwrap_err().to_string().contains("stage unavailable"));
+        assert_eq!(peer.progress.totals(), (2, 0));
+        assert!(peer.write_stage_blocks(&[(Mutation::Probe, vec![])]).is_err());
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn index_and_block_round_trips_use_the_connection_owned_mailbox() {
+        let replies = Arc::new(SessionReplies::new());
+        let target = replies.clone();
+        let mut peer = replies.peer(Default::default(), Box::new(move |message| {
+            let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!("expected file action") };
+            match action.union.unwrap() {
+                base::message_proto::file_action::Union::SyncIndexRequest(req) => {
+                    assert_eq!(req.path, "/remote");
+                    let mut index = WireIndex::new(); index.id = req.id;
+                    assert!(target.route_index(index));
+                }
+                base::message_proto::file_action::Union::SyncBlockRequest(req) => {
+                    let mut block = WireBlock::new(); block.id = req.id;
+                    block.data = format!("{}#{}",req.path,req.block_id).into_bytes().into();
+                    assert!(target.route_block(block));
+                }
+                _ => panic!("unexpected request"),
+            }
+        }));
+        assert!(peer.folder_index("/remote").unwrap().files.is_empty());
+        assert_eq!(peer.read_block("/remote","a/b.bin",7).unwrap(), b"a/b.bin#7");
+    }
+    #[test]
+    fn closed_connections_fail_before_sending_and_timed_out_calls_are_not_replayed() {
+        let replies = SessionReplies::new(); let count = Arc::new(AtomicUsize::new(0));
+        let sent = count.clone(); let mut peer = replies.peer(Default::default(), Box::new(move |_| { sent.fetch_add(1,Ordering::SeqCst); }));
+        peer.block_timeout = Duration::ZERO;
+        assert!(peer.read_block("/remote","x",0).unwrap_err().to_string().contains("timed out"));
+        assert_eq!(count.load(Ordering::SeqCst),1);
+        drop(replies);
+        assert!(peer.read_block("/remote","x",0).unwrap_err().to_string().contains("closed"));
+        assert_eq!(count.load(Ordering::SeqCst),1);
+    }
+    #[test]
+    fn remote_errors_and_oversized_blocks_cannot_be_accepted_as_data() {
+        for oversized in [false, true] {
+            let replies = Arc::new(SessionReplies::new()); let target = replies.clone();
+            let mut peer = replies.peer(Default::default(), Box::new(move |message| {
+                let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!() };
+                let Some(base::message_proto::file_action::Union::SyncBlockRequest(req)) = action.union else { panic!() };
+                let mut block = WireBlock::new(); block.id = req.id;
+                if oversized { block.data = vec![0; super::super::BLOCK_SIZE + 1].into(); }
+                else { block.error = "file changed since scan".into(); }
+                assert!(target.route_block(block));
+            }));
+            let error = peer.read_block("/remote","x",0).unwrap_err().to_string();
+            assert_eq!(peer.progress.totals(), (0, 0));
+            assert!(error.contains(if oversized { "exceeds" } else { "file changed" }));
+        }
     }
 }

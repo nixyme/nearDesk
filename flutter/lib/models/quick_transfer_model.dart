@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -46,6 +47,12 @@ class QuickTransferManager extends ChangeNotifier {
   final _items = <QuickTransferItem>[];
   ValueChanged<String>? onTransferEnded;
   List<QuickTransferItem> get items => List.unmodifiable(_items);
+  // Includes paths still being inspected before their transfer rows are created.
+  bool get hasSessions => _sessions.isNotEmpty;
+  Future<void> shutdown() async {
+    await Future.wait(
+        _sessions.values.toList().map((session) => session._failAll('应用已退出')));
+  }
   void changed() => notifyListeners();
   void _add(QuickTransferItem item) {
     _items.insert(0, item);
@@ -131,17 +138,61 @@ class _PendingDrop {
   _PendingDrop(this.path, this.item, this.size);
 }
 
+/// Messages share the authenticated connection, but a file's final receipt
+/// (or an indefinite user pause) must never hold up a chat message.
+class QuickTransferChatQueue {
+  final Future<void> Function(String) send;
+  final void Function(String id, String status) record;
+  final _pending = Queue<(String, String)>();
+  bool _sending = false;
+  QuickTransferChatQueue({required this.send, required this.record});
+
+  bool get busy => _sending || _pending.isNotEmpty;
+
+  void add(String text, String id) => _pending.addLast((text, id));
+
+  Future<void> flush() async {
+    if (_sending) return;
+    _sending = true;
+    try {
+      while (_pending.isNotEmpty) {
+        final (text, id) = _pending.removeFirst();
+        var status = kConvStatusSent;
+        try {
+          await send(text);
+        } catch (_) {
+          status = kConvStatusFailed;
+        }
+        record(id, status);
+      }
+    } finally {
+      _sending = false;
+    }
+  }
+
+  void failPending() {
+    while (_pending.isNotEmpty) {
+      record(_pending.removeFirst().$2, kConvStatusFailed);
+    }
+  }
+}
+
 class _QuickSendSession {
   final String peer;
   final QuickTransferManager owner;
   late final FFI _ffi;
   final Map<int, _PendingDrop> _jobs = {};
   final List<_PendingDrop> _queue = [];
-  final List<(String, String)> _texts = [];
+  late final _chat = QuickTransferChatQueue(
+      send: (text) => bind.sessionSendChat(sessionId: _ffi.sessionId, text: text),
+      record: (id, status) {
+        bind.mainConversationSetStatus(peer: peer, entryId: id, status: status);
+      });
   bool _started = false, _ready = false, _flushing = false, _closed = false;
   Timer? _idle, _deadline, _watchdog;
   DateTime _lastProgress = DateTime.now();
   int _lastBytes = -1;
+  int _enqueuing = 0;
   _PendingDrop? _preparing;
   Worker? _readyWorker;
   StreamSubscription<List<JobProgress>>? _jobSubscription;
@@ -164,39 +215,55 @@ class _QuickSendSession {
 
   Future<void> enqueue(List<String> paths) async {
     _idle?.cancel();
-    for (final input in paths) {
-      final local = path.normalize(input);
-      final stat = await FileStat.stat(local);
-      if (_closed) throw StateError('文件连接已关闭，请重新拖入');
-      final folder = stat.type == FileSystemEntityType.directory;
-      final item = QuickTransferItem(
-          peer,
-          path.basename(local),
-          _history(folder ? 'folder' : 'file', path.basename(local),
-              folder || stat.size < 0 ? 0 : stat.size),
-          folder)
-        ..totalBytes = !folder && stat.size >= 0 ? stat.size : null;
-      owner._add(item);
-      if (stat.type != FileSystemEntityType.file && !folder) {
-        _finish(item, '文件不存在、无法访问或不支持此类型',
-            conversation: kConvStatusFailed);
-        continue;
+    _enqueuing++;
+    try {
+      for (final input in paths) {
+        final local = path.normalize(input);
+        final stat = await FileStat.stat(local);
+        if (_closed) throw StateError('文件连接已关闭，请重新拖入');
+        final folder = stat.type == FileSystemEntityType.directory;
+        final item = QuickTransferItem(
+            peer,
+            path.basename(local),
+            _history(folder ? 'folder' : 'file', path.basename(local),
+                folder || stat.size < 0 ? 0 : stat.size),
+            folder)
+          ..totalBytes = !folder && stat.size >= 0 ? stat.size : null;
+        owner._add(item);
+        if (stat.type != FileSystemEntityType.file && !folder) {
+          _finish(item, '文件不存在、无法访问或不支持此类型',
+              conversation: kConvStatusFailed);
+          continue;
+        }
+        _queue.add(_PendingDrop(local, item, folder ? 0 : stat.size));
       }
-      _queue.add(_PendingDrop(local, item, folder ? 0 : stat.size));
-    }
-    if (_queue.isNotEmpty) {
-      _start();
-      _flush();
-    } else if (!_started) {
-      owner._remove(this);
+    } finally {
+      _enqueuing--;
+      if (!_closed && _queue.isNotEmpty) {
+        _start();
+        _flush();
+      } else if (!_started && _enqueuing == 0) {
+        owner._remove(this);
+      } else {
+        _scheduleClose();
+      }
     }
   }
 
   void sendText(String text) {
     _idle?.cancel();
-    _texts.add((text, _history('text', '', 0, text: text)));
+    _chat.add(text, _history('text', '', 0, text: text));
     _start();
-    _flush();
+    _flushChat();
+  }
+
+  Future<void> _flushChat() async {
+    if (!_ready || _closed) return;
+    try {
+      await _chat.flush();
+    } finally {
+      _scheduleClose();
+    }
   }
 
   /// Holds or releases this item. A queued item is simply skipped until it is resumed; a running
@@ -256,11 +323,12 @@ class _QuickSendSession {
     if (_started) return;
     _started = true;
     _ffi = FFI(null);
-    Get.put<FFI>(_ffi, tag: 'quick_$peer');
+    Get.put<FFI>(_ffi, tag: 'quick_${_ffi.sessionId}');
     _readyWorker = ever(_ffi.ffiModel.pi.isSet, (ready) {
       if (ready == true && !_closed) {
         _ready = true;
         _deadline?.cancel();
+        _flushChat();
         _flush();
       }
     });
@@ -284,17 +352,6 @@ class _QuickSendSession {
     if (!_ready || _flushing || _closed) return;
     _flushing = true;
     try {
-      while (_texts.isNotEmpty && !_closed) {
-        final (text, id) = _texts.removeAt(0);
-        try {
-          await bind.sessionSendChat(sessionId: _ffi.sessionId, text: text);
-          bind.mainConversationSetStatus(
-              peer: peer, entryId: id, status: kConvStatusSent);
-        } catch (_) {
-          bind.mainConversationSetStatus(
-              peer: peer, entryId: id, status: kConvStatusFailed);
-        }
-      }
       while (!_closed) {
         final index = _queue.indexWhere((drop) => !drop.item.paused);
         if (index < 0) break;
@@ -408,7 +465,7 @@ class _QuickSendSession {
     owner.onTransferEnded?.call(peer);
   }
 
-  void _failAll(String error) {
+  Future<void> _failAll(String error) {
     for (final drop in [
       ..._queue,
       ..._jobs.values,
@@ -417,21 +474,18 @@ class _QuickSendSession {
       _finish(drop.item, error, conversation: kConvStatusFailed);
       if (!drop.finished.isCompleted) drop.finished.complete();
     }
-    for (final (_, id) in _texts) {
-      bind.mainConversationSetStatus(
-          peer: peer, entryId: id, status: kConvStatusFailed);
-    }
+    _chat.failPending();
     _queue.clear();
     _jobs.clear();
-    _texts.clear();
-    _teardown();
+    return _teardown();
   }
 
   void _scheduleClose() {
     if (_closed ||
+        _enqueuing > 0 ||
         _flushing ||
         _queue.isNotEmpty ||
-        _texts.isNotEmpty ||
+        _chat.busy ||
         _jobs.isNotEmpty) return;
     _idle?.cancel();
     _idle = Timer(const Duration(seconds: 8), _teardown);
@@ -450,7 +504,7 @@ class _QuickSendSession {
       _ffi.dialogManager.dismissAll();
       await _ffi.fileModel.close();
       await _ffi.close();
-      await Get.delete<FFI>(tag: 'quick_$peer');
+      await Get.delete<FFI>(tag: 'quick_${_ffi.sessionId}');
     }
   }
 }

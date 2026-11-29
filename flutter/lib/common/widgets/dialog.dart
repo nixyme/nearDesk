@@ -17,6 +17,7 @@ import 'package:flutter_hbb/utils/http_service.dart' as http;
 
 import '../../common.dart';
 import '../../models/model.dart';
+import '../../models/peer_auth_identity.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
 
@@ -896,7 +897,8 @@ class _PasswordWidgetState extends State<PasswordWidget> {
 }
 
 void wrongPasswordDialog(SessionID sessionId,
-    OverlayDialogManager dialogManager, type, title, text) {
+    OverlayDialogManager dialogManager, String peerId, type, title, text) {
+  final label = peerAuthLabel(peerId);
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     cancel() {
@@ -905,11 +907,11 @@ void wrongPasswordDialog(SessionID sessionId,
     }
 
     submit() {
-      enterPasswordDialog(sessionId, dialogManager);
+      enterPasswordDialog(sessionId, dialogManager, peerId);
     }
 
     return CustomAlertDialog(
-        title: null,
+        title: Text(label),
         content: msgboxContent(type, title, text),
         onSubmit: submit,
         onCancel: cancel,
@@ -928,19 +930,21 @@ void wrongPasswordDialog(SessionID sessionId,
 }
 
 void enterPasswordDialog(
-    SessionID sessionId, OverlayDialogManager dialogManager) async {
+    SessionID sessionId, OverlayDialogManager dialogManager, String peerId) async {
   await _connectDialog(
     sessionId,
     dialogManager,
+    peerId,
     passwordController: TextEditingController(),
   );
 }
 
 void enterUserLoginDialog(SessionID sessionId,
-    OverlayDialogManager dialogManager, String osAccountDescTip) async {
+    OverlayDialogManager dialogManager, String peerId, String osAccountDescTip) async {
   await _connectDialog(
     sessionId,
     dialogManager,
+    peerId,
     osUsernameController: TextEditingController(),
     osPasswordController: TextEditingController(),
     osAccountDescTip: osAccountDescTip,
@@ -948,10 +952,11 @@ void enterUserLoginDialog(SessionID sessionId,
 }
 
 void enterUserLoginAndPasswordDialog(SessionID sessionId,
-    OverlayDialogManager dialogManager, String osAccountDescTip) async {
+    OverlayDialogManager dialogManager, String peerId, String osAccountDescTip) async {
   await _connectDialog(
     sessionId,
     dialogManager,
+    peerId,
     osUsernameController: TextEditingController(),
     osPasswordController: TextEditingController(),
     passwordController: TextEditingController(),
@@ -961,12 +966,14 @@ void enterUserLoginAndPasswordDialog(SessionID sessionId,
 
 _connectDialog(
   SessionID sessionId,
-  OverlayDialogManager dialogManager, {
+  OverlayDialogManager dialogManager,
+  String peerId, {
   TextEditingController? osUsernameController,
   TextEditingController? osPasswordController,
   TextEditingController? passwordController,
   String? osAccountDescTip,
 }) async {
+  final label = peerAuthLabel(peerId);
   final errUsername = ''.obs;
   var rememberPassword = false;
   if (passwordController != null) {
@@ -1108,8 +1115,9 @@ _connectDialog(
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.password_rounded, color: MyTheme.accent),
-          Text(translate('Password Required')).paddingOnly(left: 10),
+          Icon(Icons.password_rounded, color: Theme.of(context).colorScheme.secondary),
+          Flexible(child: Text("$label · ${translate('Password Required')}")
+              .paddingOnly(left: 10)),
         ],
       ),
       content: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1382,7 +1390,8 @@ void showElevationError(SessionID sessionId, String type, String title,
 }
 
 void showWaitAcceptDialog(SessionID sessionId, String type, String title,
-    String text, OverlayDialogManager dialogManager) {
+    String text, OverlayDialogManager dialogManager, String peerId) {
+  final label = peerAuthLabel(peerId);
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     onCancel() {
@@ -1390,7 +1399,7 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
     }
 
     return CustomAlertDialog(
-      title: null,
+      title: Text(label),
       content: msgboxContent(type, title, text),
       actions: [
         dialogButton('Cancel', onPressed: onCancel, isOutline: true),
@@ -1470,7 +1479,7 @@ showSetOSPassword(
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.password_rounded, color: MyTheme.accent),
+          Icon(Icons.password_rounded, color: Theme.of(context).colorScheme.secondary),
           Text(translate('OS Password')).paddingOnly(left: 10),
         ],
       ),
@@ -2167,7 +2176,7 @@ void renameDialog(
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.edit_rounded, color: MyTheme.accent),
+          Icon(Icons.edit_rounded, color: Theme.of(context).colorScheme.secondary),
           Text(translate('Rename')).paddingOnly(left: 10),
         ],
       ),
@@ -2337,7 +2346,8 @@ void change2fa({Function()? callback}) async {
 }
 
 void enter2FaDialog(
-    SessionID sessionId, OverlayDialogManager dialogManager) async {
+    SessionID sessionId, OverlayDialogManager dialogManager, String peerId) async {
+  final label = peerAuthLabel(peerId);
   final controller = TextEditingController();
   final RxBool submitReady = false.obs;
   final RxBool trustThisDevice = false.obs;
@@ -2377,7 +2387,7 @@ void enter2FaDialog(
         ));
 
     return CustomAlertDialog(
-        title: Text(translate('enter-2fa-title')),
+        title: Text("$label · ${translate('enter-2fa-title')}"),
         content: Column(
           children: [
             codeField,
@@ -2518,7 +2528,7 @@ void addPeersToAbDialog(
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(IconFont.addressBook, color: MyTheme.accent),
+          Icon(IconFont.addressBook, color: Theme.of(context).colorScheme.secondary),
           Text(translate('Add to address book')).paddingOnly(left: 10),
         ],
       ),
@@ -2593,7 +2603,7 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.key, color: MyTheme.accent),
+          Icon(Icons.key, color: Theme.of(context).colorScheme.secondary),
           Text(translate(peer.password.isEmpty
                   ? 'Set shared password'
                   : 'Change Password'))

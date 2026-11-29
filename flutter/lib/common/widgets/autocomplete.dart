@@ -52,29 +52,6 @@ List<Peer> mergeAutocompletePeers({
 }
 
 @visibleForTesting
-bool updateAutocompletePeerOnlineStates(
-  List<Peer> peers, {
-  required Set<String> onlines,
-  required Set<String> offlines,
-}) {
-  var changed = false;
-  for (final peer in peers) {
-    if (onlines.contains(peer.id)) {
-      if (!peer.online) {
-        peer.online = true;
-        changed = true;
-      }
-    } else if (offlines.contains(peer.id)) {
-      if (peer.online) {
-        peer.online = false;
-        changed = true;
-      }
-    }
-  }
-  return changed;
-}
-
-@visibleForTesting
 List<String> autocompleteOnlineQueryIds(
   Iterable<Peer> options, {
   required int limit,
@@ -103,8 +80,7 @@ class AllPeersLoader {
   DateTime _lastQueryOnlineTime = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _queryOnlineTimer;
   List<Peer> _lastQueryOnlineOptions = const [];
-  Set<String> _lastOnlineIds = {};
-  Set<String> _lastOfflineIds = {};
+  PeerOnlineUpdate? _lastOnlineState;
   final Future<void> Function(List<String> ids) _queryOnlines;
   final Duration _queryOnlineDebounce;
   void Function(VoidCallback)? _setState;
@@ -197,8 +173,7 @@ class AllPeersLoader {
     if (_isCleared) {
       return;
     }
-    _lastOnlineIds = _splitPeerIds(evt['onlines']);
-    _lastOfflineIds = _splitPeerIds(evt['offlines']);
+    _lastOnlineState = PeerOnlineUpdate.fromEvent(evt);
     final peersChanged = _applyLastOnlineState(peers);
     final optionsChanged = _applyLastOnlineState(_lastQueryOnlineOptions);
     if (peersChanged || optionsChanged) {
@@ -218,20 +193,8 @@ class AllPeersLoader {
     }
   }
 
-  bool _applyLastOnlineState(List<Peer> peers) {
-    return updateAutocompletePeerOnlineStates(
-      peers,
-      onlines: _lastOnlineIds,
-      offlines: _lastOfflineIds,
-    );
-  }
-
-  Set<String> _splitPeerIds(dynamic ids) {
-    if (ids is! String || ids.isEmpty) {
-      return {};
-    }
-    return ids.split(',').where((id) => id.isNotEmpty).toSet();
-  }
+  bool _applyLastOnlineState(List<Peer> peers) =>
+      _lastOnlineState?.applyTo(peers) ?? false;
 
   void queryOnlines(Iterable<Peer> options) {
     if (_isCleared) {

@@ -2,13 +2,17 @@
 use crate::{load_identity, ControllerSettings};
 use nearlink_fleet::{
     access::{public_key_hex, AuthorizedExecutor},
-    runtime::HostConfig,
 };
 use nearlink_sdk::Identity;
 use serde_json::json;
 use std::{fs::OpenOptions, io::Write, path::Path, sync::atomic::AtomicBool};
 
 pub const HELP: &str = "NearDesk --agent <command> <path>\n\
+  plugin-sync-status         Windows product: show automatic peer plugin progress\n\
+  doctor <controller.json> [peer]    Product: local MCP self-check; optionally probe exactly one host\n\
+  native-info                Product only: show native device ID and pairing key\n\
+  init-native-host <directory>       Product only: native host configuration\n\
+  init-native-controller <directory> Product only: native MCP configuration\n\
   identity-new <private.pk8>   Create a device identity; never overwrite\n\
   identity-show <private.pk8>  Print only the pairing public key\n\
   init-host <directory> <signaling-ip:port> <device-id>\n\
@@ -17,6 +21,10 @@ pub const HELP: &str = "NearDesk --agent <command> <path>\n\
   check-controller <controller.json>  Validate local configuration, without connecting\n\
   host <host.json>             Run the executor as the current user\n\
   mcp <controller.json>        Serve Agent tools on stdin/stdout\n\
+  report-issue <host.json> <project> <report.json>  Submit a local developer issue\n\
+  issue-status <host.json> <project> <request-id>   Read the central AI reply\n\
+  check-worker <worker.json>   Validate an installed Codex/DSH worker profile\n\
+  worker-run <worker.json> <request-hex>  Execute a configured local AI task\n\
 The normal user client also loads agent-host.json from its config directory when present.\n\
 An empty controller grant map permits nothing. Never put private keys in source control.";
 
@@ -32,11 +40,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         return initialize(&args[0], Path::new(&args[1]), &args[2], &args[3]);
     }
+    if args.first().map(String::as_str) == Some("worker-run") && args.len() == 3 {
+        println!("{}", crate::workers::run(Path::new(&args[1]), &args[2])?);
+        return Ok(());
+    }
+    if args.len() == 4 && matches!(args[0].as_str(), "report-issue" | "issue-status") {
+        let result = if args[0] == "report-issue" {
+            crate::embedded::issues::report(Path::new(&args[1]), &args[2], Path::new(&args[3]))?
+        } else {
+            crate::embedded::issues::local_status(Path::new(&args[1]), &args[2], &args[3])?
+        };
+        println!("{result}");
+        return Ok(());
+    }
     if args.len() != 2 {
         return Err(HELP.into());
     }
     let path = Path::new(&args[1]);
     match args[0].as_str() {
+        "check-worker" => println!("{}", crate::workers::check(path)?),
         "identity-new" => {
             let identity = Identity::generate();
             create(path, &identity.to_pkcs8(), true)?;
@@ -44,8 +66,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "identity-show" => println!("{}", public_key_hex(&load_identity(path)?.public_key())),
         "check-host" => {
-            let config = HostConfig::from_file(path)?;
+            let (config, settings) = crate::development::load(path)?;
             let _ = AuthorizedExecutor::new(&config.controllers)?;
+            let _ = crate::development::Development::new(&config, settings)?;
             let key = load_identity(&config.identity_file)?.public_key();
             println!(
                 "{}",
@@ -57,10 +80,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", json!({"valid":true,"network_started":false}));
         }
         "host" => crate::run_configured_host(path, &AtomicBool::new(false))?,
-        "mcp" => ControllerSettings::from_file(path)?
-            .build()?
-            .serve(std::io::stdin().lock(), std::io::stdout().lock())
-            .map_err(|e| e.to_string())?,
+        "mcp" => crate::serve_mcp(ControllerSettings::from_file(path)?.build()?,
+            std::io::stdin().lock(), std::io::stdout()).map_err(|e| e.to_string())?,
         _ => return Err(HELP.into()),
     }
     Ok(())

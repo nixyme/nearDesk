@@ -30,7 +30,8 @@ class ContactMessage {
       text: value['text'] as String? ?? '',
       status: value['dir'] == 'out' && value['status'] == 'sending' && transferResult != null
           ? transferResult : value['status'] as String? ?? '',
-      transferStatus: transferStatus,
+      transferStatus: value['status'] == 'failed' && transferResult != 'failed'
+          ? null : transferStatus,
       averageLabel: averageLabel,
       timestamp: (value['ts'] as num?)?.toInt() ?? 0,
       size: totalBytes ?? (value['size'] as num?)?.toInt() ?? 0,
@@ -56,7 +57,7 @@ class ContactMessage {
         'sent' => averageLabel == null ? '已发送' : '已发送 · $averageLabel',
         'received' => '已接收',
         'receiving' => transferStatus ?? '接收中',
-        'failed' => '失败',
+        'failed' => transferStatus ?? '失败',
         'canceled' => '已取消',
         'interrupted' => '已中断',
         'need_approval' => '待处理',

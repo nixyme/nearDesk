@@ -1,11 +1,12 @@
-#!/bin/bash
-
+#!/bin/sh
 set -e
-
-case $1 in
-    purge)
-		rm -rf /root/.config/rustdesk || true
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
         ;;
 esac
-
-exit 0
+if [ "$1" = purge ] &&
+   [ ! -e /etc/systemd/system/rustdesk.service ] && [ ! -L /etc/systemd/system/rustdesk.service ] &&
+   [ ! -e /run/systemd/system/rustdesk.service ] && [ ! -L /run/systemd/system/rustdesk.service ]; then
+    deb-systemd-helper purge rustdesk.service
+fi

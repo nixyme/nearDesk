@@ -787,6 +787,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("capacity_fps_tip", ""),
         ("Automatically download updates", ""),
         ("Check for updates", ""),
+        ("Install latest version", ""),
+        ("Queued for installation", ""),
+        ("Installing update", ""),
+        ("Installed version", ""),
+        ("Install downloaded updates immediately. Active NearDesk connections will close.", ""),
         ("Update now", ""),
         ("Roll back to previous version", ""),
         ("Update downloaded", ""),
@@ -804,5 +809,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Automatically update NearDesk", ""),
         ("Download updates and install when no sessions or transfers are active", ""),
         ("Will update when idle", ""),
+        ("Last known IP", ""),
     ].iter().cloned().collect();
 }

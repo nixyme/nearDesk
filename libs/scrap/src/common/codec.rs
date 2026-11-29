@@ -174,6 +174,12 @@ fn test_hw_mode() -> u8 {
 }
 
 impl Encoder {
+    pub fn all_support_desktop_blocks() -> bool {
+        let peers = PEER_DECODINGS.lock().unwrap();
+        !peers.is_empty() && peers.values().all(|peer| peer.desktop_blocks
+            && peer.prefer.enum_value_or_default() == PreferCodec::Auto)
+    }
+
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
         match config {
@@ -848,6 +854,8 @@ impl Decoder {
                     valid = h265_media_codec.is_some();
                 }
             }
+            // Native desktop composition owns these pixels, outside codec prediction state.
+            CodecFormat::DesktopBlocks => { valid = true; }
             CodecFormat::Unknown => {
                 log::error!("unknown codec format, cannot create decoder");
             }
@@ -1208,6 +1216,11 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
 // keeps the conservative presets; hardware gets the high-rate budget.
 // High-resolution budgets were raised 2026-09-30: chroma detail (4:4:4
 // text, ClearType fringes) needs materially more bits than 4:2:0 did.
+// Hardware 1080p-4K budgets were raised again 2026-11-27 after a same-LAN
+// session: the old 1080p hardware budget (2073 kbps, the same as software)
+// put the encoder at ~3 Mbps, and the picture stayed visibly blocky while
+// the direct path was idle. The latency valve still reduces the ratio on
+// slow paths, so a capable path is no longer limited by this table.
 pub fn base_bitrate_hw(width: u32, height: u32) -> u32 {
     bitrate_for(width, height, true)
 }
@@ -1222,12 +1235,12 @@ fn bitrate_for(width: u32, height: u32, high_budget: bool) -> u32 {
         (1366, 768, 1100, 1100),  // HD, 1049k pixels
         (1440, 900, 1300, 1300),  // WXGA+, 1296k pixels
         (1600, 900, 1500, 1500),  // HD+, 1440k pixels
-        (1920, 1080, 2073, 2073), // 1080p, 2073k pixels
-        (2048, 1080, 2200, 2200), // 2K DCI, 2211k pixels
-        (2560, 1440, 4000, 5600), // 2K QHD, 3686k pixels
-        (3440, 1440, 5000, 8400), // UWQHD, 4953k pixels
-        (3840, 2160, 8000, 14000), // 4K UHD, 8294k pixels
-        (7680, 4320, 16000, 33600), // 8K UHD, 33177k pixels
+        (1920, 1080, 2073, 8000), // 1080p, 2073k pixels
+        (2048, 1080, 2200, 8000), // 2K DCI, 2211k pixels
+        (2560, 1440, 4000, 16000), // 2K QHD, 3686k pixels
+        (3440, 1440, 5000, 20000), // UWQHD, 4953k pixels
+        (3840, 2160, 8000, 38000), // 4K UHD, 8294k pixels
+        (7680, 4320, 16000, 80000), // 8K UHD, 33177k pixels
     ];
     let pick = |bitrate: &(u32, u32, u32, u32)| {
         if high_budget {

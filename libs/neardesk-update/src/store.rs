@@ -326,7 +326,12 @@ impl Store {
         if self.staged()?.as_ref() != Some(&identity) {
             return Err("release is not the current staged transaction".into());
         }
-        let root = checked_path(&self.root, &format!("releases/{}", identity.directory))?;
+        self.verify_release_files(release)
+    }
+
+    /// A queued host request pins an immutable release even if a later download is now staged.
+    pub fn verify_release_files(&self, release: &VerifiedRelease) -> Result<PathBuf> {
+        let root = checked_path(&self.root, &format!("releases/{}", release.directory_name()))?;
         for component in &release.manifest().components {
             for file in &component.files {
                 let path = checked_path(&root, &format!("{}/{}", component.id, file.path))?;

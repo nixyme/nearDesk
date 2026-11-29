@@ -205,7 +205,9 @@ impl<T: InvokeUiSession> Remote<T> {
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 let video_ack_required = super::video_receipts::required(
-                    kcp.is_some(), peer.is_webrtc(), matches!(&peer, Stream::Nearlink(_)), conn_type,
+                    kcp.is_some() || peer.is_webrtc() || matches!(&peer, Stream::Nearlink(_)),
+                    stream_type,
+                    conn_type,
                 );
                 self.handler.lc.write().unwrap().video_ack_required = video_ack_required;
                 self.pending_video_receipts = video_ack_required.then(Default::default);
@@ -705,6 +707,29 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::VideoQueueReady => return self.flush_video_receipts(peer).await,
+            #[cfg(windows)]
+            Data::ContactRelease(result) => {
+                let contact = {
+                    let login = self.handler.lc.read().unwrap();
+                    login.peer_info.is_some().then(|| login.id.clone())
+                };
+                if let Some(contact) = contact.filter(|_| peer.is_secured() && self.handler.is_file_transfer()) {
+                    let sender = self.sender.clone();
+                    let mut remote = self.sync_replies.peer(Default::default(), Box::new(move |msg| {
+                        let _ = sender.send(Data::Message(msg));
+                    }));
+                    std::thread::spawn(move || {
+                        let report = if crate::ui_interface::peer_has_password(contact.clone()) {
+                            crate::auto_update::contact_release::exchange(&contact, &mut remote)
+                        } else {
+                            serde_json::json!({"state":"unavailable"}).to_string()
+                        };
+                        let _ = result.send(report);
+                    });
+                } else {
+                    let _ = result.send(serde_json::json!({"state":"unavailable"}).to_string());
+                }
+            }
             Data::SyncWorkspace(request, result, progress) => {
                 if !self.handler.is_file_transfer() || self.handler.lc.read().unwrap().peer_info.is_none() {
                     let _ = result.send(serde_json::json!({"error":"file session is not authenticated"}).to_string());

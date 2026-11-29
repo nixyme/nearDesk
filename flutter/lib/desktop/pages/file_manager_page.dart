@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -59,8 +60,10 @@ class FileManagerPage extends StatefulWidget {
       required this.isSharedPassword,
       this.tabController,
       this.connToken,
+      String? remoteFolder,
       this.forceRelay})
-      : super(key: key);
+      : _initialRemoteFolder = SimpleWrapper(remoteFolder),
+        super(key: key);
   final String id;
   final String? password;
   final bool? isSharedPassword;
@@ -69,7 +72,18 @@ class FileManagerPage extends StatefulWidget {
   final DesktopTabController? tabController;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
 
+  final SimpleWrapper<String?> _initialRemoteFolder;
+
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
+
+  void openRemoteFolder(String path) {
+    final state = _lastState.value as _FileManagerPageState?;
+    if (state == null || !state.mounted) {
+      _initialRemoteFolder.value = path;
+    } else {
+      state.model.remoteController.requestRemoteFolder(path);
+    }
+  }
 
   @override
   State<StatefulWidget> createState() {
@@ -96,6 +110,10 @@ class _FileManagerPageState extends State<FileManagerPage>
   void initState() {
     super.initState();
     _ffi = FFI(null);
+    final remoteFolder = widget._initialRemoteFolder.value;
+    if (remoteFolder != null) {
+      model.remoteController.requestRemoteFolder(remoteFolder);
+    }
     _ffi.start(widget.id,
         isFileTransfer: true,
         password: widget.password,
@@ -295,10 +313,9 @@ class _FileManagerPageState extends State<FileManagerPage>
                                           TextSpan(
                                             text: item.percentText,
                                             children: [
-                                              if (item.recvJobRes)
-                                                TextSpan(
+                                              TextSpan(
                                                   text:
-                                                      ' ${readableFileSize(item.speed)}/s',
+                                                      '  ${item.isRemoteToLocal ? "↓" : "↑"} ${readableFileSize(item.speed)}/s',
                                                   style: TextStyle(
                                                     fontSize: 12,
                                                     fontWeight: FontWeight.w300,
@@ -313,7 +330,7 @@ class _FileManagerPageState extends State<FileManagerPage>
                                   ),
                                   barRadius: Radius.circular(15),
                                   percent: item.percent,
-                                  progressColor: MyTheme.accent,
+                                  progressColor: Theme.of(context).colorScheme.primary,
                                   backgroundColor: Theme.of(context).hoverColor,
                                   lineHeight: kDesktopFileTransferRowHeight,
                                 ).paddingSymmetric(vertical: 8),
@@ -335,8 +352,8 @@ class _FileManagerPageState extends State<FileManagerPage>
                                   "assets/refresh.svg",
                                   colorFilter: svgColor(Colors.white),
                                 ),
-                                color: MyTheme.accent,
-                                hoverColor: MyTheme.accent80,
+                                color: DeskTokens.accent,
+                                hoverColor: DeskTokens.accent.withOpacity(.76),
                               ),
                             ),
                             MenuButton(
@@ -349,8 +366,8 @@ class _FileManagerPageState extends State<FileManagerPage>
                                 jobController.jobTable.removeAt(index);
                                 jobController.cancelJob(item.id);
                               },
-                              color: MyTheme.accent,
-                              hoverColor: MyTheme.accent80,
+                              color: DeskTokens.accent,
+                              hoverColor: DeskTokens.accent.withOpacity(.76),
                             ),
                           ],
                         ).marginAll(12),
@@ -476,13 +493,32 @@ class _FileManagerViewState extends State<FileManagerView> {
   @override
   Widget build(BuildContext context) {
     _handleColumnPorportions();
+    final p = DeskPalette.of(context);
     return Container(
-      margin: const EdgeInsets.all(16.0),
-      padding: const EdgeInsets.all(8.0),
+      margin: const EdgeInsets.fromLTRB(8, 10, 4, 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: p.surface, border: Border.all(color: p.border),
+          borderRadius: BorderRadius.circular(12)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           headTools(),
+          Obx(() {
+            if (controller.loadingDirectory.value) {
+              return const LinearProgressIndicator(minHeight: 2);
+            }
+            final error = controller.directoryError.value;
+            if (error == null) return const SizedBox.shrink();
+            final path = controller.requestedPath;
+            return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(children: [
+                  Expanded(child: Text('${path.isEmpty ? '目录' : path} 读取失败：$error',
+                      style: TextStyle(color: Theme.of(context).colorScheme.error))),
+                  TextButton(onPressed: controller.retryDirectory,
+                      child: const Text('重试')),
+                ]));
+          }),
           Expanded(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -553,11 +589,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       Container(
-                          width: 50,
-                          height: 50,
+                          width: 40,
+                          height: 40,
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.all(Radius.circular(8)),
-                            color: MyTheme.accent,
+                            color: DeskTokens.accent,
                           ),
                           padding: EdgeInsets.all(8.0),
                           child: FutureBuilder<String>(
@@ -576,10 +612,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                                   );
                                 }
                               })),
-                      Text(isLocal
-                              ? translate("Local Computer")
-                              : translate("Remote Computer"))
-                          .marginOnly(left: 8.0)
+                      Expanded(child: Text(
+                        translate(isLocal ? 'Local Computer' : 'Remote Computer'),
+                        style: Theme.of(context).textTheme.titleMedium,
+                        maxLines: 2, overflow: TextOverflow.ellipsis,
+                      ).marginOnly(left: 10)),
                     ],
                   ),
                   preferredSize: Size(double.infinity, 70))
@@ -796,7 +833,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 SvgPicture.asset("assets/folder_new.svg",
-                                    colorFilter: svgColor(MyTheme.accent)),
+                                    colorFilter: svgColor(Theme.of(context).colorScheme.primary)),
                                 Text(
                                   translate("Create Folder"),
                                 ).paddingOnly(
@@ -875,8 +912,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                                 : EdgeInsets.only(right: 10)),
                         backgroundColor: MaterialStateProperty.all(
                           selectedItems.items.isEmpty
-                              ? MyTheme.accent80
-                              : MyTheme.accent,
+                              ? DeskTokens.accent.withOpacity(.76)
+                              : DeskTokens.accent,
                         ),
                       ),
                       onPressed: () =>
@@ -934,8 +971,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                               : EdgeInsets.only(right: 10)),
                       backgroundColor: MaterialStateProperty.all(
                         selectedItems.items.isEmpty
-                            ? MyTheme.accent80
-                            : MyTheme.accent,
+                            ? DeskTokens.accent.withOpacity(.76)
+                            : DeskTokens.accent,
                       ),
                     ),
                     onPressed: SelectedItems.valid(selectedItems.items)
@@ -1127,6 +1164,7 @@ class _FileManagerViewState extends State<FileManagerView> {
               }).toList(growable: false)
             : entries;
         // Keep rows lazy so large directories only build visible list items.
+        final palette = DeskPalette.of(context);
         final rows = filteredEntries.map((entry) {
           final sizeStr =
               entry.isFile ? readableFileSize(entry.size.toDouble()) : "";
@@ -1186,14 +1224,14 @@ class _FileManagerViewState extends State<FileManagerView> {
             child: Obx(() => Container(
                 decoration: BoxDecoration(
                   color: selectedItems.items.contains(entry)
-                      ? MyTheme.button
-                      : Theme.of(context).cardColor,
+                      ? palette.accentSoft
+                      : palette.surface,
                   borderRadius: BorderRadius.all(
                     Radius.circular(5.0),
                   ),
                   border: rightClickEntry.value == entry
                       ? Border.all(
-                          color: MyTheme.button,
+                          color: palette.accent,
                           width: 1.0,
                         )
                       : null,
@@ -1238,7 +1276,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                                 style: TextStyle(
                                                     color: selectedItems.items
                                                             .contains(entry)
-                                                        ? Colors.white
+                                                        ? palette.accent
                                                         : null),
                                                 overflow:
                                                     TextOverflow.ellipsis))
@@ -1266,8 +1304,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                                           fontSize: 12,
                                           color: selectedItems.items
                                                   .contains(entry)
-                                              ? Colors.white70
-                                              : MyTheme.darkGray,
+                                              ? palette.accent
+                                              : palette.muted,
                                         ),
                                       )),
                                 ),
@@ -1293,8 +1331,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                                         fontSize: 10,
                                         color:
                                             selectedItems.items.contains(entry)
-                                                ? Colors.white70
-                                                : MyTheme.darkGray),
+                                                ? palette.accent
+                                                : palette.muted),
                                   ),
                                 ),
                                 onTap: onTap,

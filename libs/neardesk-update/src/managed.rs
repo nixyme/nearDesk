@@ -62,3 +62,27 @@ pub enum HostRequest {
     Apply { digest: String },
     Rollback { digest: String },
 }
+
+/// Ask the enrolled Windows task to apply the queued request in its SYSTEM session.
+#[cfg(windows)]
+pub fn start_recovery_task() -> Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let mut system = vec![0u16; 32768];
+    let length = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            system.as_mut_ptr(), system.len() as u32)
+    } as usize;
+    if length == 0 || length >= system.len() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let executable = std::path::PathBuf::from(String::from_utf16(&system[..length])?)
+        .join("schtasks.exe");
+    let output = Command::new(executable)
+        .args(["/Run", "/TN", "NearDesk-update-recovery"])
+        .creation_flags(0x08000000).output()?;
+    if !output.status.success() {
+        return Err(format!("could not start installation recovery task: {}",
+            String::from_utf8_lossy(&output.stderr)).into());
+    }
+    Ok(())
+}

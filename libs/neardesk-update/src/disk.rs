@@ -40,6 +40,7 @@ fn reject_link(path: &Path) -> Result<()> {
 /// OS ownership is released on process death; there is no stale PID file to guess about.
 pub struct Lease {
     _file: File,
+    path: PathBuf,
 }
 
 impl Lease {
@@ -61,7 +62,11 @@ impl Lease {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
-        Ok(Self { _file: file })
+        Ok(Self { _file: file, path: path.to_owned() })
+    }
+
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        self.path == path
     }
 }
 

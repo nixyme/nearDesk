@@ -18,6 +18,7 @@ import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
 import 'dart:math' as math;
+import 'peer_avatar_button.dart';
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
     Function(BuildContext);
@@ -83,6 +84,32 @@ class _PeerCardState extends State<_PeerCard>
         child: child);
   }
 
+  Widget _avatar(Peer peer, Widget child) {
+    final model = Provider.of<PeerTabModel>(context);
+    return PeerAvatarButton(
+      label: model.multiSelectionMode
+          ? peer.displayName
+          : '${translate('Connect')} ${peer.displayName}',
+      onPressed: () {
+        if (model.multiSelectionMode || model.isShiftDown) {
+          model.select(peer);
+        } else {
+          widget.connect(context, peer.id);
+        }
+      },
+      child: child,
+    );
+  }
+
+  String _identityTooltip(Peer peer) => [
+        peer.displayName,
+        if (peer.hostname.isNotEmpty && peer.hostname != peer.displayName)
+          peer.hostname,
+        '${translate('Remote ID')}: ${formatID(peer.id)}',
+        '${translate('Last known IP')}: ${peer.ip.isEmpty ? '—' : peer.ip}',
+        if (hideUsernameOnCard != true && peer.username.isNotEmpty) peer.username,
+      ].join('\n');
+
   Widget _buildPortrait() {
     final peer = super.widget.peer;
     return Card(
@@ -135,9 +162,7 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   makeChild(bool isPortrait, Peer peer) {
-    final name = hideUsernameOnCard == true
-        ? peer.hostname
-        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final name = peer.displayName;
     final greyStyle = TextStyle(
         fontSize: 11,
         color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
@@ -146,7 +171,7 @@ class _PeerCardState extends State<_PeerCard>
     return Row(
       mainAxisSize: MainAxisSize.max,
       children: [
-        Container(
+        _avatar(peer, Container(
             decoration: BoxDecoration(
               color: str2color('${peer.id}${peer.platform}', 0x7f),
               borderRadius: isPortrait
@@ -170,7 +195,7 @@ class _PeerCardState extends State<_PeerCard>
                     child: Icon(Icons.key, size: 6, color: Colors.white),
                   ),
               ],
-            )),
+            ))),
         Expanded(
           child: Container(
             decoration: BoxDecoration(
@@ -189,7 +214,7 @@ class _PeerCardState extends State<_PeerCard>
                         getOnline(isPortrait ? 4 : 8, peer.online),
                         Expanded(
                             child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
+                          name,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         )),
@@ -198,12 +223,12 @@ class _PeerCardState extends State<_PeerCard>
                         children: [
                           Flexible(
                             child: Tooltip(
-                              message: name,
+                              message: _identityTooltip(peer),
                               waitDuration: const Duration(seconds: 1),
                               child: Align(
                                 alignment: Alignment.centerLeft,
                                 child: Text(
-                                  name,
+                                  peer.addressLabel,
                                   style: isPortrait ? null : greyStyle,
                                   textAlign: TextAlign.start,
                                   overflow: TextOverflow.ellipsis,
@@ -285,9 +310,7 @@ class _PeerCardState extends State<_PeerCard>
       BuildContext context, Peer peer, Rx<BoxDecoration?> deco) {
     hideUsernameOnCard ??=
         bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
-    final name = hideUsernameOnCard == true
-        ? peer.hostname
-        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final name = peer.displayName;
     final child = Card(
       color: Colors.transparent,
       elevation: 0,
@@ -313,16 +336,15 @@ class _PeerCardState extends State<_PeerCard>
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              Container(
+                              _avatar(peer, Padding(
                                 padding: const EdgeInsets.all(6),
-                                child:
-                                    getPlatformImage(peer.platform, size: 60),
-                              ),
+                                child: getPlatformImage(peer.platform, size: 60),
+                              )),
                               Row(
                                 children: [
                                   Expanded(
                                     child: Tooltip(
-                                      message: name,
+                                      message: _identityTooltip(peer),
                                       waitDuration: const Duration(seconds: 1),
                                       child: Text(
                                         name,
@@ -370,11 +392,15 @@ class _PeerCardState extends State<_PeerCard>
                           child: Row(children: [
                         getOnline(8, peer.online),
                         Expanded(
+                          child: Tooltip(
+                            message: _identityTooltip(peer),
                             child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        )),
+                              peer.addressLabel,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          ),
+                        ),
                       ]).paddingSymmetric(vertical: 8)),
                       checkBoxOrActionMoreLandscape(peer, isTile: false),
                     ],

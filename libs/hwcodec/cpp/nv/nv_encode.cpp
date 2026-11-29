@@ -75,6 +75,7 @@ public:
   bool full_range_ = false;
   bool bt709_ = false;
   bool yuv444_ = false;
+  bool liveVbv_ = false;
   NV_ENC_CONFIG encodeConfig_ = {0};
 
   NvencEncoder(void *handle, int64_t luid, DataFormat dataFormat,
@@ -94,6 +95,42 @@ public:
   }
 
   ~NvencEncoder() {}
+
+  // A desktop can go from idle to a full-screen repaint in one picture. Keep
+  // the CBR reservoir to one frame at the negotiated rate, including after a
+  // bitrate or frame-rate change. Recording uses its own finite GOP settings.
+  static void setFrameVbv(NV_ENC_INITIALIZE_PARAMS &params) {
+    auto &rc = params.encodeConfig->rcParams;
+    if (!params.frameRateNum || !rc.averageBitRate)
+      return;
+    const uint64_t bits = uint64_t(rc.averageBitRate) * params.frameRateDen;
+    rc.vbvBufferSize = static_cast<uint32_t>(
+        (bits + params.frameRateNum - 1) / params.frameRateNum);
+    rc.vbvInitialDelay = rc.vbvBufferSize;
+    rc.lowDelayKeyFrameScale = 1;
+  }
+
+  bool reconfigure(NV_ENC_RECONFIGURE_PARAMS &params) {
+    if (!liveVbv_)
+      return pEnc_->Reconfigure(&params);
+    auto &config = params.reInitEncodeParams;
+    const auto previous = config.encodeConfig->rcParams;
+    setFrameVbv(config);
+    if (previous.vbvBufferSize != config.encodeConfig->rcParams.vbvBufferSize) {
+      try {
+        return pEnc_->Reconfigure(&params);
+      } catch (const NVENCException &e) {
+        if (e.getErrorCode() != NV_ENC_ERR_INVALID_PARAM &&
+            e.getErrorCode() != NV_ENC_ERR_UNSUPPORTED_PARAM)
+          throw;
+        // Some drivers accept custom VBV at creation only. Keep the working
+        // reservoir and still apply the caller's new bitrate or frame rate.
+        config.encodeConfig->rcParams = previous;
+        liveVbv_ = false;
+      }
+    }
+    return pEnc_->Reconfigure(&params);
+  }
 
   bool init() {
     GUID guidCodec;
@@ -164,6 +201,10 @@ public:
     // rc method
     initializeParams.encodeConfig->rcParams.rateControlMode =
         NV_ENC_PARAMS_RC_CBR;
+    liveVbv_ = (gop_ <= 1 || gop_ == MAX_GOP) &&
+        pEnc_->GetCapabilityValue(guidCodec, NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) == 1;
+    if (liveVbv_)
+      setFrameVbv(initializeParams);
     // color
     if (dataFormat_ == H264) {
       setup_h264(initializeParams.encodeConfig);
@@ -233,6 +274,7 @@ public:
     h264->sliceMode = 3;
     h264->sliceModeData = 1;
     h264->repeatSPSPPS = 1;
+    if (gop_ == 1) h264->idrPeriod = 1;
     // Specifies the chroma format. Should be set to 1 for yuv420 input, 3 for
     // yuv444 input
     h264->chromaFormatIDC = 1;
@@ -256,6 +298,7 @@ public:
     hevc->sliceMode = 3;
     hevc->sliceModeData = 1;
     hevc->repeatSPSPPS = 1;
+    if (gop_ == 1) hevc->idrPeriod = 1;
     // Specifies the chroma format. Should be set to 1 for yuv420 input, 3 for
     // yuv444 input. Input textures are ARGB, so NVENC converts RGB -> YUV444
     // in hardware when 3 is set; no extra texture pass is needed.
@@ -397,7 +440,7 @@ int nv_encode(void *encoder, void *texture, EncodeCallback callback, void *obj,
   params.reInitEncodeParams = sInitializeParams;
 
 #define RECONFIGURE_TAIL                                                       \
-  if (enc->pEnc_->Reconfigure(&params)) {                                      \
+  if (enc->reconfigure(params)) {                                              \
     return 0;                                                                  \
   }
 

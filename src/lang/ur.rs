@@ -804,6 +804,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Automatically update NearDesk", ""),
         ("Download updates and install when no sessions or transfers are active", ""),
         ("Will update when idle", ""),
+        ("Last known IP", ""),
+        ("Install latest version", ""),
+        ("Queued for installation", ""),
+        ("Installing update", ""),
+        ("Installed version", ""),
+        ("Install downloaded updates immediately. Active NearDesk connections will close.", ""),
     ].iter().cloned().collect();
 }
 

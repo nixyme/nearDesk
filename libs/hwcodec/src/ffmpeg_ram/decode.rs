@@ -72,9 +72,25 @@ unsafe impl Sync for Decoder {}
 
 impl Decoder {
     pub fn new(ctx: DecodeContext) -> Result<Self, ()> {
+        Self::open(ctx, false)
+    }
+
+    pub fn new_for_playback(ctx: DecodeContext) -> Result<Self, ()> {
+        Self::open(ctx, true)
+    }
+
+    fn open(ctx: DecodeContext, _playback: bool) -> Result<Self, ()> {
+        #[cfg(windows)]
+        let new_decoder = if _playback {
+            crate::ffmpeg_ram::ffmpeg_ram_new_playback_decoder
+        } else {
+            ffmpeg_ram_new_decoder
+        };
+        #[cfg(not(windows))]
+        let new_decoder = ffmpeg_ram_new_decoder;
         init_av_log();
         unsafe {
-            let codec = ffmpeg_ram_new_decoder(
+            let codec = new_decoder(
                 CString::new(ctx.name.as_str()).map_err(|_| ())?.as_ptr(),
                 ctx.device_type as _,
                 ctx.thread_count,
@@ -446,6 +462,35 @@ mod reference_decode_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static OUTPUTS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn playback_preserves_pixels_across_hevc_chroma_and_size_changes() {
+        let context = |device_type| DecodeContext {
+            name: "hevc".into(), device_type, thread_count: 1,
+        };
+        let mut software = Decoder::new(context(AV_HWDEVICE_TYPE_NONE)).unwrap();
+        let mut playback = Decoder::new_for_playback(context(AV_HWDEVICE_TYPE_D3D11VA)).unwrap();
+        let full = include_bytes!("../res/full-chroma-96x64.h265").as_slice();
+        let main = include_bytes!("../res/720p.h265").as_slice();
+        for (packet, full_chroma) in [(full, true), (main, false), (full, true)] {
+            let expected = software.decode(packet).unwrap().last().unwrap();
+            let got = playback.decode(packet).unwrap().last().unwrap();
+            assert_eq!((got.width, got.height), (expected.width, expected.height));
+            if full_chroma {
+                assert_eq!(got.pixfmt, AVPixelFormat::AV_PIX_FMT_YUV444P);
+            }
+            // NV12 and planar 4:2:0 share the luma layout. In 4:4:4 all
+            // three planes must match the software decoder through every row.
+            for plane in 0..if full_chroma { 3 } else { 1 } {
+                let width = expected.width as usize;
+                for y in 0..expected.height as usize {
+                    let a = y * got.linesize[plane] as usize;
+                    let b = y * expected.linesize[plane] as usize;
+                    assert_eq!(&got.data[plane][a..a + width], &expected.data[plane][b..b + width]);
+                }
+            }
+        }
+    }
 
     unsafe extern "C" fn count_output(
         _: *const c_void, _: c_int, _: c_int, _: c_int,

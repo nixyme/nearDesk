@@ -34,8 +34,11 @@ fn displays_adapt_independently_on_lan_and_wan() {
     for baseline in [1, 80, 250, 500] {
         let mut qos = session();
         feed(&mut qos, 1, baseline);
-        assert!(qos.qf_quality_for_display("fast") > BR_BEST);
-        assert_eq!(qos.qf_quality_for_display("slow"), BR_BEST);
+        // The base now carries the upward probe; the slow display only lacks the
+        // extra compute boost, so compare against the session base, not BR_BEST.
+        let base = qos.ratio();
+        assert!(qos.qf_quality_for_display("fast") > base);
+        assert_eq!(qos.qf_quality_for_display("slow"), base);
         assert_eq!(qos.spf(), Duration::ZERO);
     }
 }
@@ -46,7 +49,8 @@ fn unknown_or_congested_viewer_blocks_extra_quality_until_departure() {
     feed(&mut qos, 1, 10);
     assert!(qos.qf_quality_for_display("fast") > BR_BEST);
     qos.on_connection_open(2);
-    assert_eq!(qos.qf_quality_for_display("fast"), BR_BEST);
+    let base = qos.ratio();
+    assert_eq!(qos.qf_quality_for_display("fast"), base);
     feed(&mut qos, 2, 20);
     qos.user_network_delay(2, 100);
     assert!(qos.qf_static_quality("fast", BR_BEST).is_none());
@@ -87,7 +91,7 @@ fn compression_spends_spare_compute_only_with_current_pressure() {
     assert_eq!(qos.qf_compression_speed("fast", 7, 6, 0.1, 2.0), 6);
     assert_eq!(qos.qf_compression_speed("slow", 6, 6, 0.1, 2.0), 6);
     assert_eq!(qos.qf_compression_speed("fast", 5, 6, 0.9, 10.0), 7);
-    qos.qf_note_input_activity();
+    qos.input_activity.note();
     assert_eq!(qos.qf_compression_speed("fast", 5, 5, 0.1, 2.0), 7);
 }
 
@@ -96,7 +100,7 @@ fn input_pauses_new_probes_and_static_work() {
     let mut qos = session();
     feed(&mut qos, 1, 10);
     let quality = qos.qf_quality_for_display("fast");
-    qos.qf_note_input_activity();
+    qos.input_activity.note();
     qos.advance_ms(1000);
     feed(&mut qos, 1, 10);
     assert_eq!(qos.qf_quality_for_display("fast"), quality);

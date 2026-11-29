@@ -184,7 +184,7 @@ const MAX_PATH_COMPONENTS: usize = 8;
 /// A name is a name, never a path: separators, drive letters and alternate data streams would
 /// turn a relative receiver path into a write outside the staging directory. Windows device
 /// names are refused too, because opening CON or NUL is not opening a file.
-fn safe_component(name: &str) -> Result<(), String> {
+pub(super) fn safe_component(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.len() > 128 {
         return Err(format!("{name:?} is not one safe path component"));
     }
@@ -210,6 +210,9 @@ fn safe_component(name: &str) -> Result<(), String> {
 
 /// Validates a release name: exactly one safe path component.
 fn release_name(name: &str) -> Result<(), String> {
+    if name.eq_ignore_ascii_case("accepted") || name.eq_ignore_ascii_case("rejected") {
+        return Err("release name is reserved for an inbox verdict bucket".into());
+    }
     safe_component(name)
         .map_err(|_| "release name must be one non-empty safe path component".to_owned())
 }
@@ -340,7 +343,7 @@ pub(super) struct Upload {
 }
 
 impl Upload {
-    fn start(identity_dir: &Path, release: &str) -> Result<Self, String> {
+    pub(super) fn start(identity_dir: &Path, release: &str) -> Result<Self, String> {
         release_name(release)?;
         let inbox = identity_dir.join("updates-incoming");
         let arrived = inbox.join(release);
@@ -380,7 +383,7 @@ impl Upload {
         &self.release
     }
 
-    fn create_file(&mut self, relative: &Path, size: u64) -> Result<tokio::fs::File, String> {
+    pub(super) fn create_file(&mut self, relative: &Path, size: u64) -> Result<tokio::fs::File, String> {
         if size > MAX_PUSH_BYTES {
             return Err(format!(
                 "{} exceeds the push size limit",
@@ -630,7 +633,7 @@ mod tests {
             assert!(release_name(name).is_ok(), "{name}");
         }
         for name in [
-            "", ".", "..", "a/b", "a\\b", "C:evil", "a.", "a ", "NUL", "con.txt",
+            "", ".", "..", "a/b", "a\\b", "C:evil", "a.", "a ", "NUL", "con.txt", "accepted", "Rejected",
         ] {
             assert!(release_name(name).is_err(), "{name:?} must be refused");
         }

@@ -2,9 +2,30 @@
 //! Transport preferences cannot override proxy/privacy intent or enable a relay fallback.
 
 use hbb_common::{bail, ResultType};
+use std::net::IpAddr;
 
 pub(crate) const DIRECT_UNAVAILABLE: &str =
     "No direct connection could be established; nearDesk does not use relays";
+
+/// Applies to addresses learned from signaling on either end. TUN adapters can
+/// use the RFC 2544 benchmarking block as their own interface or fake DNS range.
+pub(crate) fn usable_direct_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_unspecified() || ip.is_loopback() || ip.is_link_local()
+                || ip.is_broadcast() || ip.is_multicast()
+                || matches!(ip.octets(), [198, 18 | 19, _, _]))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return usable_direct_ip(v4.into());
+            }
+            let prefix = ip.segments()[0];
+            !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
+                || prefix & 0xffc0 == 0xfe80 || prefix & 0xfe00 == 0xfc00)
+        }
+    }
+}
 
 pub(crate) fn require_direct(proxy: bool, relay_requested: bool) -> ResultType<()> {
     if proxy {

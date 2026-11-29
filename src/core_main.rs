@@ -54,8 +54,6 @@ fn app_name_from_executable_name() -> Option<String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
-    // Stdio MCP must run before GUI redirection, service bootstrap or elevation.
-    if let Some(code) = crate::agent_bridge::cli() { std::process::exit(code); }
     // 同一台机器上并行运行"生产实例"与"测试实例"的开关。
     //
     // 为什么需要：Windows 上 `Config::path()` 走 `ProjectDirs`（即 `%APPDATA%\<APP_NAME>`），
@@ -82,6 +80,9 @@ pub fn core_main() -> Option<Vec<String>> {
     }
     #[cfg(windows)]
     crate::platform::windows::lifecycle::pin_identity();
+    // Agent must resolve the UI's identity before loading keys, but preserve stdio
+    // and dispatch before installed-client redirection, GUI bootstrap or elevation.
+    if let Some(code) = crate::agent_bridge::cli() { std::process::exit(code); }
     #[cfg(windows)]
     if crate::platform::windows::lifecycle::redirect_to_installed() { return None; }
     if !crate::common::global_init() {
@@ -137,14 +138,15 @@ pub fn core_main() -> Option<Vec<String>> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]
-        let should_check_start_tray = crate::check_process("--server", false);
+        let should_start_tray = crate::check_process("--server", false) && !crate::check_process("--tray", true);
         // We can use `crate::check_process("--server", false)` on Windows.
         // Because `--server` process is the System user's process. We can't get the arguments in `check_process()`.
         // We can assume that self service running means the server is also running on Windows.
         #[cfg(target_os = "windows")]
-        let should_check_start_tray = crate::platform::is_self_service_running()
-            && crate::platform::is_cur_exe_the_installed();
-        if should_check_start_tray && !crate::check_process("--tray", true) {
+        let should_start_tray = crate::platform::is_self_service_running()
+            && crate::platform::is_cur_exe_the_installed()
+            && !crate::platform::windows::tray_running_in_session();
+        if should_start_tray {
             #[cfg(target_os = "linux")]
             hbb_common::allow_err!(crate::platform::check_autostart_config());
             hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
@@ -263,11 +265,6 @@ pub fn core_main() -> Option<Vec<String>> {
         return None;
     }
     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
-        #[cfg(target_os = "macos")]
-        {
-            crate::platform::macos::try_remove_temp_update_dir(None);
-        }
-
         #[cfg(windows)]
         {
             crate::platform::try_remove_temp_update_files();
@@ -293,8 +290,9 @@ pub fn core_main() -> Option<Vec<String>> {
         {
             use crate::platform;
             if args[0] == "--uninstall" {
-                if let Err(err) = platform::uninstall_me(true) {
+                if let Err(err) = platform::uninstall_me() {
                     log::error!("Failed to uninstall: {}", err);
+                    std::process::exit(1);
                 }
                 return None;
             } else if args[0] == "--update" {
@@ -332,29 +330,36 @@ pub fn core_main() -> Option<Vec<String>> {
             } else if args[0] == "--before-uninstall" {
                 if let Err(err) = platform::run_before_uninstall() {
                     log::error!("Failed to before-uninstall: {}", err);
+                    std::process::exit(1);
                 }
                 return None;
             } else if args[0] == "--silent-install" {
                 if config::is_disable_installation() {
-                    return None;
+                    std::process::exit(1);
                 }
                 let (printer_override, debug) = parse_silent_install_args(&args);
                 let options = platform::get_silent_install_options(printer_override);
                 let res = platform::install_me(options, "".to_owned(), true, debug);
-                let text = match res {
-                    Ok(_) => translate("Installation Successful!".to_string()),
+                // This entry point is also used by unattended installs without a desktop.
+                // Its caller consumes the exit code even when the Windows shell is unavailable.
+                let code = match res {
+                    Ok(platform::InstallOutcome::Installed) => 0,
+                    Ok(platform::InstallOutcome::Queued) => {
+                        println!("{}", translate("Will update when idle".to_string()));
+                        neardesk_update::INSTALL_UPDATE_PENDING
+                    }
                     Err(err) => {
-                        println!("Failed with error: {err}");
-                        translate("Installation failed!".to_string())
+                        eprintln!("Failed with error: {err}");
+                        if err.is::<neardesk_update::InstallUpdateBusy>() {
+                            neardesk_update::InstallUpdateBusy::EXIT_CODE
+                        } else {
+                            1
+                        }
                     }
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&text)
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                if code != 0 {
+                    std::process::exit(code);
+                }
                 return None;
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]
@@ -409,35 +414,22 @@ pub fn core_main() -> Option<Vec<String>> {
         {
             use crate::platform;
             if args[0] == "--update" {
-                if args.len() > 1 && args[1].ends_with(".dmg") {
-                    // Version check is unnecessary unless downgrading to an older version
-                    // that lacks "update dmg" support. This is a special case since we cannot
-                    // detect the version before extracting the DMG, so we skip the check.
-                    let dmg_path = &args[1];
-                    println!("Updating from DMG: {}", dmg_path);
-                    match platform::update_from_dmg(dmg_path) {
-                        Ok(_) => {
-                            println!("Update process from DMG started successfully.");
-                            // The new process will handle the rest. We can exit.
-                        }
-                        Err(err) => {
-                            eprintln!("Failed to start update from DMG: {}", err);
-                        }
+                let result = match args.get(1) {
+                    None => platform::update_me(),
+                    Some(file) if args.len() == 2 && file.to_ascii_lowercase().ends_with(".dmg") => {
+                        platform::update_from_dmg(file)
                     }
-                } else {
-                    println!("Starting update process...");
-                    log::info!("Starting update process...");
-                    let _text = match platform::update_me() {
-                        Ok(_) => {
-                            println!("{}", translate("Updated successfully!".to_string()));
-                            log::info!("Updated successfully!");
-                        }
-                        Err(err) => {
-                            eprintln!("Update failed with error: {}", err);
-                            log::error!("Update failed with error: {err}");
-                        }
-                    };
+                    _ => {
+                        eprintln!("Usage: --update [application.dmg]");
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(error) = result {
+                    eprintln!("Application update failed: {error}");
+                    log::error!("Application update failed: {error}");
+                    std::process::exit(1);
                 }
+                println!("Application updated successfully.");
                 return None;
             }
         }
@@ -449,6 +441,9 @@ pub fn core_main() -> Option<Vec<String>> {
                 return None;
             }
         } else if args[0] == "--tray" {
+            #[cfg(windows)]
+            crate::tray::start_tray(); // Acquires the per-session mutex atomically.
+            #[cfg(not(windows))]
             if !crate::check_process("--tray", true) {
                 crate::tray::start_tray();
             }
@@ -470,12 +465,9 @@ pub fn core_main() -> Option<Vec<String>> {
             #[cfg(target_os = "linux")]
             {
                 hbb_common::allow_err!(crate::platform::check_autostart_config());
-                std::process::Command::new("pkill")
-                    .arg("-f")
-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
-                    .status()
-                    .ok();
-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+                if !crate::check_process("--tray", true) {
+                    hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+                }
             }
             #[cfg(windows)]
             crate::privacy_mode::restore_reg_connectivity(true, false);
@@ -492,17 +484,11 @@ pub fn core_main() -> Option<Vec<String>> {
             }
             return None;
         } else if args[0] == "--import-config" {
-            if args.len() == 2 {
-                let filepath;
-                let path = std::path::Path::new(&args[1]);
-                if !path.is_absolute() {
-                    let mut cur = std::env::current_dir().unwrap();
-                    cur.push(path);
-                    filepath = cur.to_str().unwrap().to_string();
-                } else {
-                    filepath = path.to_str().unwrap().to_string();
+            if let Some(path) = args.get(1) {
+                if let Err(error) = import_config(path) {
+                    log::error!("Cannot import configuration: {error}");
+                    std::process::exit(1);
                 }
-                import_config(&filepath);
             }
             return None;
         } else if args[0] == "--password" {
@@ -781,10 +767,6 @@ pub fn core_main() -> Option<Vec<String>> {
                 }
             }
             return None;
-        } else if args[0] == "--cm" {
-            // call connection manager to establish connections
-            // meanwhile, return true to call flutter window to show control panel
-            crate::ui_interface::start_option_status_sync();
         } else if args[0] == "--whiteboard" {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -807,7 +789,7 @@ pub fn core_main() -> Option<Vec<String>> {
     return Some(args);
 }
 
-fn import_config(path: &str) {
+pub(crate) fn import_config(path: &str) -> hbb_common::ResultType<()> {
     use hbb_common::{config::*, get_exe_time, get_modified_time};
     let path2 = path.replace(".toml", "2.toml");
     let path2 = std::path::Path::new(&path2);
@@ -816,21 +798,20 @@ fn import_config(path: &str) {
     let config: Config = load_path(path.into());
     if config.is_empty() {
         log::info!("Empty source config, skipped");
-        return;
+        return Ok(());
     }
     if get_modified_time(&path) > get_modified_time(&Config::file())
         && get_modified_time(&path) < get_exe_time()
     {
-        if store_path(Config::file(), config).is_err() {
-            log::info!("config written");
-        }
+        store_path(Config::file(), config)?;
+        log::info!("config written");
     }
     let config2: Config2 = load_path(path2.into());
     if get_modified_time(&path2) > get_modified_time(&Config2::file()) {
-        if store_path(Config2::file(), config2).is_err() {
-            log::info!("config2 written");
-        }
+        store_path(Config2::file(), config2)?;
+        log::info!("config2 written");
     }
+    Ok(())
 }
 
 /// invoke a new connection
@@ -853,7 +834,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             }
             "--password" => {
                 if let Some(password) = args.next() {
-                    param_array.push(format!("password={password}"));
+                    param_array.push(url::form_urlencoded::Serializer::new(String::new()).append_pair("password", &password).finish());
                 }
             }
             "--relay" => {
@@ -862,7 +843,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             // inner
             "--switch_uuid" => {
                 if let Some(switch_uuid) = args.next() {
-                    param_array.push(format!("switch_uuid={switch_uuid}"));
+                    param_array.push(url::form_urlencoded::Serializer::new(String::new()).append_pair("switch_uuid", &switch_uuid).finish());
                 }
             }
             _ => {}
@@ -876,8 +857,21 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             if id.ends_with(&ext) {
                 id = id.replace(&ext, "");
             }
+            #[cfg(windows)]
+            let launch_id = if matches!(authority.as_str(), "connect" | "terminal" | "file-transfer") {
+                match crate::agent_bridge::operations::begin_window_launch(&id, &authority) {
+                    Ok(operation_id) => {
+                        use std::io::Write;
+                        let receipt = serde_json::json!({"operation_id":operation_id,"state":"requested","kind":"window_launch"});
+                        let _ = writeln!(std::io::stdout().lock(), "{receipt}");
+                        param_array.push(format!("operation_id={operation_id}"));
+                        Some(operation_id)
+                    }
+                    Err(error) => { log::warn!("cannot record window launch: {error}"); None }
+                }
+            } else { None };
             let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
+            let params_flag = if params.is_empty() { "" } else if id.contains('?') { "&" } else { "?" };
             uni_links = format!(
                 "{}{}/{}{}{}",
                 crate::get_uri_prefix(),
@@ -886,6 +880,10 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
                 params_flag,
                 params
             );
+            #[cfg(windows)]
+            if let Some(operation_id) = launch_id {
+                return Some(vec!["--neardesk-window-launch".to_owned(), operation_id, uni_links]);
+            }
         }
     }
     if uni_links.is_empty() {
@@ -1011,7 +1009,6 @@ mod tests {
             "--service",
             "--server",
             "--tray",
-            "--cm",
             "--check-hwcodec-config",
             "--connect",
         ] {

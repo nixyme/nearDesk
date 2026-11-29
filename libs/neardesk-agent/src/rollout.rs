@@ -15,6 +15,7 @@ use nearlink_fleet::{
     FleetLink, Request,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -35,6 +36,7 @@ pub(super) struct FleetDeployer {
     files: Vec<UploadFile>,
     version: String,
     sequence: u64,
+    digest: String,
     /// End-to-end budget for one machine: the push and the wait for the swap start together.
     budget: Duration,
     started: Mutex<BTreeMap<String, Instant>>,
@@ -47,6 +49,7 @@ impl FleetDeployer {
         files: Vec<UploadFile>,
         version: String,
         sequence: u64,
+        digest: String,
         budget: Duration,
     ) -> Self {
         Self {
@@ -55,6 +58,7 @@ impl FleetDeployer {
             files,
             version,
             sequence,
+            digest,
             budget,
             started: Mutex::new(BTreeMap::new()),
         }
@@ -103,7 +107,7 @@ impl FleetDeployer {
             }
             match self.state(peer, remaining.min(MAX_STATE_QUERY)) {
                 Ok(state) => {
-                    if let Some(running) = running_version(&state, self.sequence, &self.version) {
+                    if let Some(running) = running_version(&state, self.sequence, &self.version, &self.digest) {
                         return HealthOutcome::Healthy { version: running };
                     }
                     if let Some(verdict) = rejected_verdict(&state, &self.release) {
@@ -293,7 +297,7 @@ pub(super) fn plan(
 /// The transport copies `manifest.json` byte for byte and never verifies it; rollout needs the
 /// identity it expects a machine to report so it can tell a finished swap from a pending one. Trust
 /// is still decided by the receiver's pinned signature check — this only reads what was shipped.
-pub(super) fn release_identity(directory: &Path) -> Result<(String, u64), String> {
+pub(super) fn release_identity(directory: &Path) -> Result<(String, u64, String), String> {
     let path = directory.join("manifest.json");
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -321,13 +325,36 @@ pub(super) fn release_identity(directory: &Path) -> Result<(String, u64), String
         .and_then(Value::as_u64)
         .filter(|sequence| *sequence > 0)
         .ok_or_else(|| format!("{}: signed payload has no sequence", path.display()))?;
-    Ok((version, sequence))
+    Ok((version, sequence, hex::encode(Sha256::digest(payload.as_bytes()))))
 }
 
 /// The version a peer says it is running, when a runtime receipt names the exact release.
-fn running_version(state: &Value, sequence: u64, version: &str) -> Option<String> {
+pub(super) fn running_version(state: &Value, sequence: u64, version: &str, digest: &str) -> Option<String> {
     let receipts = state.get("runtime")?.get("receipts")?.as_array()?;
     receipts.iter().find_map(|receipt| {
+        if receipt.get("live").and_then(Value::as_bool) != Some(true)
+            || receipt.get("fresh").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        // Whole-host updates have an independent managed installation, whereas the
+        // per-user store below tracks hot components. Both must name a live process.
+        let host = &receipt["host_release"];
+        if host["sequence"].as_u64() == Some(sequence)
+            && host["version"].as_str() == Some(version)
+            && host["component_version"].as_str().is_some_and(|component|
+                receipt["host_version"].as_str() == Some(component))
+            && host["digest"].as_str() == Some(digest)
+        {
+            return Some(version.to_owned());
+        }
+        let active = &state["store"]["active"];
+        if active["sequence"].as_u64() != Some(sequence)
+            || active["version"].as_str() != Some(version)
+            || active["digest"].as_str() != Some(digest)
+            || receipt["generation_digest"].as_str() != Some(digest)
+        {
+            return None;
+        }
         if receipt.get("sequence").and_then(Value::as_u64) != Some(sequence) {
             return None;
         }
@@ -604,6 +631,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_receipts_and_a_rolled_back_generation_never_pass_the_gate() {
+        let mut state = json!({
+            "store":{"active":{"sequence":11,"version":"1.5.34","digest":"digest-a"}},
+            "runtime":{"receipts":[{"sequence":11,"release_version":"1.5.34","live":false,"fresh":true,"generation_digest":"digest-a"}]}
+        });
+        assert!(running_version(&state, 11, "1.5.34", "digest-a").is_none());
+        state["runtime"]["receipts"][0]["live"] = json!(true);
+        assert!(running_version(&state, 11, "1.5.34", "different-digest").is_none());
+        state["runtime"]["receipts"][0]["fresh"] = json!(false);
+        assert!(running_version(&state, 11, "1.5.34", "digest-a").is_none());
+        state["runtime"]["receipts"][0]["fresh"] = json!(true);
+        assert_eq!(running_version(&state, 11, "1.5.34", "digest-a").as_deref(), Some("1.5.34"));
+        state["store"]["active"]["sequence"] = json!(10);
+        assert!(running_version(&state, 11, "1.5.34", "digest-a").is_none());
+        state["runtime"]["receipts"][0]["host_version"] = json!("1.5.34");
+        state["runtime"]["receipts"][0]["host_release"] = json!({
+            "sequence":11,"version":"1.5.34","component_version":"1.5.34","digest":"digest-a"});
+        assert_eq!(running_version(&state, 11, "1.5.34", "digest-a").as_deref(), Some("1.5.34"));
+        state["runtime"]["receipts"][0]["host_version"] = json!("1.5.33");
+        assert!(running_version(&state, 11, "1.5.34", "digest-a").is_none());
+        state["runtime"]["receipts"][0]["host_version"] = Value::Null;
+        state["runtime"]["receipts"][0]["host_release"]["component_version"] = Value::Null;
+        assert!(running_version(&state, 11, "1.5.34", "digest-a").is_none());
+    }
+
+    #[test]
     fn release_identity_comes_from_the_signed_payload() {
         let root = scratch("identity");
         let payload = json!({"schema": 1, "sequence": 11, "version": "1.5.34"}).to_string();
@@ -614,7 +667,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             release_identity(&root).unwrap(),
-            ("1.5.34".to_owned(), 11)
+            ("1.5.34".to_owned(), 11, hex::encode(Sha256::digest(payload.as_bytes())))
         );
 
         std::fs::write(root.join("manifest.json"), b"{}").unwrap();

@@ -40,21 +40,24 @@ fn read_block(reader: &mut impl Read, block: &mut [u8]) -> io::Result<usize> {
 }
 
 pub fn hash_blocks(path: &Path) -> io::Result<Vec<String>> {
-    hash_reader(&mut std::fs::File::open(path)?)
+    hash_reader(&mut std::fs::File::open(path)?, &mut vec![0; BLOCK_SIZE])
 }
 
-fn hash_reader(reader: &mut impl Read) -> io::Result<Vec<String>> {
-    let mut block = vec![0; BLOCK_SIZE];
+pub(super) fn hash_reader(reader: &mut impl Read, block: &mut [u8]) -> io::Result<Vec<String>> {
+    assert_eq!(block.len(), BLOCK_SIZE);
     let mut hashes = Vec::new();
     loop {
-        let n = read_block(reader, &mut block)?;
+        let n = read_block(reader, block)?;
         if n == 0 {
             return Ok(hashes);
         }
         if hashes.len() == super::limits::MAX_BLOCKS {
-            return Err(super::limits::exceeded());
+            return Err(super::limits::block_limit());
         }
         hashes.push(block_hash(&block[..n]));
+        if n < BLOCK_SIZE {
+            return Ok(hashes);
+        }
     }
 }
 
@@ -97,7 +100,7 @@ mod tests {
     fn streaming_verification_covers_empty_tail_truncation_and_extra_data() {
         for size in [0, 1, BLOCK_SIZE, BLOCK_SIZE + 1] {
             let data = vec![7; size];
-            let hashes = hash_reader(&mut &data[..]).unwrap();
+            let hashes = hash_reader(&mut &data[..], &mut vec![0; BLOCK_SIZE]).unwrap();
             assert!(matches(&mut &data[..], size as u64, &hashes).unwrap());
             let mut extra = data.clone();
             extra.push(0);
@@ -118,9 +121,10 @@ mod tests {
             }
         }
         let data = vec![3; BLOCK_SIZE + 50];
-        let expected = hash_reader(&mut &data[..]).unwrap();
+        let mut buffer = vec![0; BLOCK_SIZE];
+        let expected = hash_reader(&mut &data[..], &mut buffer).unwrap();
         assert_eq!(
-            hash_reader(&mut ShortReads(std::io::Cursor::new(data))).unwrap(),
+            hash_reader(&mut ShortReads(std::io::Cursor::new(data)), &mut buffer).unwrap(),
             expected
         );
     }

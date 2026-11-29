@@ -1,9 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/pages/server_page.dart';
-import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/desktop/pages/workspace_sessions.dart';
+import 'package:flutter_hbb/main.dart' show initEnv;
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
@@ -22,17 +21,8 @@ void main() async {
   isTest = true;
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
-  await windowManager.setSize(const Size(400, 600));
-  await windowManager.setAlignment(Alignment.topRight);
   await initEnv(kAppTypeMain);
-  for (var client in testClients) {
-    gFFI.serverModel.clients.add(client);
-    gFFI.serverModel.tabController.add(TabInfo(
-        key: client.id.toString(),
-        label: client.name,
-        closable: false,
-        page: buildConnectionCard(client)));
-  }
+  gFFI.serverModel.clients.addAll(testClients);
 
   runApp(GetMaterialApp(
       debugShowCheckedModeBanner: false,
@@ -45,19 +35,15 @@ void main() async {
         GlobalCupertinoLocalizations.delegate,
       ],
       supportedLocales: supportedLocales,
-      home: const DesktopServerPage()));
-  WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-      size: kConnectionManagerWindowSizeClosedChat);
-  windowManager.waitUntilReadyToShow(windowOptions, () async {
+      home: const Scaffold(body: WorkspaceSessions())));
+  const options = WindowOptions(
+    size: Size(760, 720),
+    title: 'NearDesk · 会话演示',
+  );
+  await windowManager.waitUntilReadyToShow(options, () async {
+    await windowManager.setAlignment(Alignment.topRight);
+    await windowManager.setOpacity(1);
     await windowManager.show();
-    // ensure initial window size to be changed
-    await windowManager.setSize(kConnectionManagerWindowSizeClosedChat);
-    await Future.wait([
-      windowManager.setAlignment(Alignment.topRight),
-      windowManager.focus(),
-      windowManager.setOpacity(1)
-    ]);
-    // ensure
-    windowManager.setAlignment(Alignment.topRight);
+    await windowManager.focus();
   });
 }

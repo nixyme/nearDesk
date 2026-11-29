@@ -8,7 +8,7 @@
 //! | theirs moved, mine unchanged | pull (blocks I lack) |
 //! | mine moved, theirs unchanged | advertise — the peer's diff will pull from me |
 //! | both moved, same content | nothing (hashes agree) |
-//! | both moved differently | **conflict**: newer mtime wins, loser renamed |
+//! | both moved differently | **conflict**: newer mtime wins, equal mtime falls back to content hash; loser renamed |
 //! | in last, gone from mine, theirs unchanged | delete propagates to theirs |
 //! | in last, gone from mine, theirs moved | theirs wins — deletion vs modification
 //! |   | resolves for the modifier, the Syncthing default |
@@ -41,6 +41,10 @@ pub struct SyncPlan {
     pub conflicts: Vec<Conflict>,
     /// Files whose blocks all match already — for progress denominators.
     pub already_in_sync: usize,
+    /// Paths this scan could not read because another program holds them. They are left
+    /// untouched on both sides and reported, never treated as additions or deletions.
+    #[serde(default)]
+    pub skipped_unreadable: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -56,7 +60,7 @@ pub struct Pull {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Conflict {
     pub path: String,
-    /// `"theirs"` | `"mine"` — whose version wins (newer mtime).
+    /// `"theirs"` | `"mine"` — whose version wins (newer mtime, then content hash).
     pub winner: String,
 }
 
@@ -65,11 +69,24 @@ pub struct Conflict {
 /// `agreement` is what both looked like after the last successful sync.
 pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -> SyncPlan {
     let mut plan = SyncPlan::default();
+    // A path either scan could not read is off-limits for every decision below. Without
+    // this, a locked local file would look deleted to the peer (and vice versa) and a
+    // persistent lock would eventually authorize deleting the only readable copy.
+    let blocked: std::collections::BTreeSet<&String> = mine
+        .unreadable
+        .iter()
+        .chain(&theirs.unreadable)
+        .chain(&agreement.unreadable)
+        .collect();
+    plan.skipped_unreadable = blocked.len();
     let mut paths: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
     paths.extend(mine.files.keys());
     paths.extend(theirs.files.keys());
 
     for path in paths {
+        if blocked.contains(path) {
+            continue;
+        }
         let a = agreement.files.get(path);
         let m = mine.files.get(path);
         let t = theirs.files.get(path);
@@ -88,7 +105,7 @@ pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -
                 if entry_eq(m.unwrap(), t) {
                     plan.already_in_sync += 1;
                 } else {
-                    plan.conflicts.push(decide(path, m.unwrap().mtime, t.mtime));
+                    plan.conflicts.push(decide(path, m.unwrap(), t));
                     if plan.conflicts.last().unwrap().winner == "theirs" {
                         plan.pulls.push(full_pull(path, t));
                     }
@@ -116,7 +133,7 @@ pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -
                         if entry_eq(m, t) {
                             plan.already_in_sync += 1;
                         } else {
-                            plan.conflicts.push(decide(path, m.mtime, t.mtime));
+                            plan.conflicts.push(decide(path, m, t));
                             if plan.conflicts.last().unwrap().winner == "theirs" {
                                 plan.pulls.push(partial_pull(path, m, t));
                             }
@@ -129,6 +146,9 @@ pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -
 
     // deletions: agreed once, now absent from one side, untouched on the other
     for (path, a) in &agreement.files {
+        if blocked.contains(path) {
+            continue;
+        }
         let m = mine.files.get(path);
         let t = theirs.files.get(path);
         if m.is_none() && t.is_some() && !entry_eq(a, t.unwrap()) {
@@ -170,9 +190,13 @@ fn partial_pull(path: &str, m: &FileIndexEntry, t: &FileIndexEntry) -> Pull {
     Pull { path: path.to_string(), size: t.size, needed_block_ids: needed, peer_blocks: t.blocks.clone() }
 }
 
-fn decide(path: &str, my_mtime: u64, their_mtime: u64) -> Conflict {
-    let winner = if their_mtime > my_mtime { "theirs" } else { "mine" };
-    Conflict { path: path.to_string(), winner: winner.to_string() }
+fn decide(path: &str, mine: &FileIndexEntry, theirs: &FileIndexEntry) -> Conflict {
+    let theirs_wins = theirs.mtime > mine.mtime
+        || (theirs.mtime == mine.mtime && theirs.blocks > mine.blocks);
+    Conflict {
+        path: path.to_string(),
+        winner: if theirs_wins { "theirs" } else { "mine" }.to_string(),
+    }
 }
 
 fn entry_eq(a: &FileIndexEntry, b: &FileIndexEntry) -> bool {
@@ -214,10 +238,32 @@ mod tests {
                 .iter()
                 .map(|(p, e)| (p.to_string(), e.clone()))
                 .collect(),
+            ..Default::default()
         }
     }
 
-    const EMPTY: FolderIndex = FolderIndex { files: BTreeMap::new() };
+    const EMPTY: FolderIndex = FolderIndex { legacy_wire: false, pending_missing: BTreeMap::new(), files: BTreeMap::new(), vault_dirs: std::collections::BTreeSet::new(), unreadable: std::collections::BTreeSet::new(), observation: None, peer_observation: None, pair_id:String::new() };
+
+    #[test]
+    fn a_locked_path_is_never_treated_as_a_deletion() {
+        let entry_ = entry(b"x", 1);
+        let agreement = idx(&[("f", entry_.clone())]);
+        let mut locked_mine = idx(&[]);
+        locked_mine.unreadable.insert("f".into());
+        let plan = diff(&locked_mine, &idx(&[("f", entry_.clone())]), &agreement);
+        assert!(plan.pulls.is_empty(), "a locked path is not pulled from the peer");
+        assert!(plan.local_deletes.is_empty());
+        assert!(plan.remote_deletes_hint.is_empty());
+        assert_eq!(plan.skipped_unreadable, 1);
+
+        let mut locked_theirs = idx(&[("f", entry_.clone())]);
+        locked_theirs.unreadable.insert("f".into());
+        let plan = diff(&idx(&[("f", entry_)]), &locked_theirs, &agreement);
+        assert!(plan.pulls.is_empty());
+        assert!(plan.local_deletes.is_empty());
+        assert!(plan.remote_deletes_hint.is_empty());
+        assert_eq!(plan.skipped_unreadable, 1);
+    }
 
     #[test]
     fn identical_indexes_do_nothing() {
@@ -257,6 +303,28 @@ mod tests {
         let plan = diff(&mine, &theirs, &agreement);
         assert_eq!(summarize(&plan)["f"], "conflict:theirs");
         assert_eq!(plan.pulls.len(), 1, "the winner's content is pulled");
+    }
+
+    #[test]
+    fn equal_mtimes_use_content_hash_so_both_ends_pick_the_same_winner() {
+        let agreement = idx(&[("f", entry(b"orig", 1))]);
+        let mine = idx(&[("f", entry(b"mine-version", 10))]);
+        let theirs = idx(&[("f", entry(b"their-version", 10))]);
+        let plan = diff(&mine, &theirs, &agreement);
+        let winner = plan.conflicts.iter().find(|c| c.path == "f").unwrap().winner.clone();
+        let mirror = diff(&theirs, &mine, &agreement);
+        let mirrored = mirror
+            .conflicts
+            .iter()
+            .find(|c| c.path == "f")
+            .unwrap()
+            .winner
+            .clone();
+        assert_eq!(winner == "theirs", mirrored == "mine");
+        assert_eq!(
+            winner == "mine",
+            mine.files["f"].blocks > theirs.files["f"].blocks
+        );
     }
 
     #[test]

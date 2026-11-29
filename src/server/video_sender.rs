@@ -14,6 +14,8 @@ use hbb_common::{
 };
 use std::{future::Future, io, pin::Pin, sync::Arc, task::Poll};
 
+type NearlinkWrite = hbb_common::futures::future::BoxFuture<'static, ResultType<()>>;
+
 pub(super) enum Event {
     Received(Option<io::Result<BytesMut>>),
     Sent(ResultType<()>),
@@ -21,6 +23,7 @@ pub(super) enum Event {
 
 enum Pending {
     Tcp(Option<Pin<Box<Sleep>>>),
+    Nearlink(NearlinkWrite),
     WebRTC {
         task: JoinHandle<ResultType<()>>,
         stream: WebRTCStream,
@@ -30,6 +33,7 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct VideoSender {
     pending: Option<Pending>,
+    nearlink_control: Option<NearlinkWrite>,
     // The other queue carries audio and clipboard as well as control. Waiting for it
     // to become empty can starve video indefinitely; alternate when both have work.
     prefer_video: bool,
@@ -44,7 +48,7 @@ pub(super) struct VideoSender {
 
 impl VideoSender {
     pub fn is_idle(&self) -> bool {
-        self.pending.is_none()
+        self.pending.is_none() && self.nearlink_control.is_none()
     }
 
     pub fn can_start_video(&self, other_pending: bool) -> bool {
@@ -52,7 +56,9 @@ impl VideoSender {
     }
 
     pub fn can_start_other(&self, video_pending: bool) -> bool {
-        self.is_idle() && (!video_pending || !self.prefer_video)
+        self.nearlink_control.is_none()
+            && (matches!(self.pending, Some(Pending::Nearlink(_)))
+                || self.is_idle() && (!video_pending || !self.prefer_video))
     }
 
     /// Estimates recent capacity from capture work and completed transport flushes.
@@ -77,6 +83,14 @@ impl VideoSender {
 
     pub async fn start(&mut self, stream: &mut Stream, message: Arc<Message>) -> ResultType<()> {
         if !self.is_idle() {
+            if let (Some(Pending::Nearlink(_)), Stream::Nearlink(link)) = (&self.pending, stream) {
+                if self.nearlink_control.is_none()
+                    && !matches!(message.union, Some(message::Union::VideoFrame(_)))
+                {
+                    self.nearlink_control = Some(link.queue_message(message.as_ref())?);
+                    return Ok(());
+                }
+            }
             bail!("a video send is already pending");
         }
         self.capacity_pending = match &message.union {
@@ -116,10 +130,9 @@ impl VideoSender {
                     stream: webrtc.clone(),
                 });
             }
-            // Nearlink accepts the buffered write here, with no later Event::Sent.
-            // Application receipts, not this acceptance, bound outstanding video.
-            // T2 is recorded the same way as for the other transports, so the pipeline accounting does
-            // not develop a hole on whichever transport happens to be in use.
+            Stream::Nearlink(link) if matches!(&message.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop) => {
+                self.pending = Some(Pending::Nearlink(link.send_paced(message.as_ref())?));
+            }
             Stream::Nearlink(_) => {
                 stream.send(message.as_ref()).await?;
                 self.tap_sent();
@@ -138,53 +151,73 @@ impl VideoSender {
     }
 
     pub async fn next(&mut self, stream: &mut Stream) -> Event {
-        let event = match self.pending.as_mut() {
-            Some(Pending::Tcp(deadline)) => {
-                let Stream::Tcp(tcp) = stream else {
-                    return Event::Sent(Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "video transport changed",
-                    )
-                    .into()));
-                };
-                poll_fn(|cx| {
-                    if let Some(deadline) = deadline.as_mut() {
-                        if deadline.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(Event::Sent(Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "video send timeout",
-                            )
-                            .into())));
+        let pending = self.pending.as_mut();
+        let next = async {
+            match pending {
+                Some(Pending::Tcp(deadline)) => {
+                    let Stream::Tcp(tcp) = stream else {
+                        return Event::Sent(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "video transport changed",
+                        )
+                        .into()));
+                    };
+                    poll_fn(|cx| {
+                        if let Some(deadline) = deadline.as_mut() {
+                            if deadline.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Event::Sent(Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "video send timeout",
+                                )
+                                .into())));
+                            }
                         }
-                    }
-                    // Poll both directions with the same task waker. Framed keeps a
-                    // partially written message across cancellations of this future.
-                    if let Poll::Ready(result) = Pin::new(&mut tcp.0).poll_flush(cx) {
-                        return Poll::Ready(Event::Sent(result.map_err(Into::into)));
-                    }
-                    match Pin::new(&mut tcp.0).poll_next(cx) {
-                        Poll::Ready(mut result) => {
-                            if let Some(Ok(bytes)) = result.as_mut() {
-                                if let Some(key) = tcp.2.as_mut() {
-                                    if let Err(error) = key.dec(bytes) {
-                                        return Poll::Ready(Event::Received(Some(Err(error))));
+                        // Poll both directions with the same task waker. Framed keeps a
+                        // partially written message across cancellations of this future.
+                        if let Poll::Ready(result) = Pin::new(&mut tcp.0).poll_flush(cx) {
+                            return Poll::Ready(Event::Sent(result.map_err(Into::into)));
+                        }
+                        match Pin::new(&mut tcp.0).poll_next(cx) {
+                            Poll::Ready(mut result) => {
+                                if let Some(Ok(bytes)) = result.as_mut() {
+                                    if let Some(key) = tcp.2.as_mut() {
+                                        if let Err(error) = key.dec(bytes) {
+                                            return Poll::Ready(Event::Received(Some(Err(error))));
+                                        }
                                     }
                                 }
+                                Poll::Ready(Event::Received(result))
                             }
-                            Poll::Ready(Event::Received(result))
+                            Poll::Pending => Poll::Pending,
                         }
-                        Poll::Pending => Poll::Pending,
-                    }
-                })
-                .await
-            }
-            Some(Pending::WebRTC { task, .. }) => {
-                tokio::select! {
-                    result = task => Event::Sent(result.map_err(hbb_common::anyhow::Error::from).and_then(|result| result)),
-                    result = stream.next() => Event::Received(result),
+                    })
+                    .await
                 }
+                Some(Pending::Nearlink(write)) => {
+                    tokio::select! {
+                        result = write => Event::Sent(result),
+                        result = stream.next() => Event::Received(result),
+                    }
+                }
+                Some(Pending::WebRTC { task, .. }) => {
+                    tokio::select! {
+                        result = task => Event::Sent(result.map_err(hbb_common::anyhow::Error::from).and_then(|result| result)),
+                        result = stream.next() => Event::Received(result),
+                    }
+                }
+                None => Event::Received(stream.next().await),
             }
-            None => Event::Received(stream.next().await),
+        };
+        let event = if let Some(control) = self.nearlink_control.as_mut() {
+            tokio::select! {
+                result = control => {
+                    self.nearlink_control = None;
+                    return Event::Sent(result);
+                }
+                event = next => event,
+            }
+        } else {
+            next.await
         };
         if let Event::Sent(result) = &event {
             // T2 is recorded only on success: `Sent(Err)` means the frame never reached the socket,

@@ -2,8 +2,8 @@
 
 The public distribution installs the `NearDesk` identity. Its service, configuration,
 URI handler, update recovery task and installation directory belong to a single
-canonical installation. Public setup retires the legacy `NearDeskTest` installation
-while preserving its user configuration. Upstream RustDesk remains independent. Windows x64 is the current public target.
+canonical installation. Windows x64 setup manages the registered `NearDesk` installation.
+`NearDeskTest` and upstream RustDesk use their own installers and uninstallers.
 
 ## Release inputs
 
@@ -34,7 +34,7 @@ The installer starts the existing SYSTEM recovery task and waits for its verifie
 startup and request-lease release; an elevated user process cannot inspect the
 system service's loaded library for that health check.
 An older or conflicting release cannot overwrite a newer installation; reinstalling
-the identical release reconciles installation metadata and legacy registrations.
+the identical release repairs the installation metadata and the NearDesk uninstall entry.
 
 The native Windows installer copies the files and verifies the signed inventory,
 sets the admission marker, registers the service and invokes the bundled helper.
