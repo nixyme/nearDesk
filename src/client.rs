@@ -1453,9 +1453,13 @@ impl Client {
                         .as_ref()
                         .and_then(|s| s.peer_addr().ok())
                         .filter(|addr| candidates::usable(*addr));
+                    // The peer's own LAN address, announced on its last authenticated login, is
+                    // the shortest path when a route exists. Race it beside the public answer.
+                    let peer_lan = candidates::announced_private_addresses(peer_id);
                     let candidates = crate::nearlink_transport::candidates(
                         peer_usable.then_some(peer),
                         peer_v6,
+                        &peer_lan,
                     );
                     if !candidates.is_empty() {
                         let budget = crate::nearlink_transport::budget_for(connect_timeout);

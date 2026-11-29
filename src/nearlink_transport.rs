@@ -160,12 +160,23 @@ pub fn identity() -> ResultType<Identity> {
     device_identity::from_key_pair(&sk, &pk)
 }
 
-/// The addresses to try for a peer, from the addresses the rendezvous reported.
+/// The addresses to try for a peer.
 ///
-/// The peer's *IP* is what the rendezvous knows; the port is the convention (see the module doc),
+/// The rendezvous knows the peer's public *IP*; the port is the convention (see the module doc),
 /// so the reported port is discarded rather than dialled — the reported port belongs to the peer's
 /// rendezvous socket and has nothing listening on it for us.
-pub fn candidates(peer_v4: Option<SocketAddr>, peer_v6: Option<SocketAddr>) -> Vec<SocketAddr> {
+///
+/// `peer_lan` are private addresses the peer itself announced on its last authenticated login.
+/// They are the only addresses that can describe the path inside the peer's own network, which is
+/// the shortest route when both ends share a subnet or when one router's LAN sits upstream of the
+/// other's. They are raced beside the public answer rather than chosen over it: an address that
+/// stopped existing costs its own probe and nothing else, and the handshake still decides which
+/// machine answers.
+pub fn candidates(
+    peer_v4: Option<SocketAddr>,
+    peer_v6: Option<SocketAddr>,
+    peer_lan: &[IpAddr],
+) -> Vec<SocketAddr> {
     let port = port();
     let mut out = Vec::new();
     let mut push = |ip: IpAddr| {
@@ -184,6 +195,9 @@ pub fn candidates(peer_v4: Option<SocketAddr>, peer_v6: Option<SocketAddr>) -> V
     }
     if let Some(a) = peer_v4 {
         push(a.ip());
+    }
+    for ip in peer_lan {
+        push(*ip);
     }
     out
 }
@@ -412,7 +426,9 @@ pub async fn accept_for_session(
     server: crate::server::ServerPtr,
     meta: crate::server::ConnectionMeta,
 ) -> ResultType<()> {
-    let probes = candidates(Some(caller_v4), Some(caller_v6));
+    // The caller announces no addresses of its own before login, so only the public answer is
+    // known here. The dialling end is the one that can add the peer's announced LAN address.
+    let probes = candidates(Some(caller_v4), Some(caller_v6), &[]);
     if probes.is_empty() {
         return Err(anyhow!("the rendezvous reported no caller address to probe"));
     }
@@ -473,12 +489,29 @@ mod tests {
     fn a_candidate_keeps_the_peers_ip_and_uses_our_port_convention() {
         let peer = "203.0.113.7:51234".parse().unwrap();
         let peer_v6 = "[2001:db8::7]:51234".parse().unwrap();
-        let got = candidates(Some(peer), Some(peer_v6));
+        let got = candidates(Some(peer), Some(peer_v6), &[]);
         assert_eq!(got.len(), 2);
         // v6 first: the path without NAT in it is the one worth the attempt.
         assert_eq!(got[0], SocketAddr::new("2001:db8::7".parse().unwrap(), port()));
         assert_eq!(got[1], SocketAddr::new("203.0.113.7".parse().unwrap(), port()));
         assert_ne!(got[0].port(), 51234, "the rendezvous port must not be dialled");
+    }
+
+    #[test]
+    fn an_announced_lan_address_is_raced_beside_the_public_answer() {
+        // A home with two routers, or two hosts on one subnet: the peer's private address is
+        // the shortest path and the public answer cannot describe it. Both stay candidates.
+        let peer = "203.0.113.7:51234".parse().unwrap();
+        let lan: Vec<IpAddr> = vec!["192.168.3.13".parse().unwrap()];
+        let got = candidates(Some(peer), None, &lan);
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&SocketAddr::new("203.0.113.7".parse().unwrap(), port())));
+        assert!(got.contains(&SocketAddr::new("192.168.3.13".parse().unwrap(), port())));
+        // The same address from both sources is one candidate, not two workers on it.
+        let got = candidates(None, None, &lan);
+        assert_eq!(got.len(), 1);
+        let duplicated = vec![lan[0], lan[0]];
+        assert_eq!(candidates(None, None, &duplicated).len(), 1);
     }
 
     #[test]
@@ -488,6 +521,7 @@ mod tests {
         let got = candidates(
             Some("0.0.0.0:0".parse().unwrap()),
             Some("[::]:0".parse().unwrap()),
+            &[],
         );
         assert!(got.is_empty(), "got {got:?}");
     }

@@ -79,6 +79,52 @@ fn usable_v6(ip: Ipv6Addr) -> bool {
     crate::connection_policy::usable_direct_ip(ip.into())
 }
 
+/// Private addresses the peer announced on its last authenticated login.
+///
+/// The rendezvous answer can only describe the public side of the peer's NAT. Inside a home
+/// with more than one router — or between two hosts on one subnet — the shortest path is the
+/// peer's private address, and only the peer itself can name it. Those addresses arrive in the
+/// login announcement, after the peer has proved its identity, and are stored per contact.
+/// They are raced as nearLink candidates beside the public answer: one small probe to the fixed
+/// nearLink port, and the handshake still proves which machine answers, so a stale address
+/// costs a round rather than a wrong connection.
+///
+/// RFC 1918 only. CGNAT/shared space (100.64/10, where Tailscale lives) is a VPN overlay rather
+/// than the local wire, and this host's own addresses cannot name a peer. Loopback, link-local
+/// and multicast are already rejected when the announcement is stored.
+pub(super) fn announced_private_addresses(id: &str) -> Vec<IpAddr> {
+    let config = hbb_common::config::PeerConfig::load(id);
+    private_addresses_from(&crate::peer_history::stored_addresses(id, &config))
+}
+
+fn private_addresses_from(stored: &str) -> Vec<IpAddr> {
+    let own: Vec<IpAddr> = local_v4_networks()
+        .into_iter()
+        .map(|(address, _)| IpAddr::V4(address))
+        .collect();
+    private_addresses_from_own(stored, &own)
+}
+
+fn private_addresses_from_own(stored: &str, own: &[IpAddr]) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for value in stored.split(", ") {
+        let Ok(IpAddr::V4(v4)) = value.parse::<IpAddr>() else {
+            continue;
+        };
+        let address = IpAddr::V4(v4);
+        if !v4.is_private()
+            || own.contains(&address)
+            || !crate::connection_policy::usable_direct_ip(address)
+        {
+            continue;
+        }
+        if !out.contains(&address) {
+            out.push(address);
+        }
+    }
+    out
+}
+
 fn local_v4_networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     default_net::get_interfaces()
         .into_iter()
@@ -109,6 +155,21 @@ mod tests {
 
     fn net(addr: &str, netmask: &str) -> (Ipv4Addr, Ipv4Addr) {
         (v4(addr), v4(netmask))
+    }
+
+    #[test]
+    fn announced_addresses_keep_only_private_ones_and_drop_self_and_overlays() {
+        let own: Vec<IpAddr> = vec!["192.168.250.13".parse().unwrap()];
+        let stored = "192.168.250.13, 192.168.250.14, 10.250.0.8, 100.64.1.2, \
+                      203.0.113.7, 127.0.0.1, ::1, fe80::1, 192.168.250.14";
+        assert_eq!(
+            private_addresses_from_own(stored, &own),
+            vec![
+                IpAddr::V4("192.168.250.14".parse().unwrap()),
+                IpAddr::V4("10.250.0.8".parse().unwrap()),
+            ],
+            "own address, CGNAT/Tailscale, public, loopback, IPv6 and duplicates are not LAN paths"
+        );
     }
 
     #[test]
