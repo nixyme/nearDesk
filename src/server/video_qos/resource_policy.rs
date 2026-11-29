@@ -46,15 +46,38 @@ impl VideoQoS {
         if self.valve_steps > 0 || self.qf_latency_cap().is_some() || self.input_active() {
             return None;
         }
-        let now = self.now();
-        let feedback = self.resource_feedback_at()?;
-        let base = self.ratio();
-        let display = self.displays.get_mut(name)?;
-        if !display.support_changing_quality {
+        if !self.displays.get(name)?.support_changing_quality {
             return None;
         }
-        let gain = display.resource_budget.refinement(now, feedback)?;
-        Some((base + (scrap::performance::STATIC_QUALITY - base).max(0.0) * gain).max(quality))
+        // A still picture has the link to itself: repair it at least to the static
+        // quality floor immediately, then let the resource budget carry the repair the
+        // rest of the way toward the probe ceiling as clean feedback and spare encode
+        // time arrive. The valve and the latency cap above still refuse a repair on a
+        // congested path, and the delivery receipts brake the next real picture if this
+        // burst queued. Before the first encoder report the ceiling stays at the floor,
+        // so a cold start cannot ask for an unmeasured rate.
+        let base = self.ratio();
+        let floor = base
+            .max(scrap::performance::STATIC_QUALITY)
+            .max(quality);
+        let ceiling = if self.bitrate_store > 0 {
+            self.adaptive_ceiling()
+        } else {
+            scrap::performance::STATIC_QUALITY
+        }
+        .max(floor);
+        let now = self.now();
+        // Every viewer must have confirmed clean delivery before the shared encoder is
+        // repaired above the floor; an unmeasured or congested viewer is not a reason to
+        // spend extra rate that may queue on its path.
+        let feedback = self.resource_feedback_at()?;
+        let gain = self
+            .displays
+            .get_mut(name)?
+            .resource_budget
+            .refinement(now, feedback)
+            .unwrap_or(0.0);
+        Some((floor + (ceiling - floor).max(0.0) * gain).min(ceiling))
     }
 
     pub fn qf_compression_speed(

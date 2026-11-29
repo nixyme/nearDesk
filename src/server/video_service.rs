@@ -1728,7 +1728,10 @@ use resource_policy::{plan_static_encode, with_resource_quality, StaticEncode};
 // Interval in milliseconds of the static-refresh watchdog once the picture has
 // converged; 0 disables the whole mechanism. Any value that fails to parse also
 // falls back to the default.
-const MAX_EPISODE_REFRESHES: u32 = 60;
+// A higher repair target keeps finding residual for longer. The convergence check
+// still ends the burst as soon as the output collapses; this cap is only the CPU
+// backstop, and 240 idle ticks is about twelve seconds at the capture loop's cadence.
+const MAX_EPISODE_REFRESHES: u32 = 240;
 
 // 收敛判定：修补帧的输出小到（相对画面规模）不值得再修。输出体积是最直接的
 // 反馈——还有可修的残差时编码器必然吐出有分量的帧，画面修到位后残差归零，

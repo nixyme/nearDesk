@@ -139,3 +139,42 @@ fn every_viewer_must_answer_after_each_quality_probe() {
     feed(&mut qos, 2, 100);
     assert!(qos.qf_quality_for_display("fast") > initial);
 }
+
+#[test]
+fn a_still_screen_is_repaired_to_the_static_floor_even_without_spare_compute() {
+    // Clean delivery, but a slow encoder: the extra budget is withdrawn, and the
+    // still picture still gets the static repair floor immediately.
+    let mut qos = session();
+    for _ in 0..3 {
+        qos.user_network_delay(1, 10);
+    }
+    for _ in 0..8 {
+        qos.qf_report_encode(
+            "fast",
+            Duration::from_millis(20),
+            Some(Duration::from_millis(16)),
+        );
+    }
+    let base = qos.ratio();
+    let target = qos
+        .qf_static_quality("fast", base)
+        .expect("a clean path must repair a still picture");
+    assert!(
+        target >= scrap::performance::STATIC_QUALITY,
+        "static repair fell below the floor: {target}"
+    );
+}
+
+#[test]
+fn static_repair_climbs_toward_the_probe_ceiling_with_spare_compute() {
+    let mut qos = session();
+    qos.store_bitrate(12_545);
+    feed(&mut qos, 1, 10);
+    let floor = scrap::performance::STATIC_QUALITY;
+    let ceiling = qos.adaptive_ceiling();
+    let target = qos
+        .qf_static_quality("fast", BR_BEST)
+        .expect("a clean path must repair a still picture");
+    assert!(target > floor, "spare compute must raise the repair, got {target}");
+    assert!(target <= ceiling, "repair exceeded the probe ceiling: {target}");
+}
