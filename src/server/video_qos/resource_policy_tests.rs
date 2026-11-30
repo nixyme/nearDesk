@@ -187,7 +187,7 @@ fn a_still_screen_cannot_earn_upward_probe_steps() {
     // nothing about the capacity that a moving picture needs.
     let mut qos = session();
     qos.store_bitrate(12_545);
-    qos.qf_report_cadence(16, 30);
+    qos.qf_report_cadence(16, 30, 0);
     for _ in 0..12 {
         qos.user_network_delay(1, 10);
     }
@@ -199,11 +199,29 @@ fn a_still_screen_cannot_earn_upward_probe_steps() {
 }
 
 #[test]
+fn a_path_that_delivers_less_than_it_targets_bounds_the_motion_rate() {
+    // The measured trade-off: a 24 Mbps target on a path that delivered about
+    // 3.2 Mbps produced 13-17 FPS. The delivered rate, not the probe's wish, has
+    // to bound the next target.
+    let mut qos = session();
+    qos.store_bitrate(12_000); // 8,000 kbps base at the applied 1.5 ratio
+    qos.qf_report_cadence(60, 0, 400_000); // a moving second: ~3,200 kbps delivered
+    for _ in 0..12 {
+        qos.user_network_delay(1, 10);
+    }
+    let ratio = qos.ratio();
+    assert!(
+        ratio <= 0.51,
+        "a slow path kept a high motion target: {ratio}"
+    );
+}
+
+#[test]
 fn a_moving_screen_lets_the_static_repair_spend_its_proven_rate() {
     let mut qos = session();
     qos.store_bitrate(12_545);
     for _ in 0..12 {
-        qos.qf_report_cadence(60, 0);
+        qos.qf_report_cadence(60, 0, 0);
         qos.user_network_delay(1, 10);
     }
     let proven = qos.ratio();
