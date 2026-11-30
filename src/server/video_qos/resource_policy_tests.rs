@@ -199,6 +199,24 @@ fn a_still_screen_cannot_earn_upward_probe_steps() {
 }
 
 #[test]
+fn a_slow_path_repairs_a_still_picture_only_as_fast_as_it_delivers() {
+    // A 16 Mbps still refresh on a path that delivered about 3.2 Mbps waits in
+    // the queue for seconds — the measured "slow to sharpen after stopping".
+    let mut qos = session();
+    qos.store_bitrate(12_000);
+    qos.qf_report_cadence(60, 0, 400_000);
+    feed(&mut qos, 1, 10);
+    let base = qos.ratio();
+    let target = qos
+        .qf_static_quality("fast", base)
+        .expect("the clean path still repairs the still picture");
+    assert!(
+        target <= 0.51,
+        "the still refresh outran the path: {target}"
+    );
+}
+
+#[test]
 fn a_path_that_delivers_less_than_it_targets_bounds_the_motion_rate() {
     // The measured trade-off: a 24 Mbps target on a path that delivered about
     // 3.2 Mbps produced 13-17 FPS. The delivered rate, not the probe's wish, has
