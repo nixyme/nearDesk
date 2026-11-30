@@ -57,27 +57,18 @@ impl VideoQoS {
         // burst queued. Before the first encoder report the ceiling stays at the floor,
         // so a cold start cannot ask for an unmeasured rate.
         let base = self.ratio();
-        let desired_floor = base
+        let floor = base
             .max(scrap::performance::STATIC_QUALITY)
             .max(quality);
         // The still-picture repair may spend what a moving picture has already
         // proven: the QoS rate (probe included) is what the path carried with real
         // frames. A theoretical probe ceiling would let a still screen claim
         // capacity that motion has not tested, trading the frame floor for pixels.
-        let desired_ceiling = if self.bitrate_store > 0 {
+        let ceiling = if self.bitrate_store > 0 {
             base
         } else {
             scrap::performance::STATIC_QUALITY
         };
-        // A refresh frame only helps when the viewer receives it soon. On a path that
-        // just delivered less than the target, a frame encoded for the static floor
-        // sits in the queue and the picture stays soft for seconds — the measured
-        // "slow to sharpen after stopping" complaint. Cap the repair at what motion
-        // actually delivered, never below the motion rate itself.
-        let capacity = self.delivered_ratio();
-        let bound = |ratio: f32| capacity.map_or(ratio, |cap| ratio.min(cap.max(base)));
-        let floor = bound(desired_floor);
-        let ceiling = bound(desired_ceiling);
         // An explicit lower or custom image quality is the user's ceiling. The upward
         // probe already refuses it; the still-picture repair must not climb past the
         // chosen rate either, or choosing Low to save bandwidth would still spend the
@@ -89,18 +80,15 @@ impl VideoQoS {
             _ => ceiling,
         }
         .max(floor);
-        let now = self.now();
         // Every viewer must have confirmed clean delivery before the shared encoder is
         // repaired above the floor; an unmeasured or congested viewer is not a reason to
         // spend extra rate that may queue on its path.
-        let feedback = self.resource_feedback_at()?;
-        let gain = self
-            .displays
-            .get_mut(name)?
-            .resource_budget
-            .refinement(now, feedback)
-            .unwrap_or(0.0);
-        Some((floor + (ceiling - floor).max(0.0) * gain).min(ceiling))
+        self.resource_feedback_at()?;
+        // The repair goes straight to its target. The refinement budget used to ramp it
+        // over many seconds, which is exactly the delay a viewer sees between stopping
+        // and a sharp picture; the valve and the latency cap still refuse a repair on a
+        // congested path, and the receipts brake the next real picture if this queued.
+        Some(ceiling)
     }
 
     pub fn qf_compression_speed(

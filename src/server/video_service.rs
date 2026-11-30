@@ -747,7 +747,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_width = c.width;
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
-    let mut sent_bytes: usize = 0;
     let mut static_state = StaticRefreshState {
         live_desktop,
         quality_retry_at: None,
@@ -793,7 +792,6 @@ fn run(vs: VideoService) -> ResultType<()> {
             &sp.name(),
             &mut idle_ticks,
             &mut last_second_rate,
-            &mut sent_bytes,
         )?;
         #[cfg(windows)]
         if block_encoder.is_none() && before_restore.is_some_and(|previous| quality > previous) {
@@ -1116,7 +1114,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                             static_state.pending_frame &= encoded_bytes == 0;
                             frame_controller.set_send(now, send_conn_ids);
                             send_counter += 1;
-                            sent_bytes += encoded_bytes;
                         }
                     }
                 }
@@ -2062,7 +2059,6 @@ fn check_qos(
     name: &str,
     idle_ticks: &mut usize,
     last_second_rate: &mut usize,
-    sent_bytes: &mut usize,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
@@ -2082,10 +2078,9 @@ fn check_qos(
         *second_instant = Instant::now();
         video_qos.update_display_data(&name, *send_counter);
         // P1（保底帧率 > 画质）：交付节奏汇报给 quality_first 的节奏阀门。
-        video_qos.qf_report_cadence(*send_counter, *idle_ticks, *sent_bytes);
+        video_qos.qf_report_cadence(*send_counter, *idle_ticks);
         *last_second_rate = *send_counter;
         *send_counter = 0;
-        *sent_bytes = 0;
         *idle_ticks = 0;
     }
     drop(video_qos);

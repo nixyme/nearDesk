@@ -112,22 +112,22 @@ fn cadence_valve_defends_the_frame_floor() {
     qos.on_connection_open(1);
     assert_eq!(qos.ratio(), BR_BEST);
     for _ in 0..2 {
-        qos.qf_report_cadence(6, 0, 0);
+        qos.qf_report_cadence(6, 0);
         assert_eq!(qos.ratio(), BR_BEST, "two seconds do not confirm");
     }
-    qos.qf_report_cadence(6, 0, 0);
+    qos.qf_report_cadence(6, 0);
     assert!(qos.ratio() < BR_BEST, "third saturated second steps down");
     assert_eq!(qos.spf(), Duration::ZERO);
     // static screen: low sends with idle ticks is the content's own rate
-    qos.qf_report_cadence(2, 30, 0);
+    qos.qf_report_cadence(2, 30);
     assert!(qos.ratio() < BR_BEST, "static does not add steps");
     // healthy rate resets the confirmation counter
-    qos.qf_report_cadence(60, 0, 0);
-    qos.qf_report_cadence(6, 0, 0);
-    qos.qf_report_cadence(6, 0, 0);
+    qos.qf_report_cadence(60, 0);
+    qos.qf_report_cadence(6, 0);
+    qos.qf_report_cadence(6, 0);
     // only two consecutive after the reset: no further step yet
     let before = qos.ratio();
-    qos.qf_report_cadence(60, 0, 0);
+    qos.qf_report_cadence(60, 0);
     assert_eq!(qos.ratio(), before);
 }
 

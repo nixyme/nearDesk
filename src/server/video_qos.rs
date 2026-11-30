@@ -98,10 +98,6 @@ const BOOST_CEILING_MIN_KBPS: f32 = 40_000.0;
 const BOOST_CEILING_BASE_MULTIPLE: f32 = 4.0;
 /// Multiplicative step of the upward probe.
 const BOOST_STEP: f32 = 1.25;
-/// A moving path may use a quarter more than it just delivered: rate control can
-/// catch short-term spare capacity, but a target far above the delivered rate only
-/// makes frames larger and the picture slower.
-const CAPACITY_HEADROOM: f32 = 1.25;
 /// Clean delay samples required per upward step.
 const BOOST_GOOD_SAMPLES: u32 = 3;
 /// A sample only counts toward an upward step while the excess over the path's
@@ -509,9 +505,6 @@ pub struct VideoQoS {
     /// capture loop idle, so its clean delay samples say nothing about the
     /// capacity a moving screen needs.
     last_idle_ticks: usize,
-    /// Kilo-bits per second the last moving second actually delivered. A target
-    /// above this spends the frame budget of a path that cannot carry it.
-    last_motion_kbps: u32,
     /// The ratio most recently handed to the encoder, used to recover the base
     /// bitrate from the encoder's reported bitrate.
     last_ratio: f32,
@@ -540,7 +533,6 @@ impl Default for VideoQoS {
             boost: 1.0,
             boost_good: 0,
             last_idle_ticks: 0,
-            last_motion_kbps: 0,
             last_ratio: BR_BEST,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
@@ -625,21 +617,6 @@ impl VideoQoS {
         self.bitrate_store
     }
 
-    /// The ratio the last moving second actually delivered, with a little headroom.
-    /// The encoder's reported bitrate and the ratio applied to it recover its base
-    /// rate; a path that delivered far less than its target cannot carry a higher
-    /// target for motion without making the picture slower.
-    fn delivered_ratio(&self) -> Option<f32> {
-        if self.last_motion_kbps == 0 || self.bitrate_store == 0 || self.last_ratio <= 0.0 {
-            return None;
-        }
-        let base = self.bitrate_store as f32 / self.last_ratio;
-        if base <= 0.0 {
-            return None;
-        }
-        Some(((self.last_motion_kbps as f32 * CAPACITY_HEADROOM) / base).max(BR_SPEED))
-    }
-
     // Get current bitrate ratio with bounds checking
     pub fn ratio(&mut self) -> f32 {
         if self.quality_first {
@@ -661,7 +638,6 @@ impl VideoQoS {
                 .max(self.policy.br_speed)
                 .min(ceiling);
             let ratio = self.qf_latency_cap().map_or(ratio, |cap| ratio.min(cap));
-            let ratio = self.delivered_ratio().map_or(ratio, |cap| ratio.min(cap));
             return ratio;
         }
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
@@ -805,15 +781,11 @@ impl VideoQoS {
     /// （WouldBlock）次数。sends 在 (0, FLOOR_FPS) 且 idle_ticks == 0 说明屏幕
     /// 在变化、循环却整秒满负荷（编码/管线饱和），帧率正在跌穿保底——连续
     /// CADENCE_CONFIRM 秒确认后降阀门。静止内容（idle_ticks > 0）不算违规。
-    pub fn qf_report_cadence(&mut self, sends: usize, idle_ticks: usize, sent_bytes: usize) {
+    pub fn qf_report_cadence(&mut self, sends: usize, idle_ticks: usize) {
         if !self.quality_first {
             return;
         }
         self.last_idle_ticks = idle_ticks;
-        if idle_ticks == 0 && sends > 0 {
-            self.last_motion_kbps =
-                (sent_bytes.saturating_mul(8) / 1000).min(u32::MAX as usize) as u32;
-        }
         if sends > 0 && sends < self.policy.floor_fps && idle_ticks == 0 {
             self.cadence_short = self.cadence_short.saturating_add(1);
             if self.cadence_short >= CADENCE_CONFIRM {
