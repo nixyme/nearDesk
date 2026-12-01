@@ -307,6 +307,8 @@ class FolderSyncModel extends ChangeNotifier {
   final _roundAttempts = <String, int>{};
   final _pendingDefine = <String, Set<String>>{};
   final _defineNext = <String, DateTime>{};
+  // Consecutive failed record deliveries per folder/peer, for the retry backoff.
+  final _defineAttempts = <String, int>{};
   Future<void>? _removalWrite;
   Timer? _timer;
   String _lastRaw = '';
@@ -572,6 +574,7 @@ class FolderSyncModel extends ChangeNotifier {
       if (!folder.deleted) ...folder.participants.map((target) => target.peer),
     }..remove(id);
     _defineNext.removeWhere((key, _) => key.startsWith('${folder.id}/'));
+    _defineAttempts.removeWhere((key, _) => key.startsWith('${folder.id}/'));
   }
 
   /// Only the owner can publish a new revision. Lookups use already known peer
@@ -683,6 +686,7 @@ class FolderSyncModel extends ChangeNotifier {
         _statuses.removeWhere((key, _) => key.$1 == id);
         _folderStates.remove(id);
         _defineNext.removeWhere((key, _) => key.startsWith('$id/'));
+        _defineAttempts.removeWhere((key, _) => key.startsWith('$id/'));
       }
       for (final id in removed) {
         _watchers.remove(id)?.cancel();
@@ -800,9 +804,12 @@ class FolderSyncModel extends ChangeNotifier {
   void peerCameOnline(String peer) {
     if (_disposed || !loaded) return;
     for (final folder in folders) {
-      if (folder.paused || folder.targetFor(peer) == null ||
+      if (folder.targetFor(peer) == null ||
           !folder.syncsWith(localId(), peer)) continue;
+      // A returning participant should receive its record promptly even when the
+      // folder is paused, without starting a data round.
       _defineNext.remove('${folder.id}/$peer');
+      if (folder.paused) continue;
       if (_busy(folder.id)) {
         _dirty.add(folder.id);
       } else {
@@ -1029,6 +1036,15 @@ class FolderSyncModel extends ChangeNotifier {
     }
   }
 
+  /// A failed record delivery is retried after 30 s, doubling up to five minutes.
+  /// An offline participant can stay away for days; a fixed 30 s retry kept opening
+  /// a file session every half minute for as long as the client ran.
+  Duration _defineRetryDelay(String key) {
+    final attempt = ((_defineAttempts[key] ?? 0) + 1).clamp(1, 6).toInt();
+    _defineAttempts[key] = attempt;
+    return Duration(seconds: (30 << (attempt - 1)).clamp(30, 300).toInt());
+  }
+
   Future<void> _runDefinition(
       SyncFolder folder, SyncTarget target, SyncTarget self) async {
     final removed = folder.pendingRemovals.contains(target.peer);
@@ -1037,6 +1053,7 @@ class FolderSyncModel extends ChangeNotifier {
         : folder;
     final pair = folder.pairFor(target, self,
         definition: jsonEncode(definition.toJson()));
+    final defineKey = '${folder.id}/${target.peer}';
     final generation = _generation[folder.id] ?? 0;
     bool currentRevision() => _isCurrent(folder.id, generation) &&
         _find(folder.id)?.revision == folder.revision;
@@ -1069,11 +1086,11 @@ class FolderSyncModel extends ChangeNotifier {
       if (_pendingDefine[folder.id]?.isEmpty == true) {
         _pendingDefine.remove(folder.id);
       }
-      _defineNext.remove('${folder.id}/${target.peer}');
+      _defineNext.remove(defineKey);
+      _defineAttempts.remove(defineKey);
     } catch (_) {
       if (currentRevision()) {
-        _defineNext['${folder.id}/${target.peer}'] =
-            now().add(const Duration(seconds: 30));
+        _defineNext[defineKey] = now().add(_defineRetryDelay(defineKey));
       }
     } finally {
       run?.onProgress = null;

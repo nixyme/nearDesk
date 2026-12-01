@@ -718,6 +718,88 @@ void main() {
     expect(peers, hasLength(3));
   });
 
+  test('a failed record delivery backs off up to five minutes', () async {
+    var clock = DateTime(2026);
+    final attempts = <DateTime>[];
+    final me = SyncTarget(peer: 'me', root: Directory.systemTemp.path);
+    const other = SyncTarget(peer: 'other', root: r'C:\Other\Team');
+    final m = model(
+        read: () async => jsonEncode([
+              folder(owner: 'me', paused: true, participants: [me, other])
+                  .toJson()
+            ]),
+        now: () => clock,
+        execute: (_) {
+          attempts.add(clock);
+          final run = Run();
+          run.done.complete({'error': 'offline'});
+          return run;
+        });
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    Future<void> tickAt(Duration elapsed) async {
+      clock = DateTime(2026).add(elapsed);
+      m.tick();
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await tickAt(const Duration(seconds: 0));
+    expect(attempts, hasLength(1));
+    await tickAt(const Duration(seconds: 29));
+    expect(attempts, hasLength(1));
+    await tickAt(const Duration(seconds: 30));
+    expect(attempts, hasLength(2));
+    await tickAt(const Duration(seconds: 89));
+    expect(attempts, hasLength(2));
+    await tickAt(const Duration(seconds: 90));
+    expect(attempts, hasLength(3));
+    await tickAt(const Duration(seconds: 210));
+    expect(attempts, hasLength(4));
+    await tickAt(const Duration(seconds: 450));
+    expect(attempts, hasLength(5));
+    await tickAt(const Duration(seconds: 749));
+    expect(attempts, hasLength(5));
+    await tickAt(const Duration(seconds: 750));
+    expect(attempts, hasLength(6));
+    await tickAt(const Duration(seconds: 1049));
+    expect(attempts, hasLength(6));
+    await tickAt(const Duration(seconds: 1050));
+    expect(attempts, hasLength(7));
+  });
+
+  test('a returning participant gets a paused record immediately', () async {
+    var clock = DateTime(2026);
+    var attempts = 0;
+    final me = SyncTarget(peer: 'me', root: Directory.systemTemp.path);
+    const other = SyncTarget(peer: 'other', root: r'C:\Other\Team');
+    final m = model(
+        read: () async => jsonEncode([
+              folder(owner: 'me', paused: true, participants: [me, other])
+                  .toJson()
+            ]),
+        now: () => clock,
+        execute: (_) {
+          attempts++;
+          final run = Run();
+          run.done.complete({'error': 'offline'});
+          return run;
+        });
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(attempts, 1);
+    clock = clock.add(const Duration(seconds: 30));
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(attempts, 2);
+    clock = clock.add(const Duration(seconds: 20));
+    m.peerCameOnline('other');
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(attempts, 3);
+  });
+
   test('a failed write keeps the previous folders', () async {
     var persisted = '';
     var reject = false;
