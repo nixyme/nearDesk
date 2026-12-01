@@ -68,6 +68,10 @@ class SyncFolder {
   final int interval;
   final bool paused, deletions, deleted;
   final List<SyncTarget> participants;
+  /// Additional directories on the owner's machine that mirror this folder. The record
+  /// is replicated unchanged so every replica sees the same definition, but only the
+  /// owner's scheduler runs these local pairs.
+  final List<String> localRoots;
   // Owner-local delivery state. Keep only device IDs, never former directory paths.
   final List<String> pendingRemovals;
   const SyncFolder(
@@ -76,6 +80,7 @@ class SyncFolder {
       required this.owner,
       required this.revision,
       required this.participants,
+      this.localRoots = const [],
       this.pendingRemovals = const [],
       this.mode = 'both',
       this.interval = defaultIdleInterval,
@@ -93,6 +98,7 @@ class SyncFolder {
       deletions: v['deletions'] as bool? ?? false,
       deleted: v['deleted'] as bool? ?? false,
       pendingRemovals: List<String>.from(v['pending_removals'] as List? ?? []),
+      localRoots: List<String>.from(v['local_roots'] as List? ?? const []),
       participants: (v['participants'] as List)
           .map((value) =>
               SyncTarget.fromJson(Map<String, dynamic>.from(value as Map)))
@@ -108,6 +114,7 @@ class SyncFolder {
         'deletions': deletions,
         'deleted': deleted,
         'participants': participants.map((target) => target.toJson()).toList(),
+        if (localRoots.isNotEmpty) 'local_roots': localRoots,
         if (local && (deleted || pendingRemovals.isNotEmpty))
           'pending_removals': pendingRemovals,
       };
@@ -123,6 +130,10 @@ class SyncFolder {
     for (var i = 0; i < participants.length; i++) {
       if (participants[i].peer != other.participants[i].peer ||
           participants[i].root != other.participants[i].root) return false;
+    }
+    if (localRoots.length != other.localRoots.length) return false;
+    for (var i = 0; i < localRoots.length; i++) {
+      if (localRoots[i] != other.localRoots[i]) return false;
     }
     return true;
   }
@@ -156,6 +167,21 @@ class SyncFolder {
           deletions: deletions,
           definition: definition);
 
+  /// The status key of one mirror root. It is not a device id.
+  String localPairKey(String root) => 'local:$root';
+
+  /// One primary-root / mirror-root pair. Both roots are on this machine, so the pair
+  /// always runs in both directions; the folder's remote mode does not apply.
+  FolderPair localPair(SyncTarget self, String root) => FolderPair(
+      id: '$id/local:$root',
+      folderId: id,
+      peer: localPairKey(root),
+      localRoot: self.root,
+      remoteRoot: root,
+      mode: 'both',
+      deletions: deletions,
+      local: true);
+
   SyncFolder copyWith(
           {String? name,
           String? owner,
@@ -166,6 +192,7 @@ class SyncFolder {
           bool? deletions,
           bool? deleted,
           List<String>? pendingRemovals,
+          List<String>? localRoots,
           List<SyncTarget>? participants}) =>
       SyncFolder(
           id: id,
@@ -178,6 +205,7 @@ class SyncFolder {
           deletions: deletions ?? this.deletions,
           deleted: deleted ?? this.deleted,
           pendingRemovals: pendingRemovals ?? this.pendingRemovals,
+          localRoots: localRoots ?? this.localRoots,
           participants: participants ?? this.participants);
 
   void validate() {
@@ -200,6 +228,15 @@ class SyncFolder {
         throw const FormatException('每台电脑上的目录必须是绝对路径');
       }
     }
+    final mirrors = <String>{};
+    for (final root in localRoots) {
+      if (!mirrors.add(root)) {
+        throw const FormatException('本机镜像目录不能重复');
+      }
+      if (!path.posix.isAbsolute(root) && !path.windows.isAbsolute(root)) {
+        throw const FormatException('本机镜像目录必须是绝对路径');
+      }
+    }
     if (!folderSyncModes.containsKey(mode) ||
         interval < 15 ||
         interval > 86400) {
@@ -208,11 +245,11 @@ class SyncFolder {
   }
 }
 
-/// One local-root / remote-root job. Produced from a folder and a target; it is never
-/// persisted on its own.
+/// One local-root / remote-root job. A local mirror pair has both roots on this machine.
+/// Produced from a folder and a target; it is never persisted on its own.
 class FolderPair {
   final String id, folderId, peer, localRoot, remoteRoot, mode;
-  final bool deletions;
+  final bool deletions, local;
   final String? definition;
   const FolderPair(
       {required this.id,
@@ -222,7 +259,8 @@ class FolderPair {
       required this.remoteRoot,
       this.mode = 'both',
       this.deletions = false,
-      this.definition});
+      this.definition,
+      this.local = false});
   Map<String, dynamic> get request => {
         'pair_id': id,
         'folder_id': folderId,
@@ -284,6 +322,7 @@ class FolderSyncModel extends ChangeNotifier {
   final Future<String> Function() read;
   final Future<void> Function(String records, String folderId, int expectedRevision) write;
   final FolderSyncRun Function(FolderPair) execute;
+  final FolderSyncRun Function(FolderPair)? localExecute;
   final String Function() localId;
   final bool Function()? updatePending;
   final String Function(String peer)? participantHostname;
@@ -324,6 +363,7 @@ class FolderSyncModel extends ChangeNotifier {
       {required this.read,
       required this.write,
       required this.execute,
+      this.localExecute,
       required this.localId,
       this.updatePending,
       this.participantHostname,
@@ -446,12 +486,28 @@ class FolderSyncModel extends ChangeNotifier {
     if (self == null) {
       throw const FormatException('本机不在该同步文件夹中');
     }
+    final mine = [self.root, if (folder.owner == localId()) ...folder.localRoots];
+    for (var i = 0; i < mine.length; i++) {
+      for (var j = i + 1; j < mine.length; j++) {
+        if (_overlap(mine[i], mine[j])) {
+          throw const FormatException('本机同步目录与镜像目录不能重叠');
+        }
+      }
+    }
     for (final other in _folders) {
       if (other.id == folder.id || other.deleted) continue;
       final otherSelf = _selfTarget(other);
       if (otherSelf == null) continue;
-      if (_overlap(self.root, otherSelf.root)) {
-        throw const FormatException('本机同步目录不能与其他同步文件夹重叠');
+      final others = [
+        otherSelf.root,
+        if (other.owner == localId()) ...other.localRoots,
+      ];
+      for (final a in mine) {
+        for (final b in others) {
+          if (_overlap(a, b)) {
+            throw const FormatException('本机同步目录不能与其他同步文件夹重叠');
+          }
+        }
       }
     }
     final next = [..._folders];
@@ -553,6 +609,12 @@ class FolderSyncModel extends ChangeNotifier {
       if (target.peer == self?.peer) continue;
       _statuses[(folder.id, target.peer)] = FolderSyncStatus()
         ..message = folder.paused ? '已暂停' : '等待同步';
+    }
+    if (folder.owner == localId()) {
+      for (final root in folder.localRoots) {
+        _statuses[(folder.id, folder.localPairKey(root))] = FolderSyncStatus()
+          ..message = folder.paused ? '已暂停' : '等待同步';
+      }
     }
   }
 
@@ -729,12 +791,16 @@ class FolderSyncModel extends ChangeNotifier {
       if (folder.deleted) continue;
       final self = folder.targetFor(selfId);
       if (self == null) continue;
-      for (final root in roots) {
-        if (_overlap(self.root, root)) {
-          throw const FormatException('本机同步目录不能与其他同步文件夹重叠');
+      final localRoots =
+          folder.owner == selfId ? folder.localRoots : const <String>[];
+      for (final root in [self.root, ...localRoots]) {
+        for (final other in roots) {
+          if (_overlap(root, other)) {
+            throw const FormatException('本机同步目录之间不能重叠');
+          }
         }
+        roots.add(root);
       }
-      roots.add(self.root);
     }
   }
 
@@ -762,6 +828,16 @@ class FolderSyncModel extends ChangeNotifier {
           ..uploadBps = 0
           ..downloadBps = 0
           ..message = message;
+      }
+      if (folder.owner == localId()) {
+        for (final root in folder.localRoots) {
+          targetStatus(folder.id, folder.localPairKey(root))
+            ..busy = false
+            ..outcome = FolderPairOutcome.pending
+            ..uploadBps = 0
+            ..downloadBps = 0
+            ..message = message;
+        }
       }
     }
     if (!pending) _defineNext.clear();
@@ -848,14 +924,23 @@ class FolderSyncModel extends ChangeNotifier {
     // Keep scans of a shared root serial. An unavailable laptop from the last
     // round should not delay the other online replicas on every edit.
     final peers = folder.participants.where((t) => folder.syncsWith(self.peer, t.peer));
+    final localTargets = <SyncTarget>[];
+    if (localExecute != null && folder.owner == self.peer) {
+      for (final root in folder.localRoots) {
+        localTargets.add(SyncTarget(peer: folder.localPairKey(root), root: root));
+      }
+    }
     final targets = [
       ...peers.where((t) => !targetStatus(folder.id, t.peer).failed),
       ...peers.where((t) => targetStatus(folder.id, t.peer).failed),
+      ...localTargets,
     ];
     try {
       for (final target in targets) {
         if (_deferForUpdate() || !_isCurrent(folder.id, generation)) return;
-        final pair = folder.pairFor(target, self);
+        final pair = target.peer.startsWith('local:')
+            ? folder.localPair(self, target.root)
+            : folder.pairFor(target, self);
         try {
           final result = await _runPair(folder, target, pair, generation);
           if (!_isCurrent(folder.id, generation)) return;
@@ -956,7 +1041,7 @@ class FolderSyncModel extends ChangeNotifier {
     status
       ..busy = true
       ..outcome = FolderPairOutcome.pending
-      ..message = '正在连接并扫描目录…'
+      ..message = pair.local ? '正在镜像本机目录…' : '正在连接并扫描目录…'
       ..uploadBps = 0
       ..downloadBps = 0
       ..averageBps = null
@@ -965,7 +1050,9 @@ class FolderSyncModel extends ChangeNotifier {
     notifyListeners();
     FolderSyncRun? run;
     try {
-      run = execute(pair);
+      final factory = pair.local ? localExecute : execute;
+      if (factory == null) throw StateError('本机镜像同步不可用');
+      run = factory(pair);
       _runs[pair.id] = run;
       _active[run] = (folder: folder.id, pair: pair);
       run.onProgress = (upload, download, staged, total) {
@@ -1171,28 +1258,36 @@ class FolderSyncModel extends ChangeNotifier {
     final stream = watch;
     final self = _selfTarget(folder);
     if (stream == null || _disposed || self == null || folder.paused) return;
-    _watchers.remove(folder.id)?.cancel();
-    StreamSubscription<FileSystemEvent>? subscription;
-    try {
-      subscription = stream(self.root).listen(
-        (_) => _onFileEvent(folder.id),
-        onError: (Object _) {
-          if (identical(_watchers[folder.id], subscription)) {
-            _watchers.remove(folder.id);
-          }
-          subscription?.cancel();
-        },
-        onDone: () {
-          if (identical(_watchers[folder.id], subscription)) {
-            _watchers.remove(folder.id);
-          }
-        },
-      );
-    } catch (_) {
-      // Unsupported platform or a missing root; the idle scan still covers it.
-      return;
+    final roots = <String, String>{folder.id: self.root};
+    if (folder.owner == self.peer) {
+      for (final root in folder.localRoots) {
+        roots['${folder.id}:local:$root'] = root;
+      }
     }
-    _watchers[folder.id] = subscription;
+    for (final entry in roots.entries) {
+      _watchers.remove(entry.key)?.cancel();
+      StreamSubscription<FileSystemEvent>? subscription;
+      try {
+        subscription = stream(entry.value).listen(
+          (_) => _onFileEvent(folder.id),
+          onError: (Object _) {
+            if (identical(_watchers[entry.key], subscription)) {
+              _watchers.remove(entry.key);
+            }
+            subscription?.cancel();
+          },
+          onDone: () {
+            if (identical(_watchers[entry.key], subscription)) {
+              _watchers.remove(entry.key);
+            }
+          },
+        );
+      } catch (_) {
+        // Unsupported platform or a missing root; the idle scan still covers it.
+        continue;
+      }
+      _watchers[entry.key] = subscription;
+    }
   }
 
   void _onFileEvent(String id) {

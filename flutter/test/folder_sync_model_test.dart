@@ -42,6 +42,7 @@ FolderSyncModel model(
         {required Future<String> Function() read,
         Future<void> Function(String)? write,
         FolderSyncRun Function(FolderPair)? execute,
+        FolderSyncRun Function(FolderPair)? localExecute,
         String localPeer = 'me',
         bool Function()? updatePending,
         DateTime Function()? now,
@@ -51,6 +52,7 @@ FolderSyncModel model(
         read: read,
         write: (raw, _, __) async => await write?.call(raw),
         execute: execute ?? (_) => Run(),
+        localExecute: localExecute,
         localId: () => localPeer,
         updatePending: updatePending,
         now: now,
@@ -798,6 +800,72 @@ void main() {
     m.tick();
     await Future<void>.delayed(Duration.zero);
     expect(attempts, 3);
+  });
+
+  test('extra local roots mirror the primary directory locally', () async {
+    final primary = Directory.systemTemp.createTempSync('nd-sync-primary').path;
+    final mirror = Directory.systemTemp.createTempSync('nd-sync-mirror').path;
+    addTearDown(() {
+      Directory(primary).deleteSync(recursive: true);
+      Directory(mirror).deleteSync(recursive: true);
+    });
+    final raw = jsonEncode([
+      SyncFolder(
+          id: 'mirror',
+          name: 'Mirror',
+          owner: 'me',
+          revision: 1,
+          participants: [SyncTarget(peer: 'me', root: primary)],
+          localRoots: [mirror],
+          interval: 30).toJson()
+    ]);
+    final pairs = <FolderPair>[];
+    final m = model(
+        read: () async => raw,
+        localExecute: (pair) {
+          pairs.add(pair);
+          return Run()..done.complete(<String, dynamic>{'sent': 0});
+        });
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(pairs, hasLength(1));
+    expect(pairs.single.local, isTrue);
+    expect(pairs.single.localRoot, primary);
+    expect(pairs.single.remoteRoot, mirror);
+    expect(pairs.single.mode, 'both');
+    expect(pairs.single.peer, 'local:$mirror');
+  });
+
+  test('local mirror roots must be absolute and unique', () {
+    SyncFolder record(List<String> roots) => SyncFolder(
+        id: 'mirror',
+        name: 'Mirror',
+        owner: 'me',
+        revision: 1,
+        participants: [SyncTarget(peer: 'me', root: Directory.systemTemp.path)],
+        localRoots: roots);
+    expect(() => record([r'relative\path']).validate(), throwsFormatException);
+    expect(() => record([r'C:\Mirror', r'C:\Mirror']).validate(),
+        throwsFormatException);
+  });
+
+  test('a mirror root overlapping the primary root is rejected', () async {
+    final primary = Directory.systemTemp.createTempSync('nd-sync-overlap').path;
+    addTearDown(() => Directory(primary).deleteSync(recursive: true));
+    final m = model(read: () async => '[]');
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    await expectLater(
+        m.save(SyncFolder(
+            id: 'overlap',
+            name: 'Overlap',
+            owner: 'me',
+            revision: 1,
+            participants: [SyncTarget(peer: 'me', root: primary)],
+            localRoots: ['$primary/nested'])),
+        throwsFormatException);
   });
 
   test('a failed write keeps the previous folders', () async {

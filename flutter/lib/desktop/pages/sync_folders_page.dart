@@ -278,6 +278,13 @@ class SyncFoldersPage extends StatelessWidget {
                     style: TextStyle(
                         color: Theme.of(context).colorScheme.error,
                         fontSize: 12)),
+              if (owner && folder.localRoots.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text('本机镜像目录',
+                    style: TextStyle(color: p.muted, fontSize: 12)),
+                for (final root in folder.localRoots)
+                  _localMirror(context, folder, root),
+              ],
               const SizedBox(height: 14),
               Text('其他电脑', style: TextStyle(color: p.text,
                   fontSize: 13, fontWeight: FontWeight.w600)),
@@ -296,6 +303,31 @@ class SyncFoldersPage extends StatelessWidget {
                 if (!owner) '由 ${_hostName(folder.owner, folder)} 共享',
               ].join(' · '), style: TextStyle(color: p.muted, fontSize: 12)),
             ]));
+  }
+
+  Widget _localMirror(BuildContext context, SyncFolder folder, String root) {
+    final p = DeskPalette.of(context);
+    final status = model.targetStatus(folder.id, folder.localPairKey(root));
+    return Container(
+        margin: const EdgeInsets.only(top: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+            color: p.inset, borderRadius: BorderRadius.circular(8)),
+        child: Row(children: [
+          const Icon(Icons.sync_alt, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                SelectableText(root,
+                    style: DeskTokens.mono.copyWith(color: p.text, fontSize: 13)),
+                Text(status.busy ? '正在镜像文件…' : status.message,
+                    style: TextStyle(
+                        color: status.failed ? p.amber : p.muted,
+                        fontSize: 12)),
+              ])),
+        ]));
   }
 
   Widget _target(
@@ -478,6 +510,7 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
   late final List<WorkspaceHost> _hosts;
   final _selected = <String>{};
   final _roots = <String, TextEditingController>{};
+  final _extraLocal = <TextEditingController>[];
   String _mode = 'both';
   late bool _deletions;
   bool _saving = false;
@@ -490,6 +523,9 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
     final selfId = widget.model.deviceId;
     _name.text = folder?.name ?? '';
     _local.text = folder?.targetFor(selfId)?.root ?? '';
+    for (final root in folder?.localRoots ?? const <String>[]) {
+      _extraLocal.add(TextEditingController(text: root));
+    }
     _interval.text = '${folder?.interval ?? defaultIdleInterval}';
     _mode = folder?.mode ?? 'both';
     _deletions = folder?.deletions ?? defaultSyncDeletions;
@@ -516,6 +552,9 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
     _local.dispose();
     _interval.dispose();
     for (final controller in _roots.values) {
+      controller.dispose();
+    }
+    for (final controller in _extraLocal) {
       controller.dispose();
     }
     super.dispose();
@@ -550,6 +589,15 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
       if (!await Directory(local).exists()) {
         throw const FormatException('请选择存在的本机目录');
       }
+      final localRoots = <String>[];
+      for (final controller in _extraLocal) {
+        final root = controller.text.trim();
+        if (root.isEmpty) continue;
+        if (!await Directory(root).exists()) {
+          throw const FormatException('请选择存在的本机镜像目录');
+        }
+        localRoots.add(root);
+      }
       final localId = widget.model.deviceId;
       if (localId.isEmpty) {
         throw const FormatException('本机连接码尚未就绪，请稍后重试');
@@ -574,6 +622,7 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
           interval: int.tryParse(_interval.text) ?? 0,
           paused: widget.folder?.paused ?? false,
           deletions: _deletions,
+          localRoots: localRoots,
           participants: [
             SyncTarget(peer: localId, root: local, hostname: widget.folder?.targetFor(localId)?.hostname ?? ''),
             ...targets,
@@ -609,6 +658,36 @@ class _SyncFolderDialogState extends State<SyncFolderDialog> {
                           tooltip: '选择本机目录',
                           icon: const Icon(Icons.folder_open),
                           onPressed: _saving ? null : _chooseLocal))),
+              for (var i = 0; i < _extraLocal.length; i++)
+                Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(children: [
+                      Expanded(
+                          child: TextField(
+                              key: ValueKey('sync-folder-local-mirror-$i'),
+                              controller: _extraLocal[i],
+                              decoration: InputDecoration(
+                                  labelText: '本机镜像目录 ${i + 1}',
+                                  hintText: r'D:\Sync\镜像副本'))),
+                      IconButton(
+                          tooltip: '移除镜像目录',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: _saving
+                              ? null
+                              : () => setState(() {
+                                    _extraLocal.removeAt(i).dispose();
+                                  })),
+                    ])),
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                      onPressed: _saving
+                          ? null
+                          : () => setState(() {
+                                _extraLocal.add(TextEditingController());
+                              }),
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('添加本机镜像目录'))),
               const SizedBox(height: 12),
               Divider(color: p.border, height: 24),
               Align(

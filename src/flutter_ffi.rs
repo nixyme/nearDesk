@@ -2801,6 +2801,9 @@ pub fn main_get_common(key: String) -> String {
         return crate::sync::access::query(request);
     }
     if key == "workspace-sync-folders" { return crate::sync::workspace::read_sync_folders(); }
+    if let Some(job) = key.strip_prefix("workspace-sync-local-poll:") {
+        return crate::sync::local::poll(job);
+    }
     if let Some(id) = key.strip_prefix("workspace-sync-resident:") {
         return if crate::sync::workspace::has_active_folders(id) { "Y" } else { "N" }.into();
     }
@@ -2926,6 +2929,13 @@ pub fn main_set_common(_key: String, _value: String) -> anyhow::Result<()> {
     }
     if _key == "workspace-sync-folders" {
         return crate::sync::workspace::write_sync_folders(&_value);
+    }
+    if let Some(job) = _key.strip_prefix("workspace-sync-local-start:") {
+        return crate::sync::local::start(job, &_value);
+    }
+    if let Some(job) = _key.strip_prefix("workspace-sync-local-cancel:") {
+        crate::sync::local::cancel(job);
+        return Ok(());
     }
     #[cfg(windows)]
     if _key == "neardesk-window-launch-result" {

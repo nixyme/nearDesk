@@ -59,7 +59,8 @@ FolderSyncModel createFolderSyncModel({String Function(String peer)? peerHostnam
       }
     },
     watch: (root) => Directory(root).watch(recursive: true),
-    execute: NativeFolderSyncRun.new);
+    execute: NativeFolderSyncRun.new,
+    localExecute: LocalFolderSyncRun.new);
 
 class NativeFolderSyncRun extends FolderSyncRun {
   final FolderPair? _pair;
@@ -145,5 +146,62 @@ class NativeFolderSyncRun extends FolderSyncRun {
     _ffi.onWorkspaceSyncProgress = null;
     if (!_ffi.backgroundReleaseCheck) unawaited(_ffi.fileModel.close());
     unawaited(_ffi.close());
+  }
+}
+
+/// One local mirror pair: both roots live on this machine, so the round runs in a
+/// native worker instead of a file-transfer session. The UI thread only polls it.
+class LocalFolderSyncRun extends FolderSyncRun {
+  final Completer<Map<String, dynamic>> _completer =
+      Completer<Map<String, dynamic>>();
+  final String _job;
+  bool _closed = false;
+  static int _sequence = 0;
+
+  LocalFolderSyncRun(FolderPair pair)
+      : _job = 'local-${DateTime.now().microsecondsSinceEpoch}-${_sequence++}' {
+    unawaited(_run(pair));
+  }
+
+  Future<void> _run(FolderPair pair) async {
+    try {
+      await bind.mainSetCommon(
+          key: 'workspace-sync-local-start:$_job',
+          value: jsonEncode(pair.request));
+      while (!_closed) {
+        final raw =
+            await bind.mainGetCommon(key: 'workspace-sync-local-poll:$_job');
+        final value = raw.isEmpty ? null : jsonDecode(raw);
+        if (value is Map && value['state'] == 'running') {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          continue;
+        }
+        if (value is! Map || value['state'] == 'missing') {
+          throw StateError('本机镜像任务已失效，请重试');
+        }
+        final report = value['report'];
+        final result = report is Map
+            ? Map<String, dynamic>.from(report)
+            : <String, dynamic>{'error': '本机镜像结果无效'};
+        if (!_completer.isCompleted) _completer.complete(result);
+        return;
+      }
+    } catch (e) {
+      if (!_completer.isCompleted) _completer.completeError(e);
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>> get result => _completer.future;
+
+  @override
+  void cancel() {
+    if (_closed) return;
+    _closed = true;
+    unawaited(bind.mainSetCommon(
+        key: 'workspace-sync-local-cancel:$_job', value: '1'));
+    if (!_completer.isCompleted) {
+      _completer.complete(<String, dynamic>{'error': '同步已取消'});
+    }
   }
 }

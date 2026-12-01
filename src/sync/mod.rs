@@ -69,6 +69,7 @@ pub const PARTIAL_SUFFIX_PREFIX: &str = ".sync-partial-";
 pub const CONFLICT_MARKER: &str = ".sync-conflict-";
 
 pub mod workspace;
+pub(crate) mod local;
 mod definition;
 mod pair_agreement;
 mod lineage;
