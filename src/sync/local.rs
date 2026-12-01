@@ -117,7 +117,16 @@ pub(crate) fn start(job: &str, request: &str) -> ResultType<()> {
     let mut map = jobs()
         .lock()
         .map_err(|_| anyhow!("local sync registry poisoned"))?;
-    map.retain(|_, entry| entry.started.elapsed() < JOB_TTL);
+    // A running worker still owns the pair's native lock; evicting its job would
+    // make the next poll fail and start a second worker for the same pair.
+    map.retain(|_, entry| {
+        let running = entry
+            .state
+            .lock()
+            .map(|state| matches!(&*state, JobState::Running))
+            .unwrap_or(false);
+        running || entry.started.elapsed() < JOB_TTL
+    });
     if map.contains_key(job) {
         bail!("local sync job already exists");
     }

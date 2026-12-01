@@ -623,6 +623,10 @@ fn merge_received_record(
         record.remove("pending_removals");
         record.remove(super::definition::OWNER_KEY);
         record.remove(super::definition::INITIALIZE_ON_RESUME);
+        // Mirror roots are meaningful only on the owner's machine. Peers never run
+        // them, and dropping the field keeps untrusted paths out of the Flutter
+        // record validator.
+        record.remove("local_roots");
     }
     let id = incoming
         .get("id")
@@ -659,6 +663,11 @@ fn merge_received_record(
             .get("root")
             .and_then(|value| value.as_str())
             .ok_or_else(|| anyhow!("invalid sync folder participant directory"))?;
+        // "local:" is reserved for this client's mirror pair keys. A received record
+        // must never route a participant through the local-runner dispatch.
+        if peer.starts_with("local:") {
+            bail!("invalid sync folder participant directory");
+        }
         if !peers.insert(peer) || !crate::common::is_valid_untrusted_peer_id(peer) || root.len() > super::limits::MAX_PATH_LEN || !absolute_folder_path(root) {
             bail!("invalid sync folder participant directory");
         }

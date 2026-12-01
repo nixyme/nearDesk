@@ -173,7 +173,8 @@ class SyncFolder {
   /// One primary-root / mirror-root pair. Both roots are on this machine, so the pair
   /// always runs in both directions; the folder's remote mode does not apply.
   FolderPair localPair(SyncTarget self, String root) => FolderPair(
-      id: '$id/local:$root',
+      // The native side bounds pair IDs to 256 bytes; keep the path out of it.
+      id: '$id/local:${localRoots.indexOf(root)}',
       folderId: id,
       peer: localPairKey(root),
       localRoot: self.root,
@@ -562,7 +563,11 @@ class FolderSyncModel extends ChangeNotifier {
     _cancelFolder(id);
     _statuses.removeWhere((key, _) => key.$1 == id);
     _folderStates.remove(id);
-    _watchers.remove(id)?.cancel();
+    for (final key in _watchers.keys
+        .where((key) => key == id || key.startsWith('$id:local:'))
+        .toList()) {
+      _watchers.remove(key)?.cancel();
+    }
     _watchTimers.remove(id)?.cancel();
     _followUps.remove(id)?.cancel();
     _dirty.remove(id);
@@ -855,7 +860,16 @@ class FolderSyncModel extends ChangeNotifier {
     unawaited(_refreshExternal().then((_) => refreshParticipantHostnames()));
     if (watch != null) {
       for (final folder in _folders) {
-        if (!folder.deleted && !_watchers.containsKey(folder.id)) {
+        if (folder.deleted) continue;
+        final self = _selfTarget(folder);
+        if (self == null || folder.paused) continue;
+        final keys = <String>[folder.id];
+        if (folder.owner == self.peer) {
+          for (final root in folder.localRoots) {
+            keys.add('${folder.id}:local:$root');
+          }
+        }
+        if (keys.any((key) => !_watchers.containsKey(key))) {
           _watchFolder(folder);
         }
       }
@@ -935,10 +949,13 @@ class FolderSyncModel extends ChangeNotifier {
       ...peers.where((t) => targetStatus(folder.id, t.peer).failed),
       ...localTargets,
     ];
+    // A record's peer id is attacker-controlled; only the target objects this
+    // scheduler synthesized from the owner's own mirror roots may enter the local
+    // runner.
     try {
       for (final target in targets) {
         if (_deferForUpdate() || !_isCurrent(folder.id, generation)) return;
-        final pair = target.peer.startsWith('local:')
+        final pair = localTargets.any((local) => identical(local, target))
             ? folder.localPair(self, target.root)
             : folder.pairFor(target, self);
         try {
