@@ -151,11 +151,18 @@ class NativeFolderSyncRun extends FolderSyncRun {
 
 /// One local mirror pair: both roots live on this machine, so the round runs in a
 /// native worker instead of a file-transfer session. The UI thread only polls it.
+///
+/// Cancellation does not settle [result] by itself. The run must stay in the
+/// scheduler's active table until the native worker has unwound, because the worker
+/// holds the pair's non-blocking round lock; settling early would let the replacement
+/// round start and be rejected as "folder already syncing" until the old worker
+/// reaches its next cancellation check.
 class LocalFolderSyncRun extends FolderSyncRun {
   final Completer<Map<String, dynamic>> _completer =
       Completer<Map<String, dynamic>>();
   final String _job;
-  bool _closed = false;
+  bool _cancelRequested = false;
+  bool _started = false;
   static int _sequence = 0;
 
   LocalFolderSyncRun(FolderPair pair)
@@ -168,7 +175,20 @@ class LocalFolderSyncRun extends FolderSyncRun {
       await bind.mainSetCommon(
           key: 'workspace-sync-local-start:$_job',
           value: jsonEncode(pair.request));
-      while (!_closed) {
+      _started = true;
+      // The start call may sit behind other bridge jobs. A cancel issued before it
+      // landed would miss the registry entry and be lost, leaving the worker running
+      // after Dart stopped polling, so send it again now that the job exists.
+      if (_cancelRequested) {
+        try {
+          await bind.mainSetCommon(
+              key: 'workspace-sync-local-cancel:$_job', value: '1');
+        } catch (_) {
+          // Keep polling: the worker still owns the round lock and must finish
+          // before a replacement round may start.
+        }
+      }
+      while (true) {
         final raw =
             await bind.mainGetCommon(key: 'workspace-sync-local-poll:$_job');
         final value = raw.isEmpty ? null : jsonDecode(raw);
@@ -196,12 +216,12 @@ class LocalFolderSyncRun extends FolderSyncRun {
 
   @override
   void cancel() {
-    if (_closed) return;
-    _closed = true;
-    unawaited(bind.mainSetCommon(
-        key: 'workspace-sync-local-cancel:$_job', value: '1'));
-    if (!_completer.isCompleted) {
-      _completer.complete(<String, dynamic>{'error': '同步已取消'});
+    if (_cancelRequested || _completer.isCompleted) return;
+    _cancelRequested = true;
+    if (_started) {
+      unawaited(bind
+          .mainSetCommon(key: 'workspace-sync-local-cancel:$_job', value: '1')
+          .catchError((Object _) {}));
     }
   }
 }
