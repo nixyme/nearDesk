@@ -75,12 +75,37 @@ impl WorkspacePeer for LocalPeer {
         &mut self,
         command: &Mutation,
     ) -> ResultType<Vec<Option<super::protection::Tombstone>>> {
+        Ok(serde_json::from_slice(&self.delta_reply(command)?)?)
+    }
+
+    /// The local receiver supports the same block-reuse mutations as the network
+    /// receiver; the trait default advertises false and would make every changed
+    /// large file a whole-file push into the mirror.
+    fn probe_block_reuse(&mut self) -> ResultType<bool> {
         self.alive()?;
-        Ok(serde_json::from_slice(&mutation::receive(
-            &serde_json::to_string(command)?,
-            &[],
-            None,
-        )?)?)
+        self.mutate(&Mutation::Probe, &[])?;
+        Ok(true)
+    }
+
+    fn delta_reply(&mut self, command: &Mutation) -> ResultType<Vec<u8>> {
+        self.alive()?;
+        mutation::receive(&serde_json::to_string(command)?, &[], None)
+    }
+
+    /// Fail before the coordinator hashes the primary folder when the mirror is
+    /// missing or not a directory. Without this, an unplugged mirror root makes
+    /// every retry walk the whole primary first.
+    fn begin_folder_index<'a>(
+        &'a mut self,
+        root: &'a str,
+    ) -> ResultType<Box<dyn FnOnce() -> ResultType<FolderIndex> + 'a>> {
+        self.alive()?;
+        let meta = std::fs::metadata(root)
+            .map_err(|e| anyhow!("sync mirror unavailable ({root}): {e}"))?;
+        if !meta.is_dir() {
+            bail!("sync mirror is not a folder: {root}");
+        }
+        Ok(Box::new(move || wire::scan_wire_index(root)))
     }
 }
 

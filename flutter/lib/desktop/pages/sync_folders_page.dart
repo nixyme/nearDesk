@@ -431,9 +431,16 @@ class SyncFoldersPage extends StatelessWidget {
 
   String? _history(SyncFolder folder) {
     final self = _self(folder);
-    return folder.participants
+    final remote = folder.participants
         .where((target) => target.peer != self?.peer)
         .map((target) => model.targetStatus(folder.id, target.peer).history)
+        .whereType<String>()
+        .firstOrNull;
+    if (remote != null) return remote;
+    if (folder.owner != model.deviceId) return null;
+    return folder.localRoots
+        .map((root) =>
+            model.targetStatus(folder.id, folder.localPairKey(root)).history)
         .whereType<String>()
         .firstOrNull;
   }

@@ -946,8 +946,9 @@ class FolderSyncModel extends ChangeNotifier {
     }
     final targets = [
       ...peers.where((t) => !targetStatus(folder.id, t.peer).failed),
-      ...peers.where((t) => targetStatus(folder.id, t.peer).failed),
+      // Mirror roots are always reachable; an offline peer must not delay them.
       ...localTargets,
+      ...peers.where((t) => targetStatus(folder.id, t.peer).failed),
     ];
     // A record's peer id is attacker-controlled; only the target objects this
     // scheduler synthesized from the owner's own mirror roots may enter the local
