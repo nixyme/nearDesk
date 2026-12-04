@@ -48,6 +48,57 @@ The helper's initial setup script is compiled into its executable. No downloaded
 PowerShell script or persistent execution-policy change is required. The release
 manifest signature is distinct from Windows Authenticode signing of the installer.
 
+## Publish an already signed release
+
+From the `nearDesk` repository in WSL, publish a version already staged under
+workspace `dist/release-<version>/`:
+
+```bash
+python3 distribution/publish_stable.py 1.5.154
+```
+
+The script resolves the release relative to this workspace, uses
+`ubuntu@119.45.50.106`, and publishes to `/srv/neardesk/updates/stable` with public
+verification at `https://119.45.50.106/neardesk/updates/stable`. An explicit signed
+release directory is also accepted. It reuses `工具/update-server/deploy.py` for
+signature verification, missing-object upload, atomic manifest replacement and
+complete HTTPS/Range verification. It does not rebuild or sign the release.
+
+SSH identity selection is automatic, in this order:
+
+1. `--identity /existing/key/path`.
+2. `NEARDESK_PUBLISH_IDENTITY`, then `WEBOTA_CLOUD_SSH_KEY` from the environment.
+3. The existing WebOTA deployment identity:
+   `~/projects/aifpv-workspace/protected/app-repo/main/WebOTA/local-secrets/ssh-backups/id_ed25519.webota-cloud.backup`.
+
+The default comes from WebOTA's `scripts/deploy_admin_test_dashboard.sh`.
+Its `local-secrets` path resolves into the protected secrets store. The script
+passes that existing path to OpenSSH; it does not copy or display private-key
+contents, source `secrets.env`, or change SSH host-key verification. Agents on this
+development host do not need to ask the user for a key path or substitute `<key>`.
+
+To check authentication and destination access without publishing:
+
+```bash
+python3 distribution/publish_stable.py 1.5.154 --check
+```
+
+`--check` reports the local release identity and current server version. Signature,
+object and public download verification remain part of actual publication. Use
+this read-only mode when validating publication tooling itself.
+
+Successful publication exits zero and prints a JSON receipt with `committed: true`
+and `http_verified: true`. If the server committed but public verification failed,
+the receipt preserves `committed: true` and the command fails. Retry the same signed
+directory after resolving the reported error; do not sign again or increment the
+sequence merely to retry. A server with a newer sequence rejects the older release.
+
+Publishing the feed and installing clients are separate results. After a requested
+publication, verify each intended client's installed version and live runtime
+receipt; automatic installation waits for the client's idle policy. Download-page
+and installer publication use the existing `工具/update-server/deliver_windows.py`
+workflow when those deliverables are also requested.
+
 ## Publication and acceptance
 
 The download page template is `site/index.html`; replace all `{{...}}` tokens from

@@ -109,6 +109,12 @@ pub(crate) fn identity() -> Result<neardesk_agent::native::Identity, String> {
 }
 
 fn run_cli(args: &[String]) -> Result<(), String> {
+    if args == ["mcp-registration"] {
+        let result = registration::prepare();
+        let value: serde_json::Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
+        println!("{result}");
+        return if value.get("error").is_some() { Err("MCP registration preparation failed".into()) } else { Ok(()) };
+    }
     #[cfg(windows)]
     if args == ["ssh-wsl-contacts"] {
         println!("{}", serde_json::json!(ssh_trust::contacts(false)?.into_keys().collect::<Vec<_>>()));

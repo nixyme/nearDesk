@@ -798,11 +798,24 @@ fn run(vs: VideoService) -> ResultType<()> {
             static_state.pending_frame = true;
         }
         if sp.is_option_true(OPTION_REFRESH) {
+            sp.set_option_bool(OPTION_REFRESH, false);
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            #[cfg(all(windows, feature = "vram"))]
+            let in_place = live_desktop
+                && texture_cache.as_ref().and_then(|cache| cache.input()).is_some()
+                && !SCREENSHOTS.lock().unwrap().contains_key(&(vs.source, display_idx))
+                && encoder.request_keyframe();
+            #[cfg(not(all(windows, feature = "vram")))]
+            let in_place = false;
+            if !in_place {
+                log::info!("switch to refresh");
+                bail!("SWITCH");
+            }
+            // A static desktop may never yield another DXGI frame. The owned
+            // texture also lets the pending IDR complete without a viewer receipt.
+            static_state.pending_frame = true;
         }
         if can_use_latest && sp.all_support_latest_desktop() != latest_desktop {
             bail!("SWITCH");
@@ -1579,6 +1592,10 @@ fn handle_one_frame(
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {
+            if e.to_string() == scrap::codec::ENCODE_REFRESH_FAILED {
+                log::warn!("{e}; recreating the encoder");
+                bail!("SWITCH");
+            }
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
             if !cfg!(target_os = "android") {

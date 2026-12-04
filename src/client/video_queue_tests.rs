@@ -112,11 +112,13 @@ fn batch_never_crosses_a_codec_or_display_boundary() {
     different_display.display = 1;
     queue.push_frame(different_display);
     let mut h264 = frame(3, true);
-    let packets = packets(&h264).unwrap().clone();
-    h264.set_h264s(packets);
-    queue.push_frame(h264.clone());
+    let data = packets(&h264).unwrap().clone();
+    h264.set_h264s(data);
     queue.push_frame(h264);
-    for expected in [1, 2, 3, 3] {
+    let mut hevc = frame(4, true);
+    hevc.set_h265s(packets(&hevc).unwrap().clone());
+    queue.push_frame(hevc);
+    for expected in [1, 2, 3, 4] {
         assert_eq!(pts(&take(&queue)), [expected]);
     }
 }
@@ -454,46 +456,52 @@ fn congested_transit_cannot_keep_a_high_idle_estimate() {
 
 #[cfg(all(windows, feature = "hwcodec"))]
 #[test]
-fn hevc_backlog_preserves_reference_order_without_presenting_every_old_frame() {
-    let queue = VideoQueue::default();
-    let now = Instant::now();
-    for i in 0..6 {
-        let mut vf = frame(i, i == 0);
-        vf.set_h265s(packets(&vf).unwrap().clone());
-        assert!(!queue.push_at(vf, now));
+fn h26x_backlog_preserves_reference_order_without_presenting_every_old_frame() {
+    for set_codec in [VideoFrame::set_h264s, VideoFrame::set_h265s] {
+        let queue = VideoQueue::default();
+        let now = Instant::now();
+        for i in 0..6 {
+            let mut vf = frame(i, i == 0);
+            let data = packets(&vf).unwrap().clone();
+            set_codec(&mut vf, data);
+            assert!(!queue.push_at(vf, now));
+        }
+        assert_eq!(pts(&take(&queue)), [0, 1, 2, 3]);
+        assert_eq!(pts(&take(&queue)), [4, 5]);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.state.lock().unwrap().bytes, 0);
     }
-    assert_eq!(pts(&take(&queue)), [0, 1, 2, 3]);
-    assert_eq!(pts(&take(&queue)), [4, 5]);
-    assert_eq!(queue.len(), 0);
-    assert_eq!(queue.state.lock().unwrap().bytes, 0);
 }
 
 #[cfg(all(windows, feature = "hwcodec"))]
 #[test]
-fn hevc_recording_and_reset_boundaries_do_not_merge_frames() {
-    let queue = VideoQueue::default();
-    let hevc = |i| {
-        let mut vf = frame(i, i == 0);
-        vf.set_h265s(packets(&vf).unwrap().clone());
-        vf
-    };
-    queue.push_frame(hevc(0));
-    queue.send(MediaData::Reset).unwrap();
-    queue.push_frame(hevc(1));
-    queue.send(MediaData::RecordScreen(true)).unwrap();
-    queue.push_frame(hevc(2));
-    queue.push_frame(hevc(3));
-    queue.send(MediaData::RecordScreen(false)).unwrap();
-    queue.push_frame(hevc(4));
-    queue.push_frame(hevc(5));
-    assert_eq!(pts(&take(&queue)), [0]);
-    assert!(matches!(queue.recv().unwrap(), MediaData::Reset));
-    assert_eq!(pts(&take(&queue)), [1]);
-    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(true)));
-    assert_eq!(pts(&take(&queue)), [2]);
-    assert_eq!(pts(&take(&queue)), [3]);
-    assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
-    assert_eq!(pts(&take(&queue)), [4, 5]);
+fn h26x_recording_and_reset_boundaries_do_not_merge_frames() {
+    for set_codec in [VideoFrame::set_h264s, VideoFrame::set_h265s] {
+        let queue = VideoQueue::default();
+        let h26x = |i| {
+            let mut vf = frame(i, i == 0);
+            let data = packets(&vf).unwrap().clone();
+            set_codec(&mut vf, data);
+            vf
+        };
+        queue.push_frame(h26x(0));
+        queue.send(MediaData::Reset).unwrap();
+        queue.push_frame(h26x(1));
+        queue.send(MediaData::RecordScreen(true)).unwrap();
+        queue.push_frame(h26x(2));
+        queue.push_frame(h26x(3));
+        queue.send(MediaData::RecordScreen(false)).unwrap();
+        queue.push_frame(h26x(4));
+        queue.push_frame(h26x(5));
+        assert_eq!(pts(&take(&queue)), [0]);
+        assert!(matches!(queue.recv().unwrap(), MediaData::Reset));
+        assert_eq!(pts(&take(&queue)), [1]);
+        assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(true)));
+        assert_eq!(pts(&take(&queue)), [2]);
+        assert_eq!(pts(&take(&queue)), [3]);
+        assert!(matches!(queue.recv().unwrap(), MediaData::RecordScreen(false)));
+        assert_eq!(pts(&take(&queue)), [4, 5]);
+    }
 }
 
 #[test]

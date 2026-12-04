@@ -379,6 +379,33 @@ void NativeDevice::BeginQuery() { context_->Begin(query_.Get()); }
 
 void NativeDevice::EndQuery() { context_->End(query_.Get()); }
 
+void NativeDevice::InitTextureWait() {
+  if (SUCCEEDED(device_.As(&texture_device_)))
+    texture_complete_.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+}
+
+// A consumer on another D3D device can open the shared texture immediately
+// after our callback. Wait for this device's draw before handing it over.
+bool NativeDevice::WaitForTexture() {
+  if (texture_wait_failed_)
+    return false;
+  if (texture_complete_.IsValid()) {
+    HRESULT hr = texture_device_->EnqueueSetEvent(texture_complete_.Get());
+    if (hr != E_NOTIMPL && hr != DXGI_ERROR_UNSUPPORTED) {
+      // After a timeout this event can signal late. Retire it with the decoder.
+      texture_wait_failed_ = FAILED(hr) ||
+          WaitForSingleObject(texture_complete_.Get(), 1000) != WAIT_OBJECT_0 ||
+          FAILED(device_->GetDeviceRemovedReason());
+      return !texture_wait_failed_;
+    }
+    texture_complete_.Close();
+  }
+  // Older drivers still support D3D11_QUERY_EVENT, which only needs an End.
+  EndQuery();
+  texture_wait_failed_ = !Query();
+  return !texture_wait_failed_;
+}
+
 bool NativeDevice::Query() {
   BOOL bResult = FALSE;
   int attempts = 0;

@@ -18,6 +18,8 @@ use crate::{
     CodecFormat, EncodeInput, EncodeYuvFormat, ImageRgb, ImageTexture,
 };
 
+#[cfg(any(feature = "hwcodec", feature = "vram"))]
+use base::message_proto::EncodedVideoFrame;
 use base::message_proto::{
     supported_decoding::PreferCodec, video_frame, Chroma, CodecAbility, EncodedVideoFrames,
     SupportedDecoding, SupportedEncoding, VideoFrame,
@@ -64,6 +66,8 @@ pub enum EncoderCfg {
     VRAM(VRamEncoderConfig),
 }
 
+pub const ENCODE_REFRESH_FAILED: &str = "encoder could not produce a requested IDR";
+
 pub trait EncoderApi {
     fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
@@ -98,6 +102,10 @@ pub trait EncoderApi {
     }
 
     fn set_static_frame(&mut self, _is_static: bool) {}
+
+    fn request_keyframe(&mut self) -> bool {
+        false
+    }
 
     fn disable(&self);
 }
@@ -679,22 +687,19 @@ impl Decoder {
     ) -> SupportedDecoding {
         let (prefer, prefer_chroma) = Self::preference(id_for_perfer);
 
-        // HEVC 4:4:4 decode ability (task 07 A5): the RAM decode path
-        // preserves FFmpeg's software YUV444P fallback when hardware cannot
-        // decode RExt, then converts full chroma planes to RGB. The gate mirrors Decoder::new's
-        // actual selection: only when the NVDEC texture decoder will NOT be
-        // used (allow_d3d_render off or no luid) is the RAM path guaranteed;
-        // texture-decode viewers keep reporting "no" and get VP9 4:4:4.
         #[cfg(feature = "vram")]
-        let vram_h265_decode_active =
-            enable_vram_option(false) && _luid.unwrap_or_default() != 0;
+        let hevc_texture = if _use_texture_render && enable_vram_option(false) {
+            VRamDecoder::try_get(CodecFormat::H265, _luid).map(|ctx| ctx.hevc_i444)
+        } else {
+            None
+        };
         #[cfg(not(feature = "vram"))]
-        let vram_h265_decode_active = false;
+        let hevc_texture: Option<bool> = None;
         #[cfg(feature = "hwcodec")]
-        let can_h265_i444 =
-            !vram_h265_decode_active && HwRamDecoder::try_get(CodecFormat::H265).is_some();
+        let can_h265_i444 = hevc_texture
+            .unwrap_or_else(|| HwRamDecoder::try_get(CodecFormat::H265).is_some());
         #[cfg(not(feature = "hwcodec"))]
-        let can_h265_i444 = false;
+        let can_h265_i444 = hevc_texture.unwrap_or(false);
         #[allow(unused_mut)]
         let mut decoding = SupportedDecoding {
             ability_vp8: 1,
@@ -804,11 +809,8 @@ impl Decoder {
             }
             CodecFormat::H264 => {
                 #[cfg(feature = "vram")]
-                if !valid && enable_vram_option(false) && _luid.clone().unwrap_or_default() != 0 {
-                    match VRamDecoder::new(format, _luid) {
-                        Ok(v) => h264_vram = Some(v),
-                        Err(e) => log::error!("create H264 vram decoder failed: {}", e),
-                    }
+                if enable_vram_option(false) {
+                    h264_vram = VRamDecoder::try_get(format, _luid).and_then(VRamDecoder::open);
                     valid = h264_vram.is_some();
                 }
                 #[cfg(feature = "hwcodec")]
@@ -830,11 +832,8 @@ impl Decoder {
             }
             CodecFormat::H265 => {
                 #[cfg(feature = "vram")]
-                if !valid && enable_vram_option(false) && _luid.clone().unwrap_or_default() != 0 {
-                    match VRamDecoder::new(format, _luid) {
-                        Ok(v) => h265_vram = Some(v),
-                        Err(e) => log::error!("create H265 vram decoder failed: {}", e),
-                    }
+                if enable_vram_option(false) {
+                    h265_vram = VRamDecoder::try_get(format, _luid).and_then(VRamDecoder::open);
                     valid = h265_vram.is_some();
                 }
                 #[cfg(feature = "hwcodec")]
@@ -928,37 +927,23 @@ impl Decoder {
                 }
             }
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
-            video_frame::Union::H264s(h264s) => {
-                *chroma = Some(Chroma::I420);
-                #[cfg(feature = "vram")]
-                if let Some(decoder) = &mut self.h264_vram {
-                    *_pixelbuffer = false;
-                    return Decoder::handle_vram_video_frame(decoder, h264s, _texture);
-                }
-                #[cfg(feature = "hwcodec")]
-                if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420, chroma);
-                }
-                Err(anyhow!("don't support h264!"))
-            }
+            video_frame::Union::H264s(frames) => self.handle_h26x_video_frame(
+                CodecFormat::H264,
+                &frames.frames,
+                rgb,
+                _texture,
+                _pixelbuffer,
+                chroma,
+            ),
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
-            video_frame::Union::H265s(h265s) => {
-                *chroma = Some(Chroma::I420);
-                #[cfg(feature = "vram")]
-                if let Some(decoder) = &mut self.h265_vram {
-                    *_pixelbuffer = false;
-                    return Decoder::handle_vram_video_frame(decoder, h265s, _texture);
-                }
-                #[cfg(feature = "hwcodec")]
-                if let Some(decoder) = &mut self.h265_ram {
-                    #[cfg(windows)]
-                    if h265s.frames.len() > 1 {
-                        return decoder.decode_batch_to_rgb(h265s, rgb, &mut self.i420, chroma);
-                    }
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420, chroma);
-                }
-                Err(anyhow!("don't support h265!"))
-            }
+            video_frame::Union::H265s(frames) => self.handle_h26x_video_frame(
+                CodecFormat::H265,
+                &frames.frames,
+                rgb,
+                _texture,
+                _pixelbuffer,
+                chroma,
+            ),
             #[cfg(feature = "mediacodec")]
             video_frame::Union::H264s(h264s) => {
                 *chroma = Some(Chroma::I420);
@@ -1035,51 +1020,79 @@ impl Decoder {
         }
     }
 
-    // rgb [in/out] fmt and stride must be set in ImageRgb
-    #[cfg(feature = "hwcodec")]
-    fn handle_hwram_video_frame(
-        decoder: &mut HwRamDecoder,
-        frames: &EncodedVideoFrames,
+    #[cfg(any(feature = "hwcodec", feature = "vram"))]
+    fn handle_h26x_video_frame(
+        &mut self,
+        format: CodecFormat,
+        packets: &[EncodedVideoFrame],
         rgb: &mut ImageRgb,
-        i420: &mut Vec<u8>,
+        _texture: &mut ImageTexture,
+        pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let mut ret = false;
-        for h264 in frames.frames.iter() {
-            #[cfg(windows)]
-            {
-                ret |= decoder.decode_to_rgb(&h264.data, rgb, i420, chroma)?;
-            }
-            #[cfg(not(windows))]
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
-                    *chroma = Some(image.chroma());
-                    ret = true;
+        *chroma = Some(Chroma::I420);
+        #[cfg(all(feature = "hwcodec", feature = "vram"))]
+        let mut packets = packets;
+        #[cfg(feature = "hwcodec")]
+        let ram = if format == CodecFormat::H264 {
+            &mut self.h264_ram
+        } else {
+            &mut self.h265_ram
+        };
+        #[cfg(feature = "vram")]
+        {
+            let vram = if format == CodecFormat::H264 {
+                &mut self.h264_vram
+            } else {
+                &mut self.h265_vram
+            };
+            if let Some(decoder) = vram.as_mut() {
+                match decoder.decode_to_texture(packets, _texture) {
+                    Ok(drawn) => {
+                        *pixelbuffer = false;
+                        if drawn && decoder.output_i444() {
+                            *chroma = Some(Chroma::I444);
+                        }
+                        return Ok(drawn);
+                    }
+                    Err(error) => {
+                        #[cfg(not(feature = "hwcodec"))]
+                        return Err(error);
+                        #[cfg(feature = "hwcodec")]
+                        {
+                            // A new decoder can restart at an IDR anywhere in the queued batch.
+                            let Some(start) = packets.iter().rposition(|p| p.key) else {
+                                return Err(error);
+                            };
+                            log::warn!("texture decode failed, retrying from keyframe with RAM output: {error}");
+                            *ram = Some(HwRamDecoder::new(format)?);
+                            *vram = None;
+                            packets = &packets[start..];
+                        }
+                    }
                 }
             }
         }
-        return Ok(ret);
-    }
-
-    #[cfg(feature = "vram")]
-    fn handle_vram_video_frame(
-        decoder: &mut VRamDecoder,
-        frames: &EncodedVideoFrames,
-        texture: &mut ImageTexture,
-    ) -> ResultType<bool> {
-        let mut ret = false;
-        for h26x in frames.frames.iter() {
-            for image in decoder.decode(&h26x.data)? {
-                *texture = ImageTexture {
-                    texture: image.frame.texture,
-                    w: image.frame.width as _,
-                    h: image.frame.height as _,
-                };
-                ret = true;
+        #[cfg(feature = "hwcodec")]
+        if let Some(decoder) = ram {
+            *pixelbuffer = true;
+            #[cfg(windows)]
+            return decoder.decode_batch_to_rgb(packets, rgb, &mut self.i420, chroma);
+            #[cfg(not(windows))]
+            {
+                let mut drawn = false;
+                for packet in packets {
+                    for image in decoder.decode(&packet.data)? {
+                        if image.to_fmt(rgb, &mut self.i420).is_ok() {
+                            *chroma = Some(image.chroma());
+                            drawn = true;
+                        }
+                    }
+                }
+                return Ok(drawn);
             }
         }
-        return Ok(ret);
+        Err(anyhow!("no decoder for {format:?}"))
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -1467,6 +1480,48 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(all(test, windows, feature = "hwcodec", feature = "vram"))]
+#[test]
+#[ignore = "requires an NVIDIA HEVC texture decoder"]
+fn gpu_backlog_recovers_at_the_last_queued_keyframe() {
+    let ctx = ::hwcodec::vram::decode::available()
+        .into_iter()
+        .find(|c| c.hevc_i444)
+        .unwrap();
+    let mut decoder = Decoder::new(CodecFormat::H265, None);
+    decoder.h265_vram = Some(VRamDecoder::open(ctx).unwrap());
+    let mut rgb = ImageRgb::new(crate::ImageFormat::ABGR, 64);
+    let mut texture = ImageTexture::default();
+    let (mut pixelbuffer, mut chroma) = (false, None);
+    let mut batch = EncodedVideoFrames::new();
+    // An invalid prediction with no clean restart must still reach normal error recovery.
+    batch.frames.push(EncodedVideoFrame::new());
+    let mut draw = |decoder: &mut Decoder, batch| {
+        decoder.handle_video_frame(
+            &video_frame::Union::H265s(batch),
+            &mut rgb,
+            &mut texture,
+            &mut pixelbuffer,
+            &mut chroma,
+        )
+    };
+    assert!(draw(&mut decoder, batch.clone()).is_err());
+    assert!(decoder.h265_vram.is_some());
+    // An earlier unusable key must not prevent the later self-contained key from recovering.
+    batch.frames.push(EncodedVideoFrame { key: true, ..Default::default() });
+    batch.frames.push(EncodedVideoFrame {
+        key: true,
+        data: include_bytes!("../../../hwcodec/src/res/full-chroma-96x64.h265")
+            .as_slice()
+            .into(),
+        ..Default::default()
+    });
+    assert!(draw(&mut decoder, batch).unwrap());
+    assert!(decoder.h265_vram.is_none() && pixelbuffer);
+    assert_eq!(chroma, Some(Chroma::I444));
+    assert_eq!((rgb.w, rgb.h), (96, 64));
 }
 
 #[cfg(test)]

@@ -99,6 +99,7 @@ public:
         LOG_ERROR(std::string("Failed to init native device"));
         return -1;
       }
+      native_->InitTextureWait();
     }
     if (!native_->support_decode(dataFormat_)) {
       LOG_ERROR(std::string("unsupported data format"));
@@ -161,24 +162,23 @@ public:
   }
 
   int decode(const uint8_t *data, int length, DecodeCallback callback,
-             const void *obj) {
-    int ret = -1;
-
-    if (!data || !length) {
+             const void *obj, bool output) {
+    if (!data || length <= 0) {
       LOG_ERROR(std::string("illegal decode parameter"));
       return -1;
     }
     pkt_->data = (uint8_t *)data;
     pkt_->size = length;
-    ret = do_decode(callback, obj);
+    int ret = do_decode(callback, obj, output);
+    av_frame_unref(frame_);
+    av_packet_unref(pkt_);
     return ret;
   }
 
 private:
-  int do_decode(DecodeCallback callback, const void *obj) {
+  int do_decode(DecodeCallback callback, const void *obj, bool output) {
     int ret;
     bool decoded = false;
-    bool locked = false;
 
     ret = avcodec_send_packet(c_, pkt_);
     if (ret < 0) {
@@ -189,34 +189,33 @@ private:
     auto start = util::now();
     while (ret >= 0 && util::elapsed_ms(start) < DECODE_TIMEOUT_MS) {
       if ((ret = avcodec_receive_frame(c_, frame_)) != 0) {
-        if (ret != AVERROR(EAGAIN)) {
-          LOG_ERROR(std::string("avcodec_receive_frame failed, ret = ") + av_err2str(ret));
-        }
-        goto _exit;
+        if (ret == AVERROR(EAGAIN))
+          break;
+        LOG_ERROR(std::string("avcodec_receive_frame failed, ret = ") + av_err2str(ret));
+        return ret;
       }
       if (frame_->format != AV_PIX_FMT_D3D11) {
         LOG_ERROR(std::string("only AV_PIX_FMT_D3D11 is supported"));
-        goto _exit;
+        return -1;
       }
-      lockContext(this);
-      locked = true;
-      if (!convert(frame_, callback, obj)) {
-        LOG_ERROR(std::string("Failed to convert"));
-        goto _exit;
+      if (output) {
+        lockContext(this);
+        bool converted = convert(frame_);
+        if (converted && callback)
+          callback(native_->GetCurrentTexture(), obj);
+        unlockContext(this);
+        if (!converted) {
+          LOG_ERROR(std::string("Failed to convert"));
+          return -1;
+        }
       }
-      if (callback)
-        callback(native_->GetCurrentTexture(), obj);
+      av_frame_unref(frame_);
       decoded = true;
     }
-  _exit:
-    if (locked) {
-      unlockContext(this);
-    }
-    av_packet_unref(pkt_);
-    return decoded ? 0 : -1;
+    return (decoded || (!output && ret == AVERROR(EAGAIN))) ? 0 : -1;
   }
 
-  bool convert(AVFrame *frame, DecodeCallback callback, const void *obj) {
+  bool convert(AVFrame *frame) {
 
     ID3D11Texture2D *texture = (ID3D11Texture2D *)frame->data[0];
     if (!texture) {
@@ -235,20 +234,14 @@ private:
     }
     native_->next(); // comment out to remove picture shaking
 #ifdef USE_SHADER
-    native_->BeginQuery();
     if (!native_->Nv12ToBgra(frame->width, frame->height, texture,
                              native_->GetCurrentTexture(),
                              (int)frame->data[1])) {
       LOG_ERROR(std::string("Failed to Nv12ToBgra"));
-      native_->EndQuery();
       return false;
     }
-    native_->EndQuery();
-    native_->Query();
 
 #else
-    native_->BeginQuery();
-
     // nv12 -> bgra
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc;
     ZeroMemory(&contentDesc, sizeof(contentDesc));
@@ -281,16 +274,13 @@ private:
     if (!native_->Process(texture, native_->GetCurrentTexture(), contentDesc,
                           colorSpace_in, colorSpace_out, (int)frame->data[1])) {
       LOG_ERROR(std::string("Failed to process"));
-      native_->EndQuery();
-      return false;
-    }
-    native_->context_->Flush();
-    native_->EndQuery();
-    if (!native_->Query()) {
-      LOG_ERROR(std::string("Failed to query"));
       return false;
     }
 #endif
+    if (!native_->WaitForTexture()) {
+      LOG_ERROR(std::string("Failed to finish output texture"));
+      return false;
+    }
     return true;
   }
 };
@@ -337,20 +327,29 @@ extern "C" FFmpegVRamDecoder *ffmpeg_vram_new_decoder(void *device,
   return NULL;
 }
 
-extern "C" int ffmpeg_vram_decode(FFmpegVRamDecoder *decoder,
-                                  const uint8_t *data, int length,
-                                  DecodeCallback callback, const void *obj) {
+static int decode_picture(FFmpegVRamDecoder *decoder, const uint8_t *data, int length,
+                          DecodeCallback callback, const void *obj, bool output) {
   try {
-    int ret = decoder->decode(data, length, callback, obj);
+    int ret = decoder->decode(data, length, callback, obj, output);
     if (DataFormat::H265 == decoder->dataFormat_ && util_decode::has_flag_could_not_find_ref_with_poc()) {
       return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
     } else {
       return ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
     }
   } catch (const std::exception &e) {
-    LOG_ERROR(std::string("ffmpeg_ram_decode exception:") + e.what());
+    LOG_ERROR(std::string("ffmpeg_vram_decode exception:") + e.what());
   }
   return HWCODEC_ERR_COMMON;
+}
+
+extern "C" int ffmpeg_vram_decode(FFmpegVRamDecoder *decoder, const uint8_t *data,
+                                  int length, DecodeCallback callback, const void *obj) {
+  return decode_picture(decoder, data, length, callback, obj, true);
+}
+
+extern "C" int ffmpeg_vram_decode_no_output(FFmpegVRamDecoder *decoder,
+                                            const uint8_t *data, int length) {
+  return decode_picture(decoder, data, length, nullptr, nullptr, false);
 }
 
 extern "C" int ffmpeg_vram_test_decode(int64_t *outLuids, int32_t *outVendors,

@@ -216,7 +216,8 @@ public:
     return true;
   }
 
-  int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+  int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms,
+             bool force_idr = false) {
     bool encoded = false;
     std::vector<NvPacket> vPacket;
     const NvEncInputFrame *pEncInput = pEnc_->GetNextInputFrame();
@@ -235,7 +236,11 @@ public:
 
     NV_ENC_PIC_PARAMS picParams = {0};
     picParams.inputTimeStamp = ms;
-    pEnc_->EncodeFrame(vPacket);
+    if (force_idr)
+      picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    pEnc_->EncodeFrame(vPacket, force_idr ? &picParams : nullptr);
+    if (force_idr && (vPacket.empty() || vPacket.front().pictureType != NV_ENC_PIC_TYPE_IDR))
+      return -1;
     for (NvPacket &packet : vPacket) {
       int32_t key = (packet.pictureType == NV_ENC_PIC_TYPE_IDR ||
                      packet.pictureType == NV_ENC_PIC_TYPE_I)
@@ -416,15 +421,25 @@ _exit:
   return NULL;
 }
 
-int nv_encode(void *encoder, void *texture, EncodeCallback callback, void *obj,
-              int64_t ms) {
+static int encode_picture(void *encoder, void *texture, EncodeCallback callback,
+                          void *obj, int64_t ms, bool force_idr) {
   try {
     NvencEncoder *e = (NvencEncoder *)encoder;
-    return e->encode(texture, callback, obj, ms);
+    return e->encode(texture, callback, obj, ms, force_idr);
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("encode failed: ") + e.what());
   }
   return -1;
+}
+
+int nv_encode(void *encoder, void *texture, EncodeCallback callback, void *obj,
+              int64_t ms) {
+  return encode_picture(encoder, texture, callback, obj, ms, false);
+}
+
+int nv_encode_idr(void *encoder, void *texture, EncodeCallback callback, void *obj,
+                  int64_t ms) {
+  return encode_picture(encoder, texture, callback, obj, ms, true);
 }
 
 // ref: Reconfigure API

@@ -323,7 +323,8 @@ private:
     }
   _exit:
     av_packet_unref(pkt_);
-    return decoded ? 0 : -1;
+    // A decoder may retain an accepted reference until another packet arrives.
+    return (decoded || (!output && ret == AVERROR(EAGAIN))) ? 0 : -1;
   }
 
   bool check_support(AVBufferRef *device_ref) {

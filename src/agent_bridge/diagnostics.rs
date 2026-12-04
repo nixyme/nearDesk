@@ -109,11 +109,15 @@ impl Runtime {
 
     fn preflight(&self, target: &Target<'_>) -> Result<(Value, bool), String> {
         let Some((alias, peer)) = target.select(&self.peers)? else {
-            let saved = contact_key(target.name());
+            let ssh = self.ssh_peer(target.name());
+            let contact = ssh.as_ref().map(String::as_str).unwrap_or(target.name());
+            let saved = contact_key(contact);
             let paired = saved.as_deref().is_some_and(|key| hex::decode(key).is_ok_and(|key| key.len() == 32));
-            return Ok((json!({"peer":target.name(),"status":"not_registered","configuration":"not_configured",
+            return Ok((json!({"peer":target.name(),"peer_id":contact,"status":"not_registered","configuration":"not_configured",
                 "contact_pairing":if paired {"verified"} else {"not_observed"},"agent_api":"not_verified","authorization":{"state":"not_verified"},
-                "diagnostic":{"code":"target_not_configured","next_step":"请核对设备 ID 并配置此目标。"}}), false));
+                "ssh":{"available":ssh.is_ok(),"tool":"neardesk_ssh","arguments":{"peer":contact},"error":ssh.as_ref().err()},
+                "diagnostic":{"code":"target_not_configured","phase":"fleet_registration",
+                    "next_step":"Fleet 未注册不代表电脑离线。已配对 SSH 可通过 neardesk_ssh 使用；设备工具需要在目标主机明确配置控制器和设备只读授权。"}}), false));
         };
         let saved = contact_key(&peer.id);
         let pairing = pairing(saved.as_deref(), &peer.public_key);

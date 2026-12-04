@@ -2,6 +2,8 @@ use std::{io, mem, ptr, slice};
 pub mod gdi;
 #[cfg(feature = "vram")]
 pub mod cached_texture;
+#[cfg(all(test, feature = "vram", feature = "hwcodec"))]
+mod gpu_video_tests;
 pub use gdi::CapturerGDI;
 pub mod mag;
 

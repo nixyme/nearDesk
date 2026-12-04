@@ -145,6 +145,7 @@ static int GetChromaPlaneCount(cudaVideoSurfaceFormat eSurfaceFormat)
 }
 
 std::map<int, int64_t> NvDecoder::sessionOverHead = { {0,0}, {1,0} };
+std::mutex NvDecoder::sessionOverHeadMutex;
 
 /**
 *   @brief  This function is used to get codec string from codec id
@@ -216,6 +217,9 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat)
         return nDecodeSurface;
     }
 
+    if (pVideoFormat->coded_width < decodecaps.nMinWidth || pVideoFormat->coded_height < decodecaps.nMinHeight)
+        NVDEC_THROW_ERROR("Resolution below decoder minimum", CUDA_ERROR_NOT_SUPPORTED);
+
     if ((pVideoFormat->coded_width > decodecaps.nMaxWidth) ||
         (pVideoFormat->coded_height > decodecaps.nMaxHeight)){
 
@@ -256,7 +260,7 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat)
     m_nBPP = m_nBitDepthMinus8 > 0 ? 2 : 1;
 
     // Set the output surface format same as chroma format
-    if (m_eChromaFormat == cudaVideoChromaFormat_420 || cudaVideoChromaFormat_Monochrome)
+    if (m_eChromaFormat == cudaVideoChromaFormat_420 || m_eChromaFormat == cudaVideoChromaFormat_Monochrome)
         m_eOutputFormat = pVideoFormat->bit_depth_luma_minus8 ? cudaVideoSurfaceFormat_P016 : cudaVideoSurfaceFormat_NV12;
     else if (m_eChromaFormat == cudaVideoChromaFormat_444)
         m_eOutputFormat = pVideoFormat->bit_depth_luma_minus8 ? cudaVideoSurfaceFormat_YUV444_16Bit : cudaVideoSurfaceFormat_YUV444;
@@ -597,11 +601,19 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
         }
     }
 
+    // cuvidDecodePicture has already submitted this reference. Only displayable
+    // output needs a mapped surface, a plane copy and a stream synchronization.
+    if (!m_outputPictures)
+        return 1;
     CUdeviceptr dpSrcFrame = 0;
     unsigned int nSrcPitch = 0;
     CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-    NVDEC_API_CALL(cuvidMapVideoFrame(m_hDecoder, pDispInfo->picture_index, &dpSrcFrame,
-        &nSrcPitch, &videoProcessingParameters));
+    CUresult mapped = m_cvdl->cuvidMapVideoFrame(m_hDecoder, pDispInfo->picture_index,
+        &dpSrcFrame, &nSrcPitch, &videoProcessingParameters);
+    if (mapped != CUDA_SUCCESS) {
+        m_cudl->cuCtxPopCurrent(nullptr);
+        NVDEC_THROW_ERROR("cuvidMapVideoFrame failed", mapped);
+    }
 
     CUVIDGETDECODESTATUS DecodeStatus;
     memset(&DecodeStatus, 0, sizeof(DecodeStatus));
@@ -609,6 +621,26 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
     if (result == CUDA_SUCCESS && (DecodeStatus.decodeStatus == cuvidDecodeStatus_Error || DecodeStatus.decodeStatus == cuvidDecodeStatus_Error_Concealed))
     {
         printf("Decode Error occurred for picture %d\n", m_nPicNumInDecodeOrder[pDispInfo->picture_index]);
+    }
+
+    if (m_mappedFrameConsumer) {
+        const unsigned planeRows = (m_nSurfaceHeight + 1) & ~1;
+        bool ok = false;
+        try {
+            ok = m_mappedFrameConsumer(m_mappedFrameUser, dpSrcFrame, nSrcPitch, planeRows, m_cuvidStream);
+        } catch (const std::exception &e) {
+            std::cerr << "Mapped frame consumer failed: " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "Mapped frame consumer failed" << std::endl;
+        }
+        // An unsuccessful render may already have submitted some plane copies.
+        if (!ok)
+            m_cudl->cuStreamSynchronize(m_cuvidStream);
+        CUresult unmapped = m_cvdl->cuvidUnmapVideoFrame(m_hDecoder, dpSrcFrame);
+        CUresult popped = m_cudl->cuCtxPopCurrent(nullptr);
+        if (!ok || unmapped != CUDA_SUCCESS || popped != CUDA_SUCCESS)
+            m_mappedFrameFailed = true;
+        return m_mappedFrameFailed ? 0 : 1;
     }
 
     uint8_t *pDecodedFrame = nullptr;
@@ -719,7 +751,7 @@ int NvDecoder::GetSEIMessage(CUVIDSEIMESSAGEINFO *pSEIMessageInfo)
 NvDecoder::NvDecoder(CudaFunctions *cudl, CuvidFunctions *cvdl, CUcontext cuContext, bool bUseDeviceFrame, cudaVideoCodec eCodec, bool bLowLatency, 
     bool bDeviceFramePitched, const Rect *pCropRect, const Dim *pResizeDim, bool extract_user_SEI_Message,
     int maxWidth, int maxHeight, unsigned int clkRate, bool force_zero_latency) :
-    m_cuContext(cuContext), m_bUseDeviceFrame(bUseDeviceFrame), m_eCodec(eCodec), m_bDeviceFramePitched(bDeviceFramePitched),
+    m_cudl(cudl), m_cvdl(cvdl), m_cuContext(cuContext), m_bUseDeviceFrame(bUseDeviceFrame), m_eCodec(eCodec), m_bDeviceFramePitched(bDeviceFramePitched),
     m_bExtractSEIMessage(extract_user_SEI_Message), m_nMaxWidth (maxWidth), m_nMaxHeight(maxHeight),
     m_bForce_zero_latency(force_zero_latency)
 {
@@ -787,6 +819,9 @@ NvDecoder::~NvDecoder() {
             delete[] pFrame;
         }
     }
+    if (m_cuvidStream) {
+        m_cudl->cuStreamDestroy(m_cuvidStream);
+    }
     m_cudl->cuCtxPopCurrent(NULL);
 
     m_cvdl->cuvidCtxLockDestroy(m_ctxLock);
@@ -796,8 +831,10 @@ NvDecoder::~NvDecoder() {
     NvDecoder::addDecoderSessionOverHead(getDecoderSessionID(), elapsedTime);
 }
 
-int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags, int64_t nTimestamp)
+int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags, int64_t nTimestamp, bool output)
 {
+    m_outputPictures = output;
+    m_mappedFrameFailed = false;
     m_nDecodedFrame = 0;
     m_nDecodedFrameReturned = 0;
     CUVIDSOURCEDATAPACKET packet = { 0 };
@@ -810,7 +847,7 @@ int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags, int64_t nTime
     }
     NVDEC_API_CALL(cuvidParseVideoData(m_hParser, &packet));
 
-    return m_nDecodedFrame;
+    return m_mappedFrameFailed ? -1 : m_nDecodedFrame;
 }
 
 uint8_t* NvDecoder::GetFrame(int64_t* pTimestamp)

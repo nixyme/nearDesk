@@ -8,6 +8,7 @@ void *ffmpeg_vram_new_decoder(void *device, int64_t luid,
                               int32_t codecID);
 int ffmpeg_vram_decode(void *decoder, uint8_t *data, int len,
                        DecodeCallback callback, void *obj);
+int ffmpeg_vram_decode_no_output(void *decoder, uint8_t *data, int len);
 int ffmpeg_vram_destroy_decoder(void *decoder);
 int ffmpeg_vram_test_decode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum,
                             int32_t *outDescNum,

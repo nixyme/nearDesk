@@ -16,12 +16,18 @@ void *nv_new_encoder(void *handle, int64_t luid,
 int nv_encode(void *encoder, void *tex, EncodeCallback callback, void *obj,
               int64_t ms);
 
+int nv_encode_idr(void *encoder, void *tex, EncodeCallback callback, void *obj,
+                  int64_t ms);
+
 int nv_destroy_encoder(void *encoder);
 
 void *nv_new_decoder(void *device, int64_t luid, int32_t codecID);
 
 int nv_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
               void *obj);
+int nv_decode_no_output(void *decoder, uint8_t *data, int len);
+
+bool nv_decoder_output_i444(void *decoder);
 
 int nv_destroy_decoder(void *decoder);
 

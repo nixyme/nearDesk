@@ -38,6 +38,7 @@ fn main() {
             },
         };
         let de_ctx = DecodeContext {
+            hevc_i444: false,
             device: Some(render.device()),
             driver: Driver::FFMPEG,
             vendor: Driver::NV,

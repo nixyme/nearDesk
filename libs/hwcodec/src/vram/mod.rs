@@ -49,6 +49,9 @@ pub struct EncodeContext {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DecodeContext {
+    /// This adapter decoded the 8-bit HEVC 4:4:4 probe to a GPU texture.
+    #[serde(default)]
+    pub hevc_i444: bool,
     #[serde(skip)]
     pub device: Option<*mut c_void>,
     pub driver: Driver,

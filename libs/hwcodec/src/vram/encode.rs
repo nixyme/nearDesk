@@ -2,7 +2,9 @@ use crate::{
     common::Driver::*,
     ffmpeg::init_av_log,
     vram::{
-        amf, ffmpeg, inner::EncodeCalls, mfx, nv, DynamicContext, EncodeContext, FeatureContext,
+        amf, ffmpeg,
+        inner::{EncodeCall, EncodeCalls},
+        mfx, nv, DynamicContext, EncodeContext, FeatureContext,
     },
 };
 use log::trace;
@@ -57,9 +59,25 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, tex: *mut c_void, ms: i64) -> Result<&mut Vec<EncodeFrame>, i32> {
+        self.encode_with(self.calls.encode, tex, ms)
+    }
+
+    pub fn encode_idr(&mut self, tex: *mut c_void, ms: i64) -> Result<&mut Vec<EncodeFrame>, i32> {
+        if self.ctx.f.driver != NV {
+            return Err(-1);
+        }
+        self.encode_with(nv::nv_encode_idr, tex, ms)
+    }
+
+    fn encode_with(
+        &mut self,
+        call: EncodeCall,
+        tex: *mut c_void,
+        ms: i64,
+    ) -> Result<&mut Vec<EncodeFrame>, i32> {
         unsafe {
             (&mut *self.frames).clear();
-            let result = (self.calls.encode)(
+            let result = call(
                 self.codec,
                 tex,
                 Some(Self::callback),

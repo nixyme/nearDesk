@@ -25,10 +25,9 @@
 //!
 //! Which is why dropping and recovering are one mechanism here, exactly as they are on the client:
 //! `video_queue.rs` sets `awaiting_key` when it discards and asks for a refresh, for the same
-//! reason. On the host side the recovery is the existing `OPTION_REFRESH` path. It is *not* free --
-//! that path restarts the video service, which is shared by every subscriber -- so it is
-//! rate-limited here to at most one per [`REFRESH_MIN_INTERVAL`], which is deliberately gentler than
-//! the client's own `REFRESH_RETRY` of one second.
+//! reason. On the host, `OPTION_REFRESH` sends a new keyframe to every subscriber. A live desktop
+//! with a cached texture and NVENC can generate it in place. Other paths restart the video service.
+//! Both incur a bitrate spike, so requests are spaced by at least [`REFRESH_MIN_INTERVAL`].
 //!
 //! ## The invariant
 //!
@@ -67,11 +66,8 @@ const SMALL_BACKLOG_PICTURES: usize = 4;
 
 /// Minimum spacing between host-initiated refresh requests.
 ///
-/// Deliberately much larger than the client's `REFRESH_RETRY` (1 s). A refresh restarts the shared
-/// video service, so the failure mode to avoid is not "recovered too slowly" but "a congested link
-/// triggers a restart, whose I-frame spike makes the congestion worse, which triggers another
-/// restart". Ten seconds is the same spacing the client's `fps_control` falls back to after its
-/// first twenty refreshes -- i.e. the value this project already decided was the safe cadence.
+/// Every refresh sends a costly keyframe over the congested link. Ten seconds matches the spacing
+/// that the client's `fps_control` uses after its first twenty refreshes.
 pub const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]

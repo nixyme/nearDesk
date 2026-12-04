@@ -5,9 +5,11 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <directxcolors.h>
+#include <dxgi1_2.h>
 #include <iostream>
 #include <vector>
 #include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include "../../common.h"
 
@@ -36,6 +38,8 @@ public:
   void BeginQuery();
   void EndQuery();
   bool Query();
+  void InitTextureWait();
+  bool WaitForTexture();
   bool Process(ID3D11Texture2D *in, ID3D11Texture2D *out, int width, int height,
                D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc,
                DXGI_COLOR_SPACE_TYPE colorSpace_in,
@@ -98,6 +102,9 @@ public:
 
 private:
   std::vector<ComPtr<ID3D11Texture2D>> texture_;
+  ComPtr<IDXGIDevice2> texture_device_;
+  Microsoft::WRL::Wrappers::Event texture_complete_;
+  bool texture_wait_failed_ = false;
 };
 
 class Adapter {

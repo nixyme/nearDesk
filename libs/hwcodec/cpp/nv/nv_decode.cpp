@@ -11,6 +11,7 @@
 #include <iostream>
 #include <libavutil/pixfmt.h>
 #include <thread>
+#include <vector>
 
 #include "callback.h"
 #include "common.h"
@@ -30,23 +31,24 @@ namespace {
 
 class CUVIDAutoUnmapper {
   CudaFunctions *cudl_ = NULL;
-  CUgraphicsResource *pCuResource_ = NULL;
+  CUgraphicsResource *resources_;
+  unsigned count_;
+  CUstream stream_;
 
 public:
-  CUVIDAutoUnmapper(CudaFunctions *cudl, CUgraphicsResource *pCuResource)
-      : cudl_(cudl), pCuResource_(pCuResource) {
-    if (!succ(cudl->cuGraphicsMapResources(1, pCuResource, 0))) {
+  CUVIDAutoUnmapper(CudaFunctions *cudl, CUgraphicsResource *resources, unsigned count, CUstream stream)
+      : cudl_(cudl), resources_(resources), count_(count), stream_(stream) {
+    if (!succ(cudl->cuGraphicsMapResources(count_, resources_, stream_))) {
       LOG_TRACE(std::string("cuGraphicsMapResources failed"));
       NVDEC_THROW_ERROR("cuGraphicsMapResources failed", CUDA_ERROR_UNKNOWN);
     }
   }
-  ~CUVIDAutoUnmapper() {
-    if (!succ(cudl_->cuGraphicsUnmapResources(1, pCuResource_, 0))) {
-      LOG_TRACE(std::string("cuGraphicsUnmapResources failed"));
-      // NVDEC_THROW_ERROR("cuGraphicsUnmapResources failed",
-      // CUDA_ERROR_UNKNOWN);
-    }
+  bool unmap() {
+    const unsigned count = count_;
+    count_ = 0;
+    return succ(cudl_->cuGraphicsUnmapResources(count, resources_, stream_));
   }
+  ~CUVIDAutoUnmapper() { if (count_) unmap(); }
 };
 
 class CUVIDAutoCtxPopper {
@@ -73,6 +75,7 @@ void load_driver(CudaFunctions **pp_cudl, CuvidFunctions **pp_cvdl) {
     NVDEC_THROW_ERROR("cuda_load_functions failed", CUDA_ERROR_UNKNOWN);
   }
   if (cuvid_load_functions(pp_cvdl, NULL) < 0) {
+    cuda_free_functions(pp_cudl);
     LOG_TRACE(std::string("cuvid_load_functions failed"));
     NVDEC_THROW_ERROR("cuvid_load_functions failed", CUDA_ERROR_UNKNOWN);
   }
@@ -100,10 +103,11 @@ public:
   CuvidFunctions *cvdl_ = NULL;
   NvDecoder *dec_ = NULL;
   CUcontext cuContext_ = NULL;
-  CUgraphicsResource cuResource_[2] = {NULL, NULL}; // r8, r8g8
-  ComPtr<ID3D11Texture2D> textures_[2] = {NULL, NULL};
-  ComPtr<ID3D11RenderTargetView> RTV_ = NULL;
-  ComPtr<ID3D11ShaderResourceView> SRV_[2] = {NULL, NULL};
+  CUgraphicsResource cuResource_[3] = {};
+  ComPtr<ID3D11Texture2D> textures_[3];
+  std::array<ComPtr<ID3D11RenderTargetView>, 4> render_targets_;
+  std::vector<ComPtr<ID3D11Texture2D>> ready_textures_;
+  ComPtr<ID3D11ShaderResourceView> SRV_[3];
   ComPtr<ID3D11VertexShader> vertexShader_ = NULL;
   ComPtr<ID3D11PixelShader> pixelShader_ = NULL;
   ComPtr<ID3D11SamplerState> samplerLinear_ = NULL;
@@ -116,6 +120,7 @@ public:
   bool prepare_tried_ = false;
   bool prepare_ok_ = false;
 
+  bool planar_ = false;
   int width_ = 0;
   int height_ = 0;
   CUVIDEOFORMAT last_video_format_ = {};
@@ -129,19 +134,20 @@ public:
     load_driver(&cudl_, &cvdl_);
   }
 
-  ~CuvidDecoder() {}
-
   bool init() {
+    if (!cvdl_->cuvidGetDecoderCaps)
+      return false;
     if (!succ(cudl_->cuInit(0))) {
       LOG_ERROR(std::string("cuInit failed"));
       return false;
     }
     CUdevice cuDevice = 0;
     native_ = std::make_unique<NativeDevice>();
-    if (!native_->Init(luid_, (ID3D11Device *)device_, 4)) {
+    if (!native_->Init(luid_, (ID3D11Device *)device_, static_cast<int>(render_targets_.size()))) {
       LOG_ERROR(std::string("Failed to init native device"));
       return false;
     }
+    native_->InitTextureWait();
     if (!succ(cudl_->cuD3D11GetDevice(&cuDevice, native_->adapter_.Get()))) {
       LOG_ERROR(std::string("Failed to get cuDevice"));
       return false;
@@ -151,6 +157,10 @@ public:
       LOG_ERROR(std::string("Failed to create cuContext"));
       return false;
     }
+    // Restore the caller's current context. A multi-display viewer can create
+    // and use several independent decoders on the same thread.
+    if (!succ(cudl_->cuCtxPopCurrent(nullptr)))
+      return false;
     if (!create_nvdecoder()) {
       LOG_ERROR(std::string("Failed to create nvdecoder"));
       return false;
@@ -158,66 +168,66 @@ public:
     return true;
   }
 
-  // ref: HandlePictureDisplay
-  int decode(uint8_t *data, int len, DecodeCallback callback, void *obj) {
-    int nFrameReturned = decode_and_recreate(data, len);
-    if (nFrameReturned == -2) {
-      nFrameReturned = dec_->Decode(data, len, CUVID_PKT_ENDOFPICTURE);
-    }
-    if (nFrameReturned <= 0) {
+  int decode(uint8_t *data, int len, DecodeCallback callback, void *obj, bool output) {
+    if (!data || len <= 0)
       return -1;
+    CUVIDAutoCtxPopper current(cudl_, cuContext_);
+    ready_textures_.clear();
+    int result = decode_and_recreate(data, len, output);
+    if (result == -2) {
+      // The old parser may have emitted pictures before the sequence changed.
+      ready_textures_.clear();
+      result = dec_->Decode(data, len, CUVID_PKT_ENDOFPICTURE, 0, output);
     }
-    last_video_format_ = dec_->GetLatestVideoFormat();
-    cudaVideoSurfaceFormat format = dec_->GetOutputFormat();
+    if (result < 0 || (output && ready_textures_.empty()))
+      return -1;
+    if (callback) {
+      for (const auto &texture : ready_textures_)
+        callback(texture.Get(), obj);
+    }
+    return 0;
+  }
+
+  bool render_mapped_frame(CUdeviceptr source, unsigned pitch, unsigned plane_rows, CUstream stream) {
+    const auto video = dec_->GetLatestVideoFormat();
+    const auto format = dec_->GetOutputFormat();
+    const bool planar = format == cudaVideoSurfaceFormat_YUV444;
+    if (video.bit_depth_luma_minus8 != 0 ||
+        (planar ? video.chroma_format != cudaVideoChromaFormat_444
+                : (format != cudaVideoSurfaceFormat_NV12 ||
+                   video.chroma_format != cudaVideoChromaFormat_420)))
+      return false;
     int width = dec_->GetWidth();
     int height = dec_->GetHeight();
-    if (prepare_tried_ && (width != width_ || height != height_)) {
-      LOG_INFO(std::string("resolution changed, (") + std::to_string(width_) + "," +
-               std::to_string(height_) + ") -> (" + std::to_string(width) +
-               "," + std::to_string(height) + ")");
+    const auto &old = last_video_format_.video_signal_description;
+    const auto &signal = video.video_signal_description;
+    if (prepare_tried_ && (width != width_ || height != height_ || planar != planar_ ||
+        old.matrix_coefficients != signal.matrix_coefficients ||
+        old.video_full_range_flag != signal.video_full_range_flag))
       reset_prepare();
-      width_ = width;
-      height_ = height;
-    }
+    width_ = width;
+    height_ = height;
+    planar_ = planar;
+    last_video_format_ = video;
     if (!prepare()) {
       LOG_ERROR(std::string("prepare failed"));
-      return -1;
+      return false;
     }
-    bool decoded = false;
-    for (int i = 0; i < nFrameReturned; i++) {
-      uint8_t *pFrame = dec_->GetFrame();
-      native_->BeginQuery();
-      if (!copy_cuda_frame(pFrame)) {
-        LOG_ERROR(std::string("copy_cuda_frame failed"));
-        native_->EndQuery();
-        return -1;
-      }
-      if (!native_->EnsureTexture(width, height)) {
-        LOG_ERROR(std::string("EnsureTexture failed"));
-        native_->EndQuery();
-        return -1;
-      }
-      native_->next();
-      if (!set_rtv(native_->GetCurrentTexture())) {
-        LOG_ERROR(std::string("set_rtv failed"));
-        native_->EndQuery();
-        return -1;
-      }
-      if (!draw()) {
-        LOG_ERROR(std::string("draw failed"));
-        native_->EndQuery();
-        return -1;
-      }
-      native_->EndQuery();
-      if (!native_->Query()) {
-        LOG_ERROR(std::string("Query failed"));
-      }
-
-      if (callback)
-        callback(native_->GetCurrentTexture(), obj);
-      decoded = true;
+    if (!copy_cuda_frame(source, pitch, plane_rows, stream)) {
+      LOG_ERROR(std::string("copy_cuda_frame failed"));
+      return false;
     }
-    return decoded ? 0 : -1;
+    if (!native_->EnsureTexture(width, height) || !set_rtv(native_->next()))
+      return false;
+    native_->context_->Draw(NUMVERTICES, 0);
+    // CUDA unmap orders the plane copies before this draw. Wait before exposing
+    // the shared texture to the UI and returning the borrowed surface to NVDEC.
+    if (!native_->WaitForTexture()) {
+      LOG_ERROR(std::string("D3D texture completion failed"));
+      return false;
+    }
+    ready_textures_.emplace_back(native_->GetCurrentTexture());
+    return true;
   }
 
   void destroy() {
@@ -227,7 +237,7 @@ public:
     }
     if (cudl_ && cuContext_) {
       cudl_->cuCtxPushCurrent(cuContext_);
-      for (int i = 0; i < 2; i++) {
+      for (int i = 0; i < 3; i++) {
         if (cuResource_[i]) {
           cudl_->cuGraphicsUnregisterResource(cuResource_[i]);
           cuResource_[i] = NULL;
@@ -246,17 +256,20 @@ private:
     prepare_ok_ = false;
     if (cudl_ && cuContext_) {
       cudl_->cuCtxPushCurrent(cuContext_);
-      for (int i = 0; i < 2; i++) {
-        if (cuResource_[i])
+      for (int i = 0; i < 3; i++) {
+        if (cuResource_[i]) {
           cudl_->cuGraphicsUnregisterResource(cuResource_[i]);
+          cuResource_[i] = nullptr;
+        }
       }
       cudl_->cuCtxPopCurrent(NULL);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
       textures_[i].Reset();
       SRV_[i].Reset();
     }
-    RTV_.Reset();
+    for (auto &target : render_targets_)
+      target.Reset();
     vertexShader_.Reset();
     pixelShader_.Reset();
     samplerLinear_.Reset();
@@ -285,94 +298,62 @@ private:
     return true;
   }
 
-  bool copy_cuda_frame(unsigned char *dpNv12) {
+  int plane_count() const { return planar_ ? 3 : 2; }
+
+  bool copy_cuda_frame(CUdeviceptr source, unsigned pitch, unsigned plane_rows, CUstream stream) {
     int width = dec_->GetWidth();
     int height = dec_->GetHeight();
     int chromaHeight = dec_->GetChromaHeight();
 
-    CUVIDAutoCtxPopper ctxPoper(cudl_, cuContext_);
-
-    for (int i = 0; i < 2; i++) {
+    // NVDEC spaces planes by the coded surface height, even when the visible
+    // rectangle is shorter. Copy only visible pixels into the D3D textures.
+    const size_t plane_stride = size_t(pitch) * plane_rows;
+    CUVIDAutoUnmapper mapped(cudl_, cuResource_, plane_count(), stream);
+    for (int i = 0; i < plane_count(); i++) {
       CUarray dstArray;
-      CUVIDAutoUnmapper unmapper(cudl_, &cuResource_[i]);
       if (!succ(cudl_->cuGraphicsSubResourceGetMappedArray(
               &dstArray, cuResource_[i], 0, 0)))
         return false;
       CUDA_MEMCPY2D m = {0};
       m.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-      m.srcDevice = (CUdeviceptr)(dpNv12 + (width * height) * i);
-      m.srcPitch = width; // pitch
+      m.srcDevice = source + plane_stride * i;
+      m.srcPitch = pitch;
       m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
       m.dstArray = dstArray;
       m.WidthInBytes = width;
       m.Height = i == 0 ? height : chromaHeight;
-      if (!succ(cudl_->cuMemcpy2D(&m)))
+      if (!succ(cudl_->cuMemcpy2DAsync(&m, stream)))
         return false;
     }
-    return true;
-  }
-
-  bool draw() {
-    native_->context_->Draw(NUMVERTICES, 0);
-    native_->context_->Flush();
-
-    return true;
+    return mapped.unmap();
   }
 
   // return:
-  // >=0: nFrameReturned
+  // >=0: accepted, with displayable textures in ready_textures_
   // -1: failed
   // -2: recreated, please decode again
-  int decode_and_recreate(uint8_t *data, int len) {
+  int decode_and_recreate(uint8_t *data, int len, bool output) {
+    int count = -1;
+    // The most recently parsed sequence may belong to an undisplayed reference.
+    const auto old = dec_->GetLatestVideoFormat();
     try {
-      int nFrameReturned = dec_->Decode(data, len, CUVID_PKT_ENDOFPICTURE);
-      if (nFrameReturned <= 0)
-        return -1;
-      CUVIDEOFORMAT video_format = dec_->GetLatestVideoFormat();
-      auto d1 = last_video_format_.display_area;
-      auto d2 = video_format.display_area;
-      // reconfigure may cause wrong display area
-      if (last_video_format_.coded_width != 0 &&
-          (d1.left != d2.left || d1.right != d2.right || d1.top != d2.top ||
-           d1.bottom != d2.bottom)) {
-        LOG_INFO(
-            std::string("recreate, display area changed from (") + std::to_string(d1.left) +
-            ", " + std::to_string(d1.top) + ", " + std::to_string(d1.right) +
-            ", " + std::to_string(d1.bottom) + ") to (" +
-            std::to_string(d2.left) + ", " + std::to_string(d2.top) + ", " +
-            std::to_string(d2.right) + ", " + std::to_string(d2.bottom) + ")");
-        if (create_nvdecoder()) {
-          return -2;
-        } else {
-          LOG_ERROR(std::string("create_nvdecoder failed"));
-        }
-        return -1;
-      } else {
-        return nFrameReturned;
-      }
+      count = dec_->Decode(data, len, CUVID_PKT_ENDOFPICTURE, 0, output);
     } catch (const std::exception &e) {
-      unsigned int maxWidth = dec_->GetMaxWidth();
-      unsigned int maxHeight = dec_->GetMaxHeight();
-      CUVIDEOFORMAT video_format = dec_->GetLatestVideoFormat();
-      // https://github.com/NVIDIA/DALI/blob/4f5ee72b287cfbbe0d400734416ff37bd8027099/dali/operators/reader/loader/video/frames_decoder_gpu.cc#L212
-      if (maxWidth > 0 && (video_format.coded_width > maxWidth ||
-                           video_format.coded_height > maxHeight)) {
-        LOG_INFO(std::string("recreate, exceed maxWidth/maxHeight: (") +
-                 std::to_string(video_format.coded_width) + ", " +
-                 std::to_string(video_format.coded_height) + " > (" +
-                 std::to_string(maxWidth) + ", " + std::to_string(maxHeight) +
-                 ")");
-        if (create_nvdecoder()) {
-          return -2;
-        } else {
-          LOG_ERROR(std::string("create_nvdecoder failed"));
-        }
-      } else {
-        LOG_ERROR(std::string("Exception decode_and_recreate: ") + e.what());
-      }
+      LOG_TRACE(std::string("decode: ") + e.what());
     }
-
-    return -1;
+    const auto next = dec_->GetLatestVideoFormat();
+    const auto &a = old.display_area;
+    const auto &b = next.display_area;
+    // CUVID cannot reconfigure chroma or bit depth on an existing decoder.
+    // Retry the sequence boundary once, including when parsing emitted no frame.
+    if ((old.coded_width && next.coded_width &&
+         (old.chroma_format != next.chroma_format ||
+          old.bit_depth_luma_minus8 != next.bit_depth_luma_minus8 ||
+          a.left != b.left || a.right != b.right || a.top != b.top || a.bottom != b.bottom)) ||
+        (dec_->GetMaxWidth() && (next.coded_width > dec_->GetMaxWidth() ||
+                                next.coded_height > dec_->GetMaxHeight())))
+      return create_nvdecoder() ? -2 : -1;
+    return count;
   }
 
   bool set_srv() {
@@ -396,48 +377,30 @@ private:
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.CPUAccessFlags = 0;
-    HRB(native_->device_->CreateTexture2D(
-        &desc, nullptr, textures_[0].ReleaseAndGetAddressOf()));
-
-    desc.Format = DXGI_FORMAT_R8G8_UNORM;
-    desc.Width = width / 2;
-    desc.Height = chromaHeight;
-    HRB(native_->device_->CreateTexture2D(
-        &desc, nullptr, textures_[1].ReleaseAndGetAddressOf()));
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
-    srvDesc = CD3D11_SHADER_RESOURCE_VIEW_DESC(textures_[0].Get(),
-                                               D3D11_SRV_DIMENSION_TEXTURE2D,
-                                               DXGI_FORMAT_R8_UNORM);
-    HRB(native_->device_->CreateShaderResourceView(
-        textures_[0].Get(), &srvDesc, SRV_[0].ReleaseAndGetAddressOf()));
-
-    srvDesc = CD3D11_SHADER_RESOURCE_VIEW_DESC(textures_[1].Get(),
-                                               D3D11_SRV_DIMENSION_TEXTURE2D,
-                                               DXGI_FORMAT_R8G8_UNORM);
-    HRB(native_->device_->CreateShaderResourceView(
-        textures_[1].Get(), &srvDesc, SRV_[1].ReleaseAndGetAddressOf()));
-
-    // set SRV
-    std::array<ID3D11ShaderResourceView *, 2> const textureViews = {
-        SRV_[0].Get(), SRV_[1].Get()};
-    native_->context_->PSSetShaderResources(0, textureViews.size(),
-                                            textureViews.data());
+    ID3D11ShaderResourceView *views[3] = {};
+    for (int i = 0; i < plane_count(); ++i) {
+      if (i == 1 && !planar_) {
+        desc.Format = DXGI_FORMAT_R8G8_UNORM;
+        desc.Width = width / 2;
+        desc.Height = chromaHeight;
+      }
+      HRB(native_->device_->CreateTexture2D(&desc, nullptr, textures_[i].ReleaseAndGetAddressOf()));
+      HRB(native_->device_->CreateShaderResourceView(textures_[i].Get(), nullptr,
+                                                     SRV_[i].ReleaseAndGetAddressOf()));
+      views[i] = SRV_[i].Get();
+    }
+    native_->context_->PSSetShaderResources(0, 3, views);
     return true;
   }
 
-  bool set_rtv(ID3D11Texture2D *texture) {
-    D3D11_RENDER_TARGET_VIEW_DESC rtDesc;
-    rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    rtDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    rtDesc.Texture2D.MipSlice = 0;
-    HRB(native_->device_->CreateRenderTargetView(
-        texture, &rtDesc, RTV_.ReleaseAndGetAddressOf()));
-
-    const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // clear as black
-    native_->context_->ClearRenderTargetView(RTV_.Get(), clearColor);
-    native_->context_->OMSetRenderTargets(1, RTV_.GetAddressOf(), NULL);
-
+  bool set_rtv(int index) {
+    auto &target = render_targets_[index];
+    if (!target) {
+      HRB(native_->device_->CreateRenderTargetView(native_->GetCurrentTexture(), nullptr,
+                                                    target.GetAddressOf()));
+    }
+    // The shader writes every pixel of this output texture.
+    native_->context_->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
     return true;
   }
 
@@ -466,13 +429,34 @@ private:
   }
 
   bool set_shader() {
-// https://gist.github.com/RomiTT/9c05d36fe339b899793a3252297a5624
-#include "pixel_shader_601.h"
+#include "nv_yuv_ps.h"
 #include "vertex_shader.h"
-    native_->device_->CreateVertexShader(
-        g_VS, ARRAYSIZE(g_VS), nullptr, vertexShader_.ReleaseAndGetAddressOf());
-    native_->device_->CreatePixelShader(g_PS, ARRAYSIZE(g_PS), nullptr,
-                                        pixelShader_.ReleaseAndGetAddressOf());
+    HRB(native_->device_->CreateVertexShader(
+        g_VS, sizeof(g_VS), nullptr, vertexShader_.ReleaseAndGetAddressOf()));
+    HRB(native_->device_->CreatePixelShader(nv_yuv_ps, sizeof(nv_yuv_ps), nullptr,
+                                            pixelShader_.ReleaseAndGetAddressOf()));
+    const auto &signal = last_video_format_.video_signal_description;
+    const bool full = signal.video_full_range_flag != 0;
+    // H.273 matrix coefficients: BT.709, BT.2020 non-constant, or BT.601.
+    const float kr = signal.matrix_coefficients == 1 ? 0.2126f :
+                     signal.matrix_coefficients == 9 ? 0.2627f : 0.299f;
+    const float kb = signal.matrix_coefficients == 1 ? 0.0722f :
+                     signal.matrix_coefficients == 9 ? 0.0593f : 0.114f;
+    const float kg = 1.0f - kr - kb;
+    const float conversion[] = {
+        full ? 0.f : 16.f / 255.f, full ? 1.f : 255.f / 219.f,
+        full ? 1.f : 255.f / 224.f, planar_ ? 1.f : 0.f,
+        2.f * (1.f - kr), -2.f * kb * (1.f - kb) / kg,
+        -2.f * kr * (1.f - kr) / kg, 2.f * (1.f - kb)};
+    D3D11_BUFFER_DESC desc = {};
+    desc.ByteWidth = sizeof(conversion);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA data = {};
+    data.pSysMem = conversion;
+    ComPtr<ID3D11Buffer> constants;
+    HRB(native_->device_->CreateBuffer(&desc, &data, constants.GetAddressOf()));
+    native_->context_->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
 
     // set InputLayout
     constexpr std::array<D3D11_INPUT_ELEMENT_DESC, 2> Layout = {{
@@ -530,10 +514,8 @@ private:
   }
 
   bool register_texture() {
-    CUVIDAutoCtxPopper ctxPoper(cudl_, cuContext_);
-
     bool ret = true;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < plane_count(); i++) {
       if (!succ(cudl_->cuGraphicsD3D11RegisterResource(
               &cuResource_[i], textures_[i].Get(),
               CU_GRAPHICS_REGISTER_FLAGS_NONE))) {
@@ -568,17 +550,20 @@ private:
     LOG_TRACE(std::string("create nvdecoder"));
     bool bUseDeviceFrame = true;
     bool bLowLatency = true;
-    bool bDeviceFramePitched = false; // width=pitch
+    bool bDeviceFramePitched = false; // applies only to SDK-owned buffers
     cudaVideoCodec cudaCodecID;
     if (!dataFormat_to_cuCodecID(dataFormat_, cudaCodecID)) {
       return false;
     }
-    if (dec_) {
-      delete dec_;
-      dec_ = nullptr;
-    }
-    dec_ = new NvDecoder(cudl_, cvdl_, cuContext_, bUseDeviceFrame, cudaCodecID,
-                         bLowLatency, bDeviceFramePitched);
+    CUVIDAutoCtxPopper current(cudl_, cuContext_);
+    auto next = std::make_unique<NvDecoder>(cudl_, cvdl_, cuContext_, bUseDeviceFrame,
+                                            cudaCodecID, bLowLatency, bDeviceFramePitched);
+    next->SetMappedFrameConsumer([](void *user, CUdeviceptr source, unsigned pitch,
+                                    unsigned plane_rows, CUstream stream) {
+      return static_cast<CuvidDecoder *>(user)->render_mapped_frame(source, pitch, plane_rows, stream);
+    }, this);
+    delete dec_;
+    dec_ = next.release();
     return true;
   }
 };
@@ -597,6 +582,10 @@ int nv_decode_driver_support() {
   } catch (const std::exception &e) {
   }
   return -1;
+}
+
+bool nv_decoder_output_i444(void *decoder) {
+  return static_cast<CuvidDecoder *>(decoder)->planar_;
 }
 
 int nv_destroy_decoder(void *decoder) {
@@ -638,17 +627,25 @@ _exit:
   return NULL;
 }
 
-int nv_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
-              void *obj) {
+static int decode_picture(void *decoder, uint8_t *data, int len, DecodeCallback callback,
+                          void *obj, bool output) {
   try {
     CuvidDecoder *p = (CuvidDecoder *)decoder;
-    if (p->decode(data, len, callback, obj) == 0 ) {
+    if (p->decode(data, len, callback, obj, output) == 0) {
       return HWCODEC_SUCCESS;
     }
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("decode failed: ") + e.what());
   }
   return HWCODEC_ERR_COMMON;
+}
+
+int nv_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback, void *obj) {
+  return decode_picture(decoder, data, len, callback, obj, true);
+}
+
+int nv_decode_no_output(void *decoder, uint8_t *data, int len) {
+  return decode_picture(decoder, data, len, nullptr, nullptr, false);
 }
 
 int nv_test_decode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum,

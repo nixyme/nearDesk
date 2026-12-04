@@ -210,8 +210,18 @@ public:
     *   @param  nSize - size of the data buffer in bytes
     *   @param  nFlags - CUvideopacketflags for setting decode options
     *   @param  nTimestamp - presentation timestamp
+    *   @param  output - deliver pictures to the mapped consumer or GetFrame. False only updates decoder references.
     */
-    int Decode(const uint8_t *pData, int nSize, int nFlags = 0, int64_t nTimestamp = 0);
+    int Decode(const uint8_t *pData, int nSize, int nFlags = 0, int64_t nTimestamp = 0, bool output = true);
+
+    // The consumer finishes reading the surface before returning success.
+    // Consumed pictures bypass the owned frame buffers used by GetFrame().
+    using MappedFrameConsumer = bool (*)(void *user, CUdeviceptr source, unsigned pitch,
+                                         unsigned planeRows, CUstream stream);
+    void SetMappedFrameConsumer(MappedFrameConsumer consumer, void *user) {
+        m_mappedFrameConsumer = consumer;
+        m_mappedFrameUser = user;
+    }
 
     /**
     *   @brief  This function returns a decoded frame and timestamp. This function should be called in a loop for
@@ -259,8 +269,14 @@ public:
     int getDecoderSessionID() { return decoderSessionID; }
 
     // Session overhead refers to decoder initialization and deinitialization time
-    static void addDecoderSessionOverHead(int sessionID, int64_t duration) { sessionOverHead[sessionID] += duration; }
-    static int64_t getDecoderSessionOverHead(int sessionID) { return sessionOverHead[sessionID]; }
+    static void addDecoderSessionOverHead(int sessionID, int64_t duration) {
+        std::lock_guard<std::mutex> lock(sessionOverHeadMutex);
+        sessionOverHead[sessionID] += duration;
+    }
+    static int64_t getDecoderSessionOverHead(int sessionID) {
+        std::lock_guard<std::mutex> lock(sessionOverHeadMutex);
+        return sessionOverHead[sessionID];
+    }
 
     unsigned int GetMaxWidth() { return m_nMaxWidth; }
     unsigned int GetMaxHeight() { return m_nMaxHeight; }
@@ -268,6 +284,7 @@ public:
 private:
     int decoderSessionID; // Decoder session identifier. Used to gather session level stats.
     static std::map<int, int64_t> sessionOverHead; // Records session overhead of initialization+deinitialization time. Format is (thread id, duration)
+    static std::mutex sessionOverHeadMutex;
 
     /**
     *   @brief  Callback function to be registered for getting a callback when decoding of sequence starts
@@ -353,6 +370,10 @@ private:
     // timestamps of decoded frames
     std::vector<int64_t> m_vTimestamp;
     int m_nDecodedFrame = 0, m_nDecodedFrameReturned = 0;
+    bool m_outputPictures = true;
+    MappedFrameConsumer m_mappedFrameConsumer = nullptr;
+    void *m_mappedFrameUser = nullptr;
+    bool m_mappedFrameFailed = false;
     int m_nDecodePicCnt = 0, m_nPicNumInDecodeOrder[MAX_FRM_CNT];
     CUVIDSEIMESSAGEINFO *m_pCurrSEIMessage = NULL;
     CUVIDSEIMESSAGEINFO m_SEIMessagesDisplayOrder[MAX_FRM_CNT];

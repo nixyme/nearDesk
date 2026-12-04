@@ -365,7 +365,10 @@ fn can_batch(a: &VideoFrame, b: &VideoFrame) -> bool {
     // Android's MediaCodec path consumes only the first packet in a message.
     // Keep this extension on the Windows native path, which decodes them all.
     #[cfg(all(windows, feature = "hwcodec"))]
-    if matches!((&a.union, &b.union), (Some(H265s(_)), Some(H265s(_)))) {
+    if matches!(
+        (&a.union, &b.union),
+        (Some(H264s(_)), Some(H264s(_))) | (Some(H265s(_)), Some(H265s(_)))
+    ) {
         return a.display == b.display;
     }
     a.display == b.display
@@ -384,7 +387,9 @@ fn append_batch(a: &mut VideoFrame, b: VideoFrame) {
         | (Some(Vp9s(a)), Some(Vp9s(mut b)))
         | (Some(Av1s(a)), Some(Av1s(mut b))) => a.frames.append(&mut b.frames),
         #[cfg(all(windows, feature = "hwcodec"))]
-        (Some(H265s(a)), Some(H265s(mut b))) => a.frames.append(&mut b.frames),
+        (Some(H264s(a)), Some(H264s(mut b))) | (Some(H265s(a)), Some(H265s(mut b))) => {
+            a.frames.append(&mut b.frames)
+        }
         _ => unreachable!("can_batch checked both codecs"),
     }
 }

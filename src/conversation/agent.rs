@@ -187,6 +187,9 @@ impl Tools {
         let rows: Vec<_> = available.iter().take(limit).map(|peer| json!({"peer":peer,
             "inbox_uri":neardesk_agent::inbox_uri(peer),
             "aliases":self.aliases.iter().filter(|(_, id)| *id == peer).map(|(a, _)| a).collect::<Vec<_>>(),
+            "fleet":{"configuration":if self.aliases.values().any(|id| id == peer) {"configured"} else {"not_configured"},
+                "authorization":"not_probed","status_tool":{"name":"neardesk_host_status","arguments":{"peer_id":peer}},
+                "device_logs_tool":"fleet_device_logs","device_access":"requires an explicitly granted device profile"},
             "ssh":ssh.get(peer).map(|names| json!({"tool":"neardesk_ssh","arguments":{"peer":peer},"names":names,
                 "local_clients":["windows","wsl"],"default_remote_shell":"windows"})),
             "online":"unknown","source":"local_client_history"})).collect();

@@ -1356,7 +1356,7 @@ pub fn main_set_local_option(key: String, value: String) {
             if !is_render_target(&session) {
                 continue;
             }
-            session.update_supported_decodings();
+            session.use_texture_render_changed();
         }
     }
 }

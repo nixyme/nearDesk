@@ -8,6 +8,8 @@ use crate::{
 mod view;
 #[path = "file_operations.rs"]
 mod operations;
+#[path = "device_logs.rs"]
+mod device_logs;
 use nearlink_fleet::{agent::AgentTools, CallError, FleetLink, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -640,6 +642,7 @@ impl AgentTools for FileTools {
         ];
         definitions.extend(crate::embedded::definitions());
         definitions.push(crate::host_tools::download_definition());
+        definitions.push(device_logs::definition());
         definitions.extend(view::definitions());
         definitions.extend(operations::definitions());
         definitions
@@ -648,6 +651,7 @@ impl AgentTools for FileTools {
     fn call(&self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         if let Some(op) = crate::embedded::operation(name) { return Some(self.development(op, args)); }
         match name {
+            "fleet_device_logs" => Some(device_logs::collect(self, args)),
             "fleet_operation_status" => Some(operations::status(self, args)),
             "fleet_preflight" => Some(view::preflight(self, args)),
             "fleet_hosts" => Some(view::hosts(self, args)),

@@ -11,8 +11,9 @@ pub(crate) fn prepare() -> String {
             return Err("当前 agent-controller.json 使用旧版 SDK 传输配置；请迁移到原生 NearDesk 配置后再复制注册提示词，现有配置未修改。".into());
         }
         let controller = neardesk_agent::native::Controller::from_file(&config)?;
+        let launcher = cache_supervisor(&command, config.parent().ok_or("MCP configuration directory missing")?)?;
         Ok(
-            json!({"prompt":prompt(&command.to_string_lossy(), &config.to_string_lossy(), cfg!(windows)),
+            json!({"prompt":prompt(&command.to_string_lossy(), &config.to_string_lossy(), cfg!(windows), launcher.as_ref().map(|p| p.to_string_lossy()).as_deref()),
             "configured_peers":controller.peers.len(),"config":config}),
         )
     })();
@@ -21,6 +22,54 @@ pub(crate) fn prepare() -> String {
         Err(error) => json!({"error":format!("无法准备 MCP 注册信息：{error}")}),
     }
     .to_string()
+}
+
+fn cache_supervisor(command: &Path, directory: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    use std::io::Read;
+    let name = if cfg!(windows) { "neardesk-mcp-host.exe" } else { "neardesk-mcp-host" };
+    let source = command.parent().ok_or("MCP server directory missing")?.join(name);
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return Err("Invalid MCP supervisor executable".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&source).and_then(|file| file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != metadata.len() || bytes.is_empty() { return Err("MCP supervisor changed while reading".into()); }
+    // A running launcher must not lock a file in the installation being upgraded.
+    let digest = neardesk_update::sha256(&bytes);
+    let root = directory.join("agent-mcp-hosts");
+    let version = root.join(digest);
+    for path in [&root, &version] {
+        match fs::create_dir(path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.to_string()),
+        }
+        if !fs::symlink_metadata(path).map_err(|e| e.to_string())?.file_type().is_dir() {
+            return Err("Unexpected link or file in MCP launcher cache".into());
+        }
+    }
+    let destination = version.join(name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700);
+    }
+    match options.open(&destination) {
+        Ok(mut file) => file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    if !fs::symlink_metadata(&destination).map_err(|e| e.to_string())?.file_type().is_file()
+        || fs::read(&destination).map_err(|e| e.to_string())? != bytes {
+        return Err("Cached MCP supervisor does not match the installed executable".into());
+    }
+    Ok(Some(destination))
 }
 
 fn ensure_controller(config: &Path) -> Result<(), String> {
@@ -67,20 +116,23 @@ fn wsl_path(path: &str) -> Option<String> {
     ))
 }
 
-fn prompt(command: &str, config: &str, windows: bool) -> String {
-    let native = json!({"command":command,"args":["--agent","mcp",config]});
+fn prompt(command: &str, config: &str, windows: bool, launcher: Option<&str>) -> String {
+    let program = launcher.unwrap_or(command);
+    let mut args = vec!["--agent", "mcp", config];
+    if launcher.is_some() { args.insert(0, command); }
+    let native = json!({"command":program,"args":args});
     let mut text=format!("请将 NearDesk MCP 服务器注册到你的用户级 MCP 配置中，使它在所有项目中可用。请实际完成配置和验证。\n\n需要注册的信息：\n- 名称：neardesk\n- 传输方式：stdio（由你启动本机 NearDesk 进程，无需填写 HTTP 地址或令牌）\n- NearDesk 所在系统：{}\n- 使用当前用户已有的 NearDesk 身份、联系人和授权。\n- 以下 command 是可执行文件路径，args 是独立参数数组，请按你的 MCP 客户端配置格式转换：\n```json\n{native}\n```\n",if windows {"Windows"} else {std::env::consts::OS});
     if windows {
-        if let Some(exe) = wsl_path(command) {
+        if let Some(exe) = wsl_path(program) {
             let cwd = exe
                 .rsplit_once('/')
                 .map(|v| v.0)
                 .unwrap_or("/mnt/c/Windows");
             let script = format!(
-                "cd {} && exec {} --agent mcp {}",
+                "cd {} && exec {} {}",
                 shell_quote(cwd),
                 shell_quote(&exe),
-                shell_quote(config)
+                args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
             );
             let wsl = json!({"command":"/bin/sh","args":["-c",script]});
             text.push_str(&format!("\n如果你运行在这台 Windows 电脑的 WSL 中，使用下面的启动信息（默认盘符挂载路径；先确认文件存在和 WSL 能启动 Windows 程序）：\n```json\n{wsl}\n```\n"));
@@ -98,7 +150,7 @@ mod tests {
     fn prompt_contains_exact_paths_and_environment_specific_launchers() {
         let exe = "C:\\Program Files\\NearDesk\\NearDesk.exe";
         let config = "C:\\Users\\O'Brien\\NearDesk\\agent-controller.json";
-        let text = prompt(exe, config, true);
+        let text = prompt(exe, config, true, None);
         let blocks: Vec<Value> = text
             .split("```json\n")
             .skip(1)
@@ -116,11 +168,42 @@ mod tests {
         assert!(text.contains("当前会话尚未加载"));
         assert_eq!(wsl_path("\\\\?\\C:\\Program Files\\NearDesk\\NearDesk.exe"),Some("/mnt/c/Program Files/NearDesk/NearDesk.exe".into()));
         assert_eq!(
-            prompt("/opt/NearDesk", "/home/test/agent.json", false)
+            prompt("/opt/NearDesk", "/home/test/agent.json", false, None)
                 .matches("```json")
                 .count(),
             1
         );
+    }
+    #[test]
+    fn supervisor_registration_keeps_the_server_and_config_as_separate_arguments() {
+        let exe = "C:\\Program Files\\NearDesk\\NearDesk.exe";
+        let helper = "C:\\Users\\O'Brien\\NearDesk\\agent-mcp-hosts\\hash\\neardesk-mcp-host.exe";
+        let config = "C:\\Users\\O'Brien\\NearDesk\\agent-controller.json";
+        let text = prompt(exe, config, true, Some(helper));
+        let blocks: Vec<Value> = text.split("```json\n").skip(1)
+            .map(|s| serde_json::from_str(s.split("\n```").next().unwrap()).unwrap()).collect();
+        assert_eq!(blocks[0]["command"], helper);
+        assert_eq!(blocks[0]["args"], json!([exe, "--agent", "mcp", config]));
+        assert!(blocks[1]["args"][1].as_str().unwrap().contains("agent-mcp-hosts/hash/neardesk-mcp-host.exe"));
+        assert!(blocks[1]["args"][1].as_str().unwrap().contains("'C:\\Program Files\\NearDesk\\NearDesk.exe'"));
+    }
+    #[test]
+    fn cached_launcher_is_immutable_and_survives_installation_replacement() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let install = root.join("install"); let config = root.join("config");
+        fs::create_dir_all(&install).unwrap(); fs::create_dir(&config).unwrap();
+        let exe = install.join("NearDesk.exe");
+        assert_eq!(cache_supervisor(&exe, &config).unwrap(), None);
+        let name = if cfg!(windows) { "neardesk-mcp-host.exe" } else { "neardesk-mcp-host" };
+        fs::write(install.join(name), b"first launcher").unwrap();
+        let first = cache_supervisor(&exe, &config).unwrap().unwrap();
+        assert_eq!(cache_supervisor(&exe, &config).unwrap().unwrap(), first);
+        fs::write(install.join(name), b"second launcher").unwrap();
+        let second = cache_supervisor(&exe, &config).unwrap().unwrap();
+        assert_ne!(first, second); assert_eq!(fs::read(&first).unwrap(), b"first launcher");
+        fs::write(&second, b"unexpected replacement").unwrap();
+        assert!(cache_supervisor(&exe, &config).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn preparation_preserves_existing_grants_and_creates_a_usable_empty_profile() {

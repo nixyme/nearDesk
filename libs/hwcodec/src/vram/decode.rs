@@ -51,16 +51,36 @@ impl Decoder {
         }
     }
 
+    pub fn output_i444(&self) -> bool {
+        self.ctx.driver == NV && unsafe { nv::nv_decoder_output_i444(self.codec) }
+    }
+
     pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
+        self.decode_packet(packet, true)
+    }
+
+    /// Decode every packet in order. Backends with reference-only submission can
+    /// leave the output empty until the caller needs a presentable texture.
+    pub fn decode_packet(
+        &mut self,
+        packet: &[u8],
+        output: bool,
+    ) -> Result<&mut Vec<DecodeFrame>, i32> {
+        let len = i32::try_from(packet.len()).map_err(|_| -1)?;
+        let data = packet.as_ptr() as *mut u8;
         unsafe {
             (&mut *self.frames).clear();
-            let ret = (self.calls.decode)(
-                self.codec,
-                packet.as_ptr() as _,
-                packet.len() as _,
-                Some(Self::callback),
-                self.frames as *mut _ as *mut c_void,
-            );
+            let ret = match (&self.ctx.driver, output) {
+                (NV, false) => nv::nv_decode_no_output(self.codec, data, len),
+                (FFMPEG, false) => ffmpeg::ffmpeg_vram_decode_no_output(self.codec, data, len),
+                _ => (self.calls.decode)(
+                    self.codec,
+                    data,
+                    len,
+                    Some(Self::callback),
+                    self.frames as *mut c_void,
+                ),
+            };
 
             if ret != 0 {
                 Err(ret)
@@ -106,13 +126,12 @@ pub fn available() -> Vec<DecodeContext> {
     use log::debug;
 
     let mut codecs: Vec<_> = vec![];
-    // disable nv sdk decode
-    // codecs.append(
-    //     &mut nv::possible_support_decoders()
-    //         .drain(..)
-    //         .map(|n| (NV, n))
-    //         .collect(),
-    // );
+    codecs.extend(
+        nv::possible_support_decoders()
+            .into_iter()
+            .filter(|n| n.data_format == H265)
+            .map(|n| (NV, n)),
+    );
     codecs.append(
         &mut ffmpeg::possible_support_decoders()
             .drain(..)
@@ -135,6 +154,7 @@ pub fn available() -> Vec<DecodeContext> {
     let inputs: Vec<DecodeContext> = codecs
         .drain(..)
         .map(|(driver, n)| DecodeContext {
+            hevc_i444: false,
             device: None,
             driver: driver.clone(),
             vendor: driver, // Initially set vendor same as driver, will be updated by test results
@@ -167,6 +187,7 @@ pub fn available() -> Vec<DecodeContext> {
 
         let data = match input.data_format {
             H264 => buf264,
+            H265 if input.driver == NV => &include_bytes!("../res/full-chroma-256x192.h265")[..],
             H265 => buf265,
             _ => {
                 debug!("Unsupported data format: {:?}, skipping", input.data_format);
@@ -213,8 +234,20 @@ pub fn available() -> Vec<DecodeContext> {
                                 vendors[i]
                             );
                             continue;
-                        },                    };
-                    exclude_luid_formats.push((luids[i], input.data_format as i32));
+                        }
+                    };
+                    if input.driver == NV {
+                        // The same decoder also receives ordinary HEVC after a stream change.
+                        let Ok(mut decoder) = Decoder::new(input.clone()) else {
+                            continue;
+                        };
+                        if !decoder.decode(buf265).is_ok_and(|frames| !frames.is_empty()) {
+                            continue;
+                        }
+                        input.hevc_i444 = true;
+                    } else {
+                        exclude_luid_formats.push((luids[i], input.data_format as i32));
+                    }
                     outputs.push(input);
                 }
             }

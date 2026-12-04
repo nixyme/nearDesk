@@ -45,6 +45,7 @@ fn fields(name: &str) -> Option<&'static [(&'static str, Kind)]> {
         "fleet_operation_status" | "fleet_upload_file" => {
             &[("operation_id", Text), ("state", Text), ("verified", Flag)]
         }
+        "fleet_device_logs" => &[("peer", Text), ("request_id", Text), ("state", Text), ("phase", Text), ("transfer_verified", Flag)],
         "neardesk_host_status" => &[
             ("ok", Flag),
             ("configuration", Text),
@@ -61,6 +62,10 @@ fn fields(name: &str) -> Option<&'static [(&'static str, Kind)]> {
 }
 
 pub(crate) fn describe(tool: &mut Value) {
+    let name = tool["name"].as_str().unwrap_or_default();
+    if name == "fleet_peers" {
+        tool["description"] = json!("List explicitly configured Fleet executors. An empty list does not mean paired computers are offline or SSH is unavailable. Use neardesk_contacts to discover paired SSH contacts and neardesk_host_status to distinguish registration from connectivity and grants.");
+    }
     let name = tool["name"].as_str().unwrap_or_default();
     let local_read = matches!(
         name,

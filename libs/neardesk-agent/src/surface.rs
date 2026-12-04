@@ -375,6 +375,15 @@ impl Surface {
                     return reply(tool_result(result));
                 }
                 let mut response = self.agent.handle(message)?;
+                if name == "fleet_peers" && self.definitions().iter().any(|t| t["name"] == "neardesk_contacts") && response["result"]["isError"] != true {
+                    if let Some(text) = response.pointer_mut("/result/content/0/text") {
+                        if let Some(mut data) = text.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object) {
+                            data["contact_discovery"] = json!({"tool":"neardesk_contacts","arguments":{},"scope":"paired SSH contacts are separate from explicitly registered Fleet executors; neither list proves connectivity"});
+                            *text = json!(data.to_string());
+                        }
+                    }
+                }
+                if name == "fleet_device_logs" { unpack_device_logs_error(&mut response); }
                 if name == "fleet_upload_file" {
                     unpack_upload_error(&mut response);
                 }
@@ -383,6 +392,15 @@ impl Surface {
             _ => self.agent.handle(message),
         }
     }
+}
+
+fn unpack_device_logs_error(response: &mut Value) {
+    let Some(result) = response.get_mut("result") else { return };
+    if result["isError"] != true { return; }
+    let Some(text) = result.pointer_mut("/content/0/text") else { return };
+    let Some(error) = text.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return };
+    let Some(receipt) = error["message"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return };
+    if receipt["kind"] == "device_logs" && receipt["request_id"].is_string() { *text = json!(receipt.to_string()); }
 }
 
 // AgentTools has a string-only error channel. Keep the durable upload receipt structured on MCP.
@@ -506,6 +524,16 @@ mod tests {
         unpack_upload_error(&mut reply);
         assert_eq!(reply["result"]["isError"], true);
         assert_eq!(serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap(), receipt);
+    }
+    #[test]
+    fn interrupted_device_logs_keep_the_capture_id_and_failure_phase() {
+        let receipt = json!({"kind":"device_logs","state":"completion_unknown","peer":"laptop","request_id":"capture-1","phase":"session_poll","transfer_verified":false});
+        let error = json!({"code":"operation_failed","message":receipt.to_string()});
+        let mut reply = json!({"result":{"isError":true,"content":[{"type":"text","text":error.to_string()}]}});
+        unpack_device_logs_error(&mut reply);
+        crate::tool_contract::structure("fleet_device_logs", &mut reply["result"]);
+        assert_eq!(reply["result"]["isError"],true);
+        assert_eq!(reply["result"]["structuredContent"],receipt);
     }
     #[test]
     fn catalog_covers_actual_tools_and_preserves_fleet_dispatch() {

@@ -44,7 +44,7 @@ pub fn possible_support_encoders() -> Vec<InnerEncodeContext> {
 }
 
 pub fn possible_support_decoders() -> Vec<InnerDecodeContext> {
-    if unsafe { nv_encode_driver_support() } != 0 {
+    if unsafe { nv_decode_driver_support() } != 0 {
         return vec![];
     }
     let dataFormats = vec![H264, H265];

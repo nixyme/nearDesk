@@ -320,6 +320,29 @@ pub struct HwRamDecoder {
 }
 
 impl HwRamDecoder {
+    // Recreate the Windows playback baseline without reading or changing the user's codec cache.
+    #[cfg(all(test, windows, feature = "vram"))]
+    pub(crate) fn d3d11va_for_test(format: DataFormat) -> Self {
+        let soft = CodecInfo::soft();
+        let mut info = match format {
+            DataFormat::H264 => soft.h264.unwrap(),
+            DataFormat::H265 => soft.h265.unwrap(),
+            _ => panic!("expected H.264 or HEVC"),
+        };
+        info.hwdevice = hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
+        let decoder = Decoder::new_for_playback(DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice,
+            thread_count: codec_thread_num(16) as _,
+        })
+        .unwrap();
+        Self {
+            decoder,
+            info,
+            nv12: Default::default(),
+        }
+    }
+
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
         let mut info = None;
         let soft = CodecInfo::soft();
@@ -407,18 +430,19 @@ impl HwRamDecoder {
     #[cfg(windows)]
     pub(crate) fn decode_batch_to_rgb(
         &mut self,
-        packets: &EncodedVideoFrames,
+        packets: &[EncodedVideoFrame],
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let Some((last, references)) = packets.frames.split_last() else {
+        let Some((last, references)) = packets.split_last() else {
             return Ok(false);
         };
-        // Decode every dependency in order; download and copy pixels only for
-        // the final picture that will be presented.
+        // Keep the prediction chain, then download the picture the viewer needs.
         for packet in references {
-            self.decoder.decode_no_output(&packet.data).map_err(|error| anyhow!(error))?;
+            self.decoder
+                .decode_no_output(&packet.data)
+                .map_err(|error| anyhow!(error))?;
         }
         self.decode_to_rgb(&last.data, rgb, i420, chroma)
     }

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/common.dart' show bool2option, option2bool;
+import 'package:flutter_hbb/consts.dart' show kOptionD3DRender;
 import 'package:flutter_hbb/models/texture_lifecycle.dart';
 
 class NativeTexture {
@@ -46,6 +48,15 @@ class NativeTexture {
 Future<void> turn() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  test('D3D rendering defaults to automatic and an explicit off survives reload', () {
+    expect(option2bool(kOptionD3DRender, ''), isTrue);
+    expect(option2bool(kOptionD3DRender, 'Y'), isTrue);
+    final off = bool2option(kOptionD3DRender, false);
+    expect(off, 'N');
+    expect(option2bool(kOptionD3DRender, off), isFalse);
+    expect(bool2option(kOptionD3DRender, true), 'Y');
+  });
+
   test('a healthy output stays attached until disposal', () async {
     final native = NativeTexture();
     native.created.complete(0); // Zero is a valid Flutter texture ID.

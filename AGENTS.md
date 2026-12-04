@@ -14,6 +14,14 @@
 - 沿用现有签名升级流程；完成后核对两端已安装版本、文件哈希、服务和界面状态，确认用户打开的是新版。完成报告应明确各目标的实际安装结果；遇阻时继续完成可行步骤并说明剩余阻碍。
 - 仅文档或开发约定的修改无需重新发布运行包。
 
+## 正式更新源发布入口（2026-11-29）
+
+用户要求发布已签名版本时，从本仓库执行 `python3 distribution/publish_stable.py 1.5.154`
+（替换版本号），或传入已有签名目录。脚本默认复用本机 WebOTA SSH 身份，固定正式 stable 目标；
+不要再把 `<key>` 占位命令交给用户手填。`--check` 只检查认证与目标状态，不发布。
+发布结果以 `committed: true` 和 `http_verified: true` 为准；客户端安装结果需另外核对。
+详见 [发布说明](distribution/README.md#publish-an-already-signed-release)。
+
 ## Project Layout
 
 ### Directory Structure

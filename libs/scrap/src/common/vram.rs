@@ -7,7 +7,7 @@ use std::{
 use crate::{
     codec::{enable_vram_option, EncoderApi, EncoderCfg},
     hwcodec::HwCodecConfig,
-    AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
+    AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, ImageTexture, Pixfmt,
 };
 use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 use hbb_common::{
@@ -53,6 +53,7 @@ pub struct VRamEncoder {
     last_frame_len: usize,
     same_bad_len_counter: usize,
     static_frame: bool,
+    force_idr: bool,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -97,6 +98,7 @@ impl EncoderApi for VRamEncoder {
                         last_frame_len: 0,
                         same_bad_len_counter: 0,
                         static_frame: false,
+                        force_idr: false,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -118,10 +120,15 @@ impl EncoderApi for VRamEncoder {
         }
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        for frame in self
-            .encode(texture, ms)
-            .with_context(|| "Failed to encode")?
-        {
+        let packets = if std::mem::take(&mut self.force_idr) {
+            let packets = self.encoder
+                .encode_idr(texture, ms)
+                .map_err(|_| anyhow!(crate::codec::ENCODE_REFRESH_FAILED))?;
+            std::mem::take(packets)
+        } else {
+            self.encode(texture, ms).with_context(|| "Failed to encode")?
+        };
+        for frame in packets {
             frames.push(EncodedVideoFrame {
                 data: Bytes::from(frame.data),
                 pts: frame.pts,
@@ -165,6 +172,11 @@ impl EncoderApi for VRamEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_idr = self.ctx.f.driver == Driver::NV;
+        self.force_idr
     }
 
     fn yuvfmt(&self) -> EncodeYuvFormat {
@@ -377,20 +389,39 @@ pub struct VRamDecoder {
 
 impl VRamDecoder {
     pub fn try_get(format: CodecFormat, luid: Option<i64>) -> Option<DecodeContext> {
-        let v: Vec<_> = Self::available(format, luid);
-        if v.len() > 0 {
-            // prefer ffmpeg
-            if let Some(ctx) = v.iter().find(|c| c.driver == Driver::FFMPEG) {
-                return Some(ctx.clone());
-            }
-            Some(v[0].clone())
-        } else {
-            None
+        let contexts = Self::available(format, luid);
+        if contexts.is_empty() {
+            return None;
         }
+        let prefer_ram_for_chroma = format == CodecFormat::H265
+            && hbb_common::config::LocalConfig::get_option(base::config::keys::OPTION_ALLOW_D3D_RENDER)
+                .is_empty()
+            && crate::hwcodec::HwRamDecoder::try_get(format).is_some();
+        Self::select_context(contexts, prefer_ram_for_chroma)
+    }
+
+    fn select_context(
+        contexts: Vec<DecodeContext>,
+        prefer_ram_for_chroma: bool,
+    ) -> Option<DecodeContext> {
+        if let Some(ctx) = contexts.iter().find(|ctx| ctx.hevc_i444) {
+            return Some(ctx.clone());
+        }
+        // Keep full-chroma RAM output in automatic mode if only 4:2:0 textures were verified.
+        if prefer_ram_for_chroma {
+            return None;
+        }
+        contexts.iter()
+            .find(|ctx| ctx.driver == Driver::FFMPEG)
+            .or_else(|| contexts.first())
+            .cloned()
     }
 
     pub fn available(format: CodecFormat, luid: Option<i64>) -> Vec<DecodeContext> {
         let luid = luid.unwrap_or_default();
+        if luid == 0 {
+            return vec![];
+        }
         let data_format = match format {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
@@ -399,7 +430,7 @@ impl VRamDecoder {
         crate::hwcodec::HwCodecConfig::get()
             .vram_decode
             .drain(..)
-            .filter(|c| c.data_format == data_format && c.luid == luid && luid != 0)
+            .filter(|c| c.data_format == data_format && c.luid == luid)
             .collect()
     }
 
@@ -415,19 +446,50 @@ impl VRamDecoder {
     }
 
     pub fn new(format: CodecFormat, luid: Option<i64>) -> ResultType<Self> {
-        let ctx = Self::try_get(format, luid).ok_or(anyhow!("Failed to get decode context"))?;
+        Self::try_get(format, luid).and_then(Self::open)
+            .with_context(|| format!("Failed to open texture decoder for {format:?}"))
+    }
+
+    pub(crate) fn open(ctx: DecodeContext) -> Option<Self> {
         log::info!("try create vram decoder: {ctx:?}");
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(Self { decoder }),
-            Err(_) => {
+            Ok(decoder) => Some(Self { decoder }),
+            Err(()) => {
+                log::warn!("failed to open the probed texture decoder");
                 HwCodecConfig::clear(true, false);
-                Err(anyhow!(format!(
-                    "Failed to create decoder, format: {:?}",
-                    format
-                )))
+                None
             }
         }
     }
+
+    pub fn output_i444(&self) -> bool {
+        self.decoder.output_i444()
+    }
+
+    pub(crate) fn decode_to_texture(
+        &mut self,
+        packets: &[EncodedVideoFrame],
+        texture: &mut ImageTexture,
+    ) -> ResultType<bool> {
+        let mut drawn = false;
+        for (index, packet) in packets.iter().enumerate() {
+            let output = index + 1 == packets.len();
+            let frames = self
+                .decoder
+                .decode_packet(&packet.data, output)
+                .map_err(|error| anyhow!(error))?;
+            if let Some(frame) = frames.last() {
+                *texture = ImageTexture {
+                    texture: frame.texture,
+                    w: frame.width as _,
+                    h: frame.height as _,
+                };
+                drawn = true;
+            }
+        }
+        Ok(drawn)
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<VRamDecoderImage<'a>>> {
         match self.decoder.decode(data) {
             Ok(v) => Ok(v.iter().map(|f| VRamDecoderImage { frame: f }).collect()),
@@ -463,4 +525,22 @@ pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>
         decoders,
         available.serialize().unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_texture_selection_preserves_full_chroma_on_older_adapters() {
+        let cached: DecodeContext = hbb_common::serde_json::from_str(
+            r#"{"driver":"FFMPEG","vendor":"NV","data_format":"H265","luid":17}"#,
+        ).unwrap();
+        assert!(!cached.hevc_i444);
+        assert!(VRamDecoder::select_context(vec![cached.clone()], true).is_none());
+        assert_eq!(VRamDecoder::select_context(vec![cached.clone()], false), Some(cached.clone()));
+        let proven = DecodeContext { driver: Driver::NV, hevc_i444: true, ..cached.clone() };
+        assert_eq!(VRamDecoder::select_context(vec![cached, proven.clone()], true), Some(proven));
+        assert!(VRamDecoder::select_context(vec![], false).is_none());
+    }
 }
