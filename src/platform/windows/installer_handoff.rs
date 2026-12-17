@@ -99,10 +99,7 @@ fn verified_install_bootstrap(
     runner_directory: &Path,
 ) -> ResultType<String> {
     let source = path_for_cmd_assignment(&script.path)?;
-    let runner = runner_directory.join(format!(
-        "rustdesk_install_{}.bat",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let runner = runner_directory.join(script.path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?);
     let runner = path_for_cmd_assignment(&runner)?;
     let cmd_path = get_system_executable(CMD_RELATIVE_PATH)?;
     let certutil_path = get_system_executable(CERTUTIL_RELATIVE_PATH)?;
@@ -119,7 +116,7 @@ fn verified_install_bootstrap(
          set \"Q={cmd}\" & set \"H={certutil}\" & set \"F={findstr}\" & \
          set \"C=0\" & set \"E=0\" & setlocal EnableDelayedExpansion & \
          if exist \"!R!\" (set \"E={INSTALL_HANDOFF_RUNNER_EXISTS_EXIT_CODE}\") else (\
-         set \"C=1\" & copy /Y \"!S!\" \"!R!\" > nul || \
+         copy /Y \"!S!\" \"!R!\" > \"!R!.error\" 2>&1 && (set \"C=1\") || \
          (set \"E={INSTALL_HANDOFF_COPY_FAILURE_EXIT_CODE}\") & \
          if \"!E!\"==\"0\" (\"!H!\" -hashfile \"!R!\" SHA256 > \"!R!.hash\" || \
          set \"E={INSTALL_HANDOFF_HASH_FAILURE_EXIT_CODE}\") & \
@@ -134,11 +131,29 @@ fn verified_install_bootstrap(
 }
 
 fn verified_install_parameters(script: &InstallCommandScript) -> ResultType<String> {
-    let system_directory = get_system_executable("")?;
-    Ok(format!(
-        "/D /E:ON /V:ON /C {}",
-        verified_install_bootstrap(script, &system_directory)?
-    ))
+    install_parameters_in(script, &staging_directory()?)
+}
+
+fn staging_directory() -> ResultType<PathBuf> {
+    let programs = super::installer_shell::get_known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)?;
+    Ok(programs.join("NearDesk Installer Staging"))
+}
+
+fn install_parameters_in(script: &InstallCommandScript, staging: &Path) -> ResultType<String> {
+    let ps = path_for_cmd_assignment(&get_system_executable(r"WindowsPowerShell\v1.0\powershell.exe")?)?;
+    let directory = path_for_cmd_assignment(staging)?;
+    let bootstrap = verified_install_bootstrap(script, staging)?;
+    // Create with the final DACL. A pre-existing directory must have the same owner
+    // and protected access rules before the elevated verifier writes anything there.
+    let prepare = "$ErrorActionPreference='Stop';$p=$env:ND_STAGE;\
+        $s=[Activator]::CreateInstance([Security.AccessControl.DirectorySecurity]);\
+        $s.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)');\
+        $d=[IO.Directory]::CreateDirectory($p,$s);\
+        if (($d.Attributes -band 1024) -or \
+        ($d.GetAccessControl().GetSecurityDescriptorSddlForm(6).Replace('D:PAI','D:P') \
+        -ne $s.GetSecurityDescriptorSddlForm(6))) {exit 1}";
+    Ok(format!("/D /E:ON /V:ON /C set \"ND_STAGE={directory}\" & \
+        \"{ps}\" -NoProfile -NonInteractive -Command \"{prepare}\" || exit /b {BATCH_OUTPUT_DIRECTORY_CREATE_FAILURE_EXIT_CODE} & {bootstrap}"))
 }
 
 pub(super) fn run_cmds(cmds: String, show: bool, tip: &str) -> ResultType<()> {
@@ -162,6 +177,11 @@ fn run_checked(cmds: String, show: bool, tip: &str, allow_queued: bool) -> Resul
         return Err(neardesk_update::InstallUpdateBusy("installer request lease or download store").into());
     }
     if exit_code != 0 {
+        if exit_code == INSTALL_HANDOFF_COPY_FAILURE_EXIT_CODE {
+            let name = script.path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let diagnostic = staging_directory()?.join(name).with_extension("bat.error");
+            bail!("{tip}: failed to copy protected runner ({exit_code}), see {}", diagnostic.display());
+        }
         bail!(
             "{tip} failed with elevated exit code {exit_code}: {}",
             elevated_install_failure_reason(exit_code)
@@ -194,6 +214,32 @@ mod tests {
     use super::*;
     use ::windows::Win32::System::Threading;
     use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn temporary_runner_is_outside_the_windows_system_directory() {
+        let script = write_install_script("exit /b 0".into()).unwrap();
+        let command = verified_install_parameters(&script).unwrap();
+        let target = command.split("set \"R=").nth(1).unwrap().split('"').next().unwrap();
+        assert!(!Path::new(target).starts_with(get_system_executable("").unwrap()));
+    }
+
+    #[test]
+    #[ignore = "exercises the administrator staging ACL on a temporary NTFS directory"]
+    fn elevated_staging_creates_and_rechecks_its_private_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let staging = fixture.path().join("Installer Staging");
+        let script = write_install_script("exit /b 0".into()).unwrap();
+        let parameters = install_parameters_in(&script, &staging).unwrap();
+        let command = parameters.strip_prefix("/D /E:ON /V:ON /C ").unwrap();
+        for _ in 0..2 {
+            let run = run_install_bootstrap_for_test(command);
+            assert!(run.status.success(), "{:?}: {}", run.status.code(), String::from_utf8_lossy(&run.stderr));
+            assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        }
+        let wrong_acl = install_parameters_in(&script, fixture.path()).unwrap();
+        assert_eq!(run_install_bootstrap_for_test(wrong_acl.strip_prefix("/D /E:ON /V:ON /C ").unwrap())
+            .status.code(), Some(BATCH_OUTPUT_DIRECTORY_CREATE_FAILURE_EXIT_CODE as i32));
+    }
 
     #[test]
     fn native_install_handoff_verifies_before_execution() {
@@ -230,7 +276,8 @@ mod tests {
             "unchanged script failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(marker.exists(), "verified install script must execute");
+        assert!(marker.exists(), "verified install script must execute: {} {}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         std::fs::remove_file(&marker).expect("test marker should be removed");
         assert_replaced_install_script_is_rejected(&script, &runner_dir, &marker);
         std::fs::remove_dir(runner_dir).expect("runner directory should be empty");

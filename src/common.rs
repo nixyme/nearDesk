@@ -41,6 +41,20 @@ use crate::{
 };
 
 mod ipv6_probe;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod network_changes;
+
+pub(crate) fn verified_ipv6() -> bool {
+    ipv6_probe::candidate().is_some()
+}
+
+pub(crate) async fn network_policy(defaults: base::nearlink_policy::StrategyParams) -> base::nearlink_policy::StrategyParams {
+    tokio::task::spawn_blocking(move || base::nearlink_policy::product_params(defaults, verified_ipv6()))
+        .await.unwrap_or_else(|error| {
+            log::warn!("Unable to read connection policy: {error}");
+            defaults
+        })
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum GrabState {
@@ -644,6 +658,8 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    #[cfg(any(windows, target_os = "linux"))]
+    network_changes::start();
     ipv6_probe::invalidate();
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2520,11 +2536,7 @@ pub fn is_udp_disabled() -> bool {
     Config::get_option(keys::OPTION_DISABLE_UDP) == "Y"
 }
 
-/// Run KCP with its congestion window (nc=0) instead of the turbo profile it has always shipped.
-///
-/// Opt-in: which profile wins depends on why packets are lost — nc=1 deepens real congestion,
-/// while nc=0 reads random loss as congestion and its RTO backoff drops cwnd to 1. Undecidable
-/// without a shaped link, so keep what users run today.
+/// Use KCP congestion control by default. An explicit override selects the uncapped profile.
 #[inline]
 pub fn get_kcp_cc_enabled() -> bool {
     let k = keys::OPTION_ALLOW_KCP_CC;
@@ -2685,34 +2697,24 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
     if !get_ipv6_punch_enabled() || is_udp_disabled() || Config::is_proxy() {
         return None;
     }
-    let addr = match ipv6_probe::candidate() {
-        Some(addr) => addr,
-        None => {
-            test_ipv6().await;
-            // The peer handshake, rather than reachability of a public STUN service,
-            // decides whether this routed candidate is actually usable.
-            let addr = ipv6_probe::routed_candidate().await?;
-            log::debug!("Trying routed IPv6 candidate; peer verification pending");
-            addr
-        }
-    };
-
-    match UdpSocket::bind(addr).await {
-        Err(err) => {
-            log::debug!("Failed to create UDP socket for IPv6: {err}");
-            ipv6_probe::invalidate_address(addr);
-            test_ipv6().await;
-        }
-        Ok(socket) => {
-            if let Ok(local_addr_v6) = socket.local_addr() {
-                return Some((
-                    Arc::new(socket),
-                    hbb_common::AddrMangle::encode(local_addr_v6).into(),
-                ));
+    while let Some(addr) = ipv6_probe::candidate() {
+        match UdpSocket::bind(addr).await {
+            Ok(socket) => {
+                let local = socket.local_addr().ok()?;
+                return Some((Arc::new(socket), hbb_common::AddrMangle::encode(local).into()));
+            }
+            Err(err) => {
+                log::debug!("Failed to bind verified IPv6 source {addr}: {err}");
+                ipv6_probe::invalidate_address(addr);
             }
         }
     }
-    None
+    test_ipv6().await;
+    let addr = ipv6_probe::routed_candidate().await?;
+    log::debug!("Trying routed IPv6 candidate; peer verification pending");
+    let socket = UdpSocket::bind(addr).await.ok()?;
+    let local = socket.local_addr().ok()?;
+    Some((Arc::new(socket), hbb_common::AddrMangle::encode(local).into()))
 }
 
 // The color is the same to `str2color()` in flutter.

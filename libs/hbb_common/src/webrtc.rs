@@ -20,6 +20,8 @@ mod ice_policy;
 #[cfg(windows)]
 pub use ice_policy::windows::tailscale_ips;
 mod rendezvous_endpoint;
+mod restart;
+mod lanes;
 use ice_policy::IcePolicy;
 use rendezvous_endpoint::RendezvousEndpoint;
 
@@ -107,6 +109,8 @@ pub struct WebRTCStream {
     // ICE has stopped hearing from the peer but the connection is not terminal yet. Kept out of
     // `state_notify` on purpose - see where it is set.
     disconnected: Arc<AtomicBool>,
+    restart: Arc<restart::Restart>,
+    lanes: Arc<lanes::Channels>,
 }
 
 /// Whether a pc `new_inner` built is still wanted, shared by every `NewStreamHandoff` handed out
@@ -258,6 +262,8 @@ impl Clone for WebRTCStream {
             rendezvous_endpoint: self.rendezvous_endpoint.clone(),
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
+            restart: self.restart.clone(),
+            lanes: self.lanes.clone(),
         }
     }
 }
@@ -669,9 +675,7 @@ impl WebRTCStream {
             }
         }));
 
-        // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
-        // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
-        // connection so the option takes effect on the next session, not the next start.
+        // Read the congestion-window override for each new connection.
         webrtc::sctp::association::set_no_congestion_control(!Self::get_cc_enabled());
 
         // Create the API object
@@ -821,15 +825,30 @@ impl WebRTCStream {
         // would have to be given a meaning at each of those. `Disconnected` is transient and must
         // change neither, so it is reported beside them instead of through them.
         let disconnected = Arc::new(AtomicBool::new(false));
+        let restart = Arc::new(restart::Restart::new(&remote_offer));
+        let lanes = Arc::new(lanes::Channels::new());
+        let lanes_cancel = lanes.cancel.clone();
+        let restart_state = restart.health.clone();
         let disconnected_for_state = disconnected.clone();
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             let stream_for_close2 = stream_for_close.clone();
             let on_connection_notify = notify_tx.clone();
             let pc_for_close2 = pc_for_close.clone();
             let disconnected_for_state = disconnected_for_state.clone();
+            let restart_state = restart_state.clone();
+            let lanes_cancel = lanes_cancel.clone();
             Box::pin(async move {
                 log::debug!("WebRTC session peer connection state: {}", s);
                 Self::note_health(&disconnected_for_state, s);
+                match s {
+                    RTCPeerConnectionState::Disconnected => { restart_state.send_replace(Some(true)); }
+                    RTCPeerConnectionState::Connected => { restart_state.send_replace(Some(false)); }
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                        restart_state.send_replace(None);
+                        lanes_cancel.cancel();
+                    }
+                    _ => {}
+                }
                 match s {
                     // `Disconnected` is a transient, recoverable ICE state (webrtc-ice fires it
                     // after ~5s without consent and returns to `Connected` when traffic resumes).
@@ -875,7 +894,7 @@ impl WebRTCStream {
         let offer_answer: ResultType<(String, String)> = async {
             if start_local_offer {
                 let sdp = pc.create_offer(None).await?;
-                let endpoint = Self::trickle_endpoint(&sdp, policy == IcePolicy::Relay)?;
+                let endpoint = Self::trickle_endpoint(&sdp, policy == IcePolicy::Relay, true)?;
                 pc.set_local_description(sdp.clone()).await?;
                 // SDP carries host/srflx IPs and ICE ufrag/pwd; log only its size, not the body.
                 log::debug!(
@@ -888,9 +907,10 @@ impl WebRTCStream {
                 Ok((k, endpoint))
             } else {
                 let sdp = policy.description(&remote_offer)?;
+                lanes.negotiate(&pc, &remote_offer).await?;
                 pc.set_remote_description(sdp.clone()).await?;
                 let answer = pc.create_answer(None).await?;
-                let endpoint = Self::trickle_endpoint(&answer, policy == IcePolicy::Relay)?;
+                let endpoint = Self::trickle_endpoint(&answer, policy == IcePolicy::Relay, lanes.active())?;
                 pc.set_local_description(answer).await?;
                 log::debug!(
                     "remote offer SDP received ({} bytes), local answer endpoint {} bytes",
@@ -940,6 +960,8 @@ impl WebRTCStream {
             rendezvous_endpoint,
             rx_probe: RxProbe::new(),
             disconnected,
+            restart,
+            lanes,
         };
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
         // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
@@ -988,7 +1010,8 @@ impl WebRTCStream {
         let Some(local_desc) = self.pc.local_description().await else {
             return Err(anyhow::anyhow!("Local desc is not set"));
         };
-        Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.ice_policy == IcePolicy::Relay)
+        let advertise = local_desc.sdp_type == RTCSdpType::Offer || self.lanes.active();
+        Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.ice_policy == IcePolicy::Relay, advertise)
     }
 
     /// The offer/answer exactly as it was created, for callers that signal candidates via
@@ -1031,7 +1054,7 @@ impl WebRTCStream {
     /// Candidates are the only part of a local description that grows. Stripping them makes the
     /// size a property of the value rather than of when it was taken, so it cannot drift with
     /// gathering however this is later refactored.
-    fn trickle_endpoint(local_desc: &RTCSessionDescription, relay_only: bool) -> ResultType<String> {
+    fn trickle_endpoint(local_desc: &RTCSessionDescription, relay_only: bool, advertise_lanes: bool) -> ResultType<String> {
         let mut sdp = String::with_capacity(local_desc.sdp.len());
         for line in local_desc.sdp.lines() {
             // `end-of-candidates` would tell the remote agent to stop waiting for the trickle.
@@ -1041,18 +1064,22 @@ impl WebRTCStream {
             sdp.push_str(line);
             sdp.push_str("\r\n");
         }
-        Self::encode_endpoint(local_desc.sdp_type, &sdp, relay_only)
+        Self::encode_endpoint(local_desc.sdp_type, &sdp, relay_only, advertise_lanes)
     }
 
     /// Base64 envelope of a local description, carrying its ICE transport policy unless the pc is
     /// Relay-only (see `ICE_POLICY_KEY`).
     /// Built from the two fields a session description serializes rather than from the value, so
     /// a caller that rewrote the SDP cannot leave a stale `parsed` tree riding along with it.
-    fn encode_endpoint(sdp_type: RTCSdpType, sdp: &str, relay_only: bool) -> ResultType<String> {
+    fn encode_endpoint(sdp_type: RTCSdpType, sdp: &str, relay_only: bool, advertise_lanes: bool) -> ResultType<String> {
         let mut envelope = serde_json::Map::new();
         envelope.insert("type".to_owned(), serde_json::to_value(sdp_type)?);
         envelope.insert("sdp".to_owned(), serde_json::Value::from(sdp));
+        if advertise_lanes {
+            envelope.insert(lanes::CAPABILITY.into(), 1.into());
+        }
         if !relay_only {
+            envelope.insert("neardesk_restart".into(), 1.into());
             // Rides in the envelope, not a proto field the rendezvous server would forward,
             // because it is the offer's own property: the receiver must know whether
             // force_relay was policy (stay Relay-only) or transport. Older peers ignore it.
@@ -1087,7 +1114,9 @@ impl WebRTCStream {
         let offer = Self::get_remote_offer(endpoint)?;
         log::debug!("WebRTC set remote sdp ({} bytes)", offer.len());
         let sdp = self.ice_policy.description(&offer)?;
+        self.lanes.negotiate(&self.pc, &offer).await?;
         self.pc.set_remote_description(sdp).await?;
+        self.restart.note_capability(&offer);
         Ok(())
     }
 
@@ -1278,11 +1307,12 @@ impl WebRTCStream {
     }
 
     #[inline]
-    pub fn set_key(&mut self, _key: Key) {
+    pub fn set_key(&mut self, key: Key) {
         // WebRTC traffic is DTLS-encrypted regardless; the secretbox key is unused.
         // Callers invoke set_key only after the controller has bound the DTLS fingerprint to the
         // verified peer identity (or the controlled side has completed the matching handshake).
         // Mark peer-verified so is_secured() matches TCP's post-key-exchange meaning.
+        self.restart.bind_key(key);
         self.peer_verified.store(true, Ordering::Release);
     }
 
@@ -1293,7 +1323,20 @@ impl WebRTCStream {
 
     #[inline]
     pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
-        self.send_raw(msg.write_to_bytes()?).await
+        use crate::traffic_lane::TrafficLane;
+        let bytes = Bytes::from(msg.write_to_bytes()?);
+        let class = TrafficLane::message(msg, &bytes);
+        if self.has_media_channels() && !(class == TrafficLane::Audio && bytes.len() > MAX_FRAGMENT_PAYLOAD) {
+            let lanes = self.lanes.clone();
+            if let Some(channel) = lanes.channel(class) {
+                return self.send_on(bytes, Some(channel)).await;
+            }
+        }
+        self.send_bytes(bytes).await
+    }
+
+    pub fn has_media_channels(&self) -> bool {
+        self.is_secured() && self.lanes.active()
     }
 
     #[inline]
@@ -1340,8 +1383,12 @@ impl WebRTCStream {
     /// message on this stream. A caller that abandons a send must treat the stream as dead and
     /// close it; the built-in `send_timeout` path below already does (it closes the pc).
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
+        self.send_on(bytes, None).await
+    }
+
+    async fn send_on(&mut self, bytes: Bytes, lane: Option<&lanes::Channel>) -> ResultType<()> {
         let send_timeout = self.send_timeout;
-        let send_gate = self.send_gate.clone();
+        let send_gate = lane.map_or(&self.send_gate, |lane| &lane.gate).clone();
         // Bound the WHOLE send (wait-for-open, queueing behind another clone, every write) by
         // send_timeout: otherwise a write parks indefinitely on SCTP backpressure and
         // connection.rs's timer never runs. That parking is also what bounds sender memory —
@@ -1385,7 +1432,7 @@ impl WebRTCStream {
             // teardown, which is precisely backwards.
             let write_deadline = Instant::now() + Duration::from_millis(send_timeout);
             let mut desynced = false;
-            match timeout_at(write_deadline, self.send_bytes_inner(bytes, &mut desynced)).await {
+            match timeout_at(write_deadline, self.send_bytes_inner(bytes, &mut desynced, lane)).await {
                 // A write that failed part-way leaves the same orphaned prefix a timeout does, so
                 // it needs the same teardown — and the same handoff of the permit, or a waiting
                 // clone appends its message to that prefix while the close is still in flight.
@@ -1411,7 +1458,7 @@ impl WebRTCStream {
                 )
             })?;
             let mut desynced = false;
-            let res = self.send_bytes_inner(bytes, &mut desynced).await;
+            let res = self.send_bytes_inner(bytes, &mut desynced, lane).await;
             if desynced {
                 self.close_detached_with(send_permit);
             }
@@ -1421,14 +1468,18 @@ impl WebRTCStream {
 
     /// `desynced` is set when the failure left a partial fragment sequence on the wire, i.e. when
     /// the stream can no longer be made consistent and the caller must close it.
-    async fn send_bytes_inner(&mut self, bytes: Bytes, desynced: &mut bool) -> ResultType<()> {
+    async fn send_bytes_inner(&mut self, bytes: Bytes, desynced: &mut bool, lane: Option<&lanes::Channel>) -> ResultType<()> {
         // Same bound the receiver enforces, so we never emit a message a same-version peer
         // would have to kill the connection over.
         if bytes.len() > MAX_RECV_MESSAGE {
             return Err(Error::new(ErrorKind::InvalidInput, "Overflow").into());
         }
         self.wait_for_connect_result().await?;
-        let dc = self.detached_dc().await?;
+        let dc = match lane {
+            Some(channel) => channel.detached(&self.lanes.cancel).await?,
+            None => self.detached_dc().await?,
+        };
+        let fragment_limit = lane.map_or(MAX_FRAGMENT_PAYLOAD, lanes::Channel::fragment_limit);
         let data = bytes.as_ref();
         let mut offset = 0;
         // Always emit at least one fragment (a lone FRAG_END header for an empty message), so a
@@ -1436,7 +1487,7 @@ impl WebRTCStream {
         // never sent.
         let mut wrote_any = false;
         loop {
-            let end = (offset + MAX_FRAGMENT_PAYLOAD).min(data.len());
+            let end = (offset + fragment_limit).min(data.len());
             let is_last = end >= data.len();
             let chunk = &data[offset..end];
             let mut framed = BytesMut::with_capacity(1 + chunk.len());
@@ -1471,12 +1522,24 @@ impl WebRTCStream {
                 return Some(Err(Error::new(ErrorKind::Other, err.to_string())));
             }
         };
+        let control = self.read_message(&dc, &self.recv_state, false);
+        if self.has_media_channels() {
+            tokio::select! {
+                result = control => result,
+                result = self.lanes.receive(self) => result,
+            }
+        } else {
+            control.await
+        }
+    }
+
+    async fn read_message(&self, dc: &DetachedDataChannel, state: &Mutex<RecvState>, audio: bool) -> Option<Result<BytesMut, Error>> {
         // Held across `dc.read().await` on purpose, against the usual "no locks across await"
         // rule: it is what makes the single reader this reassembly requires (see the field) an
         // exclusion rather than a convention. Releasing it around the read would admit exactly
         // the second reader that corrupts `acc`. The cost — a would-be second reader blocking
         // until a packet arrives — is a state the design does not permit anyway.
-        let mut st = self.recv_state.lock().await;
+        let mut st = state.lock().await;
         loop {
             let RecvState { acc, scratch } = &mut *st;
             if scratch.len() < RECV_BUF_SIZE {
@@ -1516,6 +1579,7 @@ impl WebRTCStream {
             let header = scratch[0];
             let bad = match header {
                 FRAG_END => None,
+                FRAG_MORE if audio => Some("fragmented partial-reliability audio".to_owned()),
                 FRAG_MORE if n > 1 => None,
                 FRAG_MORE => Some("FRAG_MORE fragment carries no payload".to_owned()),
                 other => Some(format!(
@@ -1794,7 +1858,7 @@ mod tests {
         offerer.close().await;
         let gathered = gathered.expect("no ICE candidate gathered within 10s");
 
-        let endpoint = WebRTCStream::trickle_endpoint(&gathered, false).unwrap();
+        let endpoint = WebRTCStream::trickle_endpoint(&gathered, false, true).unwrap();
         let json = WebRTCStream::get_remote_offer(&endpoint).unwrap();
         assert!(!json.contains("a=candidate:"), "candidate survived the split");
         assert!(
@@ -1828,7 +1892,7 @@ mod tests {
         // `encode_endpoint`, which `get_local_endpoint` also goes through, holds the opposite
         // contract: carry whatever it is handed, candidates included. (What `get_local_endpoint`
         // adds on top — the gathering wait — is covered by test_webrtc_loopback_gathered_endpoints.)
-        let kept = WebRTCStream::encode_endpoint(gathered.sdp_type, &gathered.sdp, false).unwrap();
+        let kept = WebRTCStream::encode_endpoint(gathered.sdp_type, &gathered.sdp, false, true).unwrap();
         assert!(
             WebRTCStream::get_remote_offer(&kept)
                 .unwrap()
@@ -2086,6 +2150,82 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let mut answerer = answerer;
         answerer.wait_connected(20000).await.unwrap();
         (offerer, answerer)
+    }
+
+    #[tokio::test]
+    async fn media_lanes_deliver_input_and_audio_during_an_incomplete_video() {
+        use crate::traffic_lane::TrafficLane;
+        let (mut sender, mut peer) = connect_loopback().await;
+        let key = crate::sodiumoxide::crypto::secretbox::gen_key();
+        sender.set_key(key.clone());
+        peer.set_key(key);
+        assert!(sender.has_media_channels() && peer.has_media_channels());
+        timeout(Duration::from_secs(5), async {
+            let dc = |class| sender.lanes.channel(class).unwrap().detached(&sender.lanes.cancel);
+            let video = dc(TrafficLane::Video).await.unwrap();
+            let audio = dc(TrafficLane::Audio).await.unwrap();
+            let bulk = dc(TrafficLane::Bulk).await.unwrap();
+            video.write(&Bytes::from_static(b"\x01part")).await.unwrap();
+            bulk.write(&Bytes::from_static(b"\x01file")).await.unwrap();
+            audio.write(&Bytes::from_static(b"\x00sample")).await.unwrap();
+            sender.send_raw(b"input".to_vec()).await.unwrap();
+            let mut messages = vec![peer.next().await.unwrap().unwrap(), peer.next().await.unwrap().unwrap()];
+            messages.sort();
+            assert_eq!(messages[0].as_ref(), b"input");
+            assert_eq!(messages[1].as_ref(), b"sample");
+            video.write(&Bytes::from_static(b"\x00frame")).await.unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap().as_ref(), b"partframe");
+            bulk.write(&Bytes::from_static(b"\x00end")).await.unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap().as_ref(), b"fileend");
+        }).await.expect("independent media streams stalled");
+        sender.close().await;
+        peer.close().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_offer_keeps_both_endpoints_on_bootstrap() {
+        let mut caller = WebRTCStream::new("", false, 20000).await.unwrap();
+        let offer = caller.get_local_endpoint().await.unwrap();
+        let json = WebRTCStream::get_remote_offer(&offer).unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove(super::lanes::CAPABILITY);
+        let endpoint = WebRTCStream::sdp_to_endpoint(&legacy.to_string());
+        let mut peer = WebRTCStream::new(&endpoint, false, 20000).await.unwrap();
+        caller.set_remote_endpoint(&peer.get_local_endpoint().await.unwrap()).await.unwrap();
+        let key = crate::sodiumoxide::crypto::secretbox::gen_key();
+        caller.set_key(key.clone());
+        peer.set_key(key);
+        assert!(!caller.has_media_channels() && !peer.has_media_channels());
+        caller.send_raw(vec![7; 100_000]).await.unwrap();
+        assert_eq!(peer.next_timeout(5000).await.unwrap().unwrap().as_ref(), &[7; 100_000]);
+        caller.close().await;
+        peer.close().await;
+    }
+
+    #[tokio::test]
+    async fn secured_direct_pair_restarts_ice_without_replacing_the_data_channel() {
+        let mut caller = WebRTCStream::new_direct("", 20000).await.unwrap();
+        let offer = caller.get_local_endpoint().await.unwrap();
+        let mut peer = WebRTCStream::new_direct(&offer, 20000).await.unwrap();
+        caller.set_remote_endpoint(&peer.get_local_endpoint().await.unwrap()).await.unwrap();
+        caller.wait_connected(20000).await.unwrap();
+        peer.wait_connected(20000).await.unwrap();
+        assert!(caller.restart_health().is_none());
+        let key = crate::sodiumoxide::crypto::secretbox::gen_key();
+        caller.set_key(key.clone());
+        peer.set_key(key);
+        let previous = caller.pc.local_description().await.unwrap().sdp;
+        let (generation, offer) = caller.create_restart_offer().await.unwrap();
+        let fresh = caller.pc.local_description().await.unwrap().sdp;
+        let ufrag = |sdp: &str| sdp.lines().find_map(|line| line.strip_prefix("a=ice-ufrag:")).unwrap().to_owned();
+        assert_ne!(ufrag(&previous), ufrag(&fresh));
+        let answer = WebRTCStream::answer_restart(&offer).await.unwrap().unwrap();
+        assert_eq!(WebRTCStream::answer_restart(&offer).await.unwrap().unwrap(), answer);
+        caller.finish_restart(generation, &answer).await.unwrap();
+        caller.send_raw(b"same channel".to_vec()).await.unwrap();
+        assert_eq!(&peer.next_timeout(5000).await.unwrap().unwrap()[..], b"same channel");
+        caller.close().await;
+        peer.close().await;
     }
 
     // next()'s teardown must not be cancellable: an awaited close that loses the select! race

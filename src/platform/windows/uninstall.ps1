@@ -21,6 +21,24 @@ function Get-RecoveryTask {
     if ($Name -ine 'NearDesk') { return }
     Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq "$Name-update-recovery"
 }
+function Get-FolderSyncTasks([string]$exe) {
+    if ($Name -ine 'NearDesk') { return }
+    foreach ($task in Get-ScheduledTask -TaskPath '\') {
+        if ($task.TaskName -notmatch '^NearDesk-folder-sync-(S-1-(?:\d+-)*\d+)$' -or
+            $task.Source -ne 'NearDesk folder synchronization' -or
+            $task.Principal.LogonType -ne 'S4U' -or $task.Principal.RunLevel -ne 'Limited' -or
+            @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ine $exe -or
+            $task.Actions[0].Arguments -ne '--sync-worker' -or
+            $task.Actions[0].WorkingDirectory -ine ([IO.Path]::GetDirectoryName($exe))) { continue }
+        $sid = $task.TaskName.Substring('NearDesk-folder-sync-'.Length)
+        if ($task.Principal.UserId -ine $sid) {
+            try { $actual = ([Security.Principal.NTAccount]::new($task.Principal.UserId)).Translate([Security.Principal.SecurityIdentifier]).Value }
+            catch [Security.Principal.IdentityNotMappedException] { continue }
+            if ($actual -ne $sid) { continue }
+        }
+        $task
+    }
+}
 if ($Mode -eq 'Fresh') {
     if ((Get-ServiceRecord) -or (Get-RecoveryTask)) { throw 'Existing service or task has no matching product registration' }
     return
@@ -90,6 +108,11 @@ if ($Mode -eq 'Remove') {
         $owned += 'neardesk.dll','rustdesk.dll','flutter_windows.dll'
     }
     $files = @($owned | Sort-Object -Unique | ForEach-Object { Get-OwnedPath $_ })
+}
+foreach ($syncTask in Get-FolderSyncTasks $exe) {
+    Disable-ScheduledTask -InputObject $syncTask | Out-Null
+    Stop-ScheduledTask -InputObject $syncTask
+    Unregister-ScheduledTask -InputObject $syncTask -Confirm:$false
 }
 if ($task) {
     Disable-ScheduledTask -InputObject $task | Out-Null

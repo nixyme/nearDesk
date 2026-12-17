@@ -6,9 +6,15 @@ const SEVERE_REPLY_MS: u32 = 2000;
 const SEVERE_STALL_MS: u128 = 4000;
 const STEP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_STEPS: u8 = 4;
+const STARTUP_KBPS: f32 = 8_000.0;
+const DESKTOP_STALL_MS: u32 = 900;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+const RECOVERY_STEP: f32 = 1.10;
+const CLEAN_RECEIPTS: u32 = 8;
 
 // Ordered desktop pictures stay on the wire until the decoder receives them.
-// Only timely receipts for actual picture data demonstrate headroom for a higher rate.
+// Older TCP viewers have no picture receipts. Their ordered delay probes only
+// demonstrate headroom while the desktop is actually sending motion.
 //
 // A receipt measures the whole send-to-decoder-handoff path: the network round trip
 // plus whatever the receiver needs before it can take the picture (transport handoff,
@@ -25,23 +31,25 @@ const MAX_STEPS: u8 = 4;
 #[derive(Debug, Clone)]
 pub(super) struct DesktopDelivery {
     limit: f32,
+    congestion_floor: f32,
     last_picture: Option<Instant>,
     clean_since: Option<Instant>,
-    clean_pictures: u32,
+    clean_samples: u32,
     last_brake: Option<Instant>,
     /// Minimum send-to-decoder-handoff time, the receiver-side baseline.
-    handoff: RttCalculator,
+    handoff: Option<RttCalculator>,
 }
 
 impl Default for DesktopDelivery {
     fn default() -> Self {
         Self {
             limit: BR_SPEED,
+            congestion_floor: BR_MIN_HIGH_RESOLUTION,
             last_picture: None,
             clean_since: None,
-            clean_pictures: 0,
+            clean_samples: 0,
             last_brake: None,
-            handoff: Default::default(),
+            handoff: Some(RttCalculator::default()),
         }
     }
 }
@@ -55,38 +63,99 @@ impl DesktopDelivery {
         self.limit
     }
 
+    fn reset_clean(&mut self) {
+        self.clean_since = None;
+        self.clean_samples = 0;
+    }
+
+    fn brake(&mut self, now: Instant, applied: f32, stalled: bool) {
+        self.reset_clean();
+        // A pending probe, its reply and a burst of late pictures can all
+        // describe the same queue. Charge it at most once per interval.
+        let interval = if self.handoff.is_some() { Duration::from_millis(250) } else { STEP_INTERVAL };
+        if self.last_brake.is_some_and(|last| now.saturating_duration_since(last) < interval) {
+            return;
+        }
+        // Don't spend the extra headroom of an ultrawide desktop on one
+        // spike. Only repeated congestion can push below the normal floor.
+        let repeated = stalled && self.last_brake
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_WINDOW);
+        let floor = if repeated { self.congestion_floor } else { BR_MIN_HIGH_RESOLUTION };
+        self.limit = (self.limit.min(applied) * VALVE_FACTOR).max(floor.min(self.limit));
+        self.last_brake = Some(now);
+    }
+
+    fn clean(&mut self, now: Instant, applied: f32) {
+        let recovering = self.last_brake.is_some();
+        let window = if recovering { RECOVERY_WINDOW } else { STEP_INTERVAL };
+        let samples = if self.handoff.is_some() {
+            CLEAN_RECEIPTS
+        } else if recovering {
+            VALVE_GOOD_RECOVERY as u32
+        } else {
+            2
+        };
+        self.clean_samples = self.clean_samples.saturating_add(1);
+        let since = *self.clean_since.get_or_insert(now);
+        if self.clean_samples >= samples && now.saturating_duration_since(since) >= window {
+            let factor = if recovering { RECOVERY_STEP } else { BOOST_STEP };
+            let next = (applied.min(self.limit) * factor).min(BR_MAX);
+            self.limit = self.limit.max(next);
+            self.reset_clean();
+        }
+    }
+
+    pub(super) fn cadence(&mut self, now: Instant, sends: usize, idle_ticks: usize) {
+        if self.handoff.is_some() {
+            return;
+        }
+        if sends > DYNAMIC_SCREEN_THRESHOLD && sends > idle_ticks {
+            if self.idle(now) {
+                self.reset_clean();
+            }
+            self.last_picture = Some(now);
+        } else {
+            self.reset_clean();
+            self.last_picture = None;
+        }
+    }
+
+    fn probe(&mut self, now: Instant, delay: u32, excess: u32, applied: f32) {
+        if delay >= DESKTOP_STALL_MS || excess >= DELAY_THRESHOLD_150MS {
+            self.brake(now, applied, true);
+        } else if excess >= BOOST_CLEAN_EXCESS_MS || self.idle(now) {
+            self.reset_clean();
+        } else if self.handoff.is_none() {
+            self.clean(now, applied);
+        }
+    }
+
     fn observe(&mut self, now: Instant, bytes: usize, elapsed: Duration, applied: f32) {
+        let ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+        if ms >= DESKTOP_STALL_MS {
+            self.brake(now, applied, true);
+            return;
+        }
         if bytes < 1024 {
             return;
         }
         if self.idle(now) {
-            // A gap ends the current evidence episode. Steps must not be earned from
-            // samples on both sides of it, but the rate the path proved is kept.
-            self.clean_since = None;
-            self.clean_pictures = 0;
+            self.reset_clean();
         }
         self.last_picture = Some(now);
-        let handoff_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
-        self.handoff.update(handoff_ms);
-        let baseline = self.handoff.get_rtt().unwrap_or(handoff_ms);
-        let extra = Duration::from_millis(handoff_ms.saturating_sub(baseline) as u64);
-        if extra <= Duration::from_millis(5) {
-            self.clean_pictures = self.clean_pictures.saturating_add(1);
-            let since = *self.clean_since.get_or_insert(now);
-            if self.clean_pictures >= 8 && now.saturating_duration_since(since) >= Duration::from_secs(1) {
-                // A lower motion or multi-viewer cap may be the rate that actually succeeded.
-                self.limit = self.limit.max((applied.min(self.limit) * BOOST_STEP).min(BR_MAX));
-                self.clean_pictures = 0;
-                self.clean_since = None;
+        let Some(handoff) = self.handoff.as_mut() else { return };
+        handoff.update(ms);
+        match ms.saturating_sub(handoff.get_rtt().unwrap_or(ms)) {
+            0..=5 => self.clean(now, applied),
+            // Let occasional jitter spend recent progress. Sustained jitter
+            // empties the evidence and restarts the clean interval.
+            6..=19 => {
+                self.clean_samples = self.clean_samples.min(CLEAN_RECEIPTS).saturating_sub(2);
+                if self.clean_samples == 0 {
+                    self.reset_clean();
+                }
             }
-        } else {
-            self.clean_since = None;
-            self.clean_pictures = 0;
-            if extra >= Duration::from_millis(20) && self.last_brake.is_none_or(|last|
-                now.saturating_duration_since(last) >= Duration::from_millis(250)) {
-                self.limit = (self.limit.min(applied) * VALVE_FACTOR).max(BR_MIN_HIGH_RESOLUTION);
-                self.last_brake = Some(now);
-            }
+            excess => self.brake(now, applied, excess >= DELAY_THRESHOLD_150MS),
         }
     }
 }
@@ -143,7 +212,13 @@ impl Guard {
 }
 
 impl UserData {
-    pub(super) fn guard_severe_delay(&mut self, now: Instant, delay: u32, excess: u32) {
+    pub(super) fn guard_severe_delay(&mut self, now: Instant, delay: u32, excess: u32, applied: f32) {
+        if let Some(delivery) = self.desktop_delivery.as_mut() {
+            delivery.probe(now, delay, excess, applied);
+            if delivery.last_brake.is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_WINDOW) {
+                self.resource_feedback.stalled();
+            }
+        }
         let before = self.latency_guard.cap();
         self.latency_guard.observe(now, delay, excess);
         if self.latency_guard.cap().is_some() {
@@ -165,11 +240,52 @@ impl VideoQoS {
         }
     }
 
+    pub fn enable_desktop_probes(&mut self, id: i32) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.desktop_delivery.get_or_insert_with(|| DesktopDelivery {
+                handoff: None,
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn start_desktop_budget(&mut self, base_kbps: u32) -> bool {
+        let startup = STARTUP_KBPS / base_kbps.max(1) as f32;
+        let initial = startup.clamp(BR_MIN_HIGH_RESOLUTION, BR_SPEED);
+        // At 7680x2160 the normal minimum consumes an entire startup budget.
+        // Keep one real rate cut available, even on a very wide display.
+        let floor = (startup * VALVE_FACTOR).min(BR_MIN_HIGH_RESOLUTION);
+        let mut active = false;
+        for delivery in self.users.values_mut().filter_map(|u| u.desktop_delivery.as_mut()) {
+            active = true;
+            delivery.congestion_floor = floor;
+            delivery.limit = delivery.limit.max(floor);
+            if delivery.last_picture.is_none() && delivery.last_brake.is_none() && delivery.limit == BR_SPEED {
+                delivery.limit = delivery.limit.min(initial);
+            }
+        }
+        active
+    }
+
+    pub fn desktop_backlog(&mut self, id: i32) {
+        let now = self.now();
+        if let Some(user) = self.users.get_mut(&id) {
+            if let Some(delivery) = user.desktop_delivery.as_mut() {
+                delivery.brake(now, self.last_ratio, true);
+                user.resource_feedback.stalled();
+            }
+        }
+    }
+
     pub fn desktop_receipt(&mut self, id: i32, bytes: usize, elapsed: Duration) {
         let now = self.now();
         let Some(user) = self.users.get_mut(&id) else { return; };
         if let Some(delivery) = user.desktop_delivery.as_mut() {
+            let before = delivery.last_brake;
             delivery.observe(now, bytes, elapsed, self.last_ratio);
+            if delivery.last_brake != before {
+                user.resource_feedback.stalled();
+            }
         }
     }
 
@@ -179,6 +295,9 @@ impl VideoQoS {
     }
 
     pub(super) fn qf_guard_stall(&mut self, id: i32, elapsed: u128) {
+        if elapsed >= u128::from(DESKTOP_STALL_MS) {
+            self.desktop_backlog(id);
+        }
         if elapsed < SEVERE_STALL_MS {
             return;
         }
@@ -207,6 +326,173 @@ impl VideoQoS {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tcp_session(receipts: bool) -> VideoQoS {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        if receipts {
+            qos.enable_desktop_receipts(1);
+        } else {
+            qos.enable_desktop_probes(1);
+        }
+        assert!(qos.start_desktop_budget(scrap::codec::base_bitrate_hw(3840, 2160)));
+        let start = qos.live_desktop_quality(BR_BEST);
+        assert!((start * 38_000.0 - STARTUP_KBPS).abs() < 1.0);
+        qos.report_encoder_bitrate(8_570, start);
+        qos
+    }
+
+    #[test]
+    fn ultrawide_stalls_can_reduce_motion_below_the_normal_floor_then_recover() {
+        let mut qos = VideoQoS::quality_first();
+        qos.on_connection_open(1);
+        qos.enable_desktop_receipts(1);
+        let wide = scrap::codec::base_bitrate_hw(7680, 2160);
+        assert!(qos.start_desktop_budget(wide));
+        let startup = qos.live_desktop_quality(BR_BEST);
+        qos.report_encoder_bitrate(8571, startup);
+        for ms in [25, 55, 60, 55] {
+            qos.advance_ms(300);
+            qos.desktop_receipt(1, 32768, Duration::from_millis(ms));
+        }
+        assert_eq!(qos.live_desktop_quality(BR_BEST), BR_MIN_HIGH_RESOLUTION);
+        qos.advance_ms(6000);
+        for ms in [489, 348] {
+            qos.desktop_receipt(1, 32768, Duration::from_millis(ms));
+            if ms == 489 {
+                assert_eq!(qos.live_desktop_quality(BR_BEST), BR_MIN_HIGH_RESOLUTION);
+            }
+            qos.advance_ms(500);
+        }
+        let braked = qos.live_desktop_quality(BR_BEST);
+        assert!((braked * wide as f32 - STARTUP_KBPS * VALVE_FACTOR).abs() < 1.0);
+        qos.report_encoder_bitrate(4666, braked);
+        for _ in 0..60 {
+            qos.advance_ms(100);
+            qos.desktop_receipt(1, 8192, Duration::from_millis(25));
+        }
+        let recovered = qos.live_desktop_quality(BR_BEST);
+        assert!(recovered > braked && recovered < BR_MIN_HIGH_RESOLUTION);
+        // Switching back to a single 4K screen must restore its own quality floor.
+        qos.start_desktop_budget(scrap::codec::base_bitrate_hw(3840, 2160));
+        assert_eq!(qos.live_desktop_quality(BR_BEST), BR_MIN_HIGH_RESOLUTION);
+    }
+
+    #[test]
+    fn laptop_trace_brakes_before_the_first_reply_and_does_not_rebound() {
+        for receipts in [false, true] {
+            let mut qos = tcp_session(receipts);
+            let initial = qos.live_desktop_quality(BR_BEST);
+            qos.advance_ms(1000);
+            qos.user_delay_response_elapsed(1, 1000);
+            let braked = qos.live_desktop_quality(BR_BEST);
+            assert!(braked <= initial * 0.5);
+            for (dt, delay) in [(1572, 2572), (6000, 2682), (12000, 75), (2000, 1142), (3000, 1665)] {
+                qos.advance_ms(dt);
+                qos.qf_report_cadence(30, 0);
+                qos.user_network_delay(1, delay);
+                let target = qos.qf_quality_for_display("screen");
+                assert!(qos.live_desktop_quality(target) <= braked);
+                assert_eq!(qos.spf(), Duration::ZERO);
+            }
+            assert_eq!(qos.live_desktop_quality(BR_BEST), BR_MIN_HIGH_RESOLUTION);
+        }
+    }
+
+    #[test]
+    fn old_tcp_viewer_requires_active_motion_and_sustained_recovery() {
+        let mut qos = tcp_session(false);
+        let initial = qos.live_desktop_quality(BR_BEST);
+        let sample = |qos: &mut VideoQoS, sends, idle| {
+            qos.advance_ms(1000);
+            qos.qf_report_cadence(sends, idle);
+            qos.user_network_delay(1, 41);
+            qos.live_desktop_quality(BR_BEST)
+        };
+        for _ in 0..10 {
+            assert_eq!(sample(&mut qos, 1, 30), initial);
+        }
+        assert_eq!(sample(&mut qos, 30, 0), initial);
+        assert!(sample(&mut qos, 30, 0) > initial);
+        qos.desktop_backlog(1);
+        let braked = qos.live_desktop_quality(BR_BEST);
+        assert!(braked < initial);
+        for _ in 0..5 {
+            assert_eq!(sample(&mut qos, 30, 0), braked);
+        }
+        assert_eq!(sample(&mut qos, 30, 0), braked * 1.10);
+    }
+
+    #[test]
+    fn slow_receipts_are_not_a_healthy_baseline_or_cured_by_fast_probes() {
+        let mut qos = tcp_session(true);
+        qos.desktop_receipt(1, 65536, Duration::from_millis(1142));
+        let braked = qos.live_desktop_quality(BR_BEST);
+        assert!(braked < 0.2);
+        for _ in 0..10 {
+            qos.advance_ms(1000);
+            qos.qf_report_cadence(60, 0);
+            qos.user_network_delay(1, 15);
+        }
+        assert_eq!(qos.live_desktop_quality(BR_BEST), braked);
+        for _ in 0..101 {
+            qos.advance_ms(50);
+            qos.desktop_receipt(1, 8192, Duration::from_millis(26));
+        }
+        assert_eq!(qos.live_desktop_quality(BR_BEST), braked * 1.10);
+        qos.on_connection_close(1);
+        assert!(!qos.start_desktop_budget(38_000));
+        assert_eq!(qos.live_desktop_quality(BR_BEST), BR_BEST);
+    }
+
+    #[test]
+    fn periodic_small_jitter_allows_progress_but_a_persistent_queue_does_not() {
+        let mut qos = tcp_session(true);
+        let initial = qos.live_desktop_quality(BR_BEST);
+        for frame in 0..120 {
+            qos.advance_ms(20);
+            let ms = if frame % 6 == 5 { 34 } else { 26 };
+            qos.desktop_receipt(1, 8192, Duration::from_millis(ms));
+        }
+        let proved = qos.live_desktop_quality(BR_BEST);
+        assert!(proved > initial);
+        for frame in 0..120 {
+            qos.advance_ms(20);
+            let ms = if frame % 3 == 0 { 26 } else { 34 };
+            qos.desktop_receipt(1, 8192, Duration::from_millis(ms));
+        }
+        assert_eq!(qos.live_desktop_quality(BR_BEST), proved);
+    }
+
+    #[cfg(all(windows, feature = "hwcodec"))]
+    #[test]
+    fn tcp_motion_on_a_constrained_link_recovers_without_seconds_of_queueing() {
+        // One second of continuous 4K HEVC motion per probe. Model the older
+        // viewer, for which the host cannot bound flight with decoder receipts.
+        let mut qos = tcp_session(false);
+        qos.user_network_delay(1, 41);
+        let mut queue_ms = 0.0_f32;
+        let mut worst = 0.0_f32;
+        let mut used = 0.0_f32;
+        for second in 0..120 {
+            let requested = qos.qf_quality_for_display("screen");
+            let applied = qos.live_desktop_quality(requested);
+            let kbps = scrap::hwcodec::HwRamEncoder::calc_bitrate(3840, 2160, applied, false);
+            let capacity = 12_000.0;
+            qos.report_encoder_bitrate(kbps, applied);
+            queue_ms = (queue_ms + 1000.0 * (kbps as f32 / capacity - 1.0)).max(0.0);
+            worst = worst.max(queue_ms);
+            if second >= 20 {
+                used += (kbps as f32 / capacity).min(1.0);
+            }
+            qos.advance_ms(1000);
+            qos.qf_report_cadence(30, 0);
+            qos.user_network_delay(1, 41 + queue_ms as u32);
+        }
+        println!("4K HEVC, 12 Mbps model: peak queue {worst:.0} ms, utilization {used:.1}%");
+        assert!(worst < 400.0, "{worst}");
+        assert!(used >= 65.0, "{used}");
+    }
 
     #[test]
     fn desktop_quality_requires_timely_picture_delivery_at_the_applied_rate() {

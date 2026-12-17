@@ -98,36 +98,62 @@ class _ContactAgentDialogState extends State<ContactAgentDialog> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                  Text('本机 AI → ${widget.host.name}',
-                      style: TextStyle(
-                          color: p.text,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 8),
-                  SelectableText('连接码：${widget.host.id}',
-                      style: TextStyle(color: p.muted, fontSize: 12)),
-                  const SizedBox(height: 18),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: p.surfaceAlt,
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('本机 AI → ${widget.host.name}',
+                            style: TextStyle(
+                                color: p.text,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 4),
+                        SelectableText('连接码：${widget.host.id}',
+                            style: DeskTokens.mono
+                                .copyWith(color: p.muted, fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
                   const Text('让本机AI通过NearDesk操作对方电脑的文件、终端和外设硬件，就像操作本机一样。',
-                      style: TextStyle(height: 1.7)),
+                      style: TextStyle(height: 1.65)),
                   const SizedBox(height: 8),
                   Text('对方无需安装 AI。将接入信息粘贴给本机 AI，再告诉它需要完成的任务。',
-                      style: TextStyle(color: p.muted, height: 1.7)),
-                  const SizedBox(height: 12),
+                      style: TextStyle(color: p.muted, height: 1.65)),
+                  const SizedBox(height: 10),
                   Text(
                       widget.host.canExchange
                           ? '实际可用能力取决于对方的连接状态和授权，由 AI 接入后检查。'
                           : '请先验证并添加此联系人，再使用 AI 远程控制。',
                       style:
-                          TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
+                          TextStyle(color: p.muted, fontSize: 12, height: 1.6)),
                   if (_notice != null || _error != null) ...[
-                    const SizedBox(height: 16),
-                    SelectableText(_error ?? _notice!,
-                        style: TextStyle(
-                            color: _error == null
-                                ? p.accent
-                                : Theme.of(context).colorScheme.error,
-                            fontSize: 12,
-                            height: 1.6)),
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: _error != null ? p.dangerSoft : p.accentSoft,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _error != null
+                              ? p.danger.withOpacity(.3)
+                              : p.accentBorder,
+                        ),
+                      ),
+                      child: SelectableText(_error ?? _notice!,
+                          style: TextStyle(
+                              color: _error == null ? p.accent : p.danger,
+                              fontSize: 12.5,
+                              height: 1.55)),
+                    ),
                   ],
                 ]))),
         actions: [

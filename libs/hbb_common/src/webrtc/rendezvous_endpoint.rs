@@ -128,6 +128,8 @@ impl RendezvousEndpoint {
 impl Candidates {
     fn encode(&self, bare: &str) -> Option<String> {
         let json = WebRTCStream::get_remote_offer(bare).ok()?;
+        let metadata: serde_json::Value = serde_json::from_str(&json).ok()?;
+        let advertise = metadata.get(super::lanes::CAPABILITY).and_then(|v| v.as_u64()) == Some(1);
         let description: RTCSessionDescription = serde_json::from_str(&json).ok()?;
         let mut sdp = description.sdp;
         let mut media = sdp.lines().filter(|line| line.starts_with("m="));
@@ -142,7 +144,7 @@ impl Candidates {
             sdp.push_str("a=");
             sdp.push_str(&candidate.line);
             sdp.push_str("\r\n");
-            let encoded = WebRTCStream::encode_endpoint(description.sdp_type, &sdp, false).ok()?;
+            let encoded = WebRTCStream::encode_endpoint(description.sdp_type, &sdp, false, advertise).ok()?;
             if encoded.len() <= ENDPOINT_BUDGET {
                 result = Some(encoded);
             } else {
@@ -163,7 +165,7 @@ mod tests {
             "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=x-pad:{}\r\n",
             "x".repeat(padding)
         );
-        WebRTCStream::encode_endpoint(RTCSdpType::Answer, &sdp, false).unwrap()
+        WebRTCStream::encode_endpoint(RTCSdpType::Answer, &sdp, false, true).unwrap()
     }
 
     fn candidate(addr: &str, typ: RTCIceCandidateType, priority: u32) -> RTCIceCandidate {
@@ -228,7 +230,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(without, base);
-        let crowded = bare(590);
+        // Include the current capability envelope in the budget. Leave less room
+        // than an encoded candidate so this exercises the fallback at the wire limit.
+        let padding = (ENDPOINT_BUDGET - bare(0).len()).saturating_sub(4) * 3 / 4;
+        let crowded = bare(padding);
         assert!(crowded.len() <= ENDPOINT_BUDGET);
         let snap = RendezvousEndpoint::new();
         observe(&snap, &candidate("8.8.8.8", RTCIceCandidateType::Host, 22));

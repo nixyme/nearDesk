@@ -84,7 +84,7 @@ pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -
     paths.extend(theirs.files.keys());
 
     for path in paths {
-        if blocked.contains(path) {
+        if mine.unreadable_at(path) || theirs.unreadable_at(path) || agreement.unreadable_at(path) {
             continue;
         }
         let a = agreement.files.get(path);
@@ -146,7 +146,7 @@ pub fn diff(mine: &FolderIndex, theirs: &FolderIndex, agreement: &FolderIndex) -
 
     // deletions: agreed once, now absent from one side, untouched on the other
     for (path, a) in &agreement.files {
-        if blocked.contains(path) {
+        if mine.unreadable_at(path) || theirs.unreadable_at(path) || agreement.unreadable_at(path) {
             continue;
         }
         let m = mine.files.get(path);
@@ -242,7 +242,7 @@ mod tests {
         }
     }
 
-    const EMPTY: FolderIndex = FolderIndex { legacy_wire: false, pending_missing: BTreeMap::new(), files: BTreeMap::new(), vault_dirs: std::collections::BTreeSet::new(), unreadable: std::collections::BTreeSet::new(), observation: None, peer_observation: None, pair_id:String::new() };
+    const EMPTY: FolderIndex = FolderIndex { legacy_wire: false, skipped_directory: false, pending_missing: BTreeMap::new(), files: BTreeMap::new(), vault_dirs: std::collections::BTreeSet::new(), unreadable: std::collections::BTreeSet::new(), observation: None, peer_observation: None, pair_id:String::new() };
 
     #[test]
     fn a_locked_path_is_never_treated_as_a_deletion() {

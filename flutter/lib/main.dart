@@ -30,6 +30,8 @@ import 'mobile/pages/home_page.dart';
 import 'mobile/pages/server_page.dart';
 import 'mobile/widgets/deploy_dialog.dart';
 import 'models/platform_model.dart';
+import 'models/workspace_files_runtime.dart';
+import 'models/agent_workspace.dart';
 import 'desktop/desktop_cursor_binding.dart';
 import 'desktop/pages/workspace_ssh_window.dart';
 
@@ -40,6 +42,18 @@ late List<String> kBootArgs;
 
 Future<void> main(List<String> args) async {
   earlyAssert();
+  if (isWindows && args.length == 1 && args.first == '--sync-worker') {
+    WidgetsFlutterBinding.ensureInitialized();
+    isFolderSyncWorker = true;
+    desktopType = DesktopType.fileTransfer;
+    kBootArgs = args;
+    await platformFFI.init('folder-sync-worker');
+    await initGlobalFFI();
+    final folders = createFolderSyncModel(worker: true);
+    await folders.load();
+    await AgentWorkspace(folders, syncOnly: true).start();
+    return;
+  }
   if (isDesktop) {
     DesktopCursorBinding();
   } else {

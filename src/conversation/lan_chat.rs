@@ -1,16 +1,13 @@
 //! Password-free, text-only LAN conversations. This channel never creates a LoginRequest,
-//! grants access, or consumes the temporary password. Transport keys protect against passive
-//! listeners; the UI continues to label the contact unverified until normal pairing succeeds.
-use super::{
-    ConversationRecord, DIR_IN, DIR_OUT, KIND_TEXT, STATUS_FAILED, STATUS_RECEIVED, STATUS_SENDING,
-    STATUS_SENT,
-};
+//! grants access, or consumes the temporary password. Both ephemeral keys and device IDs
+//! are bound to the paired identities before text enters a contact's history.
+use super::{outbox, KIND_MARKDOWN, STATUS_SENT};
 use base::message_proto::{message, Message};
 use hbb_common::{
     anyhow::{anyhow, bail},
     config::{self, Config, LanPeers},
     protobuf::Message as _,
-    sodiumoxide::crypto::{kx, secretbox},
+    sodiumoxide::crypto::{kx, secretbox, sign},
     tokio, ResultType, Stream,
 };
 use serde::{Deserialize, Serialize};
@@ -34,14 +31,15 @@ pub(crate) struct Hello {
     name: String,
     platform: String,
     key: Vec<u8>,
+    identity: Vec<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum Frame {
     Hello(Hello),
-    Ready { to: String, key: Vec<u8> },
-    Text { id: String, text: String },
+    Ready { to: String, key: Vec<u8>, proof: Vec<u8> },
+    Text { id: String, text: String, proof: Vec<u8> },
     Ack { id: String, error: String },
 }
 
@@ -52,11 +50,13 @@ pub struct Delivery {
     ip: String,
     id: String,
     text: String,
+    responder_key: Vec<u8>,
+    proof: Vec<u8>,
 }
 
 #[derive(Default)]
 pub(crate) struct Session {
-    hello: Option<Hello>,
+    hello: Option<(Hello, kx::PublicKey)>,
     pending: bool,
     reply_key: Option<secretbox::Key>,
 }
@@ -68,7 +68,7 @@ fn parse(raw: &str) -> ResultType<Frame> {
     Ok(serde_json::from_str(raw)?)
 }
 
-fn valid_text(id: &str, text: &str) -> ResultType<()> {
+pub(crate) fn valid_text(id: &str, text: &str) -> ResultType<()> {
     uuid::Uuid::parse_str(id)?;
     if text.trim().is_empty() || text.chars().count() > MAX_TEXT {
         bail!("消息不能为空，且不超过 32768 个字符");
@@ -77,7 +77,7 @@ fn valid_text(id: &str, text: &str) -> ResultType<()> {
 }
 
 fn validate_hello(hello: &Hello, local_id: &str) -> ResultType<()> {
-    if hello.version != 1
+    if !matches!(hello.version, 2 | 3)
         || hello.to != local_id
         || hello.from == local_id
         || !crate::common::is_valid_untrusted_peer_id(&hello.from)
@@ -85,10 +85,40 @@ fn validate_hello(hello: &Hello, local_id: &str) -> ResultType<()> {
         || hello.name.chars().count() > 128
         || hello.platform.len() > 64
         || hello.key.len() != kx::PUBLICKEYBYTES
+        || hello.identity.len() != sign::PUBLICKEYBYTES
     {
         bail!("Invalid LAN chat identity");
     }
     Ok(())
+}
+
+fn signing_key() -> ResultType<sign::SecretKey> {
+    sign::SecretKey::from_slice(&Config::get_key_pair().0)
+        .ok_or_else(|| anyhow!("本机设备身份不可用"))
+}
+
+fn contact_key(peer: &str) -> ResultType<sign::PublicKey> {
+    super::contacts::verified_chat_key(peer)?
+        .and_then(|key| sign::PublicKey::from_slice(&key))
+        .ok_or_else(|| anyhow!("请先在 NearDesk 验证此联系人"))
+}
+
+fn transcript(hello: &Hello, responder_key: &[u8], message: Option<(&str, &str)>) -> ResultType<Vec<u8>> {
+    Ok(serde_json::to_vec(&("NearDesk LAN chat v2", hello, responder_key, message))?)
+}
+
+fn verify(key: &sign::PublicKey, proof: &[u8], data: &[u8]) -> ResultType<()> {
+    let signature = sign::Signature::from_bytes(proof).map_err(|_| anyhow!("无效的设备签名"))?;
+    if !sign::verify_detached(&signature, data, key) { bail!("联系人身份验证失败"); }
+    Ok(())
+}
+
+impl Delivery {
+    fn verify(&self, expected: &sign::PublicKey) -> ResultType<()> {
+        if self.hello.identity != expected.0 { bail!("联系人身份验证失败"); }
+        if self.responder_key.len() != kx::PUBLICKEYBYTES { bail!("Invalid chat key"); }
+        verify(expected, &self.proof, &transcript(&self.hello, &self.responder_key, Some((&self.id, &self.text)))?)
+    }
 }
 
 fn on_subnet(peer: Ipv4Addr, local: Ipv4Addr, mask: Ipv4Addr) -> bool {
@@ -141,6 +171,7 @@ impl Session {
         stream: &mut Stream,
         ip: &str,
         local_id: &str,
+        signer: &sign::SecretKey,
     ) -> ResultType<Option<Delivery>> {
         match frame {
             Frame::Hello(hello) if !self.active() => {
@@ -150,22 +181,25 @@ impl Session {
                 let (public, secret) = kx::gen_keypair();
                 let (receive, send) = kx::server_session_keys(&public, &secret, &peer_key)
                     .map_err(|_| anyhow!("Invalid chat key exchange"))?;
+                let proof = sign::sign_detached(&transcript(&hello, &public.0, None)?, signer);
                 write_frame(
                     stream,
                     &Frame::Ready {
                         to: hello.from.clone(),
                         key: public.0.to_vec(),
+                        proof: proof.as_ref().to_vec(),
                     },
                 )
                 .await?;
                 stream.set_key(secretbox::Key(receive.0));
                 self.reply_key = Some(secretbox::Key(send.0));
-                self.hello = Some(hello);
+                self.hello = Some((hello, public));
                 Ok(None)
             }
-            Frame::Text { id, text } if !self.pending => {
+            Frame::Text { id, text, proof } if !self.pending => {
                 valid_text(&id, &text)?;
-                let hello = self
+                if proof.len() != sign::SIGNATUREBYTES { bail!("无效的设备签名"); }
+                let (hello, responder_key) = self
                     .hello
                     .take()
                     .ok_or_else(|| anyhow!("Chat handshake required"))?;
@@ -181,6 +215,8 @@ impl Session {
                     ip: ip.into(),
                     id,
                     text,
+                    responder_key: responder_key.0.to_vec(),
+                    proof,
                 }))
             }
             _ => bail!("Invalid LAN chat sequence"),
@@ -199,6 +235,7 @@ pub(crate) fn receive(delivery: Delivery) -> (String, String) {
     let result = (|| -> ResultType<()> {
         validate_hello(&delivery.hello, &Config::get_id())?;
         valid_text(&delivery.id, &delivery.text)?;
+        delivery.verify(&contact_key(&delivery.hello.from)?)?;
         save_received(&delivery)?;
         Ok(())
     })();
@@ -208,27 +245,9 @@ pub(crate) fn receive(delivery: Delivery) -> (String, String) {
 fn save_received(delivery: &Delivery) -> ResultType<()> {
     static SAVE: Mutex<()> = Mutex::new(());
     let _guard = SAVE.lock().unwrap();
-    let id = format!("lan:{}", delivery.id);
-    if let Some(previous) = super::fold_file(&super::file_for(&delivery.hello.from))
-        .iter()
-        .find(|r| r.id == id)
-    {
-        if previous.text != delivery.text || previous.dir != DIR_IN || previous.kind != KIND_TEXT {
-            bail!("LAN chat delivery ID was reused with different content");
-        }
+    if !outbox::receive(&delivery.hello.from, &delivery.id, &delivery.text, delivery.hello.version == 3)? {
         return Ok(());
     }
-    super::append(
-        &delivery.hello.from,
-        ConversationRecord {
-            id,
-            dir: DIR_IN.into(),
-            kind: KIND_TEXT.into(),
-            text: delivery.text.clone(),
-            status: STATUS_RECEIVED.into(),
-            ..Default::default()
-        },
-    )?;
     // Store discovery/display metadata only. In particular, this is not an authenticated
     // incoming-contact marker and does not write a password, alias, or permission grant.
     let mut peers = LanPeers::load().peers;
@@ -272,29 +291,39 @@ async fn exchange(
     address: SocketAddr,
     hello: Hello,
     secret: kx::SecretKey,
+    expected_peer: &sign::PublicKey,
+    signer: &sign::SecretKey,
     id: &str,
     text: &str,
+    recipient_key: Option<&str>,
 ) -> ResultType<()> {
     let socket = tokio::net::TcpStream::connect(address).await?;
     let mut stream = chat_stream(socket)?;
     write_frame(&mut stream, &Frame::Hello(hello.clone())).await?;
-    let receive_key = match read_frame(&mut stream).await? {
-        Frame::Ready { to, key } if to == hello.from => {
+    let (receive_key, message_proof) = match read_frame(&mut stream).await? {
+        Frame::Ready { to, key, proof } if to == hello.from => {
             let key = kx::PublicKey::from_slice(&key).ok_or_else(|| anyhow!("Invalid chat key"))?;
+            verify(expected_peer, &proof, &transcript(&hello, &key.0, None)?)?;
             let public =
                 kx::PublicKey::from_slice(&hello.key).ok_or_else(|| anyhow!("Missing chat key"))?;
             let (receive, send) = kx::client_session_keys(&public, &secret, &key)
                 .map_err(|_| anyhow!("Invalid chat key exchange"))?;
             stream.set_key(secretbox::Key(send.0));
-            secretbox::Key(receive.0)
+            let proof = sign::sign_detached(&transcript(&hello, &key.0, Some((id, text)))?, signer);
+            (secretbox::Key(receive.0), proof)
         }
         _ => bail!("Invalid chat handshake reply"),
     };
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(key) = recipient_key {
+        crate::contact_access::allow_agent_chat_delivery(&hello.to, key).await.map_err(|e| anyhow!(e))?;
+    }
     write_frame(
         &mut stream,
         &Frame::Text {
             id: id.into(),
             text: text.into(),
+            proof: message_proof.as_ref().to_vec(),
         },
     )
     .await?;
@@ -373,9 +402,14 @@ async fn serve(socket: tokio::net::TcpStream, ip: String) -> ResultType<()> {
             bail!("LAN discovery is unavailable");
         }
         if let Some(delivery) = session
-            .accept_frame(parse(&raw)?, &mut stream, &ip, &Config::get_id())
+            .accept_frame(parse(&raw)?, &mut stream, &ip, &Config::get_id(), &signing_key()?)
             .await?
         {
+            let key = sign::PublicKey::from_slice(&delivery.hello.identity)
+                .ok_or_else(|| anyhow!("无效的设备身份"))?;
+            delivery.verify(&key)?;
+            crate::contact_access::allow_lan_chat(&delivery.hello.from, &key.0)
+                .map_err(|e| anyhow!(e))?;
             let (id, error) = deliver(delivery).await?;
             return acknowledge(&mut stream, id, error).await;
         }
@@ -432,101 +466,73 @@ struct SendRequest {
     text: String,
 }
 
-/// Blocking FFI entry point. A dedicated thread owns the async runtime; it is never
-/// nested inside the GUI's or service's runtime.
+pub(crate) fn has_contact_key(peer: &str) -> bool { contact_key(peer).is_ok() }
+
+fn route(peer: &str) -> Option<(Vec<SocketAddr>, sign::PublicKey)> {
+    let key = contact_key(peer).ok()?;
+    let addresses: Vec<_> = LanPeers::load().peers.into_iter()
+        .filter(|entry| entry.id == peer)
+        .flat_map(|peer| peer.ip_mac.into_keys())
+        .filter(|ip| is_lan(ip))
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, CHAT_PORT))
+        .take(4).collect();
+    (!addresses.is_empty()).then_some((addresses, key))
+}
+
+pub(crate) fn deliver_queued(peer: &str, id: &str) -> ResultType<bool> {
+    let Some((addresses, key)) = route(peer) else { return Ok(false); };
+    send_record(peer, id, addresses, key)?;
+    Ok(true)
+}
+
+fn send_record(peer: &str, id: &str, addresses: Vec<SocketAddr>, key: sign::PublicKey) -> ResultType<()> {
+    let Some(row) = outbox::prepare(peer, id, true)? else { return Ok(()); };
+    if row.recipient_key.as_ref().is_some_and(|expected| *expected != hex::encode(key.0)) {
+        bail!("联系人设备身份已改变");
+    }
+    let to = peer.to_owned();
+    std::thread::Builder::new().name("neardesk-lan-chat".into()).spawn(move || -> ResultType<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async { tokio::time::timeout(BUDGET, async move {
+            let signer = signing_key()?;
+            let mut last = anyhow!("联系人暂时不可用");
+            for address in addresses {
+                let (public, secret) = kx::gen_keypair();
+                let hello = Hello {
+                    // The signed hello binds the sender's formatting choice. Older peers
+                    // still accept the byte-identical version 2 plain-text exchange.
+                    version: if row.kind == KIND_MARKDOWN { 3 } else { 2 },
+                    identity: signer.public_key().0.to_vec(), from: Config::get_id(),
+                    to: to.clone(), name: crate::whoami_hostname(),
+                    platform: std::env::consts::OS.into(), key: public.0.to_vec(),
+                };
+                match exchange(address, hello, secret, &key, &signer, &row.id, &row.text, row.recipient_key.as_deref()).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
+        }).await })??;
+        Ok(())
+    })?.join().map_err(|_| anyhow!("文字消息发送线程已结束"))??;
+    outbox::confirm(peer, id)
+}
+
+// Older native clients may still call this key. Both entry points use the durable queue.
 pub(crate) fn query(key: &str) -> Option<String> {
     let raw = key.strip_prefix("lan-chat-send:")?;
     let result = (|| -> ResultType<serde_json::Value> {
-        if raw.len() > MAX_FRAME {
-            bail!("Message too large");
-        }
+        if raw.len() > MAX_FRAME { bail!("Message too large"); }
         let request: SendRequest = serde_json::from_str(raw)?;
-        if !crate::common::is_valid_untrusted_peer_id(&request.peer) {
-            bail!("Invalid contact");
-        }
-        let addresses: Vec<SocketAddr> = LanPeers::load()
-            .peers
-            .into_iter()
-            .filter(|peer| peer.id == request.peer)
-            .flat_map(|peer| peer.ip_mac.into_keys())
-            .filter(|ip| is_lan(ip))
-            .filter_map(|ip| ip.parse::<IpAddr>().ok())
-            .map(|ip| SocketAddr::new(ip, CHAT_PORT))
-            .take(4)
-            .collect();
-        if addresses.is_empty() {
+        let Some((addresses, key)) = route(&request.peer) else {
             return Ok(serde_json::json!({"available": false}));
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        valid_text(&id, &request.text)?;
-        let record = super::append(
-            &request.peer,
-            ConversationRecord {
-                id: format!("lan:{id}"),
-                dir: DIR_OUT.into(),
-                kind: KIND_TEXT.into(),
-                text: request.text.clone(),
-                status: STATUS_SENDING.into(),
-                ..Default::default()
-            },
-        )?;
-        let peer = request.peer.clone();
-        let outcome = std::thread::Builder::new()
-            .name("neardesk-lan-chat".into())
-            .spawn(move || -> ResultType<()> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(async move {
-                    let mut last = anyhow!("LAN contact unavailable");
-                    for address in addresses {
-                        let (public, secret) = kx::gen_keypair();
-                        let hello = Hello {
-                            version: 1,
-                            from: Config::get_id(),
-                            to: request.peer.clone(),
-                            name: crate::whoami_hostname(),
-                            platform: std::env::consts::OS.into(),
-                            key: public.0.to_vec(),
-                        };
-                        match tokio::time::timeout(
-                            BUDGET,
-                            exchange(address, hello, secret, &id, &request.text),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => return Ok(()),
-                            Ok(Err(error)) => last = error,
-                            Err(_) => {
-                                last =
-                                    anyhow!("文字消息未收到回执，请确认对方在线且已更新 NearDesk")
-                            }
-                        }
-                    }
-                    Err(last)
-                })
-            })
-            .map_err(|e| anyhow!(e))
-            .and_then(|task| task.join().map_err(|_| anyhow!("LAN chat worker stopped")))
-            .and_then(|result| result);
-        super::set_status(
-            &peer,
-            &record.id,
-            if outcome.is_ok() {
-                STATUS_SENT
-            } else {
-                STATUS_FAILED
-            },
-        )?;
-        outcome?;
-        Ok(serde_json::json!({"available": true, "id": record.id, "status": STATUS_SENT}))
+        };
+        let row = outbox::enqueue(&request.peer, request.text, false)?;
+        send_record(&request.peer, &row.id, addresses, key)?;
+        Ok(serde_json::json!({"available": true, "id": row.id, "status": STATUS_SENT}))
     })();
-    Some(match result {
-        Ok(value) => value.to_string(),
-        Err(error) => {
-            serde_json::json!({"available": true, "error": error.to_string()}).to_string()
-        }
-    })
+    Some(result.unwrap_or_else(|error| serde_json::json!({"available": true, "error": error.to_string()})).to_string())
 }
 
 #[cfg(test)]
@@ -534,12 +540,13 @@ mod tests {
     use super::*;
     fn hello() -> Hello {
         Hello {
-            version: 1,
+            version: 2,
             from: "12345678".into(),
             to: "87654321".into(),
             name: "desktop".into(),
             platform: "windows".into(),
             key: vec![1; 32],
+            identity: vec![2; sign::PUBLICKEYBYTES],
         }
     }
     #[test]
@@ -583,6 +590,8 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let client_id = id.clone();
         let before = hbb_common::password_security::temporary_password();
+        let (receiver, receiver_secret) = sign::gen_keypair();
+        let (sender, sender_secret) = sign::gen_keypair();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let local = socket.local_addr().unwrap();
@@ -591,25 +600,31 @@ mod tests {
             assert!(!session.active());
             let frame = read_frame(&mut stream).await.unwrap();
             assert!(session
-                .accept_frame(frame, &mut stream, "192.168.0.96", "87654321")
+                .accept_frame(frame, &mut stream, "192.168.0.96", "87654321", &receiver_secret)
                 .await
                 .unwrap()
                 .is_none());
             assert!(session.active());
             let frame = read_frame(&mut stream).await.unwrap();
             let delivery = session
-                .accept_frame(frame, &mut stream, "192.168.0.96", "87654321")
+                .accept_frame(frame, &mut stream, "192.168.0.96", "87654321", &receiver_secret)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(session.pending);
             assert_eq!(delivery.text, "hello 飞控");
+            delivery.verify(&sender).unwrap();
+            let mut changed = delivery.clone();
+            changed.text.push('!');
+            assert!(changed.verify(&sender).is_err());
+            assert!(delivery.verify(&sign::gen_keypair().0).is_err());
             assert!(session
                 .accept_frame(
                     Frame::Hello(hello()),
                     &mut stream,
                     "192.168.0.96",
-                    "87654321"
+                    "87654321",
+                    &receiver_secret,
                 )
                 .await
                 .is_err());
@@ -620,9 +635,10 @@ mod tests {
         let (public, secret) = kx::gen_keypair();
         let mut h = hello();
         h.key = public.0.to_vec();
+        h.identity = sender.0.to_vec();
         tokio::time::timeout(
             Duration::from_secs(3),
-            exchange(addr, h, secret, &client_id, "hello 飞控"),
+            exchange(addr, h, secret, &receiver, &sender_secret, &client_id, "hello 飞控", None),
         )
         .await
         .unwrap()

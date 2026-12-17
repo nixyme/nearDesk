@@ -1,6 +1,6 @@
 use hbb_common::{
     anyhow, bail,
-    futures::future::{select_ok, FutureExt},
+    futures::{future::{select_ok, FutureExt}, stream::{self, Stream, StreamExt}},
     log, rand,
     tokio::{
         self,
@@ -22,12 +22,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const DNS_FALLBACK_DELAY: Duration = Duration::from_millis(25);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const FAILED_RETRY: Duration = Duration::from_secs(60);
-/// How long a single STUN transaction may take before the path is called blocked.
-///
-/// Shorter than [`PROBE_TIMEOUT`] on purpose: a blocked endpoint should fail over to the next
-/// attempt while budget remains, rather than consuming the whole probe window and leaving the
-/// verdict unset.
-const BINDING_TIMEOUT: Duration = Duration::from_millis(700);
 const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
 lazy_static::lazy_static! {
@@ -88,7 +82,7 @@ impl std::error::Error for ProbeFailure {}
 
 #[derive(Default)]
 struct ProbeCache {
-    verified: Option<(SocketAddr, Instant)>,
+    verified: Vec<(SocketAddr, Instant)>,
     last_attempt: Option<Instant>,
     in_flight: bool,
     generation: u64,
@@ -98,13 +92,8 @@ struct ProbeCache {
 
 impl ProbeCache {
     fn candidate(&mut self, now: Instant) -> Option<SocketAddr> {
-        if self
-            .verified
-            .is_some_and(|(_, when)| now.duration_since(when) >= CACHE_TTL)
-        {
-            self.verified = None;
-        }
-        self.verified.map(|(addr, _)| addr)
+        self.verified.retain(|(_, when)| now.duration_since(*when) < CACHE_TTL);
+        self.verified.first().map(|(addr, _)| *addr)
     }
 
     fn begin(&mut self, now: Instant) -> Option<u64> {
@@ -116,7 +105,6 @@ impl ProbeCache {
         {
             return None;
         }
-        self.verified = None;
         self.last_attempt = Some(now);
         self.in_flight = true;
         self.generation = self.generation.wrapping_add(1);
@@ -124,7 +112,7 @@ impl ProbeCache {
     }
 
     fn invalidate(&mut self) {
-        self.verified = None;
+        self.verified.clear();
         self.last_attempt = None;
         self.in_flight = false;
         // The network changed, so the previous verdict no longer describes anything. Holding on
@@ -132,6 +120,15 @@ impl ProbeCache {
         self.state = Ipv6State::Unverified;
         self.generation = self.generation.wrapping_add(1);
         self.changed.notify_waiters();
+    }
+
+    fn remove_address(&mut self, addr: SocketAddr) {
+        if let Some(index) = self.verified.iter().position(|(current, _)| *current == addr) {
+            self.verified.remove(index);
+            if self.verified.is_empty() {
+                self.invalidate();
+            }
+        }
     }
 }
 
@@ -141,21 +138,33 @@ struct ProbeLease {
 }
 
 impl ProbeLease {
-    fn finish(&self, result: Option<SocketAddr>, state: Ipv6State) {
+    fn publish(&self, mut addr: SocketAddr) {
+        if !usable_address(addr) {
+            return;
+        }
+        addr.set_port(0);
+        let mut cache = self.cache.lock().unwrap();
+        if cache.generation == self.generation && cache.in_flight
+            && !cache.verified.iter().any(|(current, _)| *current == addr)
+        {
+            cache.verified.push((addr, Instant::now()));
+            cache.state = Ipv6State::V6Ready;
+            cache.changed.notify_waiters();
+        }
+    }
+
+    fn finish(&self, state: Ipv6State) {
         let mut cache = self.cache.lock().unwrap();
         if cache.generation != self.generation || !cache.in_flight {
             return;
         }
-        let now = Instant::now();
-        cache.verified = result.filter(|addr| usable_address(*addr)).map(|mut addr| {
-            addr.set_port(0);
-            (addr, now)
-        });
-        cache.last_attempt = Some(now);
+        cache.last_attempt = Some(Instant::now());
         cache.in_flight = false;
         // The verdict is recorded even when a candidate was found, so that a later query can
         // report how the current state was arrived at.
-        cache.state = state;
+        if cache.verified.is_empty() {
+            cache.state = state;
+        }
         cache.changed.notify_waiters();
     }
 }
@@ -170,32 +179,36 @@ impl Drop for ProbeLease {
     }
 }
 
+#[cfg(test)]
 fn start_probe(
     cache: Arc<Mutex<ProbeCache>>,
     probe: impl Future<Output = ResultType<SocketAddr>> + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    start_probes(cache, stream::once(probe))
+}
+
+fn start_probes(
+    cache: Arc<Mutex<ProbeCache>>,
+    probes: impl Stream<Item = ResultType<SocketAddr>> + Send + 'static,
 ) -> Option<JoinHandle<()>> {
     let now = Instant::now();
     let generation = cache.lock().unwrap().begin(now)?;
     let lease = ProbeLease { cache, generation };
     let deadline = now + PROBE_TIMEOUT;
     Some(tokio::spawn(async move {
-        let (result, state) = match time::timeout_at(deadline, probe).await {
-            Ok(Ok(addr)) if Instant::now() <= deadline => (Some(addr), Ipv6State::V6Ready),
-            Ok(Err(error)) => {
-                // The failure class is the diagnosis, so it is preserved rather than logged away.
-                let state = verdict_for(&error);
-                log::debug!("IPv6 UDP probe unavailable: {error} -> {state:?}");
-                (None, state)
+        tokio::pin!(probes);
+        let mut state = Ipv6State::Unverified;
+        while let Ok(Some(result)) = time::timeout_at(deadline, probes.next()).await {
+            if Instant::now() > deadline { break; }
+            match result {
+                Ok(addr) => lease.publish(addr),
+                Err(error) => {
+                    state = verdict_for(&error);
+                    log::debug!("IPv6 UDP probe unavailable: {error} -> {state:?}");
+                }
             }
-            _ => {
-                // The outer budget expired. Whether this means "blocked" depends on how far the
-                // attempt got, which the timeout alone cannot tell us — so it stays unknown
-                // rather than being guessed at.
-                log::debug!("IPv6 UDP probe timed out");
-                (None, Ipv6State::Unverified)
-            }
-        };
-        lease.finish(result, state);
+        }
+        lease.finish(state);
     }))
 }
 
@@ -216,7 +229,43 @@ fn verdict_for(error: &anyhow::Error) -> Ipv6State {
 }
 
 pub(super) fn start() -> Option<JoinHandle<()>> {
-    start_probe(CACHE.clone(), discover())
+    let timing = async {
+        let policy = super::network_policy(Default::default()).await;
+        (Duration::from_millis(policy.stun_timeout_ms), policy.stun_attempts)
+    }.shared();
+    let primary = stream::once({
+        let timing = timing.clone();
+        async move {
+            let timing = timing.await;
+            discover_with_fallback(discover_from_dns(timing), discover_without_dns(timing)).await
+        }
+    });
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        let others = stream::once(async {
+            tokio::task::spawn_blocking(|| {
+                let mut addresses = Vec::new();
+                for interface in default_net::get_interfaces() {
+                    for network in interface.ipv6 {
+                        let addr = SocketAddr::new(network.addr.into(), 0);
+                        if usable_address(addr) && !addresses.contains(&addr) {
+                            addresses.push(addr);
+                        }
+                    }
+                }
+                addresses
+            }).await.unwrap_or_default()
+        }).flat_map(stream::iter).map(move |source| {
+            let timing = timing.clone();
+            async move {
+                let server = SocketAddr::new(Ipv6Addr::new(0x2606, 0x4700, 0x49, 0, 0, 0, 0, 0).into(), 3478);
+                probe_from(source, server, timing.await).await
+            }
+        }).buffer_unordered(4);
+        start_probes(CACHE.clone(), stream::select(primary, others))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    start_probes(CACHE.clone(), primary)
 }
 
 pub(super) async fn wait() -> Option<SocketAddr> {
@@ -286,10 +335,7 @@ pub(super) fn invalidate() {
 }
 
 pub(super) fn invalidate_address(addr: SocketAddr) {
-    let mut state = CACHE.lock().unwrap();
-    if state.verified.is_some_and(|(current, _)| current == addr) {
-        state.invalidate();
-    }
+    CACHE.lock().unwrap().remove_address(addr);
 }
 
 fn usable_address(addr: SocketAddr) -> bool {
@@ -300,10 +346,6 @@ fn usable_address(addr: SocketAddr) -> bool {
     (segments[0] & 0xe000) == 0x2000
         && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
         && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
-}
-
-async fn discover() -> ResultType<SocketAddr> {
-    discover_with_fallback(discover_from_dns(), discover_without_dns()).await
 }
 
 async fn discover_with_fallback(
@@ -317,22 +359,22 @@ async fn discover_with_fallback(
     select_ok(vec![primary.boxed(), delayed.boxed()]).await.map(|(addr, _)| addr)
 }
 
-async fn discover_without_dns() -> ResultType<SocketAddr> {
+async fn discover_without_dns(timing: (Duration, u32)) -> ResultType<SocketAddr> {
     // IPv6 anycast endpoints for the already-used stun.cloudflare.com. Literal
     // addresses survive fake-IP / AAAA filtering; only a real STUN reply is usable.
     let probes = [0, 1].into_iter().map(|last| {
         let ip = Ipv6Addr::new(0x2606, 0x4700, 0x49, 0, 0, 0, 0, last);
-        probe_address(SocketAddr::new(IpAddr::V6(ip), 3478)).boxed()
+        probe_address(SocketAddr::new(IpAddr::V6(ip), 3478), timing).boxed()
     }).collect::<Vec<_>>();
     let (addr, _) = select_ok(probes).await?;
     log::info!("IPv6 UDP verified using DNS-independent fallback");
     Ok(addr)
 }
 
-async fn discover_from_dns() -> ResultType<SocketAddr> {
+async fn discover_from_dns(timing: (Duration, u32)) -> ResultType<SocketAddr> {
     let probes = WebRTCStream::default_stun_servers()
         .into_iter()
-        .map(|server| probe_server(server).boxed())
+        .map(|server| probe_server(server, timing).boxed())
         .collect::<Vec<_>>();
     if probes.is_empty() {
         bail!("no IPv6 UDP probe endpoints");
@@ -340,11 +382,11 @@ async fn discover_from_dns() -> ResultType<SocketAddr> {
     select_ok(probes).await.map(|(addr, _)| addr)
 }
 
-async fn probe_server(server: String) -> ResultType<SocketAddr> {
+async fn probe_server(server: String, timing: (Duration, u32)) -> ResultType<SocketAddr> {
     let probes = lookup_host(&server)
         .await?
         .filter(SocketAddr::is_ipv6)
-        .map(|addr| probe_address(addr).boxed())
+        .map(|addr| probe_address(addr, timing).boxed())
         .collect::<Vec<_>>();
     if probes.is_empty() {
         bail!("probe endpoint has no IPv6 address");
@@ -372,8 +414,12 @@ fn socket_failure(error: std::io::Error) -> anyhow::Error {
     error.into()
 }
 
-async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
-    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+async fn probe_address(server: SocketAddr, timing: (Duration, u32)) -> ResultType<SocketAddr> {
+    probe_from(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0), server, timing).await
+}
+
+async fn probe_from(source: SocketAddr, server: SocketAddr, timing: (Duration, u32)) -> ResultType<SocketAddr> {
+    let socket = UdpSocket::bind(source)
         .await
         .map_err(socket_failure)?;
     socket
@@ -384,7 +430,7 @@ async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
     if !usable_address(local) {
         return Err(ProbeFailure::NoGlobalPrefix.into());
     }
-    binding_probe(&socket, local).await?;
+    binding_probe_with(&socket, local, timing.0, timing.1).await?;
     Ok(local)
 }
 
@@ -394,19 +440,21 @@ async fn probe_address(server: SocketAddr) -> ResultType<SocketAddr> {
 // Fails with a classified [`ProbeFailure`] rather than a bare error, because by the time this runs
 // a routable global address is already held — so every failure here means the *path* is blocked,
 // and that distinction is the whole input to the verdict matrix.
-async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> Result<(), ProbeFailure> {
+async fn binding_probe_with(socket: &UdpSocket, local: SocketAddr, interval: Duration, attempts: u32) -> Result<(), ProbeFailure> {
     let transaction: [u8; 12] = rand::random();
     let mut request = [0u8; 20];
     request[1] = 1;
     request[4..8].copy_from_slice(&STUN_COOKIE);
     request[8..].copy_from_slice(&transaction);
-    let mut retry = time::interval(Duration::from_millis(75));
+    let mut retry = time::interval(interval);
     retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut buffer = [0u8; 2048];
-    let deadline = Instant::now() + BINDING_TIMEOUT;
+    let deadline = Instant::now() + interval * attempts;
+    let mut remaining = attempts;
     loop {
         tokio::select! {
-            _ = retry.tick() => {
+            _ = retry.tick(), if remaining > 0 => {
+                remaining -= 1;
                 socket
                     .send(&request)
                     .await

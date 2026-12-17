@@ -1,6 +1,15 @@
 import 'dart:async';
 import 'dart:math';
 
+String? directErrorMessage(Object? category) => const {
+  'peer_unavailable': '暂时找不到对方电脑。请确认对方已开机，并核对连接码。',
+  'credentials': '对方未允许本次访问。请核对连接密码或联系对方确认权限。',
+  'local_network': '本机网络已断开。恢复网络连接后可以重试。',
+  'direct_path': '当前网络无法在两台电脑之间建立直连。网络变化后可以重试。',
+  'contact_service': '暂时无法联系到对方。请确认两端网络可用后重试。',
+  'interrupted': '和对方电脑的连接已中断，可以重新连接。',
+}[category];
+
 /// A fresh rendezvous can return a different public endpoint after a network change.
 bool isTransientDirectConnectionError(String type, String title, String text) {
   const prefix =

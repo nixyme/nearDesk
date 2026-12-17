@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub struct QualityStatus {
+    pub receive_loss_percent: Option<f64>,
     pub speed: Option<String>,
     pub fps: HashMap<usize, i32>,
     pub capacity_fps: Option<HashMap<usize, u32>>,

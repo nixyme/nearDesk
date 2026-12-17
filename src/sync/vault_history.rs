@@ -12,6 +12,9 @@ fn contents(tree: &Path) -> ResultType<Option<FolderIndex>> {
         Ok(_) => (),
     }
     let mut index = scan::scan(tree, &IgnoreRules::default())?;
+    if !index.unreadable.is_empty() {
+        bail!("加密库历史版本有内容暂时无法读取，已停止校验");
+    }
     if let Some(observed) = index.observation.take() {
         // A missing configuration file must not make empty ciphertext directories disappear from verification.
         index.vault_dirs.extend(

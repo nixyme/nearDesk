@@ -70,6 +70,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   std::vector<std::string> rust_args(c_args, c_args + args_len);
   free_c_args(c_args, args_len);
+  if (command_line_arguments == std::vector<std::string>{"--sync-worker"}) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) return EXIT_FAILURE;
+    int status = EXIT_FAILURE;
+    {
+      flutter::DartProject project(L"data");
+      project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
+      flutter::FlutterEngine engine(project);
+      if (engine.Run()) {
+        MSG message{};
+        BOOL result;
+        while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+          TranslateMessage(&message);
+          DispatchMessageW(&message);
+        }
+        if (result == 0) status = EXIT_SUCCESS;
+      }
+    }
+    CoUninitialize();
+    return status;
+  }
   std::string launch_id, launch_uri;
   if (rust_args.size() == 3 && rust_args[0] == "--neardesk-window-launch") {
     launch_id = rust_args[1];

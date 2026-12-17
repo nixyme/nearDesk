@@ -170,6 +170,79 @@ fn recovery_removes_predictions_before_the_first_key_in_a_message() {
 }
 
 #[test]
+fn overdue_prefix_retires_up_to_an_intact_keyframe_without_another_refresh() {
+    let queue = VideoQueue::default();
+    let now = Instant::now();
+    queue.push_at(frame(1, true), now);
+    queue.push_at(frame(2, false), now);
+    let old = queue.ordered_position();
+    let recent = now + MAX_QUEUE_AGE / 2;
+    queue.push_at(frame(3, true), recent);
+    let key = queue.ordered_position();
+    queue.push_at(frame(4, false), recent);
+    assert!(!queue.push_at(frame(5, false), now + MAX_QUEUE_AGE));
+    assert!(queue.receipt_ready(old));
+    assert!(!queue.receipt_ready(key));
+    assert_eq!(pts(&take(&queue)), [3, 4, 5]);
+    assert_eq!(queue.state.lock().unwrap().bytes, 0);
+    assert!(queue.receipt_ready(queue.ordered_position()));
+}
+
+#[test]
+fn valid_h26x_restart_keeps_the_recent_prediction_chain_on_the_same_display_only() {
+    for hevc in [false, true] {
+        let sample = if hevc {
+            &include_bytes!("../../libs/hwcodec/src/res/720p.h265")[..]
+        } else {
+            &include_bytes!("../../libs/hwcodec/src/res/720p.h264")[..]
+        };
+        for same_display in [true, false] {
+            let queue = VideoQueue::default();
+            let now = Instant::now();
+            let make = |pts, key, display| {
+                let mut vf = frame(pts, key);
+                vf.display = display;
+                let mut coded = packets(&vf).unwrap().clone();
+                if key { coded.frames[0].data = sample.to_vec().into(); }
+                if hevc { vf.set_h265s(coded); } else { vf.set_h264s(coded); }
+                vf
+            };
+            queue.push_at(make(1, false, 0), now);
+            let recent = now + MAX_QUEUE_AGE / 2;
+            queue.push_at(make(2, true, 0), recent);
+            queue.push_at(make(3, false, 0), recent);
+            let refresh = queue.push_at(make(4, false, if same_display { 0 } else { 1 }), now + MAX_QUEUE_AGE);
+            assert_eq!(refresh, !same_display);
+            if same_display {
+                assert_eq!(queue.len(), 3);
+                assert_eq!(pts(&take(&queue))[0], 2);
+            } else {
+                assert_eq!(queue.len(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn backlog_recovery_cannot_cross_a_command_or_trust_a_bare_h26x_key_flag() {
+    for reset in [false, true] {
+        let queue = VideoQueue::default();
+        let now = Instant::now();
+        let make = |pts, key| {
+            let mut vf = frame(pts, key);
+            if !reset { vf.set_h265s(packets(&vf).unwrap().clone()); }
+            vf
+        };
+        queue.push_at(make(1, true), now);
+        if reset { queue.send(MediaData::Reset).unwrap(); }
+        queue.push_at(make(2, true), now + MAX_QUEUE_AGE / 2);
+        assert!(queue.push_at(make(3, false), now + MAX_QUEUE_AGE));
+        assert_eq!(queue.len(), 0);
+        if reset { assert!(matches!(queue.recv(), Ok(MediaData::Reset))); }
+    }
+}
+
+#[test]
 fn age_limit_recovers_even_when_frame_count_is_small() {
     let queue = VideoQueue::default();
     let now = Instant::now();
@@ -447,11 +520,13 @@ fn congested_transit_cannot_keep_a_high_idle_estimate() {
     let idle = Some(crate::video_capacity::CaptureState { generation: 1, idle: true });
     assert_eq!(queue.estimated_capacity(Some(60), 60, active).fps, Some(60));
     let now = Instant::now();
-    queue.transit.lock().unwrap().observe(now - Duration::from_millis(200), 0);
-    queue.transit.lock().unwrap().observe(now, 100);
+    queue.state.lock().unwrap().transit.observe(now - Duration::from_millis(200), 0);
+    queue.state.lock().unwrap().transit.observe(now, 100);
     let reading = queue.estimated_capacity(Some(60), 12, idle);
     assert_eq!(reading.fps, Some(12));
     assert_eq!(reading.idle_age_seconds, None);
+    queue.send(MediaData::Reset).unwrap();
+    assert!(!queue.state.lock().unwrap().transit.congested(now));
 }
 
 #[cfg(all(windows, feature = "hwcodec"))]
@@ -529,10 +604,28 @@ fn block_updates_coalesce_in_the_real_decode_queue_without_losing_pixels() {
         assert!(!queue.push_frame(frame));
     }
     assert_eq!(queue.len(),1);
+    let queued = queue.state.lock().unwrap().bytes;
     let frame = take(&queue);
+    assert_eq!(payload_bytes(&frame), queued);
+    assert_eq!(queue.state.lock().unwrap().bytes, 0);
     let mut decoder = crate::desktop_blocks::Decoder::default();
     decoder.apply(crate::desktop_blocks::blocks(&frame).unwrap()).unwrap();
     assert_eq!(decoder.image().raw, pixels);
+}
+
+#[test]
+fn desktop_updates_for_distinct_displays_cannot_merge() {
+    let queue = VideoQueue::default();
+    let mut encoder = crate::desktop_blocks::Encoder::new(4, 4).unwrap();
+    for display in [0, 1] {
+        let mut vf = VideoFrame::new();
+        vf.display = display;
+        vf.set_desktop_blocks(encoder.encode(vec![display as u8; 64], 0).unwrap().unwrap());
+        assert!(!queue.push_frame(vf));
+    }
+    assert_eq!(queue.len(), 2);
+    assert_eq!(take(&queue).display, 0);
+    assert_eq!(take(&queue).display, 1);
 }
 
 #[test]
@@ -566,4 +659,47 @@ fn losing_a_queued_tile_requires_a_complete_surface_before_resuming() {
     assert!(!queue.push_at(repair, now + MAX_QUEUE_AGE));
     decoder.apply(crate::desktop_blocks::blocks(&take(&queue)).unwrap()).unwrap();
     assert_eq!(decoder.image().raw, pixels);
+}
+
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+#[test]
+#[ignore = "wall-clock measurement on an idle Windows desktop"]
+fn presentation_wait_benchmark() {
+    let queue = VideoQueue::default();
+    let mut wait = PresentWait::new();
+    for us in [2_000, 4_167, 8_333] {
+        let mut elapsed = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            assert!(!queue.ready_before(start + Duration::from_micros(us), &mut wait));
+            elapsed.push(start.elapsed().as_micros());
+        }
+        elapsed.sort_unstable();
+        println!("presentation wait {us} us: median={} us p95={} us", elapsed[49], elapsed[94]);
+    }
+}
+
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+#[test]
+fn presentation_wait_wakes_on_command_and_close() {
+    let queue = Arc::new(VideoQueue::default());
+    let producer = queue.clone();
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        producer.send(MediaData::RecordScreen(true)).unwrap();
+    });
+    let mut wait = PresentWait::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(queue.ready_before(deadline, &mut wait));
+    assert!(matches!(queue.recv(), Ok(MediaData::RecordScreen(true))));
+    sender.join().unwrap();
+    let producer = queue.clone();
+    let closer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        producer.close();
+    });
+    assert!(queue.ready_before(deadline, &mut wait));
+    assert!(queue.recv().is_err());
+    closer.join().unwrap();
+    assert!(Instant::now() < deadline);
 }

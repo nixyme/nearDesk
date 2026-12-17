@@ -14,7 +14,7 @@ use hbb_common::{
 };
 use std::{future::Future, io, pin::Pin, sync::Arc, task::Poll};
 
-type NearlinkWrite = hbb_common::futures::future::BoxFuture<'static, ResultType<()>>;
+type LaneWrite = hbb_common::futures::future::BoxFuture<'static, ResultType<()>>;
 
 pub(super) enum Event {
     Received(Option<io::Result<BytesMut>>),
@@ -23,7 +23,7 @@ pub(super) enum Event {
 
 enum Pending {
     Tcp(Option<Pin<Box<Sleep>>>),
-    Nearlink(NearlinkWrite),
+    Nearlink(LaneWrite),
     WebRTC {
         task: JoinHandle<ResultType<()>>,
         stream: WebRTCStream,
@@ -33,7 +33,7 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct VideoSender {
     pending: Option<Pending>,
-    nearlink_control: Option<NearlinkWrite>,
+    other_write: Option<LaneWrite>,
     // The other queue carries audio and clipboard as well as control. Waiting for it
     // to become empty can starve video indefinitely; alternate when both have work.
     prefer_video: bool,
@@ -48,7 +48,7 @@ pub(super) struct VideoSender {
 
 impl VideoSender {
     pub fn is_idle(&self) -> bool {
-        self.pending.is_none() && self.nearlink_control.is_none()
+        self.pending.is_none() && self.other_write.is_none()
     }
 
     pub fn can_start_video(&self, other_pending: bool) -> bool {
@@ -56,8 +56,9 @@ impl VideoSender {
     }
 
     pub fn can_start_other(&self, video_pending: bool) -> bool {
-        self.nearlink_control.is_none()
+        self.other_write.is_none()
             && (matches!(self.pending, Some(Pending::Nearlink(_)))
+                || matches!(&self.pending, Some(Pending::WebRTC { stream, .. }) if self.capacity_pending.is_some() && stream.has_media_channels())
                 || self.is_idle() && (!video_pending || !self.prefer_video))
     }
 
@@ -83,13 +84,16 @@ impl VideoSender {
 
     pub async fn start(&mut self, stream: &mut Stream, message: Arc<Message>) -> ResultType<()> {
         if !self.is_idle() {
-            if let (Some(Pending::Nearlink(_)), Stream::Nearlink(link)) = (&self.pending, stream) {
-                if self.nearlink_control.is_none()
-                    && !matches!(message.union, Some(message::Union::VideoFrame(_)))
-                {
-                    self.nearlink_control = Some(link.queue_message(message.as_ref())?);
-                    return Ok(());
-                }
+            if self.other_write.is_none() && !matches!(message.union, Some(message::Union::VideoFrame(_))) {
+                self.other_write = match (&self.pending, stream) {
+                    (Some(Pending::Nearlink(_)), Stream::Nearlink(link)) => Some(link.queue_message(message.as_ref())?),
+                    (Some(Pending::WebRTC { stream: rtc, .. }), _) if self.capacity_pending.is_some() && rtc.has_media_channels() => {
+                        let mut writer = rtc.clone();
+                        Some(Box::pin(async move { writer.send(message.as_ref()).await }))
+                    }
+                    _ => None,
+                };
+                if self.other_write.is_some() { return Ok(()); }
             }
             bail!("a video send is already pending");
         }
@@ -131,7 +135,11 @@ impl VideoSender {
                 });
             }
             Stream::Nearlink(link) if matches!(&message.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop) => {
-                self.pending = Some(Pending::Nearlink(link.send_paced(message.as_ref())?));
+                let display = match &message.union {
+                    Some(message::Union::VideoFrame(vf)) if crate::latest_desktop::independent_picture(vf) => Some(vf.display),
+                    _ => None,
+                };
+                self.pending = Some(Pending::Nearlink(link.send_picture(message.as_ref(), display)?));
             }
             Stream::Nearlink(_) => {
                 stream.send(message.as_ref()).await?;
@@ -208,10 +216,10 @@ impl VideoSender {
                 None => Event::Received(stream.next().await),
             }
         };
-        let event = if let Some(control) = self.nearlink_control.as_mut() {
+        let event = if let Some(control) = self.other_write.as_mut() {
             tokio::select! {
                 result = control => {
-                    self.nearlink_control = None;
+                    self.other_write = None;
                     return Event::Sent(result);
                 }
                 event = next => event,

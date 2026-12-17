@@ -165,6 +165,25 @@ pub(super) struct Safety {
 }
 
 impl Safety {
+    /// Use the final scan when a transfer required verification. A file can become
+    /// inaccessible or unlock while siblings are being transferred.
+    pub fn report_held(&self, mine: &FolderIndex, theirs: &FolderIndex, report: &mut Report) {
+        let held = self.held.iter().chain(mine.unreadable.union(&theirs.unreadable)
+            .filter(|path| !self.held.contains(*path)));
+        report.held = held.clone().count();
+        if report.held == 0 { return; }
+        let samples = if mine.unreadable.is_empty() && theirs.unreadable.is_empty() { 5 } else { 1 };
+        report.sample = held.take(samples).cloned().collect();
+        for (side, index) in [("本机", mine), ("对端", theirs)] {
+            if !index.unreadable.is_empty() {
+                add_notice(report, format!(
+                    "{side}有 {} 项暂时无法读取，其他文件照常同步。请检查读取权限或文件占用情况",
+                    index.unreadable.len()
+                ));
+            }
+        }
+    }
+
     pub fn prepare(
         request: &Request,
         state: &Path,
@@ -177,13 +196,6 @@ impl Safety {
         report: &mut Report,
     ) -> ResultType<Self> {
         let mut plan = Self::default();
-        let locked = mine.unreadable.union(&theirs.unreadable).count();
-        if locked > 0 {
-            add_notice(
-                report,
-                format!("{locked} 个文件正被其他程序占用，本轮已跳过；解锁后自动继续"),
-            );
-        }
         for (previous, current) in [
             (&old.observation, &mine.observation),
             (&old.peer_observation, &theirs.observation),
@@ -278,7 +290,7 @@ impl Safety {
                     continue;
                 }
                 // Absent because the file is locked, not because anyone deleted it.
-                if mine.unreadable.contains(path) || theirs.unreadable.contains(path) {
+                if mine.unreadable_at(path) || theirs.unreadable_at(path) {
                     continue;
                 }
                 if let Some(local) = deletion(
@@ -732,8 +744,6 @@ impl Safety {
             }
         }
         if !plan.held.is_empty() {
-            report.held = plan.held.len();
-            report.sample = plan.held.iter().take(5).cloned().collect();
             plan.stop = plan.held.iter().any(|p| {
                 vaults
                     .root_for(p)

@@ -35,6 +35,31 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-DirectoryWriteAccess([string]$Path) {
+    if (-not ('NearDeskReadiness.DirectoryAccess' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace NearDeskReadiness {
+    public static class DirectoryAccess {
+        [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern SafeFileHandle CreateFile(
+            string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr templateFile);
+    }
+}
+'@
+    }
+    # Ask Windows for FILE_ADD_FILE on the existing directory.
+    $handle = [NearDeskReadiness.DirectoryAccess]::CreateFile($Path, 2, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    try {
+        if ($handle.IsInvalid) {
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+    } finally { $handle.Dispose() }
+}
+
 if (-not $InstallDir) {
     $InstallDir = Join-Path $env:ProgramFiles $AppName
 }
@@ -63,8 +88,10 @@ if ($ExpectRemoved) {
     } else {
         Add-Result 'install-present' 'FAIL' ('missing ' + $exePath)
     }
-    if ($service) {
+    if ($service -and $service.Status -eq 'Running') {
         Add-Result 'service-running' 'PASS' ('state=' + $service.Status)
+    } elseif ($service) {
+        Add-Result 'service-running' 'FAIL' ('state=' + $service.Status)
     } else {
         Add-Result 'service-running' 'FAIL' 'service not installed'
     }
@@ -164,7 +191,15 @@ if ($ExpectRemoved) {
         Add-Result 'data-removed' 'PASS' 'data directory removed'
     }
 } else {
-    if (Test-Path $dataDir) {
+    if ((Test-Path -LiteralPath $dataDir -PathType Container) -and
+        [IO.Path]::GetPathRoot($dataDir) -ieq ($env:SystemDrive + '\')) {
+        try {
+            Test-DirectoryWriteAccess $dataDir
+            Add-Result 'data-writable' 'PASS' $dataDir
+        } catch {
+            Add-Result 'data-writable' 'FAIL' $_.Exception.Message
+        }
+    } elseif (Test-Path -LiteralPath $dataDir -PathType Container) {
         $probe = Join-Path $dataDir ('.readiness-probe-' + [guid]::NewGuid().ToString('N') + '.tmp')
         try {
             [IO.File]::WriteAllText($probe, 'probe')
@@ -205,14 +240,26 @@ if ($ExpectRemoved) {
 
 # --- agent endpoint --------------------------------------------------------
 if (-not $ExpectRemoved) {
-    $agentOk = $false
-    $agentDetail = ''
+    $hostConfig = Join-Path $dataDir 'config\agent-host.json'
     try {
-        $response = Invoke-WebRequest -Uri 'http://127.0.0.1:9876/agent-manifest.txt' -TimeoutSec 2 -UseBasicParsing
-        $agentOk = ($response.StatusCode -eq 200) -and ($response.Content.Length -gt 0)
-        $agentDetail = 'status=' + $response.StatusCode
-    } catch {
-        $agentDetail = 'not reachable on 127.0.0.1:9876: ' + $_.Exception.Message
+        if (-not (Test-Path -LiteralPath $hostConfig -PathType Leaf)) { throw 'host configuration missing' }
+        $checked = & $exePath --agent check-host $hostConfig | Out-String
+        if ($LASTEXITCODE -ne 0) { throw 'installed client rejected the host configuration' }
+        $hostState = $checked | ConvertFrom-Json -ErrorAction Stop
+        if ($hostState.valid -ne $true -or $hostState.network_started -ne $false) { throw 'invalid host check response' }
+        Add-Result 'agent-host-config' 'PASS' ('transport=' + $hostState.transport)
+    } catch { Add-Result 'agent-host-config' 'FAIL' $_.Exception.Message }
+    $agentOk = $false
+    $agentDetail = 'NearDesk agent manifest missing on the supported loopback ports'
+    foreach ($port in 9876..9885) {
+        try {
+            $response = Invoke-WebRequest -Uri "http://127.0.0.1:$port/agent-manifest.txt" -TimeoutSec 2 -UseBasicParsing -MaximumRedirection 0
+            if ($response.StatusCode -eq 200 -and ([string]$response.Content).StartsWith('I am NearLink.')) {
+                $agentOk = $true
+                $agentDetail = "port=$port"
+                break
+            }
+        } catch { continue }
     }
     if ($agentOk) {
         Add-Result 'agent-endpoint' 'PASS' $agentDetail

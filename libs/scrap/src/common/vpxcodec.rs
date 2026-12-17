@@ -38,6 +38,7 @@ pub struct VpxEncoder {
     height: usize,
     id: VpxVideoCodecId,
     i444: bool,
+    force_keyframe: bool,
     yuvfmt: EncodeYuvFormat,
 }
 
@@ -185,6 +186,7 @@ impl EncoderApi for VpxEncoder {
                     height: config.height as _,
                     id: config.codec,
                     i444,
+                    force_keyframe: false,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                 })
             }
@@ -210,6 +212,11 @@ impl EncoderApi for VpxEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_keyframe = true;
+        true
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -299,9 +306,10 @@ impl VpxEncoder {
             &image,
             pts as _,
             1, // Duration
-            0, // Flags
+            if self.force_keyframe { VPX_EFLAG_FORCE_KF as _ } else { 0 },
             VPX_DL_REALTIME as _,
         ));
+        self.force_keyframe = false;
 
         Ok(EncodeFrames {
             ctx: &mut self.ctx,

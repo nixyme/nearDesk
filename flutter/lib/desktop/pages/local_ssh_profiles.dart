@@ -7,9 +7,14 @@ import '../../models/platform_model.dart';
 const _option = 'ssh-host-profiles';
 
 class LocalSshProfiles extends StatefulWidget {
-  const LocalSshProfiles({this.read = _read, this.write = _write, super.key});
+  const LocalSshProfiles(
+      {this.read = _read,
+      this.write = _write,
+      this.showTitle = true,
+      super.key});
   final Future<String> Function() read;
   final Future<void> Function(String) write;
+  final bool showTitle;
 
   static Future<String> _read() => bind.mainGetCommon(key: 'local-ssh-profiles');
   static Future<void> _write(String value) async {
@@ -101,12 +106,76 @@ class _LocalSshProfilesState extends State<LocalSshProfiles> {
   String _statusText() {
     if (!_windows) return '状态：本机未提供终端';
     if (!_ca) return '状态：正在准备本机 SSH（约 10 秒）…';
-    if (_passwordOff == true) return '✓ 证书登录 · 密码登录已关闭 · 仅已配对设备可连';
-    return '⚠ 本机 SSH 仍允许密码登录，保存后会自动关闭';
+    if (_passwordOff == true) return '证书登录 · 密码登录已关闭 · 仅已配对设备可连';
+    return '本机 SSH 仍允许密码登录，保存后会自动关闭';
+  }
+
+  Widget _statusBadge(BuildContext context) {
+    final p = DeskPalette.of(context);
+    final ok = _windows && _ca && _passwordOff == true;
+    final warning = _windows && _ca && _passwordOff != true;
+    final color = ok
+        ? p.success
+        : warning
+            ? p.amber
+            : p.muted;
+    final bg = ok
+        ? p.successSoft
+        : warning
+            ? p.warningSurface
+            : p.inset;
+    return DeskStatusBadge(
+      label: _statusText(),
+      color: color,
+      backgroundColor: bg,
+      showDot: _windows,
+      fontSize: 12,
+    );
+  }
+
+  Widget _providerPanel(
+    BuildContext context, {
+    required String title,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+    Widget? details,
+  }) {
+    final p = DeskPalette.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: p.surfaceAlt,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile.adaptive(
+            dense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+            title: Text(
+              title,
+              style: TextStyle(
+                  color: p.text, fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            value: value,
+            onChanged: onChanged,
+          ),
+          if (value && details != null) ...[
+            Divider(height: 1, color: p.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+              child: details,
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _login(String environment, TextEditingController user, TextEditingController port) =>
-      Wrap(spacing: 12, runSpacing: 8, children: [
+      Wrap(spacing: 12, runSpacing: 10, children: [
         SizedBox(width: 220, child: TextFormField(controller: user,
             decoration: InputDecoration(labelText: '$environment 用户名'),
             validator: (text) {
@@ -123,41 +192,144 @@ class _LocalSshProfilesState extends State<LocalSshProfiles> {
       ]);
 
   @override
-  Widget build(BuildContext context) => Form(key: _form,
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const DeskSectionHeading(Icons.terminal, '远程终端'),
-        const SizedBox(height: 8),
-        const Text('开启后只有已配对设备能连：证书登录，密码登录会自动关闭。保存后自动生效，无需重启。'),
-        if (_ready) Padding(padding: const EdgeInsets.only(top: 6), child: Text(_statusText())),
-        if (!_ready && _message == null) const LinearProgressIndicator(),
-        if (_ready) AbsorbPointer(absorbing: _saving, child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SwitchListTile.adaptive(contentPadding: EdgeInsets.zero, title: const Text('提供 Windows SSH 终端'),
-              value: _windows, onChanged: (v) => setState(() { _windows = v; _message = null; })),
-          if (_windows) _login('Windows', _windowsUser, _windowsPort),
-          SwitchListTile.adaptive(contentPadding: EdgeInsets.zero, title: const Text('提供 WSL 终端'),
-              value: _wsl, onChanged: (v) => setState(() { _wsl = v; _message = null; })),
-          if (_wsl) ...[
-            DropdownButtonFormField<String>(value: _mode, isExpanded: true,
-                decoration: const InputDecoration(labelText: 'WSL 访问方式'),
-                items: const [
-                  DropdownMenuItem(value: 'direct', child: Text('连接 WSL 的 SSH 服务')),
-                  DropdownMenuItem(value: 'windows', child: Text('通过 Windows SSH 进入 WSL')),
-                ], onChanged: (v) => setState(() => _mode = v!)),
-            const SizedBox(height: 10),
-            TextFormField(controller: _distribution,
-                decoration: const InputDecoration(labelText: '发行版名称', hintText: '留空使用默认发行版'),
-                validator: (text) {
-                  final value = text?.trim() ?? '';
-                  return value.isEmpty || RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$').hasMatch(value)
-                      ? null : '名称可使用字母、数字、点、下划线和短横线';
-                }),
-            if (_mode == 'direct') ...[const SizedBox(height: 10), _login('WSL', _linuxUser, _linuxPort)],
-          ],
-          const SizedBox(height: 12),
-          FilledButton(onPressed: _saving ? null : _save, child: Text(_saving ? '保存中…' : '保存终端设置')),
-        ])),
-        if (_message != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_message!)),
-        if (!_ready && _message != null) TextButton(onPressed: _load, child: const Text('重新读取')),
-      ]));
+  Widget build(BuildContext context) {
+    final p = DeskPalette.of(context);
+    final isError = _message != null &&
+        (_message!.contains('失败') || _message!.contains('请先'));
+    return Form(
+        key: _form,
+        child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (widget.showTitle) ...[
+                const DeskSectionHeading(Icons.terminal, '远程终端'),
+                const SizedBox(height: 6),
+              ],
+              Text(
+                '开启后只有已配对设备能连：证书登录，密码登录会自动关闭。保存后自动生效，无需重启。',
+                style: TextStyle(color: p.muted, fontSize: 12.5, height: 1.5),
+              ),
+              if (_ready)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: _statusBadge(context),
+                  ),
+                ),
+              if (!_ready && _message == null)
+                const Padding(
+                  padding: EdgeInsets.only(top: 10),
+                  child: LinearProgressIndicator(minHeight: 2),
+                ),
+              if (_ready)
+                AbsorbPointer(
+                    absorbing: _saving,
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          const SizedBox(height: 10),
+                          _providerPanel(
+                            context,
+                            title: '提供 Windows SSH 终端',
+                            value: _windows,
+                            onChanged: (v) => setState(() {
+                              _windows = v;
+                              _message = null;
+                            }),
+                            details: _login(
+                                'Windows', _windowsUser, _windowsPort),
+                          ),
+                          const SizedBox(height: 8),
+                          _providerPanel(
+                            context,
+                            title: '提供 WSL 终端',
+                            value: _wsl,
+                            onChanged: (v) => setState(() {
+                              _wsl = v;
+                              _message = null;
+                            }),
+                            details: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                DropdownButtonFormField<String>(
+                                    value: _mode,
+                                    isExpanded: true,
+                                    decoration: const InputDecoration(
+                                        labelText: 'WSL 访问方式'),
+                                    items: const [
+                                      DropdownMenuItem(
+                                          value: 'direct',
+                                          child: Text('连接 WSL 的 SSH 服务')),
+                                      DropdownMenuItem(
+                                          value: 'windows',
+                                          child: Text('通过 Windows SSH 进入 WSL')),
+                                    ],
+                                    onChanged: (v) =>
+                                        setState(() => _mode = v!)),
+                                const SizedBox(height: 10),
+                                TextFormField(
+                                    controller: _distribution,
+                                    decoration: const InputDecoration(
+                                        labelText: '发行版名称',
+                                        hintText: '留空使用默认发行版'),
+                                    validator: (text) {
+                                      final value = text?.trim() ?? '';
+                                      return value.isEmpty ||
+                                              RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+                                                  .hasMatch(value)
+                                          ? null
+                                          : '名称可使用字母、数字、点、下划线和短横线';
+                                    }),
+                                if (_mode == 'direct') ...[
+                                  const SizedBox(height: 10),
+                                  _login('WSL', _linuxUser, _linuxPort),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: FilledButton(
+                                onPressed: _saving ? null : _save,
+                                child: Text(_saving ? '保存中…' : '保存终端设置')),
+                          ),
+                        ])),
+              if (_message != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: isError ? p.dangerSoft : p.inset,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                          color: isError
+                              ? p.danger.withOpacity(0.3)
+                              : p.border),
+                    ),
+                    child: Text(
+                      _message!,
+                      style: TextStyle(
+                        color: isError
+                            ? Theme.of(context).colorScheme.error
+                            : p.text,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+                ),
+              if (!_ready && _message != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton(
+                        onPressed: _load, child: const Text('重新读取')),
+                  ),
+                ),
+            ]));
+  }
 }

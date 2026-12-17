@@ -11,7 +11,7 @@ use cpal::{
 };
 use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
-use ringbuf::{ring_buffer::RbBase, Rb};
+use audio_playback::AudioBuffer;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -107,6 +107,7 @@ pub mod helper;
 pub mod io_loop;
 mod transfer_rate;
 mod udp_mapping;
+mod webrtc_restart;
 mod ipv6_priority;
 mod connection_status;
 pub mod peer_online;
@@ -140,7 +141,7 @@ pub const SCRAP_X11_REQUIRED: &str = "x11 expected";
 pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
 
 #[cfg(not(target_os = "linux"))]
-pub const AUDIO_BUFFER_MS: usize = 3000;
+pub const AUDIO_BUFFER_MS: usize = 400;
 
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -527,58 +528,66 @@ impl Client {
         } else {
             (None, None)
         };
-        // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
-        // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
-        // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            // WebSocket transports signaling; the session still requires direct ICE.
-            match WebRTCStream::new_direct("", CONNECT_TIMEOUT).await {
-                Ok(stream) => Some(OffererGuard::new(stream)),
-                Err(err) => {
-                    log::warn!("webrtc offerer setup failed: {}", err);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // Read the verified cache after offer setup gives the background probe time to finish.
-        // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
-        // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::get_ipv6_socket().await
-        } else {
-            None
-        };
+        let try_webrtc = Self::should_create_webrtc_offerer(&interface);
         let prefer_ipv6 = crate::get_ipv6_punch_enabled()
             && !crate::is_udp_disabled()
             && !interface.is_force_relay()
             && !Config::is_proxy();
-        let has_webrtc_offerer = webrtc_offerer.is_some();
-        let has_udp = udp.0.is_some();
+        let race_tcp = !interface.is_force_relay()
+            && (udp.0.is_some() || try_webrtc || prefer_ipv6)
+            && tcp_punch_allowed();
         let peer_ipv6_candidate = AtomicBool::new(false);
-        let fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface.clone(),
-            udp,
-            Some(stop_udp_tx),
-            &peer_ipv6_candidate,
-            ipv6,
-            webrtc_offerer,
-            rendezvous_server.clone(),
-            servers.clone(),
-            contained,
-        );
-        // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
-        // punch is off — it would reach `connect()` with nothing to try and just open a second
-        // relay.
-        if interface.is_force_relay()
-            || (!has_udp && !has_webrtc_offerer && !prefer_ipv6)
-            || !tcp_punch_allowed()
-        {
+        let candidate = &peer_ipv6_candidate;
+        let primary_interface = interface.clone();
+        let primary_server = rendezvous_server.clone();
+        let primary_servers = servers.clone();
+        // The TCP request owns a separate socket. It can finish while ICE is
+        // gathering, even when a cold STUN server takes the entire offer budget.
+        let fut = async move {
+            // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
+            // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
+            // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
+            let webrtc_offerer = if try_webrtc {
+                // WebSocket transports signaling; the session still requires direct ICE.
+                match WebRTCStream::new_direct("", CONNECT_TIMEOUT).await {
+                    Ok(stream) => Some(OffererGuard::new(stream)),
+                    Err(err) => {
+                        log::warn!("webrtc offerer setup failed: {}", err);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // Read the verified cache after offer setup gives the background probe time to finish.
+            // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
+            // the controlled side likewise skips v6 when relaying.
+            let ipv6 = if crate::get_ipv6_punch_enabled() && !primary_interface.is_force_relay() {
+                crate::get_ipv6_socket().await
+            } else {
+                None
+            };
+            if race_tcp && udp.0.is_none() && webrtc_offerer.is_none() && !prefer_ipv6 {
+                // ICE setup failed. A second identical TCP request adds no candidates.
+                bail!("No additional direct candidates");
+            }
+            Self::_start_inner(
+                peer.to_owned(),
+                key.to_owned(),
+                token.to_owned(),
+                conn_type,
+                primary_interface,
+                udp,
+                Some(stop_udp_tx),
+                candidate,
+                ipv6,
+                webrtc_offerer,
+                primary_server,
+                primary_servers,
+                contained,
+            ).await
+        };
+        if !race_tcp {
             return fut.await;
         }
         let preferred_fut = fut.boxed();
@@ -611,7 +620,7 @@ impl Client {
             )
             .await;
         }
-        if has_webrtc_offerer {
+        if try_webrtc {
             return race_transports_prefer_webrtc(
                 preferred_fut,
                 vec![fallback_fut],
@@ -922,10 +931,11 @@ impl Client {
                 crate::wait_for_ipv6_socket().await
             };
         }
-        let mut ipv6 = ipv6
+        let (mut ipv6_socket, ipv6_addr) = ipv6
             .take()
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
+        let mut mapped_ipv6 = None;
         let udp_nat_port = udp.1.as_mut().map_or(0, |port| *port.borrow_and_update());
         if udp_nat_port > 0 {
             udp.1 = None;
@@ -944,7 +954,7 @@ impl Client {
             version: crate::VERSION.to_owned(),
             udp_port: i32::from(udp_nat_port),
             force_relay: interface.is_force_relay(),
-            socket_addr_v6: ipv6.1.unwrap_or_default(),
+            socket_addr_v6: ipv6_addr.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
             // pure ws), telling the controlled side its answer may gather every candidate
@@ -964,6 +974,9 @@ impl Client {
         // background port-forward session, so an immediate reconnect failed even
         // though the peer answered again a few seconds later. The first answer still
         // wins immediately; the longer ladder only matters when the peer is silent.
+        let first_reply_budget = crate::common::network_policy(base::nearlink_policy::StrategyParams {
+            request_timeout_secs: 3, ..Default::default()
+        }).await.request_timeout();
         'punch_attempts: for i in 1..=5 {
             if i == 2 {
                 // The initial signal may proceed immediately. Extend mapping discovery only
@@ -982,7 +995,7 @@ impl Client {
             );
             udp_mapping::send_request(&mut socket, &request).await?;
             // below timeout should not bigger than hbbs's connection timeout.
-            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
+            let attempt_deadline = Instant::now() + first_reply_budget * i;
             loop {
                 let Some(msg_in) =
                     udp_mapping::next_reply(&mut socket, &mut request, &mut udp.1, attempt_deadline)
@@ -1029,11 +1042,11 @@ impl Client {
                                     udp.0 = Some(s);
                                 }
                             }
-                            if let Some(s) = ipv6.0.take() {
+                            if let Some(s) = ipv6_socket.take() {
                                 let addr = AddrMangle::decode(&ph.socket_addr_v6);
-                                if addr.is_ipv6() && addr.port() != 0 && s.connect(addr).await.is_ok() {
+                                if addr.is_ipv6() && addr.port() != 0 && candidates::usable(addr) {
                                     peer_ipv6_candidate.store(true, Ordering::Relaxed);
-                                    ipv6.0 = Some(s);
+                                    mapped_ipv6 = Some((s, addr));
                                 }
                             }
                             log::info!(
@@ -1056,21 +1069,19 @@ impl Client {
                         let mut connect_futures = Vec::new();
                         let nearlink = crate::nearlink_transport::mode();
                         signed_id_pk = rr.pk().into();
-                        if let Some(s) = ipv6.0 {
+                        if let Some(s) = ipv6_socket {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
-                            if addr.is_ipv6() && addr.port() > 0 {
-                                if s.connect(addr).await.is_ok() {
-                                    peer_ipv6_candidate.store(true, Ordering::Relaxed);
-                                    let expected = crate::nearlink_transport::mapped_udp::peer_key(&peer, &signed_id_pk, &key);
-                                    connect_futures.push(
-                                        async move {
-                                            let (conn, kcp, typ) =
-                                                udp_ipv6_connect(s, CONNECT_TIMEOUT, nearlink, expected).await?;
-                                            Ok((conn, kcp, typ, true))
-                                        }
-                                        .boxed(),
-                                    );
-                                }
+                            if addr.is_ipv6() && addr.port() > 0 && candidates::usable(addr) {
+                                peer_ipv6_candidate.store(true, Ordering::Relaxed);
+                                let expected = crate::nearlink_transport::mapped_udp::peer_key(&peer, &signed_id_pk, &key);
+                                connect_futures.push(
+                                    async move {
+                                        let (conn, kcp, typ) =
+                                            udp_ipv6_connect(s, addr, CONNECT_TIMEOUT, nearlink, expected).await?;
+                                        Ok((conn, kcp, typ, true))
+                                    }
+                                    .boxed(),
+                                );
                             }
                         }
                         let has_ipv6 = !connect_futures.is_empty();
@@ -1204,6 +1215,7 @@ impl Client {
                                 let _ = guard.into_inner();
                             }
                         }
+                        webrtc_restart::arm(&conn, &rendezvous_server, &request);
                         return Ok((
                             (conn, direct, pk, kcp, typ),
                             (feedback, rendezvous_server),
@@ -1318,8 +1330,7 @@ impl Client {
                 format!("nat_type: {:?}", peer_nat_type)
             }
         );
-        Ok((
-            Self::connect(
+        let connected = Self::connect(
                 my_addr,
                 peer_addr,
                 &peer,
@@ -1332,16 +1343,15 @@ impl Client {
                 &key,
                 interface,
                 udp.0,
-                ipv6.0,
+                mapped_ipv6,
                 webrtc_for_connect,
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
             )
-            .await?,
-            (feedback, rendezvous_server),
-            true,
-        ))
+            .await?;
+        webrtc_restart::arm(&connected.0, &rendezvous_server, &request);
+        Ok((connected, (feedback, rendezvous_server), true))
     }
 
     /// Connect to the peer.
@@ -1358,7 +1368,7 @@ impl Client {
         key: &str,
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
-        udp_socket_v6: Option<Arc<UdpSocket>>,
+        udp_socket_v6: Option<(Arc<UdpSocket>, SocketAddr)>,
         webrtc_offerer: Option<WebRTCStream>,
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
@@ -1449,10 +1459,7 @@ impl Client {
                     if mapped_ipv4 || udp_socket_v6.is_some() {
                         mapped_peer_key = crate::nearlink_transport::mapped_udp::peer_key(peer_id, &signed_id_pk, key);
                     }
-                    let peer_v6 = udp_socket_v6
-                        .as_ref()
-                        .and_then(|s| s.peer_addr().ok())
-                        .filter(|addr| candidates::usable(*addr));
+                    let peer_v6 = udp_socket_v6.as_ref().map(|(_, peer)| *peer);
                     // The peer's own LAN address, announced on its last authenticated login, is
                     // the shortest path when a route exists. Race it beside the public answer.
                     let peer_lan = candidates::announced_private_addresses(peer_id);
@@ -1469,7 +1476,7 @@ impl Client {
                         let expected_pk = signed_id_pk.clone();
                         let fut = async move {
                             let link = crate::nearlink_transport::dial(candidates, expected_pk, budget).await?;
-                            let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
+                            let stream = crate::nearlink_transport::open_stream(link).await?;
                             Ok((Stream::Nearlink(stream), None, TransportKind::Nearlink, true))
                         }
                         .boxed();
@@ -1500,7 +1507,8 @@ impl Client {
                 direct_futures.push(
                     async move {
                         let (conn, kcp, typ) = if crate::common::udp_candidates::needs_candidate_search(peer) {
-                            udp_nat_connect_candidates(udp_socket_nat, peer, connect_timeout, nearlink, mapped_peer_key).await?
+                            let symmetric_pair = peer_nat_type == NatType::SYMMETRIC && my_nat_type == NatType::SYMMETRIC as i32;
+                            udp_nat_connect_candidates(udp_socket_nat, peer, connect_timeout, nearlink, mapped_peer_key, symmetric_pair).await?
                         } else {
                             udp_nat_connect(udp_socket_nat, TransportKind::Udp, connect_timeout).await?
                         };
@@ -1510,18 +1518,13 @@ impl Client {
                 );
             }
         }
-        let ipv6_peer_usable = udp_socket_v6
-            .as_ref()
-            .and_then(|s| s.peer_addr().ok())
-            .map(candidates::usable)
-            .unwrap_or(false);
-        let has_ipv6 = ipv6_peer_usable && (!nearlink_only || mapped_peer_key.is_some());
+        let has_ipv6 = udp_socket_v6.is_some() && (!nearlink_only || mapped_peer_key.is_some());
         if has_ipv6 {
-            if let Some(udp_socket_v6) = udp_socket_v6 {
+            if let Some((udp_socket_v6, peer_v6)) = udp_socket_v6 {
                 direct_futures.insert(0,
                     async move {
                         let (conn, kcp, typ) =
-                            udp_ipv6_connect(udp_socket_v6, connect_timeout.max(2000), nearlink, mapped_peer_key).await?;
+                            udp_ipv6_connect(udp_socket_v6, peer_v6, connect_timeout.max(2000), nearlink, mapped_peer_key).await?;
                         Ok((conn, kcp, typ, true))
                     }
                     .boxed(),
@@ -2020,7 +2023,11 @@ pub struct AudioHandler {
     #[cfg(target_os = "linux")]
     simple: Option<psimple::Simple>,
     #[cfg(not(target_os = "linux"))]
-    audio_buffer: AudioBuffer,
+    audio_buffer: Option<Arc<AudioBuffer>>,
+    #[cfg(not(target_os = "linux"))]
+    resampled_audio: Vec<f32>,
+    last_audio_sequence: u64,
+    last_audio_samples: usize,
     #[cfg(not(target_os = "linux"))]
     audio_resampler: Option<crate::audio_resampler::AudioResampler>,
     sample_rate: (u32, u32),
@@ -2033,14 +2040,6 @@ pub struct AudioHandler {
     playback_status: Arc<audio_playback::AudioPlaybackStatus>,
     #[cfg(target_os = "windows")]
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
-}
-
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone, Copy)]
-struct DecodedAudioConfig {
-    sample_rate: u32,
-    input_channels: u16,
-    output_channels: u16,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2059,198 +2058,6 @@ fn create_audio_resampler(
             channels,
         },
     )?))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn prepare_decoded_audio(
-    input: &[f32],
-    resampler: Option<&mut crate::audio_resampler::AudioResampler>,
-    config: DecodedAudioConfig,
-) -> Result<Vec<f32>, crate::audio_resampler::AudioResamplerError> {
-    let mut output = match resampler {
-        Some(resampler) => resampler.process(input)?,
-        None => input.to_owned(),
-    };
-    if config.input_channels != config.output_channels {
-        output = crate::audio_rechannel(
-            output,
-            config.sample_rate,
-            config.sample_rate,
-            config.input_channels,
-            config.output_channels,
-        );
-    }
-    Ok(output)
-}
-
-#[cfg(not(target_os = "linux"))]
-struct AudioBuffer(
-    pub Arc<std::sync::Mutex<ringbuf::HeapRb<f32>>>,
-    usize,
-    [usize; 30],
-    Arc<std::sync::atomic::AtomicUsize>,
-);
-
-#[cfg(not(target_os = "linux"))]
-impl Default for AudioBuffer {
-    fn default() -> Self {
-        Self(
-            Arc::new(std::sync::Mutex::new(
-                ringbuf::HeapRb::<f32>::new(48000 * 2 * AUDIO_BUFFER_MS / 1000), // 48000hz, 2 channel
-            )),
-            48000 * 2,
-            [0; 30],
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        )
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-impl AudioBuffer {
-    pub fn resize(&mut self, sample_rate: usize, channels: usize) {
-        let capacity = sample_rate * channels * AUDIO_BUFFER_MS / 1000;
-        let old_capacity = self.0.lock().unwrap().capacity();
-        if capacity != old_capacity {
-            *self.0.lock().unwrap() = ringbuf::HeapRb::<f32>::new(capacity);
-            self.1 = sample_rate * channels;
-            log::info!("Audio buffer resized from {old_capacity} to {capacity}");
-        }
-    }
-
-    fn try_shrink(&mut self, having: usize) {
-        extern crate chrono;
-        use chrono::prelude::*;
-
-        let mut i = (having * 10) / self.1;
-        if i > 29 {
-            i = 29;
-        }
-        self.2[i] += 1;
-
-        #[allow(non_upper_case_globals)]
-        static mut tms: i64 = 0;
-        let dt = Local::now().timestamp_millis();
-        unsafe {
-            if tms == 0 {
-                tms = dt;
-                return;
-            } else if dt < tms + 12000 {
-                return;
-            }
-            tms = dt;
-        }
-
-        // the safer water mark to drop
-        let mut zero = 0;
-        // the water mark taking most of time
-        let mut max = 0;
-        for i in 0..30 {
-            if self.2[i] == 0 && zero == i {
-                zero += 1;
-            }
-
-            if self.2[i] > self.2[max] {
-                self.2[max] = 0;
-                max = i;
-            } else {
-                self.2[i] = 0;
-            }
-        }
-        zero = zero * 2 / 3;
-
-        // how many data can be dropped:
-        // 1. will not drop if buffered data is less than 600ms
-        // 2. choose based on min(zero, max)
-        const N: usize = 4;
-        self.2[max] = 0;
-        if max < 6 {
-            return;
-        } else if max > zero * N {
-            max = zero * N;
-        }
-
-        let mut lock = self.0.lock().unwrap();
-        let cap = lock.capacity();
-        let having = lock.occupied_len();
-        let skip = (cap * max / (30 * N) + 1) & (!1);
-        if (having > skip * 3) && (skip > 0) {
-            lock.skip(skip);
-            let generation = self.signal_discontinuity();
-            drop(lock);
-            log::info!("skip {skip}, based {max} {zero}, generation={generation}");
-        }
-    }
-
-    /// The caller must hold the PCM buffer lock while signaling the discard.
-    fn signal_discontinuity(&self) -> usize {
-        self.3
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1)
-    }
-
-    /// append pcm to audio buffer, if buffered data
-    /// exceeds AUDIO_BUFFER_MS,  only AUDIO_BUFFER_MS
-    /// will be kept.
-    fn append_pcm2(&self, buffer: &[f32]) -> usize {
-        let mut lock = self.0.lock().unwrap();
-        let cap = lock.capacity();
-        let having = lock.occupied_len() + buffer.len();
-        lock.push_slice_overwrite(buffer);
-        let discard = (having > cap).then(|| (having - cap, self.signal_discontinuity()));
-        let occupied = lock.occupied_len();
-        drop(lock);
-        if let Some((discarded, generation)) = discard {
-            hbb_common::throttled_log!(
-                audio_playback::AUDIO_PLAYBACK_LOG_INTERVAL,
-                debug,
-                "Audio buffer capacity discard: samples={discarded}, generation={generation}"
-            );
-        }
-        occupied
-    }
-
-    /// append pcm to audio buffer, trying to drop data
-    /// when data is too much (per 12 seconds) based
-    /// statistics.
-    pub fn append_pcm(&mut self, buffer: &[f32]) {
-        let having = self.append_pcm2(buffer);
-        self.try_shrink(having);
-    }
-}
-
-#[cfg(all(test, not(target_os = "linux")))]
-mod audio_buffer_discontinuity_tests {
-    use super::AudioBuffer;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    };
-
-    const BUFFER_CAPACITY: usize = 4;
-    const BUFFER_LEVELS: usize = 30;
-    const FIRST_INPUT: [f32; 2] = [0.1, 0.2];
-    const OVERFLOWING_INPUT: [f32; 3] = [0.3, 0.4, 0.5];
-    const OVERSIZED_INPUT: [f32; 5] = [0.6, 0.7, 0.8, 0.9, 1.0];
-
-    #[test]
-    fn capacity_discards_signal_discontinuities() {
-        let audio_buffer = AudioBuffer(
-            Arc::new(Mutex::new(ringbuf::HeapRb::new(BUFFER_CAPACITY))),
-            BUFFER_CAPACITY,
-            [0; BUFFER_LEVELS],
-            Arc::new(AtomicUsize::new(0)),
-        );
-
-        assert_eq!(audio_buffer.append_pcm2(&FIRST_INPUT), FIRST_INPUT.len());
-        assert_eq!(audio_buffer.3.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            audio_buffer.append_pcm2(&OVERFLOWING_INPUT),
-            BUFFER_CAPACITY
-        );
-        assert_eq!(audio_buffer.3.load(Ordering::Relaxed), 1);
-        assert_eq!(audio_buffer.append_pcm2(&OVERSIZED_INPUT), BUFFER_CAPACITY);
-        assert_eq!(audio_buffer.3.load(Ordering::Relaxed), 2);
-    }
 }
 
 impl AudioHandler {
@@ -2370,6 +2177,8 @@ impl AudioHandler {
                 #[cfg(target_os = "windows")]
                 self.prepare_playback(&f);
                 self.audio_decoder = Some((d, buffer));
+                self.last_audio_sequence = 0;
+                self.last_audio_samples = 0;
                 self.channels = f.channels as _;
                 let result = start(self, f);
                 #[cfg(target_os = "windows")]
@@ -2380,6 +2189,8 @@ impl AudioHandler {
                 if result.is_err() && keep_existing_stream {
                     // The restarted capture has new Opus history even when output startup fails.
                     previous.audio_decoder = self.audio_decoder.take();
+                    previous.last_audio_sequence = self.last_audio_sequence;
+                    previous.last_audio_samples = self.last_audio_samples;
                     *self = previous;
                     self.handle_audio_start_result(result, true);
                     return;
@@ -2412,8 +2223,6 @@ impl AudioHandler {
     #[inline]
     pub fn handle_frame(&mut self, frame: AudioFrame) {
         #[cfg(not(target_os = "linux"))]
-        self.playback_status.report_errors();
-        #[cfg(not(target_os = "linux"))]
         if self.audio_stream.is_none()
             || !self
                 .playback_status
@@ -2427,43 +2236,69 @@ impl AudioHandler {
             log::trace!("PulseAudio simple binding does not exists");
             return;
         }
-        self.audio_decoder.as_mut().map(|(d, buffer)| {
-            let decoded_frames = match d.decode_float(&frame.data, buffer, false) {
-                Ok(decoded_frames) => decoded_frames,
-                Err(error) => {
-                    log::warn!("Failed to decode audio frame: {error:?}");
-                    return;
+        let Some((decoder, buffer)) = self.audio_decoder.as_mut() else { return };
+        let sequence = frame.sequence;
+        if sequence != 0 && self.last_audio_sequence != 0 && sequence <= self.last_audio_sequence {
+            return;
+        }
+        let gap = if self.last_audio_sequence == 0 { 0 } else {
+            sequence.saturating_sub(self.last_audio_sequence).saturating_sub(1)
+        };
+        self.last_audio_sequence = sequence;
+        let channels = self.channels as usize;
+        // Only bridge short losses. Replaying a long outage would delay live audio.
+        let recover = if (1..=3).contains(&gap) && self.last_audio_samples != 0 { gap } else { 0 };
+        for missing in (0..=recover).rev() {
+            let decoded = if missing == 0 {
+                decoder.decode_float(&frame.data, buffer, false)
+            } else {
+                let size = self.last_audio_samples.min(buffer.len());
+                if missing == 1 {
+                    decoder.decode_float(&frame.data, &mut buffer[..size], true)
+                } else {
+                    decoder.decode_float(&[], &mut buffer[..size], false)
                 }
             };
-            let channels = self.channels;
-            let n = decoded_frames * channels as usize;
+            let frames = match decoded {
+                Ok(n) => n,
+                Err(error) => {
+                    log::warn!("Failed to decode audio frame: {error:?}");
+                    continue;
+                }
+            };
+            let n = frames * channels;
+            if missing == 0 {
+                self.last_audio_samples = n;
+            }
+            let pcm = &buffer[..n];
             #[cfg(not(target_os = "linux"))]
-            {
-                let config = DecodedAudioConfig {
-                    sample_rate: self.sample_rate.1,
-                    input_channels: self.channels,
-                    output_channels: self.device_channel,
-                };
-                let buffer = match prepare_decoded_audio(
-                    &buffer[0..n],
-                    self.audio_resampler.as_mut(),
-                    config,
-                ) {
-                    Ok(output) => output,
-                    Err(error) => {
+            if let Some(queue) = &self.audio_buffer {
+                let pcm = if let Some(resampler) = self.audio_resampler.as_mut() {
+                    self.resampled_audio.clear();
+                    if let Err(error) = resampler.process_into(pcm, &mut self.resampled_audio) {
                         log::error!("Failed to resample decoded audio: {error:#}");
-                        return;
+                        continue;
                     }
+                    self.resampled_audio.as_slice()
+                } else {
+                    pcm
                 };
-                self.audio_buffer.append_pcm(&buffer);
+                if self.channels == self.device_channel {
+                    queue.append_pcm(pcm);
+                } else {
+                    queue.append_pcm(&crate::audio_rechannel(
+                        pcm.to_vec(), self.sample_rate.1, self.sample_rate.1, self.channels, self.device_channel,
+                    ));
+                }
             }
             #[cfg(target_os = "linux")]
-            {
-                let data_u8 =
-                    unsafe { std::slice::from_raw_parts::<u8>(buffer.as_ptr() as _, n * 4) };
-                self.simple.as_mut().map(|x| x.write(data_u8));
+            if let Some(output) = self.simple.as_mut() {
+                let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), n * 4) };
+                if let Err(error) = output.write(bytes) {
+                    log::debug!("Failed to play decoded audio: {error}");
+                }
             }
-        });
+        }
     }
 
     /// Build audio output stream for current device.
@@ -2481,18 +2316,12 @@ impl AudioHandler {
             // too many errors, will improve later
             log::trace!("an error occurred on stream: {}", err);
         };
-        self.audio_buffer
-            .resize(config.sample_rate.0 as _, config.channels as _);
-        let audio_buffer = self.audio_buffer.0.clone();
-        let discontinuity_generation = self.audio_buffer.3.clone();
-        let mut playback_writer = audio_playback::AudioPlaybackWriter::new(
-            audio_playback::AudioPlaybackConfig {
-                sample_rate: config.sample_rate.0,
-                channels: config.channels as usize,
-            },
-            audio_buffer,
-            discontinuity_generation,
-        )?;
+        let playback_config = audio_playback::AudioPlaybackConfig {
+            sample_rate: config.sample_rate.0,
+            channels: config.channels as usize,
+        };
+        let audio_buffer = AudioBuffer::new(playback_config)?;
+        let mut playback_writer = audio_playback::AudioPlaybackWriter::new(playback_config, audio_buffer.clone())?;
         let playback_status = playback_writer.status.clone();
         let timeout = None;
         let stream = device.build_output_stream(
@@ -2506,6 +2335,7 @@ impl AudioHandler {
         stream.play()?;
         self.audio_stream = Some(Box::new(stream));
         self.playback_status = playback_status;
+        self.audio_buffer = Some(audio_buffer);
         Ok(())
     }
 }
@@ -2603,17 +2433,17 @@ impl VideoHandler {
     #[inline]
     pub fn handle_frame(
         &mut self,
-        vf: VideoFrame,
+        vf: &VideoFrame,
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        if let Some(blocks) = crate::desktop_blocks::blocks(&vf) {
+        if let Some(blocks) = crate::desktop_blocks::blocks(vf) {
             *pixelbuffer = true;
             *chroma = Some(Chroma::I444);
             return self.desktop_blocks.apply(blocks);
         }
         self.desktop_blocks.clear();
-        let format = CodecFormat::from(&vf);
+        let format = CodecFormat::from(vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
@@ -3391,6 +3221,10 @@ impl LoginConfigHandler {
             &self.mark_unsupported,
         );
         decoding.desktop_blocks = cfg!(all(windows, feature = "flutter"));
+        if decoding.desktop_blocks {
+            decoding.desktop_region_credit = crate::desktop_blocks::regions::MAX_CREDIT as u32;
+            decoding.desktop_region_copy = true;
+        }
         decoding
     }
 
@@ -4036,6 +3870,11 @@ impl TransportKind {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+mod desktop_canvas;
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+mod desktop_present;
+
 pub(crate) enum VideoOutput<'a> {
     DesktopBlocks(&'a ImageRgb, &'a mut ImageRgb),
     Pixels(&'a mut ImageRgb),
@@ -4066,6 +3905,12 @@ pub(crate) fn start_video_thread<F, T>(
     std::thread::spawn(move || {
         #[cfg(windows)]
         sync_cpu_usage();
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        let mut canvas = desktop_canvas::Canvas::default();
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        let mut pacer = desktop_present::Pacer::default();
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        let mut present_wait = video_queue::PresentWait::new();
         get_hwcodec_config();
         let recording_session = session.clone();
         let record_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |error| {
@@ -4078,7 +3923,28 @@ pub(crate) fn start_video_thread<F, T>(
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
         loop {
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            if pacer.pending.as_ref().is_some_and(|p| !video_receiver.ready_before(p.deadline, &mut present_wait)) {
+                if let Some(present) = pacer.take(std::time::Instant::now()) {
+                    if let Some(handler) = video_handler.as_mut().filter(|h| h.desktop_blocks.initialized_for(present.generation)) {
+                        let texture = present.use_texture.then(|| canvas.current(present.generation)).flatten();
+                        let output = match texture {
+                            Some(texture) => VideoOutput::Texture(texture),
+                            None => VideoOutput::DesktopBlocks(handler.desktop_blocks.image(), &mut handler.rgb),
+                        };
+                        video_callback(display, output);
+                        crate::video_instrument::tap_submission(&present.pts, display as i32);
+                    }
+                }
+                continue;
+            }
             if let Ok(data) = video_receiver.recv() {
+                #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                if matches!(&data, MediaData::Reset)
+                    || matches!(&data, MediaData::VideoFrame(vf) if !crate::desktop_blocks::regions::is_frame(vf))
+                {
+                    pacer.pending = None;
+                }
                 match data {
                     MediaData::VideoFrame(vf) => {
                         let _startup = receipt_startup.as_ref().and_then(|s| s.attempt());
@@ -4125,19 +3991,27 @@ pub(crate) fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            // The frame's identity is read before the decoder consumes it, because
-                            // `handle_frame` takes the frame by value and the decoder neither accepts
-                            // nor returns `pts`. It is then reused for both the decode and submit
-                            // taps, so the two stages can never disagree about which frame they
-                            // describe.
+                            // Decode and submit taps must identify the same picture.
                             let decoded_ids = if crate::video_instrument::enabled() {
                                 crate::video_instrument::frame_pts(&vf)
                             } else {
                                 Vec::new()
                             };
-                            let block_repair = crate::desktop_blocks::blocks(&vf).and_then(|blocks|
-                                crate::desktop_blocks::repair_request(&vf, handler.desktop_blocks.initialized_for(blocks.generation)));
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            let transaction = crate::desktop_blocks::blocks(&vf).filter(|b| b.region_stream)
+                                .map(|b| (b.generation, b.transaction,
+                                    b.transaction > 1 && !handler.desktop_blocks.initialized_for(b.generation)));
+                            let applied = handler.handle_frame(&vf, &mut pixelbuffer, &mut tmp_chroma);
+                            let repair = applied.is_err();
+                            // A failed batch leaves the generation intact. Only build an index
+                            // list for a repair, and release payloads before invoking the renderer.
+                            let block_repair = if repair && transaction.is_none() {
+                                crate::desktop_blocks::blocks(&vf).and_then(|blocks| {
+                                    let initialized = handler.desktop_blocks.initialized_for(blocks.generation);
+                                    crate::desktop_blocks::repair_request(&vf, initialized)
+                                })
+                            } else { None };
+                            drop(vf);
+                            match applied {
                                 Ok(true) => {
                                     // T4: decoding produced pixels.
                                     for pts in &decoded_ids {
@@ -4148,26 +4022,36 @@ pub(crate) fn start_video_thread<F, T>(
                                         );
                                     }
                                     let output = if handler.desktop_blocks.active() {
-                                        VideoOutput::DesktopBlocks(
-                                            handler.desktop_blocks.image(),
-                                            &mut handler.rgb,
-                                        )
+                                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                                        let texture = {
+                                            let luid = {
+                                                let lc = session.lc.read().unwrap();
+                                                lc.adapter_luid.filter(|_| !lc.gpu_texture_fallback.contains(display))
+                                            };
+                                            let ready = !handler.pixelbuffer_only && session.ui_handler.desktop_gpu_ready(display);
+                                            canvas.update(&handler.desktop_blocks, luid.filter(|_| ready))
+                                        };
+                                        #[cfg(not(all(windows, feature = "vram", feature = "flutter")))]
+                                        let texture = None;
+                                        match texture {
+                                            Some(ptr) => VideoOutput::Texture(ptr),
+                                            None => VideoOutput::DesktopBlocks(handler.desktop_blocks.image(), &mut handler.rgb),
+                                        }
                                     } else if pixelbuffer {
                                         VideoOutput::Pixels(&mut handler.rgb)
                                     } else {
                                         VideoOutput::Texture(handler.texture.texture)
                                     };
-                                    video_callback(display, output);
-                                    // T5: the pixels were handed to the UI layer. This is the last
-                                    // moment this side can observe: the texture upload lives in a
-                                    // third-party Flutter plugin and the UI layer may still defer the
-                                    // frame internally (see the deferred-frame path in `flutter.rs`),
-                                    // so T5 is a lower bound on when the user sees the frame, never an
-                                    // exact present time.
-                                    crate::video_instrument::tap_submission(
-                                        &decoded_ids,
-                                        display as i32,
-                                    );
+                                    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                                    let deferred = transaction.is_some_and(|(generation, _, _)| pacer.defer(
+                                        generation, matches!(&output, VideoOutput::Texture(_)), &decoded_ids, std::time::Instant::now(),
+                                    ));
+                                    #[cfg(not(all(windows, feature = "vram", feature = "flutter")))]
+                                    let deferred = false;
+                                    if !deferred {
+                                        video_callback(display, output);
+                                        crate::video_instrument::tap_submission(&decoded_ids, display as i32);
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4201,9 +4085,16 @@ pub(crate) fn start_video_thread<F, T>(
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
                                     if let Some(request) = block_repair { session.send(Data::Message(request)); }
-                                    else { session.refresh_video(display as _); }
+                                    else if transaction.is_none() { session.refresh_video(display as _); }
                                 }
                                 _ => {}
+                            }
+                            if let Some((generation, id, reset)) = transaction {
+                                if repair || handler.desktop_blocks.initialized_for(generation) {
+                                    session.send(Data::Message(crate::desktop_blocks::regions::receipt(
+                                        display as i32, generation, id, repair, reset,
+                                    )));
+                                }
                             }
                         }
 
@@ -5083,6 +4974,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     VideoQueueReady,
+    ConversationText(ChatMessage, Option<String>, std::sync::mpsc::SyncSender<()>),
     #[cfg(windows)]
     ContactRelease(std::sync::mpsc::SyncSender<String>),
     SyncWorkspace(String, std::sync::mpsc::SyncSender<String>, Arc<crate::sync::progress::TransferProgress>),
@@ -5091,6 +4983,8 @@ pub enum Data {
     Login((String, String, String, bool)),
     Message(Message),
     SendFiles((i32, JobType, String, String, i32, bool, bool)),
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    AgentFile(i32, String),
     RemoveDirAll((i32, String, bool, bool)),
     ConfirmDeleteFiles((i32, i32)),
     SetNoConfirm(i32),
@@ -5607,18 +5501,19 @@ async fn udp_nat_connect(
 
 async fn udp_ipv6_connect(
     socket: Arc<UdpSocket>,
+    peer: SocketAddr,
     ms_timeout: u64,
     mode: crate::nearlink_transport::Mode,
     expected: Option<[u8; 32]>,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
     use crate::nearlink_transport::Mode;
     if mode != Mode::Off && expected.is_some() {
-        let peer = socket.peer_addr()?;
-        return udp_nat_connect_candidates(socket, peer, ms_timeout, mode, expected).await;
+        return udp_nat_connect_candidates(socket, peer, ms_timeout, mode, expected, false).await;
     }
     if mode == Mode::Only {
         bail!("no verified NearLink peer identity for the IPv6 endpoint");
     }
+    socket.connect(peer).await?;
     udp_nat_connect(socket, TransportKind::Ipv6, ms_timeout).await
 }
 
@@ -5628,12 +5523,19 @@ async fn udp_nat_connect_candidates(
     ms_timeout: u64,
     mode: crate::nearlink_transport::Mode,
     expected_key: Option<[u8; 32]>,
+    symmetric_pair: bool,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
     use crate::{common::udp_candidates, nearlink_transport::{mapped_udp, Mode}};
     let mode = if expected_key.is_some() { mode } else { Mode::Off };
-    if let udp_candidates::Transport::Nearlink = udp_candidates::punch(socket.clone(), peer, false, mode).await? {
+    let (socket, selected) = if symmetric_pair {
+        udp_candidates::punch_symmetric(socket, peer, mode).await?
+    } else {
+        let transport = udp_candidates::punch(socket.clone(), peer, false, mode).await?;
+        (socket, transport)
+    };
+    if let udp_candidates::Transport::Nearlink(confirmed) = selected {
         let key = expected_key.ok_or_else(|| anyhow!("missing verified NearLink peer identity"))?;
-        let stream = mapped_udp::connect(socket, key).await?;
+        let stream = mapped_udp::connect(socket, confirmed, key).await?;
         return Ok((stream, None, TransportKind::Nearlink));
     }
     let (kcp, stream) = KcpStream::connect(socket, Duration::from_millis(ms_timeout)).await?;
@@ -5916,3 +5818,4 @@ mod webrtc_race_tests {
         assert!(err.contains("webrtc dead") && err.contains("relay dead"), "{}", err);
     }
 }
+pub(crate) mod connection_failure;

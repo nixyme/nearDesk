@@ -44,6 +44,15 @@ pub fn hash_blocks(path: &Path) -> io::Result<Vec<String>> {
 }
 
 pub(super) fn hash_reader(reader: &mut impl Read, block: &mut [u8]) -> io::Result<Vec<String>> {
+    hash_reader_with(reader, block, hex::encode, || Ok(()))
+}
+
+pub(super) fn hash_reader_with<T>(
+    reader: &mut impl Read,
+    block: &mut [u8],
+    encode: impl Fn([u8; 16]) -> T,
+    checkpoint: impl Fn() -> io::Result<()>,
+) -> io::Result<Vec<T>> {
     assert_eq!(block.len(), BLOCK_SIZE);
     let mut hashes = Vec::new();
     loop {
@@ -54,16 +63,20 @@ pub(super) fn hash_reader(reader: &mut impl Read, block: &mut [u8]) -> io::Resul
         if hashes.len() == super::limits::MAX_BLOCKS {
             return Err(super::limits::block_limit());
         }
-        hashes.push(block_hash(&block[..n]));
+        hashes.push(encode(block_digest(&block[..n])));
         if n < BLOCK_SIZE {
             return Ok(hashes);
         }
+        checkpoint()?;
     }
 }
 
 pub fn block_hash(block: &[u8]) -> String {
-    let digest = Sha256::digest(block);
-    hex::encode(&digest[..16])
+    hex::encode(block_digest(block))
+}
+
+fn block_digest(block: &[u8]) -> [u8; 16] {
+    Sha256::digest(block)[..16].try_into().unwrap()
 }
 
 /// Fixed one-block payload buffer; the supplied index was already allocated by the caller.

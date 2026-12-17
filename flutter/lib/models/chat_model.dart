@@ -18,6 +18,16 @@ import '../common.dart';
 import '../common/widgets/overlay.dart';
 import 'model.dart';
 
+bool isChatSendKey(KeyEvent event, TextEditingValue value) {
+  final keyboard = HardwareKeyboard.instance;
+  return event is KeyDownEvent &&
+      (event.logicalKey == LogicalKeyboardKey.enter ||
+          event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+      !keyboard.isShiftPressed && !keyboard.isControlPressed &&
+      !keyboard.isAltPressed && !keyboard.isMetaPressed &&
+      value.composing.isCollapsed;
+}
+
 class MessageKey {
   final String peerId;
   final int connId;
@@ -75,6 +85,8 @@ class ChatModel with ChangeNotifier {
 
   @override
   void dispose() {
+    _focusTimer?.cancel();
+    inputNode.dispose();
     textController.dispose();
     super.dispose();
   }
@@ -109,22 +121,17 @@ class ChatModel with ChangeNotifier {
 
   late final SessionID sessionId;
   late FocusNode inputNode;
+  Timer? _focusTimer;
 
   ChatModel(this.parent) {
     sessionId = parent.target!.sessionId;
     inputNode = FocusNode(
-      onKey: (_, event) {
-        bool isShiftPressed = event.isKeyPressed(LogicalKeyboardKey.shiftLeft);
-        bool isEnterPressed = event.isKeyPressed(LogicalKeyboardKey.enter);
-
-        // don't send empty messages
-        if (isEnterPressed && isEnterPressed && textController.text.isEmpty) {
-          return KeyEventResult.handled;
-        }
-
-        if (isEnterPressed && !isShiftPressed) {
+      onKeyEvent: (_, event) {
+        if (isChatSendKey(event, textController.value)) {
+          final text = textController.text.trim();
+          if (text.isEmpty) return KeyEventResult.handled;
           final ChatMessage message = ChatMessage(
-            text: textController.text,
+            text: text,
             user: me,
             createdAt: DateTime.now(),
           );
@@ -448,6 +455,7 @@ class ChatModel with ChangeNotifier {
   }
 
   close() {
+    _focusTimer?.cancel();
     hideChatIconOverlay();
     hideChatWindowOverlay();
     notifyListeners();
@@ -458,7 +466,8 @@ class ChatModel with ChangeNotifier {
   }
 
   void requestChatInputFocus() {
-    Timer(Duration(milliseconds: 100), () {
+    _focusTimer?.cancel();
+    _focusTimer = Timer(const Duration(milliseconds: 100), () {
       if (inputNode.hasListeners && inputNode.canRequestFocus) {
         inputNode.requestFocus();
       }

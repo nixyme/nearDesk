@@ -50,7 +50,39 @@ class EventToUI_Texture implements EventToUI {
   bool get field1 => f1;
 }
 
+class ConversationEntry {
+  final String id, dir, kind, text, status;
+  final int ts, size;
+  final List<String> items;
+  const ConversationEntry({required this.id, required this.ts, required this.dir, required this.kind,
+    required this.text, required this.items, required this.size, required this.status});
+}
+
 class RustdeskImpl {
+  Future<List<ConversationEntry>> mainConversationLoad({required String peer, dynamic hint}) async => const [];
+  Future<List<String>> mainConversationPendingIds({required String peer, dynamic hint}) async => const [];
+  Future<String> mainAgentWorkspaceDirectory({dynamic hint}) async => '';
+  Future<String> mainAgentWorkspaceClaim({required String id, required bool syncOnly, dynamic hint}) async => '';
+  Future<void> mainAgentWorkspaceFinish({required String id, required String result, dynamic hint}) async =>
+      throw UnsupportedError('Agent workspace requires the desktop app');
+  Future<String> mainConversationQueueText({required String peer, required String text, required bool markdown, dynamic hint}) async =>
+      throw UnsupportedError('Conversation outbox requires the desktop app');
+  Future<String> mainConversationImageDraft({required bool screenshot, dynamic hint}) async =>
+      throw UnsupportedError('Image drafts require the desktop app');
+  Future<void> mainConversationDiscardImage({required String path, dynamic hint}) async =>
+      throw UnsupportedError('Image drafts require the desktop app');
+  Future<Uint8List> mainConversationThumbnail({required String peer, required String entryId, String? outgoingPath, dynamic hint}) async =>
+      Uint8List(0);
+  Future<bool> mainConversationDeliverLan({required String peer, required String entryId, dynamic hint}) async => false;
+  Future<ConversationEntry> mainConversationAppend({required String peer, required ConversationEntry entry, dynamic hint}) async =>
+      throw UnsupportedError('Conversation history requires the desktop app');
+  Future<bool> mainConversationSetStatus({required String peer, required String entryId, required String status, dynamic hint}) async => false;
+  Future<bool> mainConversationClear({required String peer, dynamic hint}) async => false;
+  Future<void> sessionDeliverChat({required UuidValue sessionId, required String peer, required String entryId, dynamic hint}) async =>
+      throw UnsupportedError('Conversation delivery requires the desktop app');
+  Future<void> sessionSendAgentFile({required UuidValue sessionId, required int jobId, required String operationId, dynamic hint}) async =>
+      throw UnsupportedError('Agent file transfer requires the desktop app');
+  Future<String?> sessionGetCommon({required UuidValue sessionId, required String key, required String param, dynamic hint}) async => null;
   // Desktop-only visibility control; web keeps its existing renderer.
   void sessionSetViewVisible(
       {required UuidValue sessionId, required bool visible, dynamic hint}) {}
@@ -829,11 +861,16 @@ class RustdeskImpl {
     return Future(() => '');
   }
 
-  String mainUpdateStatus({dynamic hint}) => '{"state":"unsupported"}';
+  Future<String> mainUpdateStatus({dynamic hint}) async => '{"state":"unsupported"}';
 
   Future<void> mainUpdateCheckNow({dynamic hint}) async {}
 
-  Future<void> mainUpdateApply({required String digest, dynamic hint}) async {}
+  Future<void> mainUpdateCancel({required String digest, dynamic hint}) async {
+    throw UnsupportedError('Installing updates requires the Windows app');
+  }
+
+  Future<String> mainUpdateApply({required String digest, dynamic hint}) async =>
+      throw UnsupportedError('Host updates are only available on Windows');
 
   Future<void> mainUpdateRollback({required String digest, dynamic hint}) async {}
 
@@ -1292,6 +1329,17 @@ class RustdeskImpl {
     return Future(
         () => js.context.callMethod('setByName', ['send_mouse', msg]));
   }
+
+  Future<void> sessionSendMouseEvent({required UuidValue sessionId,
+      required int mask, required int x, required int y, required bool alt,
+      required bool ctrl, required bool shift, required bool command, dynamic hint}) =>
+      sessionSendMouse(sessionId: sessionId, msg: jsonEncode({
+        'type': const ['', 'down', 'up', 'wheel', 'trackpad', 'move_relative'][mask & 7],
+        'x': '$x', 'y': '$y',
+        'buttons': const {1:'left', 2:'right', 4:'wheel', 8:'back', 16:'forward'}[mask >> 3] ?? '',
+        if (ctrl) 'ctrl':'true', if (alt) 'alt':'true',
+        if (shift) 'shift':'true', if (command) 'command':'true',
+      }));
 
   Future<void> sessionRestartRemoteDevice(
       {required UuidValue sessionId, dynamic hint}) {
@@ -1833,7 +1881,7 @@ class RustdeskImpl {
     throw UnimplementedError("sessionGetConnToken");
   }
 
-  String mainGetPrinterNames({dynamic hint}) {
+  Future<String> mainGetPrinterNames({dynamic hint}) async {
     return '';
   }
 

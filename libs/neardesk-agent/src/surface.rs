@@ -37,7 +37,8 @@ fn area(name: &str) -> &'static str {
     match name {
         "neardesk_catalog" | "neardesk_ssh" | "neardesk_contacts" | "neardesk_host_status" | "fleet_peers" | "fleet_hosts"
         | "fleet_devices" | "fleet_projects" | "fleet_workflows" => "discovery",
-        "neardesk_inbox"
+        "neardesk_network_diagnosis" | "neardesk_sync_status"
+        | "neardesk_inbox"
         | "neardesk_wait"
         | "neardesk_record"
         | "neardesk_attachment"
@@ -51,8 +52,8 @@ fn area(name: &str) -> &'static str {
         | "fleet_list_dir"
         | "fleet_file_stat"
         | "fleet_snapshot" => "perception",
-        "fleet_resources" => "coordination",
-        "neardesk_context"
+        "fleet_resources" | "neardesk_send_message" | "neardesk_post_progress" => "coordination",
+        "neardesk_context" | "neardesk_workspace_operation"
         | "neardesk_mcp_status"
         | "fleet_preflight"
         | "neardesk_operations"

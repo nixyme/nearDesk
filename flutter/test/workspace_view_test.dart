@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'package:flutter_hbb/common/widgets/contact_avatar.dart';
 import 'package:flutter_hbb/desktop/pages/workspace_data.dart';
 import 'package:flutter_hbb/desktop/pages/workspace_file_drop.dart';
@@ -166,6 +167,21 @@ Future<void> size(WidgetTester tester, Size value) async {
 }
 
 void main() {
+  testWidgets('explicit add and IP search reuse the authentication action', (tester) async {
+    await size(tester, const Size(1100, 800));
+    final requests = <String>[];
+    await tester.pumpWidget(app(data: [], connect: requests.add));
+    await tester.tap(find.byTooltip('添加电脑'));
+    expect(requests, ['']);
+    for (final address in ['192.0.2.9', '2001:db8::9', '[::1]']) {
+      await tester.enterText(find.byKey(const ValueKey('host-search')), address);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+    }
+    expect(requests, ['', '192.0.2.9', '2001:db8::9', '::1']);
+    expect(contactConnectionCode('2001:::9'), isNull);
+    expect(contactConnectionCode('256.1.1.1'), isNull);
+  });
   testWidgets('cached self and sync participant stay out of contacts and cannot be added by code',
       (tester) async {
     await size(tester, const Size(1100, 800));
@@ -223,13 +239,15 @@ void main() {
     expect(ready, findsOneWidget);
     expect(cold, findsNothing);
   });
-  testWidgets('avatar SSH opens the clicked computer', (tester) async {
+  testWidgets('contact menu opens SSH for the clicked computer', (tester) async {
     await size(tester, const Size(1100, 800));
     final opened = <String>[];
     await tester.pumpWidget(app(action: (peer, action) {
       if (action == ContactListAction.ssh) opened.add(peer.id);
     }));
-    await tester.tap(find.byKey(ValueKey('ssh-${hosts[1].id}')));
+    await tester.longPress(find.byKey(ValueKey('host-${hosts[1].id}')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SSH 终端'));
     await tester.pumpAndSettle();
     expect(opened, [hosts[1].id]);
   });
@@ -247,7 +265,8 @@ void main() {
     expect(find.byKey(const ValueKey('conversation-composer')), findsOneWidget);
     expect(find.byKey(const ValueKey('conversation-send-file')), findsOneWidget);
     expect(find.byKey(const ValueKey('verify-contact')), findsOneWidget);
-    expect(find.byType(WorkspaceFileDrop), findsNothing);
+    expect(tester.widgetList<WorkspaceFileDrop>(find.byType(WorkspaceFileDrop))
+        .every((drop) => drop.verificationRequired), isTrue);
     await tester.tap(find.byKey(const ValueKey('avatar-1944831557')));
     await tester.pump(const Duration(milliseconds: 50));
     await tester.tap(find.byKey(const ValueKey('avatar-1944831557')));
@@ -268,7 +287,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('可直接聊天 · 高级功能需验证'), findsOneWidget);
     expect(find.byType(ContactConversationView), findsOneWidget);
-    expect(find.byKey(const ValueKey('drop-1187411479')), findsNothing);
+    final target = tester.widget<WorkspaceFileDrop>(
+        find.byKey(const ValueKey('drop-1187411479')));
+    target.onPaths(['example.txt']);
+    expect(sent, ['1187411479:verify']);
+    sent.clear();
     expect(find.byKey(const ValueKey('verify-contact')), findsOneWidget);
     expect(find.byKey(const ValueKey('conversation-send-file')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('conversation-send-file')));
@@ -381,6 +404,41 @@ void main() {
     expect(find.byKey(ValueKey('host-${hosts[0].id}')), findsOneWidget);
     expect(find.byKey(const ValueKey('contact-group-Empty')), findsNothing);
   });
+  for (final brightness in Brightness.values) {
+    testWidgets('contact selection stays distinct from hover (${brightness.name})',
+        (tester) async {
+      await size(tester, const Size(1100, 800));
+      await tester.pumpWidget(app(
+          brightness: brightness, groups: const ContactGroups(grouped: true)));
+      final row = find.byKey(ValueKey('host-${hosts[1].id}'));
+      final avatar = find.byKey(ValueKey('avatar-${hosts[1].id}'));
+      final point = tester.getCenter(avatar);
+      final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(point);
+      await tester.pumpAndSettle();
+      final p = DeskPalette.of(tester.element(row));
+      expect(Material.of(tester.element(row)), paints..rect(color: p.hover));
+
+      await mouse.down(point);
+      await tester.pump();
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(avatar), point);
+      expect(
+          Material.of(tester.element(row)),
+          paints
+            ..rect(color: p.selected)
+            ..rrect(color: p.accent));
+
+      final other = find.byKey(ValueKey('host-${hosts.first.id}'));
+      await mouse.moveTo(tester.getCenter(other));
+      await tester.pumpAndSettle();
+      expect(Material.of(tester.element(row)), paints..rrect(color: p.accent));
+      expect(Material.of(tester.element(other)), paints..rect(color: p.hover));
+    });
+  }
   testWidgets(
       'single click selects; double click opens the host conversation without remote control',
       (tester) async {

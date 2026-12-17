@@ -39,6 +39,7 @@ bool NativeDevice::Init(int64_t luid, ID3D11Device *device, int pool_size) {
     return false;
   count_ = pool_size;
   texture_.resize(count_);
+  render_targets_.resize(count_);
   std::fill(texture_.begin(), texture_.end(), nullptr);
   return true;
 }
@@ -132,7 +133,7 @@ bool NativeDevice::InitVideoDevice() {
 bool NativeDevice::Nv12ToBgra(int width, int height,
                               ID3D11Texture2D *nv12Texture,
                               ID3D11Texture2D *bgraTexture,
-                              int nv12ArrayIndex) {
+                              int nv12ArrayIndex, unsigned matrix, bool full_range) {
   if (width != last_nv12_to_bgra_width_ ||
       height != last_nv12_to_bgra_height_) {
     if (!nv12_to_bgra_set_srv(nv12Texture, width, height))
@@ -148,6 +149,8 @@ bool NativeDevice::Nv12ToBgra(int width, int height,
   }
   last_nv12_to_bgra_width_ = width;
   last_nv12_to_bgra_height_ = height;
+  if (!set_yuv_conversion(matrix, full_range))
+    return false;
   if (!nv12_to_bgra_set_rtv(bgraTexture, width, height))
     return false;
 
@@ -210,18 +213,15 @@ bool NativeDevice::nv12_to_bgra_set_srv(ID3D11Texture2D *nv12Texture, int width,
 
 bool NativeDevice::nv12_to_bgra_set_rtv(ID3D11Texture2D *bgraTexture, int width,
                                         int height) {
-  RTV_.Reset();
-
-  D3D11_RENDER_TARGET_VIEW_DESC rtDesc;
-  rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  rtDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-  rtDesc.Texture2D.MipSlice = 0;
-  HRB(device_->CreateRenderTargetView(bgraTexture, &rtDesc,
-                                      RTV_.ReleaseAndGetAddressOf()));
-
-  const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // clear as black
-  context_->ClearRenderTargetView(RTV_.Get(), clearColor);
-  context_->OMSetRenderTargets(1, RTV_.GetAddressOf(), NULL);
+  ComPtr<ID3D11RenderTargetView> external;
+  auto &target = bgraTexture == GetCurrentTexture() ? render_targets_[index_] : external;
+  if (!target) {
+    D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    HRB(device_->CreateRenderTargetView(bgraTexture, &desc, target.GetAddressOf()));
+  }
+  context_->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
 
   return true;
 }
@@ -255,12 +255,12 @@ bool NativeDevice::nv12_to_bgra_set_shader() {
   pixelShader_.Reset();
 
 // https://gist.github.com/RomiTT/9c05d36fe339b899793a3252297a5624
-#include "pixel_shader_601.h"
+#include "../../../nv/nv_yuv_ps.h"
 #include "vertex_shader.h"
   device_->CreateVertexShader(g_VS, ARRAYSIZE(g_VS), nullptr,
                               vertexShader_.ReleaseAndGetAddressOf());
-  device_->CreatePixelShader(g_PS, ARRAYSIZE(g_PS), nullptr,
-                             pixelShader_.ReleaseAndGetAddressOf());
+  HRB(device_->CreatePixelShader(nv_yuv_ps, sizeof(nv_yuv_ps), nullptr,
+                                 pixelShader_.ReleaseAndGetAddressOf()));
 
   // set InputLayout
   constexpr std::array<D3D11_INPUT_ELEMENT_DESC, 2> Layout = {{
@@ -277,6 +277,30 @@ bool NativeDevice::nv12_to_bgra_set_shader() {
   context_->VSSetShader(vertexShader_.Get(), NULL, 0);
   context_->PSSetShader(pixelShader_.Get(), NULL, 0);
 
+  return true;
+}
+
+bool NativeDevice::set_yuv_conversion(unsigned matrix, bool full_range) {
+  if (!yuv_constants_ || yuv_matrix_ != matrix || yuv_full_range_ != full_range) {
+    const float kr = matrix == 1 ? .2126f : matrix == 9 ? .2627f : .299f;
+    const float kb = matrix == 1 ? .0722f : matrix == 9 ? .0593f : .114f;
+    const float kg = 1.f - kr - kb;
+    const float values[] = {
+        full_range ? 0.f : 16.f / 255.f, full_range ? 1.f : 255.f / 219.f,
+        full_range ? 1.f : 255.f / 224.f, 0.f,
+        2.f * (1.f - kr), -2.f * kb * (1.f - kb) / kg,
+        -2.f * kr * (1.f - kr) / kg, 2.f * (1.f - kb)};
+    D3D11_BUFFER_DESC desc = {};
+    desc.ByteWidth = sizeof(values);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA data = {};
+    data.pSysMem = values;
+    HRB(device_->CreateBuffer(&desc, &data, yuv_constants_.ReleaseAndGetAddressOf()));
+    yuv_matrix_ = matrix;
+    yuv_full_range_ = full_range;
+  }
+  context_->PSSetConstantBuffers(0, 1, yuv_constants_.GetAddressOf());
   return true;
 }
 
@@ -344,6 +368,7 @@ bool NativeDevice::EnsureTexture(int width, int height) {
   desc.CPUAccessFlags = 0;
 
   for (int i = 0; i < texture_.size(); i++) {
+    render_targets_[i].Reset();
     HRB(device_->CreateTexture2D(&desc, nullptr,
                                  texture_[i].ReleaseAndGetAddressOf()));
   }
@@ -352,6 +377,7 @@ bool NativeDevice::EnsureTexture(int width, int height) {
 }
 
 bool NativeDevice::SetTexture(ID3D11Texture2D *texture) {
+  render_targets_[index_].Reset();
   texture_[index_].Reset();
   texture_[index_] = texture;
   return true;

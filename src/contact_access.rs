@@ -69,6 +69,102 @@ impl Rule {
     }
 }
 type Rules = BTreeMap<String, Rule>;
+
+pub(super) fn allow_lan_chat(peer: &str, device_key: &[u8]) -> Result<(), String> {
+    lan_chat_policy(&read_rules()?, peer, device_key)
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn allow_agent_contact(peer: &str, device_key: &[u8], capability: Option<&str>) -> Result<(), String> {
+    let request = agent_check_request(peer, &hex::encode(device_key), capability);
+    agent_check_reply(crate::ipc::get_config(&request))
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn agent_check_request(peer: &str, key: &str, capability: Option<&str>) -> String {
+    let payload = serde_json::json!({"op":"agent_check","peer":peer,"verified_key":key,"capability":capability});
+    format!("{PREFIX}{payload}")
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn agent_check_reply(reply: hbb_common::ResultType<Option<String>>) -> Result<(), String> {
+    let raw = reply.map_err(|e| format!("permission_unavailable: 无法连接本机权限服务：{e}"))?
+        .ok_or("permission_unavailable: 本机权限服务未应答")?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| "permission_unavailable: 本机权限服务应答无效")?;
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    if value["allowed"] != true {
+        return Err("permission_denied: 本机权限服务未授权".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) async fn allow_agent_chat_delivery(peer: &str, key: &str) -> Result<(), String> {
+    let id = peer.to_owned();
+    let current = hbb_common::tokio::task::spawn_blocking(move || crate::conversation::contacts::verified_chat_key(&id))
+        .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    if current.map(hex::encode).as_deref() != Some(key) {
+        return Err("identity_mismatch: 联系人设备身份已改变".into());
+    }
+    let request = agent_check_request(peer, key, None);
+    agent_check_reply(crate::ipc::get_config_async(&request, 1000).await)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(crate) fn allow_agent_contact(peer: &str, device_key: &[u8], capability: Option<&str>) -> Result<(), String> {
+    agent_check(&parse(&read_rules()?)?, peer, &hex::encode(device_key), capability)
+}
+
+fn agent_check(rules: &Rules, peer: &str, key: &str, capability: Option<&str>) -> Result<(), String> {
+    if key.len() != sign::PUBLICKEYBYTES * 2 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(capability, None | Some("file" | "tunnel")) {
+        return Err("permission_denied: 无效的设备身份或操作".into());
+    }
+    if rules.is_empty() { return Ok(()); }
+    if rules.get(peer).is_some_and(|rule| rule.key != key) {
+        return Err("identity_mismatch: 联系人设备身份已改变".into());
+    }
+    let mut matches = rules.values().filter(|rule| rule.key == key).peekable();
+    if matches.peek().is_none() || matches.any(|rule| !rule.allowed ||
+        capability.is_some_and(|name| rule.permissions.get(name) != Some(&true))) {
+        return Err("permission_denied: 联系人当前权限不允许此操作".into());
+    }
+    Ok(())
+}
+
+fn contact_for_system_info<'a>(rules: &'a Rules, key: &str) -> Option<&'a str> {
+    let mut matches = rules.iter().filter(|(_, r)| r.key == key);
+    let (peer, rule) = matches.next()?;
+    (matches.next().is_none() && rule.allowed && rule.permissions.get("tunnel") == Some(&true))
+        .then_some(peer.as_str())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn permits_contact_system_info(key: [u8; 32]) -> bool {
+    let encoded = hex::encode(key);
+    let request = serde_json::json!({"op":"contact_info","verified_key":encoded});
+    let Ok(Some(reply)) = crate::ipc::get_config(&format!("{PREFIX}{request}")) else { return false; };
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(&reply) else { return false; };
+    reply["peer"].as_str().is_some_and(|peer| crate::common::is_valid_untrusted_peer_id(peer)
+        && crate::conversation::contacts::verified_chat_key(peer).ok().flatten().as_deref() == Some(key.as_slice()))
+}
+
+fn lan_chat_policy(raw: &str, peer: &str, device_key: &[u8]) -> Result<(), String> {
+    if raw.is_empty() { return Ok(()); }
+    let rules = parse(raw)?;
+    if rules.is_empty() { return Ok(()); }
+    let key = hex::encode(device_key);
+    if rules.get(peer).is_some_and(|r| r.key != key)
+        || !rules.values().any(|r| r.key == key && r.allowed)
+    {
+        return Err("联系人身份或访问权限不允许接收此消息".into());
+    }
+    Ok(())
+}
+
 fn parse(raw: &str) -> Result<Rules, String> {
     if raw.is_empty() {
         return Ok(BTreeMap::new());
@@ -288,6 +384,12 @@ pub fn service_request(name: &str) -> Option<String> {
         }
         let request: serde_json::Value =
             serde_json::from_str(payload).map_err(|_| "权限请求无效")?;
+        if request["op"] == "contact_info" {
+            let rules = parse(&read_rules()?)?;
+            let peer = request["verified_key"].as_str().and_then(|key| contact_for_system_info(&rules, key))
+                .ok_or("permission_denied: 此联系人未获授权查看设备信息")?;
+            return Ok(serde_json::json!({"peer":peer}));
+        }
         let peer = request["peer"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512)
@@ -297,7 +399,15 @@ pub fn service_request(name: &str) -> Option<String> {
         let mut raw = read_rules()?;
         let mut rules = parse(&raw)?;
         let key = request["verified_key"].as_str().unwrap_or("");
-        if op == "save" || op == "reset" {
+        if op == "agent_check" {
+            let capability = match &request["capability"] {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(value) => Some(value.as_str()),
+                _ => return Err("permission_denied: 无效的操作".into()),
+            };
+            agent_check(&rules, peer, key, capability)?;
+            return Ok(serde_json::json!({"allowed":true}));
+        } else if op == "save" || op == "reset" {
             if config::is_disable_settings() {
                 return Err("管理员已禁用设置修改".into());
             }
@@ -400,6 +510,64 @@ mod tests {
         };
         (lr, hash, sk, rule)
     }
+    #[test]
+    fn chat_obeys_named_rules_and_restrictions_follow_the_device_key() {
+        let (lr, _, _, mut rule) = fixture();
+        let other = sign::gen_keypair().0;
+        let rules = |rule| serde_json::to_string(&BTreeMap::from([("peer", rule)])).unwrap();
+        let raw = rules(rule.clone());
+        assert!(lan_chat_policy(&raw, "peer", &lr.contact_key).is_ok());
+        assert!(lan_chat_policy(&raw, "peer", &other.0).is_err());
+        assert!(lan_chat_policy(&raw, "other", &other.0).is_err());
+        rule.allowed = false;
+        assert!(lan_chat_policy(&rules(rule), "renamed", &lr.contact_key).is_err());
+    }
+
+    #[test]
+    fn queued_agent_messages_and_files_obey_the_latest_service_rules() {
+        let (_, _, _, rule) = fixture();
+        let key = rule.key.clone();
+        let mut rules = Rules::new();
+        assert!(agent_check(&rules, "peer", &key, None).is_ok());
+        assert!(agent_check(&rules, "peer", "", None).is_err());
+        assert!(agent_check(&rules, "peer", &key, Some("terminal")).is_err());
+        rules.insert("peer".into(), rule);
+        assert!(agent_check(&rules, "renamed", &key, Some("file")).is_ok());
+        rules.get_mut("peer").unwrap().permissions.insert("file".into(), false);
+        assert!(agent_check(&rules, "renamed", &key, Some("file")).is_err());
+        assert!(agent_check(&rules, "renamed", &key, None).is_ok());
+        assert!(agent_check(&rules, "peer", &hex::encode(sign::gen_keypair().0.0), None).is_err());
+        rules.get_mut("peer").unwrap().allowed = false;
+        assert!(agent_check(&rules, "renamed", &key, None).is_err());
+    }
+
+    #[test]
+    fn contact_system_info_requires_an_explicit_allowed_ai_channel_for_the_verified_key() {
+        let (_, _, _, rule) = fixture();
+        let key = rule.key.clone();
+        let mut rules = Rules::new();
+        assert!(contact_for_system_info(&rules, &key).is_none());
+        rules.insert("peer".into(), rule.clone());
+        assert_eq!(contact_for_system_info(&rules, &key), Some("peer"));
+        rules.insert("renamed".into(), rule);
+        assert!(contact_for_system_info(&rules, &key).is_none());
+        rules.remove("renamed");
+        rules.get_mut("peer").unwrap().permissions.insert("tunnel".into(), false);
+        assert!(contact_for_system_info(&rules, &key).is_none());
+        assert!(agent_check(&rules, "peer", &key, Some("tunnel")).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn agent_requires_a_positive_permission_service_response() {
+        for raw in [None, Some(""), Some("{}"), Some(r#"{"error":"revoked","allowed":true}"#),
+            Some(r#"{"rule":null,"managed":false}"#), Some(r#"{"allowed":"true"}"#)] {
+            assert!(agent_check_reply(Ok(raw.map(String::from))).is_err());
+        }
+        assert!(agent_check_reply(Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into())).is_err());
+        assert!(agent_check_reply(Ok(Some(r#"{"allowed":true}"#.into()))).is_ok());
+    }
+
     #[test]
     fn workspace_identity_comes_from_the_file_login_proof() {
         let (mut lr, hash, sk, rule) = fixture();

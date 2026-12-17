@@ -223,11 +223,13 @@ public:
     return true;
   }
 
-  int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+  int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms,
+             bool force_idr = false) {
 
     if (!convert(texture))
       return -1;
 
+    frame_->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     return do_encode(callback, obj, ms);
   }
 
@@ -256,8 +258,17 @@ public:
   }
 
   int set_framerate(int framerate) {
-    c_->time_base = av_make_q(1, framerate);
-    c_->framerate = av_inv_q(c_->time_base);
+    if (framerate <= 0)
+      return -1;
+    if (framerate == framerate_)
+      return 0;
+    // Of the bundled FFmpeg backends, only QSV rereads framerate on a live
+    // encoder. The caller scales bitrate only when the rate hint succeeds.
+    if (encoder_->driver_ != EncoderDriver::QSV)
+      return -1;
+    // Input and callback PTS use milliseconds throughout the session.
+    c_->framerate = av_make_q(framerate, 1);
+    framerate_ = framerate;
     return 0;
   }
 
@@ -465,6 +476,15 @@ int ffmpeg_vram_encode(FFmpegVRamEncoder *encoder, void *texture,
   return -1;
 }
 
+int ffmpeg_vram_encode_idr(FFmpegVRamEncoder *encoder, void *texture,
+                           EncodeCallback callback, void *obj, int64_t ms) {
+  try {
+    return encoder->encode(texture, callback, obj, ms, true);
+  } catch (...) {
+    return -1;
+  }
+}
+
 void ffmpeg_vram_destroy_encoder(FFmpegVRamEncoder *encoder) {
   try {
     if (!encoder)
@@ -488,7 +508,7 @@ int ffmpeg_vram_set_bitrate(FFmpegVRamEncoder *encoder, int kbs) {
 
 int ffmpeg_vram_set_framerate(FFmpegVRamEncoder *encoder, int32_t framerate) {
   try {
-    return encoder->set_bitrate(framerate);
+    return encoder->set_framerate(framerate);
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("ffmpeg_vram_set_framerate failed, ") + std::string(e.what()));
   }

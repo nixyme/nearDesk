@@ -29,6 +29,7 @@ import '../../common/desk_tokens.dart';
 import '../../common/app_branding.dart';
 import '../widgets/tabbar_widget.dart' show DesktopTabController;
 import 'workspace_preferences.dart';
+import 'privacy_settings.dart';
 import 'workspace_local_access.dart';
 import 'workspace_files_panel.dart';
 import 'local_ssh_profiles.dart';
@@ -64,12 +65,14 @@ enum SettingsTabKey {
   display,
   account,
   printer,
+  privacy,
   about,
 }
 
 class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
-  static final List<SettingsTabKey> tabKeys = [
+  static bool _advanced = false;
+  static final List<SettingsTabKey> _available = [
     if (!isWeb && !bind.isOutgoingOnly() && !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y') SettingsTabKey.localAccess,
     if (!isWeb && !bind.isDisableSettings() &&
@@ -81,17 +84,20 @@ class DesktopSettingPage extends StatefulWidget {
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       SettingsTabKey.safety,
-    if (!bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
-      SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (!bind.isDisableAccount()) SettingsTabKey.account,
     if (isWindows &&
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
       SettingsTabKey.printer,
     SettingsTabKey.about,
+    if (!isWeb && !bind.isDisableSettings()) SettingsTabKey.privacy,
+    if (!bind.isDisableSettings() &&
+        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y') SettingsTabKey.network,
+    if (!bind.isDisableAccount()) SettingsTabKey.account,
   ];
+  static final _ordinary = _available.where((t) =>
+      t != SettingsTabKey.network && t != SettingsTabKey.account).toList(growable: false);
+  static List<SettingsTabKey> get tabKeys => _advanced ? _available : _ordinary;
 
   DesktopSettingPage({Key? key, required this.initialTabkey}) : super(key: key);
 
@@ -185,6 +191,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   @override
   void dispose() {
     _videoConnTimer?.cancel();
+    DesktopSettingPage._advanced = false;
     WidgetsBinding.instance.removeObserver(this);
     Get.delete<PageController>(tag: _kSettingPageControllerTag);
     Get.delete<Rx<SettingsTabKey>>(tag: _kSettingPageTabKeyTag);
@@ -197,6 +204,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final List<_TabInfo> settingTabs = <_TabInfo>[];
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.privacy:
+          settingTabs.add(_TabInfo(tab, '隐私与我的数据', Icons.privacy_tip_outlined, Icons.privacy_tip));
+          break;
         case SettingsTabKey.localAccess:
           settingTabs.add(_TabInfo(tab, '本机访问', Icons.laptop_outlined, Icons.laptop));
           break;
@@ -240,6 +250,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final children = List<Widget>.empty(growable: true);
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.privacy:
+          children.add(PrivacySettings(advanced: _advancedSwitch()));
+          break;
         case SettingsTabKey.localAccess:
           children.add(const _LocalAccessSettings());
           break;
@@ -247,16 +260,16 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           children.add(const FileReceiveSettings(embedded: true));
           break;
         case SettingsTabKey.general:
-          children.add(const _General());
+          children.add(_General(advanced: DesktopSettingPage._advanced, advancedSwitch: _advancedSwitch()));
           break;
         case SettingsTabKey.safety:
-          children.add(const _Safety());
+          children.add(_Safety(advanced: DesktopSettingPage._advanced));
           break;
         case SettingsTabKey.network:
           children.add(const _Network());
           break;
         case SettingsTabKey.display:
-          children.add(const _Display());
+          children.add(_Display(advanced: DesktopSettingPage._advanced));
           break;
         case SettingsTabKey.account:
           children.add(const _Account());
@@ -265,12 +278,16 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           children.add(const _Printer());
           break;
         case SettingsTabKey.about:
-          children.add(const _About());
+          children.add(const DesktopAboutSettings());
           break;
       }
     }
     return children;
   }
+
+  Widget _advancedSwitch() => SwitchListTile(
+    title: const Text('显示专业设置'), value: DesktopSettingPage._advanced,
+    onChanged: (value) => setState(() => DesktopSettingPage._advanced = value));
 
   Widget _buildBlock({required Widget child}) {
     // check both mouseMoveTime and videoConnCount
@@ -309,6 +326,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
       SettingsTabKey.account: '管理当前账号与登录状态。',
       SettingsTabKey.printer: '管理远程打印与本机打印任务。',
       SettingsTabKey.about: '查看 $nearDeskDisplayName 版本、更新与许可信息。',
+      SettingsTabKey.privacy: '查看、导出或清除本机连接与诊断记录。',
     };
     return WorkspacePreferencesTheme(child: _buildBlock(child: Obx(() =>
       WorkspaceSettingsView(
@@ -342,36 +360,148 @@ class _LocalAccessSettings extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final model = gFFI.serverModel, recent = gFFI.recentPeersModel;
-    return ListView(padding: const EdgeInsets.all(24), children: [
-      AnimatedBuilder(animation: model, builder: (_, __) => WorkspaceLocalAccessView(
-        id: model.serverId, password: model.serverPasswd, acceptsConnections: true,
-        oneTimePassword: model.approveMode != 'click' && model.verificationMethod != kUsePermanentPassword,
-        refreshPassword: () async { await bind.mainUpdateTemporaryPassword(); },
-        notices: const SizedBox.shrink(), status: const SizedBox.shrink(),
-        onSecurity: () => DesktopSettingPage.switch2page(SettingsTabKey.safety))),
-      AnimatedBuilder(animation: recent, builder: (_, __) => ExpansionTile(
-        tilePadding: EdgeInsets.zero, title: const Text('允许谁访问本机'),
+    final p = DeskPalette.of(context);
+    return ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+      WorkspaceSettingsCard(
+        title: '连接凭证',
         children: [
-          if (recent.peers.isEmpty) const ListTile(title: Text('暂无已知电脑')),
-          for (final peer in recent.peers) ListTile(
-              title: Text(peer.displayName), subtitle: Text(peer.id),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => showContactAccessDialog(context, WorkspaceHost(
-                  id: peer.id, name: peer.displayName, platform: peer.platform))),
-        ])),
-      if (isWindows) ...[const SizedBox(height: 20), const LocalSshProfiles()],
+          AnimatedBuilder(
+              animation: model,
+              builder: (_, __) => WorkspaceLocalAccessView(
+                  id: model.serverId,
+                  password: model.serverPasswd,
+                  acceptsConnections: true,
+                  oneTimePassword: model.approveMode != 'click' &&
+                      model.verificationMethod != kUsePermanentPassword,
+                  embedded: true,
+                  refreshPassword: () async {
+                    await bind.mainUpdateTemporaryPassword();
+                  },
+                  notices: const SizedBox.shrink(),
+                  status: const SizedBox.shrink(),
+                  onSecurity: () =>
+                      DesktopSettingPage.switch2page(SettingsTabKey.safety))),
+        ],
+      ),
+      AnimatedBuilder(
+        animation: recent,
+        builder: (context, _) {
+          final peers = recent.peers;
+          return Align(
+            alignment: Alignment.topLeft,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 840),
+              margin: const EdgeInsets.fromLTRB(24, 10, 24, 4),
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border.all(color: p.border),
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: p.cardShadow,
+              ),
+              child: Theme(
+                data: Theme.of(context)
+                    .copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  dense: true,
+                  tilePadding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 2),
+                  childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                  shape: const Border(),
+                  collapsedShape: const Border(),
+                  title: Row(children: [
+                    Text('允许谁访问本机',
+                        style: TextStyle(
+                            color: p.text,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600)),
+                    const SizedBox(width: 10),
+                    DeskStatusBadge(
+                        label: '${peers.length} 台已知电脑',
+                        color: p.muted,
+                        backgroundColor: p.inset),
+                  ]),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text('展开按设备单独配置桌面、文件或终端访问权限',
+                        style: TextStyle(color: p.muted, fontSize: 12)),
+                  ),
+                  children: [
+                    Divider(height: 1, color: p.border),
+                    const SizedBox(height: 8),
+                    if (peers.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text('暂无已知电脑',
+                              style: TextStyle(color: p.muted, fontSize: 12.5)),
+                        ),
+                      ),
+                    for (var i = 0; i < peers.length; i++) ...[
+                      if (i > 0)
+                        Divider(
+                            height: 1, color: p.border.withOpacity(0.65)),
+                      ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          leading:
+                              const DeskIconTile(Icons.computer_outlined, size: 32),
+                          title: Text(peers[i].displayName,
+                              style: TextStyle(
+                                  color: p.text,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600)),
+                          subtitle: Text(peers[i].id,
+                              style: DeskTokens.mono
+                                  .copyWith(color: p.muted, fontSize: 11.5)),
+                          trailing: Icon(Icons.chevron_right,
+                              size: 18, color: p.muted),
+                          onTap: () => showContactAccessDialog(
+                              context,
+                              WorkspaceHost(
+                                  id: peers[i].id,
+                                  name: peers[i].displayName,
+                                  platform: peers[i].platform))),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+      if (isWindows)
+        const WorkspaceSettingsCard(
+          title: '远程终端',
+          children: [LocalSshProfiles(showTitle: false)],
+        ),
     ]);
   }
 }
 
 class _General extends StatefulWidget {
-  const _General({Key? key}) : super(key: key);
+  final bool advanced;
+  final Widget advancedSwitch;
+  const _General({required this.advanced, required this.advancedSwitch});
 
   @override
   State<_General> createState() => _GeneralState();
 }
 
 class _GeneralState extends State<_General> {
+  final scrollController = ScrollController();
+  late final _savedRelayDelay = bind.mainGetLocalOption(key: kOptionRelayFallbackDelay).obs;
+  late final _typedRelayDelay = _savedRelayDelay.value.obs;
+  TextEditingController? _relayDelayController;
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    _relayDelayController?.dispose();
+    super.dispose();
+  }
+
   final RxBool serviceStop =
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
@@ -379,7 +509,6 @@ class _GeneralState extends State<_General> {
 
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
     return ListView(
       controller: scrollController,
       children: [
@@ -387,11 +516,45 @@ class _GeneralState extends State<_General> {
         if (!isWeb) const McpRegistrationCard(),
         theme(),
         _Card(title: 'Language', children: [language()]),
-        if (!isWeb) hwcodec(),
+        if (widget.advanced && !isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
         if (!isWeb) WaylandCard(),
-        other()
+        other(),
+        Builder(builder: (context) {
+          final p = DeskPalette.of(context);
+          return Align(
+            alignment: Alignment.topLeft,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 840),
+              margin: const EdgeInsets.fromLTRB(24, 10, 24, 4),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: p.border),
+                boxShadow: p.subtleShadow,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Theme(
+                data: Theme.of(context)
+                    .copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  shape: const Border(),
+                  collapsedShape: const Border(),
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 20),
+                  childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                  leading: Icon(Icons.tune_rounded, size: 19, color: p.muted),
+                  title: Text('高级 / 专业模式',
+                      style: TextStyle(
+                          color: p.text,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600)),
+                  children: [widget.advancedSwitch],
+                ),
+              ),
+            ),
+          );
+        }),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -454,8 +617,7 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final componentUpdates = isWindows &&
-        jsonDecode(bind.mainUpdateStatus())['state'] != 'unsupported';
+    final componentUpdates = isWindows && appName.toLowerCase().startsWith('neardesk');
     final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
@@ -473,7 +635,7 @@ class _GeneralState extends State<_General> {
             reloadAllWindows();
           },
         ),
-      if (!isWeb && !outgoingOnly)
+      if (widget.advanced && !isWeb && !outgoingOnly)
         _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
       if (!isWeb) wallpaper(),
       if (!isWeb && !incomingOnly) ...[
@@ -483,7 +645,7 @@ class _GeneralState extends State<_General> {
           kOptionOpenNewConnInTabs,
           isServer: false,
         ),
-        Tooltip(
+        if (widget.advanced) Tooltip(
           message: translate('port-forward-mux-tip'),
           child: _OptionCheckBox(
             context,
@@ -493,7 +655,7 @@ class _GeneralState extends State<_General> {
           ),
         ),
         // though this is related to GUI, but opengl problem affects all users, so put in config rather than local
-        if (isLinux)
+        if (widget.advanced && isLinux)
           Tooltip(
             message: translate('software_render_tip'),
             child: _OptionCheckBox(
@@ -502,7 +664,7 @@ class _GeneralState extends State<_General> {
               kOptionAllowAlwaysSoftwareRender,
             ),
           ),
-        if (!isWeb)
+        if (widget.advanced && !isWeb)
           Tooltip(
             message: translate('texture_render_tip'),
             child: _OptionCheckBox(
@@ -514,7 +676,7 @@ class _GeneralState extends State<_General> {
                   await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
             ),
           ),
-        if (isWindows)
+        if (widget.advanced && isWindows)
           Tooltip(
             message: translate('d3d_render_tip'),
             child: _OptionCheckBox(
@@ -539,13 +701,13 @@ class _GeneralState extends State<_General> {
           kOptionAllowAutoUpdate,
           isServer: true,
         ),
-      if (isWindows && !outgoingOnly)
+      if (widget.advanced && isWindows && !outgoingOnly)
         _OptionCheckBox(
           context,
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
-      if (!isWeb && !incomingOnly) ...[
+      if (widget.advanced && !isWeb && !incomingOnly) ...[
         _OptionCheckBox(
           context,
           'Enable TCP hole punching',
@@ -565,7 +727,7 @@ class _GeneralState extends State<_General> {
           isServer: false,
         ),
       ],
-      if (!incomingOnly) ...webrtcOptions(context),
+      if (widget.advanced && !incomingOnly) ...webrtcOptions(context),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -588,7 +750,7 @@ class _GeneralState extends State<_General> {
       ));
     }
 
-    if (!bind.isDisableAccount()) {
+    if (widget.advanced && !bind.isDisableAccount()) {
       children.add(_OptionCheckBox(
         context,
         'note-at-conn-end-tip',
@@ -861,14 +1023,9 @@ class _GeneralState extends State<_General> {
   // follows the checkbox as an indented sub-option and is hidden outright when
   // the box is clear — the shape `directIp` uses for its port.
   List<Widget> webrtcOptions(BuildContext context) {
-    final stored = bind.mainGetLocalOption(key: kOptionRelayFallbackDelay);
-    final controller = TextEditingController(text: stored);
-    // What the field holds against what is saved. Apply is offered only while
-    // the two differ, so an untouched field shows no button at all, and neither
-    // does one typed back to its saved value or cleared when nothing was saved
-    // — the state an "edited" flag alone would still call dirty.
-    final typed = RxString(stored);
-    final saved = RxString(stored);
+    final saved = _savedRelayDelay;
+    final typed = _typedRelayDelay;
+    final controller = _relayDelayController ??= TextEditingController(text: saved.value);
     return [
       _OptionCheckBox(
         context,
@@ -943,13 +1100,27 @@ enum _AccessMode {
 }
 
 class _Safety extends StatefulWidget {
-  const _Safety({Key? key}) : super(key: key);
+  final bool advanced;
+  const _Safety({Key? key, required this.advanced}) : super(key: key);
 
   @override
   State<_Safety> createState() => _SafetyState();
 }
 
 class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
+  TextEditingController? _directPort;
+  final _directPortEdited = false.obs;
+  TextEditingController? _disconnectTimeout;
+  final _disconnectTimeoutEdited = false.obs;
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    _directPort?.dispose();
+    _disconnectTimeout?.dispose();
+    super.dispose();
+  }
+
   @override
   bool get wantKeepAlive => true;
   bool locked = bind.mainIsInstalled();
@@ -1366,7 +1537,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       shareRdp(context, enabled),
       _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
           reverse: true, enabled: enabled),
-      ...directIp(context),
+      if (widget.advanced) ...directIp(context),
       whitelist(),
       idWhitelist(),
       ...autoDisconnect(context),
@@ -1409,9 +1580,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> directIp(BuildContext context) {
-    TextEditingController controller = TextEditingController();
-    update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
+    final controller = _directPort ??= TextEditingController(text: bind.mainGetOptionSync(key: kOptionDirectAccessPort));
+    final applyEnabled = _directPortEdited;
+    void update(bool enabled) {
+      controller.text = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+      applyEnabled.value = false;
+      setState(() {});
+    }
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
           update: update, enabled: !locked),
@@ -1421,8 +1596,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
           bool enabled = option2bool(kOptionDirectServer,
               bind.mainGetOptionSync(key: kOptionDirectServer));
           if (!enabled) applyEnabled.value = false;
-          controller.text =
-              bind.mainGetOptionSync(key: kOptionDirectAccessPort);
           final isOptFixed = isOptionFixed(kOptionDirectAccessPort);
           return Offstage(
             offstage: !enabled,
@@ -1573,9 +1746,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> autoDisconnect(BuildContext context) {
-    TextEditingController controller = TextEditingController();
-    update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
+    final controller = _disconnectTimeout ??= TextEditingController(text: bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout));
+    final applyEnabled = _disconnectTimeoutEdited;
+    void update(bool enabled) {
+      controller.text = bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
+      applyEnabled.value = false;
+      setState(() {});
+    }
     return [
       _OptionCheckBox(
           context, 'auto_disconnect_option_tip', kOptionAllowAutoDisconnect,
@@ -1584,8 +1761,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         bool enabled = option2bool(kOptionAllowAutoDisconnect,
             bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
         if (!enabled) applyEnabled.value = false;
-        controller.text =
-            bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
         final isOptFixed = isOptionFixed(kOptionAutoDisconnectTimeout);
         return Offstage(
           offstage: !enabled,
@@ -1675,6 +1850,15 @@ class _Network extends StatefulWidget {
 }
 
 class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
+
+  @override
+  void dispose() {
+    _address.dispose();
+    _publicKey.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   bool get wantKeepAlive => true;
   bool locked = !isWeb && bind.mainIsInstalled();
@@ -1698,192 +1882,73 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
+  late final _address = TextEditingController(text: bind.mainGetOptionSync(key: 'custom-rendezvous-server'));
+  late final _publicKey = TextEditingController(text: bind.mainGetOptionSync(key: 'key'));
+  String? _message;
+  bool _saving = false;
+
+  Future<void> _save() async {
+    setState(() { _saving = true; _message = null; });
+    try {
+      final address = _address.text.trim();
+      if (address.isNotEmpty && !isOptionFixed('custom-rendezvous-server')) {
+        final error = await bind.mainTestIfValidServer(server: address, testWithProxy: true);
+        if (error.isNotEmpty) throw FormatException(translate(error));
+      }
+      if (!isOptionFixed('key')) await bind.mainSetOption(key: 'key', value: _publicKey.text.trim());
+      if (!isOptionFixed('custom-rendezvous-server')) {
+        await bind.mainSetOption(key: 'custom-rendezvous-server', value: address);
+      }
+      _message = '设置已保存';
+    } catch (e) {
+      _message = '保存失败，$e';
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   Widget network(BuildContext context) {
-    final hideServer =
-        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
-    final hideProxy =
-        isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
-    final hideWebSocket = isWeb ||
-        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
-
-    if (hideServer && hideProxy && hideWebSocket) {
-      return Offstage();
-    }
-
-    // Helper function to create network setting ListTiles
-    Widget listTile({
-      required IconData icon,
-      required String title,
-      VoidCallback? onTap,
-      Widget? trailing,
-      bool showTooltip = false,
-      String tooltipMessage = '',
-    }) {
-      final titleWidget = showTooltip
-          ? Row(
-              children: [
-                Tooltip(
-                  waitDuration: Duration(milliseconds: 1000),
-                  message: translate(tooltipMessage),
-                  child: Row(
-                    children: [
-                      Text(
-                        translate(title),
-                        style: TextStyle(fontSize: _kContentFontSize),
-                      ),
-                      SizedBox(width: 5),
-                      Icon(
-                        Icons.help_outline,
-                        size: 14,
-                        color: Theme.of(context)
-                            .textTheme
-                            .titleLarge
-                            ?.color
-                            ?.withOpacity(0.7),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            )
-          : Text(
-              translate(title),
-              style: TextStyle(fontSize: _kContentFontSize),
-            );
-
-      return ListTile(
-        leading: Icon(icon, color: DeskPalette.of(context).accent),
-        title: titleWidget,
-        enabled: !locked,
-        onTap: onTap,
-        trailing: trailing,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
-        contentPadding: EdgeInsets.symmetric(horizontal: 16),
-        minLeadingWidth: 0,
-        horizontalTitleGap: 10,
-      );
-    }
-
-    Widget switchWidget(IconData icon, String title, String tooltipMessage,
-            String optionKey) =>
-        listTile(
-          icon: icon,
-          title: title,
-          showTooltip: true,
-          tooltipMessage: tooltipMessage,
-          trailing: Switch(
-            value: mainGetBoolOptionSync(optionKey),
-            onChanged: locked || isOptionFixed(optionKey)
-                ? null
-                : (value) {
-                    mainSetBoolOption(optionKey, value);
-                    setState(() {});
-                  },
-          ),
-        );
-
-    final outgoingOnly = bind.isOutgoingOnly();
-
-    final divider = const Divider(height: 1, indent: 16, endIndent: 16);
-    return _Card(
-      title: 'Network',
-      children: [
-        Container(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (!hideServer)
-                listTile(
-                  icon: Icons.dns_outlined,
-                  title: 'ID/Relay Server',
-                  onTap: () => showServerSettings(gFFI.dialogManager, setState),
-                ),
-              if (!hideProxy && !hideServer) divider,
-              if (!hideProxy)
-                listTile(
-                  icon: Icons.network_ping_outlined,
-                  title: 'Socks5/Http(s) Proxy',
-                  onTap: changeSocks5Proxy,
-                ),
-              if (!hideWebSocket && (!hideServer || !hideProxy)) divider,
-              if (!hideWebSocket)
-                switchWidget(
-                    Icons.web_asset_outlined,
-                    'Use WebSocket',
-                    '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
-                    kOptionAllowWebSocket),
-              if (!isWeb)
-                futureBuilder(
-                  future: bind.mainIsUsingPublicServer(),
-                  hasData: (isUsingPublicServer) {
-                    if (isUsingPublicServer) {
-                      return Offstage();
-                    } else {
-                      return Column(
-                        children: [
-                          if (!hideServer || !hideProxy || !hideWebSocket)
-                            divider,
-                          switchWidget(
-                              Icons.no_encryption_outlined,
-                              'Allow insecure TLS fallback',
-                              'allow-insecure-tls-fallback-tip',
-                              kOptionAllowInsecureTLSFallback),
-                          if (!outgoingOnly) divider,
-                          if (!outgoingOnly)
-                            listTile(
-                              icon: Icons.lan_outlined,
-                              title: 'Disable UDP',
-                              showTooltip: true,
-                              tooltipMessage:
-                                  '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
-                              trailing: Switch(
-                                value: bind.mainGetOptionSync(
-                                        key: kOptionDisableUdp) ==
-                                    'Y',
-                                onChanged:
-                                    locked || isOptionFixed(kOptionDisableUdp)
-                                        ? null
-                                        : (value) async {
-                                            await bind.mainSetOption(
-                                                key: kOptionDisableUdp,
-                                                value: value ? 'Y' : 'N');
-                                            setState(() {});
-                                          },
-                              ),
-                            ),
-                        ],
-                      );
-                    }
-                  },
-                ),
-            ],
-          ),
-        ),
-      ],
-    );
+    if (bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y') return const SizedBox.shrink();
+    return _Card(title: '自建信令服务', children: [
+      TextField(controller: _address, enabled: !locked && !_saving && !isOptionFixed('custom-rendezvous-server'),
+        decoration: const InputDecoration(labelText: '信令地址', hintText: '留空使用默认服务')),
+      TextField(controller: _publicKey, enabled: !locked && !_saving && !isOptionFixed('key'),
+        decoration: const InputDecoration(labelText: '信令公钥')),
+      const Text('连接知识的上报目标由 NearDesk 独立管理。当前版本没有启用上报服务。'),
+      TextButton(onPressed: () => DesktopSettingPage.switch2page(SettingsTabKey.privacy),
+        child: const Text('管理知识上报与隐私')),
+      TextButton(onPressed: locked || _saving ? null : _save, child: const Text('保存')),
+      if (_message != null) Text(_message!),
+    ]);
   }
 }
 
 class _Display extends StatefulWidget {
-  const _Display({Key? key}) : super(key: key);
+  final bool advanced;
+  const _Display({required this.advanced});
 
   @override
   State<_Display> createState() => _DisplayState();
 }
 
 class _DisplayState extends State<_Display> {
+  final scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
     return ListView(controller: scrollController, children: [
       viewStyle(context),
       scrollStyle(context),
-      imageQuality(context),
-      codec(context),
+      if (widget.advanced) imageQuality(context) else qualityPreset(),
+      if (widget.advanced) codec(context),
       if (isDesktop) trackpadSpeed(context),
-      if (!isWeb) privacyModeImpl(context),
+      if (widget.advanced && !isWeb) privacyModeImpl(context),
       other(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -1954,6 +2019,59 @@ class _DisplayState extends State<_Display> {
                   : onEdgeScrollEdgeThicknessChanged,
             )),
       ],
+    ]);
+  }
+
+  Widget qualityPreset() {
+    const values = [kRemoteImageQualityLow, kRemoteImageQualityBalanced, kRemoteImageQualityBest];
+    const labels = ['流畅', '均衡', '清晰'];
+    const hints = [
+      '优先低延迟与操作跟手，适合弱网或高频操作。',
+      '在画面清晰度与帧率之间保持平衡。',
+      '启用高画质与 4:4:4 色彩，文字与代码边缘更锐利。',
+    ];
+    final current = values.indexOf(bind.mainGetUserDefaultOption(key: kOptionImageQuality));
+    final index = current < 0 ? 1 : current;
+    final p = DeskPalette.of(context);
+    return _Card(title: '画面偏好', children: [
+      Slider(value: index.toDouble(), max: 2, divisions: 2, label: labels[index],
+        semanticFormatterCallback: (v) => labels[v.round()],
+        onChanged: isOptionFixed(kOptionImageQuality) ? null : (v) async {
+          final choice = v.round();
+          await bind.mainSetUserDefaultOption(key: kOptionImageQuality, value: values[choice]);
+          if (!isOptionFixed(kOptionI444)) {
+            await bind.mainSetUserDefaultOption(key: kOptionI444, value: choice == 2 ? 'Y' : '');
+          }
+          if (mounted) setState(() {});
+        }),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            for (var i = 0; i < labels.length; i++)
+              Text(
+                labels[i],
+                style: TextStyle(
+                  color: i == index ? p.text : p.muted,
+                  fontSize: 12.5,
+                  fontWeight: i == index ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+          ],
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Text(
+          current < 0 &&
+                  bind.mainGetUserDefaultOption(key: kOptionImageQuality) ==
+                      kRemoteImageQualityCustom
+              ? '当前使用自定义画质'
+              : hints[index],
+          style: TextStyle(color: p.muted, fontSize: 12),
+        ),
+      ),
     ]);
   }
 
@@ -2135,7 +2253,8 @@ class _DisplayState extends State<_Display> {
 
   Widget other(BuildContext context) {
     final children =
-        otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList();
+        otherDefaultSettings().where((e) => widget.advanced || e.$2 != kOptionI444)
+          .map((e) => otherRow(e.$1, e.$2)).toList();
     return _Card(title: 'Other Default Options', children: children);
   }
 }
@@ -2148,9 +2267,16 @@ class _Account extends StatefulWidget {
 }
 
 class _AccountState extends State<_Account> {
+  final scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
     return ListView(
       controller: scrollController,
       children: [
@@ -2292,12 +2418,24 @@ class _Printer extends StatefulWidget {
 }
 
 class __PrinterState extends State<_Printer> {
+  final scrollController = ScrollController();
+  late Future<PrinterOptions> _printers = PrinterOptions.load();
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
     return ListView(controller: scrollController, children: [
       outgoing(context),
-      incoming(context),
+      FutureBuilder<PrinterOptions>(future: _printers, builder: (context, snapshot) {
+        if (snapshot.hasError) return SelectableText('${snapshot.error}');
+        final value = snapshot.data;
+        return value == null ? const LinearProgressIndicator() : incoming(context, value);
+      }),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
@@ -2384,14 +2522,13 @@ class __PrinterState extends State<_Printer> {
     return _Card(title: 'Outgoing Print Jobs', children: children);
   }
 
-  Widget incoming(BuildContext context) {
+  Widget incoming(BuildContext context, PrinterOptions printerOptions) {
     onRadioChanged(String value) async {
       await bind.mainSetLocalOption(
           key: kKeyPrinterIncomingJobAction, value: value);
-      setState(() {});
+      if (mounted) setState(() => _printers = PrinterOptions.load());
     }
 
-    PrinterOptions printerOptions = PrinterOptions.load();
     return _Card(title: 'Incoming Print Jobs', children: [
       _Radio(context,
           value: kValuePrinterIncomingJobDismiss,
@@ -2417,7 +2554,7 @@ class __PrinterState extends State<_Printer> {
           onChanged: (value) async {
             await bind.mainSetLocalOption(
                 key: kKeyPrinterSelected, value: value);
-            setState(() {});
+            if (mounted) setState(() => _printers = PrinterOptions.load());
           },
         ).marginOnly(left: 10),
       _OptionCheckBox(
@@ -2431,14 +2568,22 @@ class __PrinterState extends State<_Printer> {
   }
 }
 
-class _About extends StatefulWidget {
-  const _About({Key? key}) : super(key: key);
+class DesktopAboutSettings extends StatefulWidget {
+  const DesktopAboutSettings({Key? key}) : super(key: key);
 
   @override
-  State<_About> createState() => _AboutState();
+  State<DesktopAboutSettings> createState() => _DesktopAboutSettingsState();
 }
 
-class _AboutState extends State<_About> {
+class _DesktopAboutSettingsState extends State<DesktopAboutSettings> {
+  final scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
@@ -2455,85 +2600,254 @@ class _AboutState extends State<_About> {
         'myId': myId
       };
     }(), hasData: (data) {
-      final license = data['license'].toString();
+      final license = data['license'].toString().trim();
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
-      final scrollController = ScrollController();
+      final p = DeskPalette.of(context);
+      final infoRows = <(String, String, bool)>[
+        (translate('ID'), myId, true),
+        (translate('Build Date'), buildDate, false),
+        if (!isWeb) (translate('Fingerprint'), fingerprint, true),
+      ];
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk').replaceAll(appName, appDisplayName), children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(
-                height: 8.0,
-              ),
-              SelectionArea(
-                  child: Text('${translate('Version')}: $version')
-                      .marginSymmetric(vertical: 4.0)),
-              if (isWindows) const AutomaticUpdates(),
-              SelectionArea(
-                  child: Text('${translate('Build Date')}: $buildDate')
-                      .marginSymmetric(vertical: 4.0)),
-              if (!isWeb)
-                SelectionArea(
-                    child: Text('${translate('Fingerprint')}: $fingerprint')
-                        .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
-                      .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              Container(
-                decoration: BoxDecoration(color: DeskTokens.rail,
-                    borderRadius: BorderRadius.circular(10)),
+        padding: const EdgeInsets.only(bottom: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Align(
+              alignment: Alignment.topLeft,
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 840),
+                margin: const EdgeInsets.fromLTRB(24, 10, 24, 4),
                 padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  border: Border.all(color: p.border),
+                  borderRadius: BorderRadius.circular(12),
+                  boxShadow: p.cardShadow,
+                ),
                 child: SelectionArea(
-                    child: Row(
+                  child: Row(
+                    children: [
+                      const NearDeskBrandMark(size: 42, framed: true),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  nearDeskDisplayName,
+                                  style: TextStyle(
+                                    color: p.text,
+                                    fontSize: 17.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.25,
+                                  ),
+                                ),
+                                DeskStatusBadge(
+                                  label: '${translate('Version')} $version',
+                                  color: p.text,
+                                  backgroundColor: p.inset,
+                                  fontSize: 12,
+                                ),
+                              ],
+                            ),
+                            if (license.isNotEmpty) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                license,
+                                style: TextStyle(color: p.muted, fontSize: 12),
+                              ),
+                            ],
+                            const SizedBox(height: 5),
+                            Text(
+                              translate('Slogan_tip'),
+                              style: TextStyle(
+                                color: p.muted,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (isWindows)
+              AutomaticUpdates(
+                wrapper: (child) => WorkspaceSettingsCard(
+                  title: '软件更新',
+                  children: [child],
+                ),
+              ),
+            WorkspaceSettingsCard(
+              title: '设备与构建信息',
+              children: [
+                for (var i = 0; i < infoRows.length; i++) ...[
+                  if (i > 0)
+                    Divider(
+                      height: 1,
+                      color: p.border.withOpacity(0.75),
+                    ),
+                  _infoRow(
+                    context,
+                    label: infoRows[i].$1,
+                    value: infoRows[i].$2,
+                    copyable: infoRows[i].$3,
+                    emphasize: i == 0,
+                  ),
+                ],
+              ],
+            ),
+            WorkspaceSettingsCard(
+              title: '隐私与许可',
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Icon(
+                        Icons.verified_user_outlined,
+                        size: 16,
+                        color: p.muted,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          Text(
-                            translate('Slogan_tip'),
-                            style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
-                        ],
+                      child: Text(
+                        '画面、键鼠和传输内容仅在连接的设备间传送。',
+                        style: TextStyle(
+                          color: p.muted,
+                          fontSize: 13,
+                          height: 1.5,
+                        ),
                       ),
                     ),
                   ],
-                )),
-              ).marginSymmetric(vertical: 4.0)
-            ],
-          ).marginOnly(left: _kContentHMargin)
-        ]),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    if (DesktopSettingPage.tabKeys
+                        .contains(SettingsTabKey.privacy))
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 13, vertical: 8),
+                          minimumSize: const Size(0, 34),
+                        ),
+                        onPressed: () => DesktopSettingPage.switch2page(
+                            SettingsTabKey.privacy),
+                        icon: const Icon(Icons.shield_outlined, size: 15.5),
+                        label: const Text('查看我的数据'),
+                      ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 13, vertical: 8),
+                        minimumSize: const Size(0, 34),
+                      ),
+                      onPressed: () => showLicensePage(
+                        context: context,
+                        applicationName: nearDeskDisplayName,
+                        applicationVersion: version,
+                        applicationLegalese:
+                            'nearDesk 基于 RustDesk。上游软件归 Purslane Tech Pte. Ltd. 及其贡献者所有。\n$license',
+                      ),
+                      icon: const Icon(Icons.description_outlined, size: 15.5),
+                      label: const Text('开源许可与上游署名'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
       );
     });
+  }
+
+  Widget _infoRow(
+    BuildContext context, {
+    required String label,
+    required String value,
+    bool copyable = false,
+    bool emphasize = false,
+  }) {
+    final p = DeskPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 84,
+            child: Text(
+              label,
+              style: TextStyle(
+                color: p.muted,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: SelectableText(
+              value,
+              style: DeskTokens.mono.copyWith(
+                color: p.text,
+                fontSize: emphasize ? 13.5 : 12.5,
+                fontWeight: emphasize ? FontWeight.w600 : FontWeight.w400,
+                height: 1.45,
+              ),
+            ),
+          ),
+          if (copyable && value.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: translate('Copy'),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+              splashRadius: 16,
+              style: IconButton.styleFrom(
+                fixedSize: const Size(28, 28),
+                minimumSize: const Size(28, 28),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7)),
+              ),
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: value));
+                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                  SnackBar(
+                    content: Text('$label ${translate('Copied')}'),
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+              icon: Icon(Icons.content_copy_rounded, size: 14.5, color: p.muted),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 
@@ -2874,24 +3188,46 @@ Widget _lock(
 ) {
   return Offstage(
       offstage: !locked,
-      child: Row(
-        children: [
-          Flexible(
-            child: SizedBox(
-              width: _kCardFixedWidth,
-              child: Card(
-                child: ElevatedButton(
-                  child: SizedBox(
-                      height: 25,
-                      child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(
-                              Icons.security_sharp,
-                              size: 20,
-                            ),
-                            Text(translate(label)).marginOnly(left: 5),
-                          ]).marginSymmetric(vertical: 2)),
+      child: Builder(builder: (context) {
+        final p = DeskPalette.of(context);
+        return Align(
+          alignment: Alignment.topLeft,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 840),
+            margin: const EdgeInsets.fromLTRB(24, 10, 24, 4),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            decoration: BoxDecoration(
+              color: p.warningSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.amber.withOpacity(0.35)),
+            ),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 14,
+              runSpacing: 10,
+              children: [
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  DeskIconTile(Icons.lock_outline_rounded,
+                      size: 36, color: p.amber, backgroundColor: p.surface),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('安全设置已锁定',
+                            style: TextStyle(
+                                color: p.text,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 2),
+                        Text('修改密码、访问权限与 2FA 前需要验证本机管理员权限。',
+                            style: TextStyle(color: p.muted, fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                ]),
+                FilledButton.icon(
                   onPressed: () async {
                     final unlockPin = bind.mainGetUnlockPin();
                     if (unlockPin.isEmpty || isUnlockPinDisabled()) {
@@ -2903,12 +3239,14 @@ Widget _lock(
                       checkUnlockPinDialog(unlockPin, onUnlock);
                     }
                   },
-                ).marginSymmetric(horizontal: 2, vertical: 4),
-              ).marginOnly(left: _kCardLeftMargin),
-            ).marginOnly(top: 10),
+                  icon: const Icon(Icons.lock_open_rounded, size: 16),
+                  label: Text(translate(label)),
+                ),
+              ],
+            ),
           ),
-        ],
-      ));
+        );
+      }));
 }
 
 _LabeledTextField(
@@ -3035,9 +3373,6 @@ void changeSocks5Proxy() async {
     username = socks[1];
     password = socks[2];
   }
-  var proxyController = TextEditingController(text: proxy);
-  var userController = TextEditingController(text: username);
-  var pwdController = TextEditingController(text: password);
   RxBool obscure = true.obs;
 
   // proxy settings
@@ -3058,9 +3393,9 @@ void changeSocks5Proxy() async {
         });
       }
 
-      proxy = proxyController.text.trim();
-      username = userController.text.trim();
-      password = pwdController.text.trim();
+      proxy = proxy.trim();
+      username = username.trim();
+      password = password.trim();
 
       if (proxy.isNotEmpty) {
         String domainPort = proxy;
@@ -3117,7 +3452,7 @@ void changeSocks5Proxy() async {
                         )).marginOnly(right: 10),
                   ),
                 Expanded(
-                  child: TextField(
+                  child: TextFormField(
                     decoration: InputDecoration(
                       errorText: proxyMsg.isNotEmpty ? proxyMsg : null,
                       labelText: isMobile ? translate('Server') : null,
@@ -3125,7 +3460,8 @@ void changeSocks5Proxy() async {
                           isMobile ? translate("default_proxy_tip") : null,
                       helperMaxLines: isMobile ? 3 : null,
                     ),
-                    controller: proxyController,
+                    initialValue: proxy,
+                    onChanged: (v) => proxy = v,
                     autofocus: true,
                     enabled: !isOptFixed,
                   ).workaroundFreezeLinuxMint(),
@@ -3142,8 +3478,9 @@ void changeSocks5Proxy() async {
                         textAlign: TextAlign.right,
                       ).marginOnly(right: 10)),
                 Expanded(
-                  child: TextField(
-                    controller: userController,
+                  child: TextFormField(
+                    initialValue: username,
+                    onChanged: (v) => username = v,
                     decoration: InputDecoration(
                       labelText: isMobile ? translate('Username') : null,
                     ),
@@ -3162,7 +3499,7 @@ void changeSocks5Proxy() async {
                         textAlign: TextAlign.right,
                       ).marginOnly(right: 10)),
                 Expanded(
-                  child: Obx(() => TextField(
+                  child: Obx(() => TextFormField(
                         obscureText: obscure.value,
                         decoration: InputDecoration(
                             labelText: isMobile ? translate('Password') : null,
@@ -3171,7 +3508,8 @@ void changeSocks5Proxy() async {
                                 icon: Icon(obscure.value
                                     ? Icons.visibility_off
                                     : Icons.visibility))),
-                        controller: pwdController,
+                        initialValue: password,
+                        onChanged: (v) => password = v,
                         enabled: !isOptFixed,
                         maxLength: bind.mainMaxEncryptLen(),
                       ).workaroundFreezeLinuxMint()),

@@ -45,6 +45,7 @@ pub(crate) fn serve(command: &Value, data: &[u8], sender: Option<&crate::sync::w
     }
     if data.len() > data_limit(command) { bail!("invalid contact update payload"); }
     match command["op"].as_str() {
+        Some(MANIFEST | OBJECT) if !super::SHARE_HOST_RELEASE => bail!("private host release"),
         Some(MANIFEST) if command.as_object().is_some_and(|o| o.len() == 1) => manifest(),
         Some(OBJECT) if command.as_object().is_some_and(|o| o.len() == 4) => object(
             command["release"].as_str().ok_or_else(|| anyhow!("missing release digest"))?,

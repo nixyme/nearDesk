@@ -59,8 +59,10 @@ struct Peer {
     online: bool,
     fail_write: bool,
 }
+thread_local! { static INDEX_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 impl SyncPeer for Peer {
     fn folder_index(&mut self, root: &str) -> ResultType<FolderIndex> {
+        INDEX_REQUESTS.set(INDEX_REQUESTS.get() + 1);
         wire::from_wire(&wire::to_wire(1, &wire::scan_wire_index(root)?))
     }
     fn read_block(&mut self, root: &str, path: &str, block: usize) -> ResultType<Vec<u8>> {
@@ -95,6 +97,26 @@ fn write(root: &Path, name: &str, data: &[u8]) {
 }
 
 #[test]
+fn disconnected_index_request_cancels_the_local_scan_even_with_a_ready_reply() {
+    use super::super::wire_client::SessionReplies;
+
+    let f = Fixture::new();
+    write(&f.local, "untouched", b"original");
+    let session = Arc::new(SessionReplies::new());
+    let owner = Arc::new(Mutex::new(Some(session.clone())));
+    let mut peer = session.peer(Default::default(), Box::new(move |message| {
+        let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!() };
+        let Some(base::message_proto::file_action::Union::SyncIndexRequest(req)) = action.union else { panic!() };
+        let connection = owner.lock().unwrap().take().unwrap();
+        assert!(connection.route_index(wire::to_wire(req.id, &FolderIndex::default())));
+    }));
+    drop(session);
+    let error = scan_pair(&f.request(Mode::Both, true), &mut peer).unwrap_err();
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(fs::read(f.local.join("untouched")).unwrap(), b"original");
+}
+
+#[test]
 fn network_index_request_precedes_the_local_scan() {
     use super::super::wire_client::SessionReplies;
     use std::sync::Arc;
@@ -106,6 +128,7 @@ fn network_index_request_precedes_the_local_scan() {
     let mut peer = session.peer(Default::default(), Box::new(move |message| {
         let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!("expected file action") };
         let Some(base::message_proto::file_action::Union::SyncIndexRequest(req)) = action.union else { panic!("expected index request") };
+        assert!(req.accepts_unreadable_subtrees);
         write(&local, "created-at-dispatch", b"indexed");
         assert!(responder.route_index(wire::to_wire(req.id, &FolderIndex::default())));
     }));
@@ -113,6 +136,68 @@ fn network_index_request_precedes_the_local_scan() {
     let (local, remote) = scan_pair(&f.request(Mode::Receive, false), &mut peer).unwrap();
     assert_eq!(local.files["created-at-dispatch"].size, 7);
     assert!(remote.files.is_empty());
+}
+
+#[test]
+fn bulk_copy_yields_to_new_files_without_publishing_a_partial_agreement() {
+    struct Arrival {
+        peer: Peer,
+        source: PathBuf,
+        changed: bool,
+    }
+    impl Arrival {
+        fn arrive(&mut self) {
+            if !self.changed {
+                write(&self.source, "late", b"arrived after scan");
+                self.changed = true;
+            }
+        }
+    }
+    impl SyncPeer for Arrival {
+        fn folder_index(&mut self, root: &str) -> ResultType<FolderIndex> {
+            self.peer.folder_index(root)
+        }
+        fn read_block(&mut self, root: &str, path: &str, block: usize) -> ResultType<Vec<u8>> {
+            self.arrive();
+            self.peer.read_block(root, path, block)
+        }
+    }
+    impl WorkspacePeer for Arrival {
+        fn connected(&self) -> bool { true }
+        fn source_changed(&self) -> bool { self.changed }
+        fn witnesses(&mut self, command: &Mutation) -> ResultType<Vec<Option<Tombstone>>> {
+            self.peer.witnesses(command)
+        }
+        fn mutate(&mut self, command: &Mutation, data: &[u8]) -> ResultType<()> {
+            if matches!(command, Mutation::Write { .. }) { self.arrive(); }
+            self.peer.mutate(command, data)
+        }
+    }
+
+    for push in [false, true] {
+        if push && !cfg!(windows) { continue; }
+        let f = Fixture::new();
+        let (source, dest) = if push { (&f.local, &f.remote) } else { (&f.remote, &f.local) };
+        write(source, "a-old", b"old");
+        fs::File::options().write(true).open(source.join("a-old")).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000)).unwrap();
+        write(source, "z-new", &vec![7; BLOCK_SIZE + 1]);
+        let mut peer = Arrival {
+            peer: Peer { online: true, fail_write: false },
+            source: source.clone(), changed: false,
+        };
+        let mut report = Report::default();
+        run(&f.request(Mode::Both, true), &f.state, &mut peer, &mut report).unwrap();
+        assert!(report.recheck);
+        assert_eq!(report.sent + report.received, 1);
+        assert_eq!(fs::read(dest.join("z-new")).unwrap(), vec![7; BLOCK_SIZE + 1]);
+        assert!(!dest.join("a-old").exists());
+        assert!(scan::load_index(&f.state, "agreed").unwrap().files.is_empty());
+        let next = f.round(Mode::Both, true);
+        assert_eq!(next.sent + next.received, 2);
+        assert_eq!(fs::read(dest.join("late")).unwrap(), b"arrived after scan");
+        assert_eq!(scan::load_index(&f.state, "agreed").unwrap().files.len(), 3);
+    }
 }
 
 #[test]
@@ -125,9 +210,73 @@ fn central_round_converges_both_sides_and_second_round_is_idle() {
     assert_eq!((r.sent, r.received), (2, 1));
     assert_eq!(fs::read(f.remote.join("src/left")).unwrap(), b"local");
     assert_eq!(fs::read(f.local.join("logs/right")).unwrap(), b"remote");
+    INDEX_REQUESTS.set(0);
     let r = f.round(Mode::Both, false);
+    assert_eq!(INDEX_REQUESTS.get(), 1);
     assert_eq!((r.sent, r.received, r.deleted), (0, 0, 0));
 }
+
+#[cfg(windows)]
+#[test]
+fn sync_preserves_creation_time_on_push_pull_and_replace() {
+    use std::{os::windows::fs::FileTimesExt, time::UNIX_EPOCH};
+
+    let f = Fixture::new();
+    let stamp = |path: &Path, created, modified| {
+        let times = fs::FileTimes::new()
+            .set_created(created)
+            .set_modified(modified);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    };
+    let check = |path: &Path, created, modified| {
+        let meta = fs::metadata(path).unwrap();
+        assert_eq!(meta.created().unwrap(), created);
+        assert_eq!(meta.modified().unwrap(), modified);
+    };
+    let created = UNIX_EPOCH + Duration::new(1_200_000_000, 123_456_700);
+    let older = UNIX_EPOCH - Duration::new(1, 100);
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write(&f.local, "nested/file", b"original");
+    write(&f.remote, "empty", b"");
+    stamp(&f.local.join("nested/file"), created, modified);
+    stamp(&f.remote.join("empty"), older, modified);
+    let report = f.round(Mode::Both, false);
+    assert_eq!((report.sent, report.received), (1, 1));
+    check(&f.remote.join("nested/file"), created, modified);
+    check(&f.local.join("empty"), older, modified);
+
+    write(&f.local, "nested/file", b"replacement");
+    let later = modified + Duration::from_secs(10);
+    stamp(&f.local.join("nested/file"), older, later);
+    assert_eq!(f.round(Mode::Both, false).sent, 1);
+    check(&f.remote.join("nested/file"), older, later);
+    let idle = f.round(Mode::Both, false);
+    assert_eq!((idle.sent, idle.received, idle.bytes), (0, 0, 0));
+}
+
+#[test]
+fn commit_file_attributes_are_compatible_with_legacy_peers() {
+    let f = Fixture::new();
+    write(&f.local, "note", b"text");
+    let mut source = wire::scan_wire_index(f.local.to_str().unwrap()).unwrap();
+    let current = mutation::IncomingFile::from_index(&source, "note");
+    let encoded = serde_json::to_vec(&current).unwrap();
+    let legacy: FileIndexEntry = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(legacy, source.files["note"]);
+
+    source.observation = None;
+    let missing = mutation::IncomingFile::from_index(&source, "note");
+    let old_bytes = serde_json::to_vec(&legacy).unwrap();
+    assert_eq!(serde_json::to_vec(&missing).unwrap(), old_bytes);
+    let decoded: mutation::IncomingFile = serde_json::from_slice(&old_bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), old_bytes);
+}
+
 #[test]
 fn three_computers_converge_through_two_direct_pairs_with_independent_agreements() {
     let f = Fixture::new();
@@ -485,6 +634,14 @@ fn an_unreadable_vault_member_blocks_planning_and_publication() {
     restic.files.insert("config".into(), FileIndexEntry::default());
     restic.unreadable.insert(format!("keys/{}", "a".repeat(64)));
     assert!(Plans::new(&restic, &empty, &empty, Mode::Send, false).is_err());
+
+    let mut nested = FolderIndex::default();
+    nested.files.insert("private/go/gocryptfs.conf".into(), FileIndexEntry::default());
+    let mut hidden = FolderIndex::default();
+    hidden.unreadable.insert("private".into());
+    assert!(Plans::new(&hidden, &nested, &nested, Mode::Both, true).is_err());
+    nested.unreadable = hidden.unreadable;
+    assert!(wire::from_wire(&wire::to_wire(1, &nested)).is_err());
 }
 
 #[test]
@@ -707,10 +864,7 @@ fn commit_rejects_partial_corruption_and_destination_changed_after_scan() {
         .unwrap()
         .files["x"]
         .clone();
-    let incoming = wire::scan_wire_index(f.remote.to_str().unwrap())
-        .unwrap()
-        .files["x"]
-        .clone();
+    let source = wire::scan_wire_index(f.remote.to_str().unwrap()).unwrap();
     let tag = "0123456789abcdef0123456789abcdef";
     let commit = Mutation::Commit {
         root: f.local.to_str().unwrap().into(),
@@ -718,7 +872,7 @@ fn commit_rejects_partial_corruption_and_destination_changed_after_scan() {
         tag: tag.into(),
         stage: None,
         expected: Some(old),
-        incoming,
+        incoming: mutation::IncomingFile::from_index(&source, "x"),
         conflict: false,
     };
     apply::write_block(&f.local.join("x"), tag, 0, b"evil", 4).unwrap();
@@ -765,6 +919,116 @@ fn directory_drop_collects_empty_nested_folders_and_rejects_unsafe_names() {
     .is_err());
 }
 
+#[cfg(windows)]
+struct Denied(PathBuf);
+
+#[cfg(windows)]
+impl Denied {
+    fn read(path: PathBuf, rights: &str) -> Self {
+        let denied = Self(path);
+        denied.acl(&["/deny", &format!("*S-1-1-0:({rights})")]);
+        denied
+    }
+
+    fn acl(&self, args: &[&str]) {
+        let result = std::process::Command::new("icacls.exe")
+            .arg(&self.0).args(args).output().unwrap();
+        assert!(result.status.success(), "icacls failed: {result:?}");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Denied {
+    fn drop(&mut self) {
+        self.acl(&["/remove:d", "*S-1-1-0"]);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn denied_subtrees_preserve_history_and_allow_sibling_transfers() {
+    let f = Fixture::new();
+    let file = "job/images/nested/data";
+    write(&f.local, file, b"original");
+    write(&f.local, "job/plan", b"plan");
+    fs::create_dir_all(f.local.join("job/images/empty")).unwrap();
+    f.round(Mode::Both, true);
+    let before = scan::load_index(&f.state, "agreed").unwrap();
+    let directory = Denied::read(f.remote.join("job/images"), "RA,RD");
+    let leaf = Denied::read(f.remote.join("job/plan"), "RA,RD");
+    write(&f.local, "job/images/new", b"wait");
+    write(&f.local, "job/images-copy/data", b"push");
+    write(&f.remote, "job/log", b"pull");
+    for round in 0..2 {
+        let report = f.round(Mode::Both, true);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.held, 2);
+        assert!(report.notice.unwrap().contains("对端有 2 项"));
+        assert_eq!((report.sent, report.received), if round == 0 { (1, 1) } else { (0, 0) });
+        let saved = scan::load_index(&f.state, "agreed").unwrap();
+        for path in [file, "job/plan", "job/images/empty", "job/images/nested"] {
+            assert_eq!(saved.files.get(path), before.files.get(path));
+            assert_eq!(saved.peer_observation.as_ref().unwrap().objects[path],
+                before.peer_observation.as_ref().unwrap().objects[path]);
+            assert!(!saved.pending_missing.contains_key(path));
+        }
+    }
+    drop((directory, leaf));
+    assert!(!f.remote.join("job/images/new").exists());
+    assert_eq!(fs::read(f.local.join(file)).unwrap(), b"original");
+    assert_eq!(fs::read(f.remote.join("job/images-copy/data")).unwrap(), b"push");
+    assert_eq!(fs::read(f.local.join("job/log")).unwrap(), b"pull");
+    let next = f.round(Mode::Both, true);
+    assert_eq!((next.held, next.sent, next.deleted), (0, 1, 0));
+    assert_eq!(fs::read(f.remote.join("job/images/new")).unwrap(), b"wait");
+}
+
+#[test]
+#[cfg(windows)]
+fn denied_local_subtree_cannot_authorize_a_one_way_delete() {
+    let f = Fixture::new();
+    write(&f.local, "private/sub/file", b"keep");
+    f.round(Mode::Send, true);
+    let deny = Denied::read(f.local.join("private"), "RD");
+    write(&f.local, "visible", b"sent");
+    for _ in 0..2 {
+        let report = f.round(Mode::Send, true);
+        assert_eq!((report.deleted, report.held), (0, 1));
+        assert!(report.notice.unwrap().contains("本机有 1 项"));
+        assert_eq!(fs::read(f.remote.join("private/sub/file")).unwrap(), b"keep");
+        assert_eq!(fs::read(f.remote.join("visible")).unwrap(), b"sent");
+    }
+    drop(deny);
+    assert_eq!(f.round(Mode::Send, true).held, 0);
+}
+
+#[tokio::test]
+#[cfg(windows)]
+async fn denied_directory_requires_subtree_support_and_an_accessible_root() {
+    use base::message_proto::{file_response, message};
+    let f = Fixture::new();
+    write(&f.remote, "closed/old", b"old");
+    write(&f.remote, "open", b"ok");
+    let _deny_listing = Denied::read(f.remote.join("closed"), "RD");
+    for supports in [false, true] {
+        let mut replies = index_responses(1, f.remote.to_str().unwrap().into(), true, false,
+            supports, true, Default::default()).await;
+        let message::Union::FileResponse(response) = replies.pop().unwrap().union.unwrap()
+            else { panic!("expected file response") };
+        let file_response::Union::SyncIndex(index) = response.union.unwrap()
+            else { panic!("expected sync index") };
+        if supports {
+            let decoded = wire::from_wire(&index).unwrap();
+            assert!(decoded.unreadable_at("closed/old"));
+            assert!(!decoded.unreadable_at("closed-other/old"));
+            assert!(decoded.files.contains_key("open"));
+        } else {
+            assert!(!index.error.is_empty() && index.entries.is_empty());
+        }
+    }
+    assert!(wire::scan_wire_index(f.remote.join("closed").to_str().unwrap()).is_err());
+}
+
 #[tokio::test]
 #[cfg(windows)]
 async fn locked_remote_files_stay_visible_to_new_clients_and_stop_legacy_scans() {
@@ -778,7 +1042,7 @@ async fn locked_remote_files_stay_visible_to_new_clients_and_stop_legacy_scans()
         .open(f.remote.join("vault/locked")).unwrap();
     let root = f.remote.to_str().unwrap().to_owned();
     for accepts in [false, true] {
-        let message::Union::FileResponse(response) = index_response(1, root.clone(), accepts).await.union.unwrap()
+        let message::Union::FileResponse(response) = index_responses(1, root.clone(), accepts, false, false, false, Default::default()).await.pop().unwrap().union.unwrap()
             else { panic!("expected file response") };
         let file_response::Union::SyncIndex(index) = response.union.unwrap()
             else { panic!("expected sync index") };
@@ -799,13 +1063,83 @@ async fn locked_remote_files_stay_visible_to_new_clients_and_stop_legacy_scans()
 }
 
 #[tokio::test]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn workspace_ipc_transfers_binary_payloads_and_keeps_legacy_json_framing() {
+    use crate::ipc::{ConnectionTmpl, Data, FS};
+    let (service, cm) = tokio::io::duplex(2 * 1024 * 1024);
+    let mut service = ConnectionTmpl::new(service);
+    let mut cm = ConnectionTmpl::new(cm);
+    let bytes = vec![255; BLOCK_SIZE];
+    for binary in [false, true] {
+        cm.send_workspace_reply(bytes.clone(), binary).await.unwrap();
+        match service.next().await.unwrap().unwrap() {
+            Data::WorkspaceReply { data } if binary => {
+                assert!(data.is_empty());
+                assert_eq!(&service.next_raw().await.unwrap()[..], &bytes);
+            }
+            Data::RawMessage(data) if !binary => assert_eq!(data, bytes),
+            _ => panic!("unexpected sync IPC reply"),
+        }
+        for body in [&bytes[..], &[][..]] {
+            let command = Data::FS(FS::WorkspaceMutation {
+                id: 1, command: "write".into(), data: body.to_vec(), binary: false, sender: None,
+            });
+            service.send_to_cm(command, binary).await.unwrap();
+            let Some(Data::FS(FS::WorkspaceMutation { data, binary: raw, .. })) = cm.next().await.unwrap()
+                else { panic!("missing mutation header") };
+            assert_eq!(raw, binary && !body.is_empty());
+            if raw {
+                assert!(data.is_empty());
+                assert_eq!(&cm.next_raw().await.unwrap()[..], body);
+            } else {
+                assert_eq!(data, body);
+            }
+        }
+    }
+    service.send(&Data::Test).await.unwrap();
+    assert!(matches!(cm.next().await.unwrap(), Some(Data::Test)));
+}
+
+#[cfg(windows)]
+#[test]
+fn idle_scan_worker_retirement_is_not_a_source_change() {
+    use base::message_proto::{file_response, message};
+    let f = Fixture::new();
+    write(&f.remote, "file", b"data");
+    let root = f.remote.to_str().unwrap().to_owned();
+    let session: Arc<Responder> = Arc::default();
+    let (stopped, retired) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .thread_keep_alive(Duration::from_millis(20))
+        .on_thread_stop(move || { let _ = stopped.send(()); })
+        .build().unwrap();
+    runtime.block_on(index_responses(1, root.clone(), true, true, true, true, session.clone()));
+    retired.recv_timeout(Duration::from_secs(5)).unwrap();
+    let changed = || {
+        let message::Union::FileResponse(response) = runtime.block_on(
+            block_response(2, root.clone(), "file".into(), 0, session.clone())
+        ).union.unwrap() else { panic!("missing response") };
+        let file_response::Union::SyncBlock(block) = response.union.unwrap()
+            else { panic!("missing block") };
+        assert!(block.error.is_empty());
+        block.source_changed
+    };
+    assert!(!changed(), "retiring a worker forced a new scan");
+    write(&f.remote, "next", b"new");
+    assert!(changed());
+}
+
+#[tokio::test]
 async fn user_context_responses_preserve_request_ids_and_report_read_failures() {
     use base::message_proto::{file_response, message};
     let f = Fixture::new();
     write(&f.remote, "file", b"data");
     let root = f.remote.to_str().unwrap().to_owned();
+    let session: Arc<Responder> = Arc::default();
     let message::Union::FileResponse(response) =
-        index_response(9000000, root.clone(), false).await.union.unwrap()
+        index_responses(9000000, root.clone(), false, true, true, true, session.clone()).await.pop().unwrap().union.unwrap()
     else {
         panic!()
     };
@@ -815,9 +1149,10 @@ async fn user_context_responses_preserve_request_ids_and_report_read_failures() 
     assert_eq!(index.id, 9000000);
     assert_eq!(index.entries.len(), 1);
     assert!(index.error.is_empty());
+    write(&f.remote, "new", b"after index");
     for (path, good) in [("file", true), ("../escape", false), ("missing", false)] {
         let message::Union::FileResponse(response) =
-            block_response(9000001, root.clone(), path.into(), 0)
+            block_response(9000001, root.clone(), path.into(), 0, session.clone())
                 .await
                 .union
                 .unwrap()
@@ -831,6 +1166,8 @@ async fn user_context_responses_preserve_request_ids_and_report_read_failures() 
         assert_eq!(block.error.is_empty(), good);
         if good {
             assert_eq!(&block.data[..], b"data");
+            #[cfg(windows)]
+            assert!(block.source_changed);
         } else {
             assert!(block.data.is_empty());
         }

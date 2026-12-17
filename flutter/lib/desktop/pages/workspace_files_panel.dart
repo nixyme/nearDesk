@@ -6,6 +6,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/quick_transfer_model.dart';
 import 'package:flutter_hbb/models/received_files.dart';
 import 'workspace_data.dart';
+import 'workspace_preferences.dart';
 
 /// File exchange for one conversation. Folder synchronization is managed on
 /// the left rail's "同步盘" page, so it no longer appears here.
@@ -197,42 +198,93 @@ class _FileReceiveSettingsState extends State<FileReceiveSettings> {
 
   @override
   Widget build(BuildContext context) {
-    final content = SizedBox(
-        width: 500,
-        child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('本机默认接收目录',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
-              const SizedBox(height: 10),
-              SelectableText(_directory ?? '读取中…'),
-              const SizedBox(height: 12),
-              const Text(
-                  '别人从 Windows 资源管理器拖文件或文件夹到你的头像时，文件保存到这里。\n\n你发给对方的文件，保存到对方在同一页面设置的目录。',
-                  style: TextStyle(fontSize: 13, height: 1.6)),
-              const SizedBox(height: 14),
-              OutlinedButton.icon(
-                  onPressed: _directory == null ? null : _open,
-                  icon: const Icon(Icons.folder_special_outlined),
-                  label: const Text('打开接收目录')),
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                  onPressed: _saving ? null : _choose,
-                  icon: const Icon(Icons.folder_open),
-                  label: Text(_saving ? '保存中…' : '更改接收目录')),
-              if (_error != null)
-                Text(_error!,
+    final p = DeskPalette.of(context);
+    final body = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                  color: p.surfaceAlt,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: p.border)),
+              child: Row(children: [
+                DeskIconTile(Icons.folder_special_outlined,
+                    size: 36, color: p.text, backgroundColor: p.surface),
+                const SizedBox(width: 12),
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                      Text('保存路径',
+                          style: TextStyle(
+                              color: p.muted,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500)),
+                      const SizedBox(height: 2),
+                      SelectableText(_directory ?? '读取中…',
+                          style: DeskTokens.mono.copyWith(
+                              color: p.text,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600)),
+                    ])),
+              ])),
+          const SizedBox(height: 12),
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(Icons.info_outline, size: 15.5, color: p.muted)),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Text(
+                    '别人从 Windows 资源管理器拖文件或文件夹到你的头像时，文件保存到这里；你发给对方的文件，保存到对方在同一页面设置的目录。',
                     style: TextStyle(
-                        color: Theme.of(context).colorScheme.error)),
-            ]));
+                        color: p.muted, fontSize: 12.5, height: 1.55))),
+          ]),
+          const SizedBox(height: 14),
+          Wrap(spacing: 10, runSpacing: 8, children: [
+            OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                    minimumSize: const Size(0, 34)),
+                onPressed: _directory == null ? null : _open,
+                icon: const Icon(Icons.folder_special_outlined, size: 16),
+                label: const Text('打开接收目录')),
+            OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                    minimumSize: const Size(0, 34)),
+                onPressed: _saving ? null : _choose,
+                icon: const Icon(Icons.folder_open, size: 16),
+                label: Text(_saving ? '保存中…' : '更改接收目录')),
+          ]),
+          if (_error != null)
+            Container(
+                margin: const EdgeInsets.only(top: 12),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                    color: p.dangerSoft,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: p.danger.withOpacity(.3))),
+                child: Text(_error!,
+                    style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12.5))),
+        ]);
     if (widget.embedded) {
-      return ListView(padding: const EdgeInsets.all(24), children: [content]);
+      return ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+        WorkspaceSettingsCard(title: '本机默认接收目录', children: [body]),
+      ]);
     }
     return AlertDialog(
         title: const DeskSectionHeading(
-            Icons.folder_open_outlined, '文件设置'),
-        content: content,
+            Icons.folder_open_outlined, '文件设置',
+            subtitle: '管理本机默认接收位置'),
+        content: SizedBox(width: 520, child: body),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(context),

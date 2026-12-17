@@ -15,8 +15,6 @@
 use super::*;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use hbb_common::anyhow::anyhow;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use magnum_opus::Application::LowDelay;
 use magnum_opus::{Channels::*, Encoder};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,10 +97,9 @@ mod pa_impl {
         RESTARTING.store(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         let mut stream = crate::ipc::connect(1000, "_pa").await?;
-        let mut encoder = AudioEncoder::new(Encoder::new(
+        let mut encoder = AudioEncoder::new(packet_encoder(
             crate::platform::PA_SAMPLE_RATE,
             Stereo,
-            LowDelay,
         )?);
         #[cfg(target_os = "linux")]
         allow_err!(
@@ -771,12 +768,26 @@ struct AudioEncoder {
     zero_count: u16,
 }
 
+fn packet_encoder(rate: u32, channels: magnum_opus::Channels) -> ResultType<Encoder> {
+    let mut encoder = Encoder::new(rate, channels, magnum_opus::Application::Audio)?;
+    encoder.set_inband_fec(true)?;
+    encoder.set_packet_loss_perc(5)?;
+    Ok(encoder)
+}
+
 impl AudioEncoder {
     fn new(encoder: Encoder) -> Self {
         Self {
             encoder,
             zero_count: 0,
         }
+    }
+
+    fn next_sequence(&self) -> u64 {
+        // Format updates and audio travel on different lanes. A delayed packet
+        // from the old capture must never outrank audio from the new encoder.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     fn should_encode(&mut self, data: &[f32]) -> bool {
@@ -816,6 +827,7 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
                     Ok(data) => {
                         let mut msg_out = Message::new();
                         msg_out.set_audio_frame(AudioFrame {
+                            sequence: encoder.next_sequence(),
                             data: data.into(),
                             ..Default::default()
                         });
@@ -835,6 +847,7 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
         Ok(data) => {
             let mut msg_out = Message::new();
             msg_out.set_audio_frame(AudioFrame {
+                sequence: encoder.next_sequence(),
                 data: data.into(),
                 ..Default::default()
             });
@@ -842,4 +855,14 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
         }
         Err(error) => log::warn!("Failed to encode audio frame: {error:?}"),
     }
+}
+
+#[test]
+fn audio_sequence_survives_capture_restart() {
+    let encoder = || AudioEncoder::new(packet_encoder(48_000, Stereo).unwrap());
+    let previous = encoder();
+    let _ = previous.next_sequence();
+    let late = previous.next_sequence();
+    drop(previous);
+    assert!(encoder().next_sequence() > late);
 }

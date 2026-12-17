@@ -101,6 +101,12 @@ mod installer_handoff;
 mod installer_shell;
 mod managed_install;
 pub(crate) mod lifecycle;
+#[cfg(feature = "flutter")]
+mod sync_worker;
+#[cfg(feature = "flutter")]
+pub(crate) use sync_worker::boot::is_managed_executable as supports_sync_at_boot;
+#[cfg(feature = "flutter")]
+pub(crate) use sync_worker::enter_user_worker;
 mod msi_registry;
 mod uninstall;
 pub(crate) use acl::{
@@ -718,6 +724,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
+    #[cfg(feature = "flutter")]
+    let mut sync_worker = sync_worker::Supervisor::new();
     while !*stopping.borrow() {
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
@@ -734,6 +742,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 }
             }
         }
+        #[cfg(feature = "flutter")]
+        sync_worker.update(session_id);
         let res = tokio::select! {
             biased;
             _ = stopping.changed() => break,
@@ -754,6 +764,22 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                     }
                     if let Ok(Some(data)) = stream.next_timeout(1000).await {
                         match data {
+                            #[cfg(feature = "flutter")]
+                            ipc::Data::FolderSyncAtBoot(active) => {
+                                let owner = sync_worker.requesting_user(stream.peer_pid());
+                                tokio::spawn(async move {
+                                    let result = match owner {
+                                        Ok(sid) => tokio::task::spawn_blocking(move ||
+                                            sync_worker::boot::configure(&sid, active)
+                                        ).await.map_err(|e| e.to_string())
+                                            .and_then(|r| r.map_err(|e| e.to_string())),
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                    if let Err(e) = stream.send(&ipc::Data::FolderSyncBootResult(result)).await {
+                                        log::debug!("Folder sync boot reply: {e}");
+                                    }
+                                });
+                            }
                             ipc::Data::Close => {
                                 log::info!("close received");
                                 break;

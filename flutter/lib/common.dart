@@ -81,6 +81,7 @@ bool _ignoreDevicePixelRatio = true;
 /// only available for Windows target
 int windowsBuildNumber = 0;
 DesktopType? desktopType;
+bool isFolderSyncWorker = false;
 
 // Tolerance used for floating-point position comparisons to avoid precision errors.
 const double _kPositionEpsilon = 1e-6;
@@ -369,11 +370,22 @@ class MyTheme {
   static ThemeData _platformTheme(ThemeData base, ColorThemeExtension colors, TabbarTheme tabs) {
     if (!isDesktop) return base.copyWith(extensions: [colors, tabs]);
     final p = DeskPalette(base.brightness == Brightness.dark);
-    return DeskTokens.theme(base.copyWith(extensions: [
+    return DeskTokens.theme(base.copyWith(
+      scrollbarTheme: ScrollbarThemeData(
+        thickness: WidgetStateProperty.all(6),
+        radius: const Radius.circular(6),
+        thumbColor: WidgetStateProperty.resolveWith<Color?>((states) {
+          if (states.contains(WidgetState.dragged)) return p.muted.withOpacity(.85);
+          if (states.contains(WidgetState.hovered)) return p.muted.withOpacity(.60);
+          return p.outline.withOpacity(.70);
+        }),
+        crossAxisMargin: 3,
+      ),
+      extensions: [
       colors.copyWith(border: p.border, border2: p.outline, border3: p.border,
           highlight: p.hover, drag_indicator: p.muted, divider: p.border,
-          errorBannerBg: base.brightness == Brightness.dark ? const Color(0xFF462C29) : const Color(0xFFFAE9E5)),
-      tabs.copyWith(selectedTabIconColor: p.accent, unSelectedTabIconColor: p.muted,
+          errorBannerBg: p.dangerSoft),
+      tabs.copyWith(selectedTabIconColor: p.text, unSelectedTabIconColor: p.muted,
           selectedTextColor: p.text, unSelectedTextColor: p.muted,
           selectedIconColor: p.text, unSelectedIconColor: p.muted,
           dividerColor: p.border, hoverColor: p.hover, closeHoverColor: p.hover,
@@ -1152,7 +1164,7 @@ Widget createDialogContent(String text) {
     spans.add(TextSpan(
       text: match.group(0) ?? '',
       style: const TextStyle(
-        color: Colors.blue,
+        fontWeight: FontWeight.w500,
         decoration: TextDecoration.underline,
       ),
       recognizer: TapGestureRecognizer()
@@ -1313,17 +1325,15 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   );
 }
 
-Color? _msgboxColor(String type) {
-  if (type == "input-password" || type == "custom-os-password") {
-    return Color(0xFFAD448E);
-  }
+Color? _msgboxColor(BuildContext context, String type) {
+  final p = DeskPalette.of(context);
   if (type.contains("success")) {
-    return Color(0xFF32bea6);
+    return p.success;
   }
   if (type.contains("error") || type == "re-input-password") {
-    return Color(0xFFE04F5F);
+    return p.danger;
   }
-  return Color(0xFF2C8CFF);
+  return p.text;
 }
 
 Widget msgboxIcon(String type) {
@@ -1344,8 +1354,11 @@ Widget msgboxIcon(String type) {
     iconData = Icons.info;
   }
   if (iconData != null) {
-    return Icon(iconData, size: 50, color: _msgboxColor(type))
-        .marginOnly(right: 16);
+    return Builder(
+      builder: (context) =>
+          Icon(iconData, size: 44, color: _msgboxColor(context, type))
+              .marginOnly(right: 16),
+    );
   }
 
   return Offstage();
@@ -1595,16 +1608,16 @@ FFI ffi(String? tag) {
 }
 
 /// Global FFI object
-late FFI _globalFFI;
+FFI? _globalFFI;
 
-FFI get gFFI => _globalFFI;
+FFI get gFFI => _globalFFI!;
 
 Future<void> initGlobalFFI() async {
   debugPrint("_globalFFI init");
-  _globalFFI = FFI(null);
+  _globalFFI ??= FFI(null, isGlobal: true);
   debugPrint("_globalFFI init end");
   // after `put`, can also be globally found by Get.find<FFI>();
-  Get.put<FFI>(_globalFFI, permanent: true);
+  Get.put<FFI>(gFFI, permanent: true);
 }
 
 String translate(String name) {
@@ -1619,7 +1632,8 @@ String translate(String name) {
 // sciter: Does not have the function, but it should be kept the same.
 bool option2bool(String option, String value) {
   bool res;
-  if (option == kOptionD3DRender) {
+  if (option == kOptionD3DRender || option == 'allow-kcp-congestion-control' ||
+      option == 'allow-webrtc-congestion-control') {
     res = value.isEmpty || value == 'Y';
   } else if (option.startsWith("enable-")) {
     res = value != "N";
@@ -1637,7 +1651,8 @@ bool option2bool(String option, String value) {
 
 String bool2option(String option, bool b) {
   String res;
-  if (option == kOptionD3DRender) {
+  if (option == kOptionD3DRender || option == 'allow-kcp-congestion-control' ||
+      option == 'allow-webrtc-congestion-control') {
     res = b ? 'Y' : 'N';
   } else if (option.startsWith('enable-') &&
       option != kOptionEnableUdpPunch &&
@@ -3317,7 +3332,11 @@ Widget buildErrorBanner(BuildContext context,
                     },
                     child: Text(
                       translate("Retry"),
-                      style: TextStyle(color: MyTheme.accent),
+                      style: TextStyle(
+                        color: DeskPalette.of(context).text,
+                        fontWeight: FontWeight.w600,
+                        decoration: TextDecoration.underline,
+                      ),
                     )).marginSymmetric(horizontal: 5),
               FittedBox(
                 child: InkWell(
@@ -4214,8 +4233,8 @@ void updateTextAndPreserveSelection(
   }
 }
 
-List<String> getPrinterNames() {
-  final printerNamesJson = bind.mainGetPrinterNames();
+Future<List<String>> getPrinterNames() async {
+  final printerNamesJson = await bind.mainGetPrinterNames();
   if (printerNamesJson.isEmpty) {
     return [];
   }
@@ -4276,6 +4295,31 @@ String decode_http_response(http.Response resp) {
 
 bool peerTabShowNote(PeerTabIndex peerTabIndex) {
   return peerTabIndex == PeerTabIndex.ab || peerTabIndex == PeerTabIndex.group;
+}
+
+// The low three bits carry the event type in the Rust input protocol.
+const kPeerMouseWheel = 3;
+const kPeerMouseTrackpad = 4;
+const kPeerMouseMoveRelative = 5;
+
+int peerMouseMask(String type, String button) {
+  final event = switch (type) {
+    'down' => 1,
+    'up' => 2,
+    'wheel' => kPeerMouseWheel,
+    'trackpad' => kPeerMouseTrackpad,
+    'move_relative' => kPeerMouseMoveRelative,
+    _ => 0,
+  };
+  final buttons = switch (button) {
+    'left' => kPrimaryMouseButton,
+    'right' => kSecondaryMouseButton,
+    'wheel' => kMiddleMouseButton,
+    'back' => kBackMouseButton,
+    'forward' => kForwardMouseButton,
+    _ => 0,
+  };
+  return event | (buttons << 3);
 }
 
 // TODO: We should support individual bits combinations in the future.

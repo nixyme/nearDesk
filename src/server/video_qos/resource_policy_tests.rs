@@ -217,3 +217,16 @@ fn a_moving_screen_lets_the_static_repair_spend_its_proven_rate() {
     );
     assert!(target >= scrap::performance::STATIC_QUALITY);
 }
+
+#[test]
+fn still_desktop_reaches_full_quality_without_raising_the_motion_rate() {
+    let mut qos = session();
+    qos.enable_desktop_receipts(1);
+    feed(&mut qos, 1, 10);
+    let motion = qos.live_desktop_quality(8.0);
+    assert!(motion < scrap::performance::STATIC_QUALITY);
+    let still = qos.qf_static_quality("fast", motion).unwrap();
+    assert!(still >= scrap::performance::STATIC_QUALITY);
+    assert_eq!(scrap::performance::refinement_quantizer(still), 0);
+    assert_eq!(qos.live_desktop_quality(8.0), motion);
+}

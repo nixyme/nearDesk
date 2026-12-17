@@ -113,7 +113,7 @@ pub fn requested() -> Result<bool> {
         .is_some_and(|(host, _, _)| host.activity_directory().join("request.json").exists()))
 }
 
-fn action_result() -> Result<Option<serde_json::Value>> {
+pub(super) fn action_result() -> Result<Option<serde_json::Value>> {
     let Some((host, _, _)) = installation()? else {
         return Ok(None);
     };
@@ -153,7 +153,7 @@ pub fn action_error() -> Result<Option<String>> {
 
 pub fn failed_digest() -> Result<Option<String>> {
     Ok(action_result()?.and_then(|receipt| {
-        receipt.get("error").and_then(|value| value.as_str())?;
+        if receipt["state"] != "cancelled" && receipt["error"].as_str().is_none() { return None }
         receipt.get("digest").and_then(|value| value.as_str()).map(str::to_owned)
     }))
 }
@@ -171,12 +171,13 @@ pub fn queue(request: HostRequest) -> Result<()> {
     let request_path = checked_path(state, "request.json")?;
     let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
     if let Some(pending) = read_record::<HostRequest>(&request_path)? {
-        if matches!((&request, pending), (HostRequest::Apply { digest }, HostRequest::Apply { digest: old }) if digest == &old) {
-            drop(owner);
-            return start_worker(&root, state, &config);
+        if matches!(&request, HostRequest::Apply { .. }) && request == pending {
+            return host.launch_request(owner, &request, || start_worker(&root, state, &config));
         }
         return Err("a different host update request is already pending".into());
     }
+    #[cfg(windows)]
+    if config.service == "NearDesk" { neardesk_update::check_recovery_task()?; }
     // The selection UI releases the store before requesting the installation lease.
     // Pin the selected candidate again until the accepted request is on disk.
     let downloads = Store::open(&checked_path(state, "downloads")?)?;
@@ -197,28 +198,56 @@ pub fn queue(request: HostRequest) -> Result<()> {
         &serde_json::to_vec(&request)?,
     )?;
     drop(downloads);
-    drop(owner);
-    start_worker(&root, state, &config)
+    host.launch_request(owner, &request, || start_worker(&root, state, &config))
 }
 
-/// Waking an existing request never edits it. Before preparation the worker can select
-/// a newer verified stage. A reader can still wake it while it holds the store lease.
+/// A running worker owns its receipt. Only an idle installation accepts another launch.
 pub(super) fn wake_pending_apply(digest: &str) -> Result<bool> {
     let Some((host, config, root)) = installation()? else { return Ok(false) };
     if !crate::is_server() { return Ok(false); }
     let state = host.activity_directory();
-    let Some(HostRequest::Apply { digest: queued }) = read_record(&checked_path(state, "request.json")?)? else {
+    let request_path = checked_path(state, "request.json")?;
+    if !request_path.try_exists()? { return Ok(false); }
+    let Some(owner) = host.try_request_lease()? else {
+        return Ok(matches!(read_record::<HostRequest>(&request_path)?, Some(HostRequest::Apply { digest: ref d }) if d == digest));
+    };
+    let Some(request @ HostRequest::Apply { .. }) = read_record(&request_path)? else {
         return Ok(false);
     };
-    if queued != digest {
+    if request.digest() != digest {
         let downloads = Store::view(&checked_path(state, "downloads")?)?;
         if !matches!(host.phase()?, Some(HostPhase::Committed | HostPhase::RolledBack))
             || !downloads.staged()?.is_some_and(|stage| stage.digest == digest) {
             return Ok(false);
         }
     }
-    start_worker(&root, state, &config)?;
+    host.launch_request(owner, &request, || start_worker(&root, state, &config))?;
     Ok(true)
+}
+
+pub(super) fn resume_pending() -> Result<()> {
+    if let Some((host, config, root)) = installation()? {
+        if let Some(owner) = host.try_request_lease()? {
+            let state = host.activity_directory();
+            if let Some(request) = read_record(&checked_path(state, "request.json")?)? {
+                host.launch_request(owner, &request, || start_worker(&root, state, &config))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn recover_abandoned() -> Result<bool> {
+    match installation()? {
+        Some((host, _, _)) => host.recover_abandoned_request(),
+        None => Ok(false),
+    }
+}
+
+pub(super) fn cancel_waiting(digest: &str) -> Result<()> {
+    if !crate::is_server() { return Err("only the managed service can cancel installation".into()); }
+    let (host, _, _) = installation()?.ok_or("host update support is not installed")?;
+    host.cancel_waiting_request(digest)
 }
 
 fn start_worker(root: &Path, state: &Path, config: &ManagedHost) -> Result<()> {

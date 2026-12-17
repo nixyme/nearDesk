@@ -124,11 +124,10 @@ pub fn available(root: &Path) -> Option<PathBuf> {
 }
 
 fn copy_verified(root: &Path, path: &str, entry: &FileIndexEntry, dest: &Path) -> ResultType<()> {
-    let source = apply::safe_join(root, path)?;
+    let mut input = super::rooted::read(root, path)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut input = fs::File::open(source)?;
     let mut output = fs::OpenOptions::new()
         .create_new(true)
         .read(true)

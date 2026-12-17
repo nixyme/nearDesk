@@ -52,6 +52,32 @@ impl Runtime {
         Arc::new(crate::conversation::agent::Tools::new(aliases).with_controller(self.clone()))
     }
 
+    pub(crate) fn verify_contact(&self, requested: &str, id: &str, key: &[u8]) -> Result<(), String> {
+        if Controller::file_revision(&self.path)? != self.revision {
+            return Err("reload_required: 控制器配置已改变，请重新加载 MCP".into());
+        }
+        if let Some((_, peer)) = Target::NameOrId(requested).select(&self.peers)? {
+            if peer.id != id || !peer.public_key.eq_ignore_ascii_case(&hex::encode(key)) {
+                return Err("identity_mismatch: 联系人与控制器配置的设备身份不一致".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_contact_system_info(&self, name: &str, id: &str) -> Result<Value, String> {
+        if !crate::common::is_valid_untrusted_peer_id(id) { return Err("bad_args: invalid contact id".into()); }
+        let key = crate::conversation::contacts::verified_chat_key(id).map_err(|e| e.to_string())?
+            .ok_or("contact_unverified: 请先验证联系人")?;
+        self.verify_contact(name, id, &key)?;
+        crate::contact_access::allow_agent_contact(id, &key, Some("tunnel"))?;
+        let port = Target::NameOrId(name).select(&self.peers)?
+            .map_or(neardesk_agent::native::DEFAULT_PORT, |(_, peer)| peer.agent_port);
+        let peer = Peer {id:id.to_owned(), public_key:hex::encode(&key), agent_port:port};
+        let facts = neardesk_agent::native::contact_info::query(peer, super::identity()?,
+            Arc::new(crate::port_forward::agent_native::connect))?;
+        Ok(json!({"peer_id":id,"contact_pairing":"verified","network_probed":true,"system_info":facts}))
+    }
+
     pub(crate) fn ssh_peer(&self, name: &str) -> Result<String, String> {
         if Controller::file_revision(&self.path).ok() != Some(self.revision) {
             return Err("控制器配置已改变，请重新加载 MCP。".into());

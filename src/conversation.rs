@@ -13,29 +13,29 @@
 //!
 //! The peer config file is a toml rewritten whole on every change; a conversation is written on
 //! every message and every status tick, and the two ends of a transfer write different fields of
-//! the same history. JSONL with last-wins folding gives each of those a single `write_line`, no
-//! locking beyond the file append, and a natural cap enforcement (trim to
+//! the same history. A per-file lock serializes appends and compaction (trim to
 //! [`MAX_ENTRIES`] oldest-out on append).
 //!
 //! ## Startup reconciliation
 //!
-//! An entry left `sending` by a previous process can never complete: the job it described is
-//! gone. The first [`load`] per peer per process rewrites such entries to `interrupted`, so the
-//! UI never shows a transfer as in-flight that no one is driving.
+//! Startup reconciles abandoned sends. A process lease distinguishes live writers from
+//! interrupted transfers when multiple windows or services use the same profile.
 
 use hbb_common::serde_json;
 use hbb_common::{bail, ResultType};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Agent-readable progress events, kept apart from the display history — see the module docs
 /// of [`event_log`].
 pub mod event_log;
 pub mod contacts;
+pub(crate) mod outbox;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) mod images;
+mod journal;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod agent;
 #[doc(hidden)]
@@ -70,7 +70,7 @@ pub const STATUS_RECEIVED: &str = "received";
 /// One history entry as stored on disk and handed to the UI.
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct ConversationRecord {
-    /// Unique within the peer's file: `{ts_millis}-{counter}`. Stable across status appends —
+    /// Unique within the peer's file. Stable across status appends —
     /// that stability is what last-wins folding keys on.
     pub id: String,
     pub ts: i64,
@@ -83,10 +83,10 @@ pub struct ConversationRecord {
     /// Total bytes when the entry carries files; 0 for text.
     pub size: u64,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recipient_key: Option<String>,
 }
 
-static RECONCILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static ID_COUNTER: Mutex<u64> = Mutex::new(0);
 
 /// The conversation file for a peer, following the peer-config naming rule (base64 for ids
 /// with path-forbidden characters). The `.jsonl` extension keeps it out of the peer-config
@@ -151,6 +151,7 @@ pub(crate) mod test_support {
 
     impl Drop for StoreDir {
         fn drop(&mut self) {
+            super::journal::release_test_writer(&self.0);
             DIR.with(|slot| *slot.borrow_mut() = None);
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -168,87 +169,89 @@ fn peer_base(id: &str) -> String {
 
 /// Reads a peer's history, folded to one record per id, oldest first.
 ///
-/// `sending` entries from previous processes are reconciled to `interrupted` on the first load
-/// per peer per process (see the module doc); the rewrite is what makes the correction durable.
 pub fn load(id: &str) -> Vec<ConversationRecord> {
-    let path = file_for(id);
-    let folded = fold_file(&path);
-    let needs_reconcile = folded
-        .iter()
-        .any(|r| r.status == STATUS_SENDING);
-    if !needs_reconcile {
-        return folded;
-    }
-    let mut first = true;
-    {
-        let mut guard = RECONCILED.lock().unwrap();
-        let set = guard.get_or_insert_with(HashSet::new);
-        first = set.insert(id.to_string());
-    }
-    let mut records = folded;
-    if first {
-        for r in records.iter_mut() {
-            if r.status == STATUS_SENDING {
-                r.status = STATUS_INTERRUPTED.to_string();
+    fold_file(&file_for(id))
+}
+
+pub(crate) fn recover_on_startup() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(error) = std::thread::Builder::new().name("chat-history-recovery".into()).spawn(|| {
+            if let Err(error) = journal::recover(&peers_dir()) {
+                hbb_common::log::warn!("conversation startup recovery: {error}");
             }
+        }) {
+            hbb_common::log::warn!("start conversation recovery: {error}");
         }
-        rewrite(&path, &records);
-    } else {
-        for r in records.iter_mut() {
-            if r.status == STATUS_SENDING {
-                r.status = STATUS_INTERRUPTED.to_string();
-            }
-        }
-    }
-    records
+    });
 }
 
 /// Appends one record (assigning id and ts when the caller left them empty) and trims to the
 /// cap. Returns the record as stored — the id it assigned is the one later status appends
 /// must quote.
-pub fn append(id: &str, mut rec: ConversationRecord) -> ResultType<ConversationRecord> {
+pub fn append(id: &str, rec: ConversationRecord) -> ResultType<ConversationRecord> {
+    let path = file_for(id);
+    let _lock = journal::lock(&path)?;
+    append_locked(&path, rec)
+}
+
+fn append_locked(path: &std::path::Path, mut rec: ConversationRecord) -> ResultType<ConversationRecord> {
     if rec.id.is_empty() {
-        rec.id = fresh_id();
+        rec.id = uuid::Uuid::new_v4().to_string();
     }
     if rec.ts == 0 {
         rec.ts = now_millis();
     }
-    let path = file_for(id);
-    let mut line = serde_json::to_string(&rec)?;
-    line.push('\n');
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let row = journal::Entry::new(rec, path)?;
+    journal::append_row(path, &row)?;
+    let rows = journal::entries(path)?;
+    if rows.len() > MAX_ENTRIES {
+        let mut excess = rows.iter().filter(|e| !outbox::pending(&e.record)).count()
+            .saturating_sub(MAX_ENTRIES);
+        if excess > 0 {
+            let mut retained = Vec::with_capacity(rows.len() - excess);
+            for entry in rows {
+                if excess == 0 || outbox::pending(&entry.record) {
+                    retained.push(entry);
+                    continue;
+                }
+                outbox::keep_receipt(path, &entry.record)?;
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                images::forget_thumbnail(path, &entry.record)?;
+                excess -= 1;
+            }
+            journal::replace_rows(path, &retained)?;
+        }
     }
-    {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        f.write_all(line.as_bytes())?;
-        f.sync_data().ok();
-    }
-    trim(&path);
-    Ok(rec)
+    Ok(row.record)
 }
 
 /// Appends a status correction for an existing entry (a full copy of the record with the new
 /// status; last-wins folding does the update).
 pub fn set_status(id: &str, rec_id: &str, status: &str) -> ResultType<()> {
     let path = file_for(id);
-    let mut folded = fold_file(&path);
+    let _lock = journal::lock(&path)?;
+    let mut folded = fold_jsonl(&path, |r: &ConversationRecord| r.id.as_str())?;
     let Some(rec) = folded.iter_mut().find(|r| r.id == rec_id) else {
         bail!("no conversation entry {rec_id} for peer");
     };
     rec.status = status.to_string();
-    let mut line = serde_json::to_string(rec)?;
-    line.push('\n');
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(line.as_bytes())?;
+    journal::append_row(&path, &journal::Entry::new(rec.clone(), &path)?)?;
     Ok(())
 }
 
 pub fn clear(id: &str) -> ResultType<()> {
     let path = file_for(id);
+    let _lock = journal::lock(&path)?;
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
+    let receipts = path.with_extension("receipts");
+    if receipts.try_exists()? {
+        std::fs::remove_dir_all(receipts)?;
+    }
+    let previews = path.with_extension("previews");
+    if previews.try_exists()? { std::fs::remove_dir_all(previews)?; }
     Ok(())
 }
 
@@ -285,28 +288,6 @@ fn fold_jsonl<T: serde::de::DeserializeOwned>(
     Ok(order)
 }
 
-fn trim(path: &std::path::Path) {
-    let folded = fold_file(path);
-    if folded.len() > MAX_ENTRIES {
-        let kept = &folded[folded.len() - MAX_ENTRIES..];
-        rewrite(path, kept);
-    }
-}
-
-fn rewrite(path: &std::path::Path, records: &[ConversationRecord]) {
-    let tmp = path.with_extension("jsonl.tmp");
-    let Ok(mut f) = std::fs::File::create(&tmp) else {
-        return;
-    };
-    for r in records {
-        if writeln!(f, "{}", serde_json::to_string(r).unwrap_or_default()).is_err() {
-            return;
-        }
-    }
-    f.sync_data().ok();
-    let _ = std::fs::rename(&tmp, path);
-}
-
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -314,18 +295,10 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn fresh_id() -> String {
-    let c = {
-        let mut g = ID_COUNTER.lock().unwrap();
-        *g += 1;
-        *g
-    };
-    format!("{}-{c}", now_millis())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn temp_peer(tag: &str) -> String {
         // A peer id the config path accepts; uniqueness keeps tests independent.
@@ -348,7 +321,7 @@ mod tests {
     fn append_load_roundtrip_and_folding() {
         let _store = test_support::StoreDir::new("round");
         let id = temp_peer("round");
-        let a = append(&id, sample(DIR_OUT, KIND_TEXT)).unwrap();
+        append(&id, sample(DIR_OUT, KIND_TEXT)).unwrap();
         let mut b = sample(DIR_OUT, KIND_FILE);
         b.status = STATUS_SENDING.to_string();
         let b = append(&id, b).unwrap();
@@ -361,12 +334,18 @@ mod tests {
     }
 
     #[test]
-    fn stale_sending_is_interrupted_on_load() {
+    fn reads_preserve_active_sends_and_startup_recovers_a_dead_writer() {
         let _store = test_support::StoreDir::new("stale");
         let id = temp_peer("stale");
         let mut rec = sample(DIR_OUT, KIND_FOLDER);
         rec.status = STATUS_SENDING.to_string();
         append(&id, rec).unwrap();
+        let root = peers_dir();
+        assert_eq!(load(&id)[0].status, STATUS_SENDING);
+        journal::recover(&root).unwrap();
+        assert_eq!(load(&id)[0].status, STATUS_SENDING);
+        journal::release_test_writer(&root);
+        journal::recover(&root).unwrap();
         let loaded = load(&id);
         assert_eq!(loaded[0].status, STATUS_INTERRUPTED);
         // and the correction is durable: a fresh load (simulated by reading the fold directly)
@@ -387,6 +366,11 @@ mod tests {
         write!(f, "{{\"id\":\"broken").unwrap();
         let loaded = load(&id);
         assert_eq!(loaded.len(), 1, "the good line survives");
+        drop(f);
+        let next = append(&id, sample(DIR_IN, KIND_TEXT)).unwrap();
+        let loaded = load(&id);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].id, next.id);
         clear(&id).unwrap();
     }
 

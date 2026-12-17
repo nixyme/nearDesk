@@ -14,6 +14,13 @@ pub struct ActivityGuard {
     _file: File,
 }
 
+#[cfg(windows)]
+impl AsRef<File> for ActivityGuard {
+    fn as_ref(&self) -> &File {
+        &self._file
+    }
+}
+
 pub struct QuiescenceGuard {
     _file: File,
     path: PathBuf,

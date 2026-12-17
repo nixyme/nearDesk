@@ -42,6 +42,28 @@ message DesktopBlocks {
   uint32 height = 3;
   int64 pts = 4;
   repeated DesktopBlock blocks = 5;
+  // Negotiated region stream. Each wire transaction is nonzero and acknowledged after application.
+  bool region_stream = 6;
+  uint64 transaction = 7;
+  repeated DesktopRegionCopy copies = 8;
+}
+
+// Every source and destination must match before committing the entire transaction.
+message DesktopRegionCopy {
+  uint32 source = 1;
+  uint64 source_version = 2;
+  uint32 target = 3;
+  uint64 base_version = 4;
+  uint64 version = 5;
+}
+
+message DesktopRegionReceipt {
+  int32 display = 1;
+  uint64 generation = 2;
+  uint64 transaction = 3;
+  bool repair = 4;
+  // The receiver lost its surface while this generation was active.
+  bool reset_surface = 5;
 }
 
 message VideoFrame {
@@ -130,13 +152,20 @@ message Auth2FA {
   bytes hwid = 2;
 }
 
-message ChatMessage { string text = 1; }
+message ChatMessage {
+  string text = 1;
+  string delivery_id = 2;
+  bool markdown = 3;
+  bool receipt = 4;
+}
 
 message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
   bool terminal_profiles = 4; // Explicit Windows SSH and WSL launch targets.
+  bool quick_resume = 5; // Verified quick uploads can resume from a matching partial.
+  bool chat_receipts = 6; // Authenticated file sessions can acknowledge persisted text.
 }
 
 message CodecAbility {
@@ -465,6 +494,9 @@ message SyncIndexRequest {
   int32 id = 1;
   string path = 2; // folder on the receiving machine to scan
   bool accepts_unreadable_paths = 3;
+  bool accepts_index_parts = 4;
+  bool accepts_unreadable_subtrees = 5; // also protects descendants of unreadable_paths
+  bool accepts_streamed_index = 6;
 }
 message SyncBlockRequest {
   int32 id = 1;
@@ -486,11 +518,17 @@ message SyncIndex {
   bytes protection_v1 = 5; // root generation, journal cursor, file identities and device key
   repeated string unreadable_paths = 6; // present on disk, omitted from entries until readable
   bool reports_unreadable_paths = 7; // distinguishes a complete scan from an older peer omitting locks
+  // Ordered 1 MiB parts of a zstd-compressed SyncIndex. With accepts_streamed_index,
+  // an NDX1 prefix and little-endian request id identify a streamed zstd FolderIndex.
+  bytes zstd_part = 8;
+  uint32 part_offset = 9;
+  uint32 zstd_size = 10;
 }
 message SyncBlock {
   int32 id = 1;
   bytes data = 2;
   string error = 3; // empty = data is the requested block
+  bool source_changed = 4; // hint to refresh a bulk copy at the next file boundary
 }
 
 // Conditional writes for folder synchronization. The file session must already be authorized.
@@ -500,6 +538,7 @@ message SyncMutationReply {
   string error = 2;
   bool block_reuse_v1 = 3; // advertised by the connection manager that performs the copy
   bytes data = 4; // content-defined chunk signatures or per-copy results
+  bool streamed_index = 5; // this host also admits the corresponding large agreements
 }
 
 message FileResponse {
@@ -525,6 +564,7 @@ message FileTransferDigest {
   bool is_identical = 6;
   uint64 transferred_size = 7; // For resume. Indicates the size of the file already transferred
   bool is_resume = 8;          // For resume. Indicates if the transfer is a resume.
+  bytes quick_prefix_sha256 = 9;
                                // `is_resume` can let the controlled side know whether to check the `.digest` file.
                                // When `is_resume` is false, `.digest` exists, the same file does not exist,
                                // the controlled side should not check `.digest`, it should confirm with a new transfer request.
@@ -563,6 +603,7 @@ message FileTransferSendConfirmRequest {
   oneof union {
     bool skip = 3;
     uint32 offset_blk = 4;
+    uint64 quick_offset = 5;
   }
 }
 
@@ -753,6 +794,9 @@ message SupportedDecoding {
   CodecAbility i444 = 7;
   Chroma prefer_chroma = 8;
   bool desktop_blocks = 9;
+  // Maximum outstanding region transaction bytes per display. Zero selects the legacy format.
+  uint32 desktop_region_credit = 10;
+  bool desktop_region_copy = 11;
 }
 
 message OptionMessage {
@@ -819,6 +863,8 @@ message AudioFormat {
 
 message AudioFrame { 
   bytes data = 1; 
+  // Starts at one after AudioFormat. Zero identifies an unsequenced peer.
+  uint64 sequence = 2;
 }
 
 // Notify peer to show message box.
@@ -960,6 +1006,7 @@ message Misc {
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
     DesktopBlockRequest desktop_block_request = 39;
+    DesktopRegionReceipt desktop_region_receipt = 40;
   }
 }
 

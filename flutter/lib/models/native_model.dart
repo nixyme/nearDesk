@@ -59,7 +59,14 @@ class PlatformFFI {
   final _toAndroidChannel = const MethodChannel('mChannel');
 
   RustdeskImpl get ffiBind => _ffiBind;
+  @visibleForTesting
+  void setBindingForTesting(RustdeskImpl binding) => _ffiBind = binding;
   F3? _session_get_rgba;
+  late DynamicLibrary _schedulerLibrary;
+  late final claimSyncScheduler = _schedulerLibrary.lookupFunction<
+      Bool Function(Bool), bool Function(bool)>('neardesk_sync_scheduler_claim');
+  late final releaseSyncScheduler = _schedulerLibrary.lookupFunction<
+      Void Function(), void Function()>('neardesk_sync_scheduler_release');
 
   static get localeName => Platform.localeName;
 
@@ -147,6 +154,7 @@ class PlatformFFI {
                 //
                 // isMacOS? DynamicLibrary.open("libneardesk.dylib") :
                 DynamicLibrary.process();
+    _schedulerLibrary = dylib;
     debugPrint('initializing FFI $_appType');
     try {
       _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");

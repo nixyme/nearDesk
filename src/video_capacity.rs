@@ -50,36 +50,49 @@ impl WorkWindow {
     }
 }
 
+// Keep the best arrival relative to the sender clock in each half-second
+// bucket. The first packet of a burst can itself have been delayed.
+const TRANSIT_BUCKETS: usize = 6;
+
 /// Relative PTS/arrival drift needs no cross-machine clock synchronization.
 /// A rising transit queue makes the observed delivery rate a conservative bound
 /// until the recent congestion episode ages out. Silence alone is not congestion.
 #[derive(Default)]
 pub struct TransitWindow {
-    arrivals: VecDeque<(Instant, i64)>,
+    minima: [Option<(Instant, i64)>; TRANSIT_BUCKETS],
+    current: usize,
+    bucket_start: Option<Instant>,
+    last: Option<(Instant, i64)>,
     congested_at: Option<Instant>,
 }
 
 impl TransitWindow {
     pub fn observe(&mut self, now: Instant, pts: i64) {
-        if self.arrivals.back().is_some_and(|(_, last)| pts < *last) {
-            *self = Self::default();
-        }
-        while self
-            .arrivals
-            .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= WINDOW)
-        {
-            self.arrivals.pop_front();
-        }
-        if let Some((at, first_pts)) = self.arrivals.front() {
-            let elapsed = now.saturating_duration_since(*at).as_millis() as i64;
-            if elapsed.saturating_sub(pts.saturating_sub(*first_pts)) > 50 {
-                self.congested_at = Some(now);
+        if let Some((at, previous)) = self.last {
+            if now < at || now.duration_since(at) >= WINDOW || pts < previous {
+                *self = Self::default();
+            } else if pts == previous {
+                return;
             }
         }
-        self.arrivals.push_back((now, pts));
-        while self.arrivals.len() > 1024 {
-            self.arrivals.pop_front();
+        self.last = Some((now, pts));
+        let bucket = WINDOW / TRANSIT_BUCKETS as u32;
+        let start = self.bucket_start.get_or_insert(now);
+        let steps = (now.duration_since(*start).as_nanos() / bucket.as_nanos()) as usize;
+        for _ in 0..steps.min(TRANSIT_BUCKETS) {
+            self.current = (self.current + 1) % TRANSIT_BUCKETS;
+            self.minima[self.current] = None;
+        }
+        *start += bucket * steps as u32;
+        let growth = |&(at, first): &(Instant, i64)| {
+            now.duration_since(at).as_millis() as i64 - pts.saturating_sub(first)
+        };
+        let best = &mut self.minima[self.current];
+        if best.as_ref().is_none_or(|sample| growth(sample) < 0) {
+            *best = self.last;
+        }
+        if self.minima.iter().flatten().any(|sample| growth(sample) > 50) {
+            self.congested_at = Some(now);
         }
     }
 
@@ -500,6 +513,26 @@ mod tests {
         assert_eq!(estimate(Some(60), Some(200), 23, true), Some(23));
         assert_eq!(estimate(None, Some(200), 60, false), None);
         assert_eq!(estimate(Some(60), None, 60, false), None);
+    }
+
+    #[test]
+    fn delayed_first_picture_cannot_mask_a_new_queue_or_poison_a_new_stream() {
+        let start = Instant::now();
+        let mut transit = TransitWindow::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        transit.observe(start, 0);
+        transit.observe(at(10), 100);
+        transit.observe(at(110), 100);
+        assert!(!transit.congested(at(110)));
+        transit.observe(at(120), 140);
+        assert!(transit.congested(at(120)));
+        transit.observe(at(121), 1);
+        assert!(!transit.congested(at(121)));
+        transit.observe(at(3121), 2);
+        assert!(!transit.congested(at(3121)));
+        transit.observe(at(3122), i64::MIN);
+        transit.observe(at(3123), i64::MAX);
+        assert!(!transit.congested(at(3123)));
     }
 
     #[test]

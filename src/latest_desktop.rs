@@ -30,6 +30,26 @@ pub(crate) struct CodecHeaders {
     parameters: Vec<u8>,
 }
 
+#[derive(PartialEq)]
+enum Headers {
+    Complete,
+    Absent,
+    Invalid,
+}
+
+/// Inspect a queued picture without allocating or borrowing the active decoder's cache.
+pub(crate) fn standalone_picture(vf: &VideoFrame) -> bool {
+    if !independent_picture(vf) {
+        return false;
+    }
+    let (packet, hevc) = match &vf.union {
+        Some(video_frame::Union::H264s(f)) => (&f.frames[0], false),
+        Some(video_frame::Union::H265s(f)) => (&f.frames[0], true),
+        _ => return true,
+    };
+    CodecHeaders::inspect(&packet.data, hevc, None) == Headers::Complete
+}
+
 impl CodecHeaders {
     pub(crate) fn prepare(&mut self, vf: &mut VideoFrame) -> bool {
         if !independent_picture(vf) {
@@ -40,16 +60,33 @@ impl CodecHeaders {
             Some(video_frame::Union::H265s(f)) => (&mut f.frames[0], true),
             _ => return true,
         };
-        // These encoders emit Annex B. Stop scanning as soon as the first slice starts.
-        let start = [0, 0, 1];
-        let mut rest: &[u8] = &packet.data;
         let mut sets = Vec::new();
+        match Self::inspect(&packet.data, hevc, Some(&mut sets)) {
+            Headers::Complete => self.parameters = sets,
+            Headers::Absent if !self.parameters.is_empty() => {
+                let mut data = Vec::with_capacity(self.parameters.len() + packet.data.len());
+                data.extend_from_slice(&self.parameters);
+                data.extend_from_slice(&packet.data);
+                packet.data = data.into();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // These encoders emit Annex B. Stop scanning as soon as the first slice starts.
+    fn inspect(mut rest: &[u8], hevc: bool, mut sets: Option<&mut Vec<u8>>) -> Headers {
+        let start = [0, 0, 1];
         let mut mask = 0;
         while let Some(pos) = rest.windows(3).position(|s| s == start) {
             rest = &rest[pos + 3..];
             let Some(&header) = rest.first() else {
-                return false;
+                return Headers::Invalid;
             };
+            let header_len = if hevc { 2 } else { 1 };
+            if header & 0x80 != 0 || rest.len() <= header_len || (hevc && rest[1] & 7 == 0) {
+                return Headers::Invalid;
+            }
             let kind = if hevc {
                 (header >> 1) & 63
             } else {
@@ -62,21 +99,14 @@ impl CodecHeaders {
                     kind == 5
                 };
                 if !random_access {
-                    return false;
+                    return Headers::Invalid;
                 }
                 let required_sets = if hevc { 7 } else { 3 };
-                if mask == required_sets {
-                    self.parameters = sets;
-                    return true;
-                }
-                if mask != 0 || self.parameters.is_empty() {
-                    return false;
-                }
-                let mut data = Vec::with_capacity(self.parameters.len() + packet.data.len());
-                data.extend_from_slice(&self.parameters);
-                data.extend_from_slice(&packet.data);
-                packet.data = data.into();
-                return true;
+                return match mask {
+                    0 => Headers::Absent,
+                    m if m == required_sets => Headers::Complete,
+                    _ => Headers::Invalid,
+                };
             }
             let end = rest
                 .windows(3)
@@ -89,13 +119,18 @@ impl CodecHeaders {
                 _ => 0,
             };
             if bit != 0 {
+                if end <= header_len || rest[header_len..end].iter().all(|&b| b == 0) {
+                    return Headers::Invalid;
+                }
                 mask |= bit;
-                sets.extend_from_slice(&start);
-                sets.extend_from_slice(&rest[..end]);
+                if let Some(sets) = sets.as_deref_mut() {
+                    sets.extend_from_slice(&start);
+                    sets.extend_from_slice(&rest[..end]);
+                }
             }
             rest = &rest[end..];
         }
-        false
+        Headers::Invalid
     }
 }
 
@@ -110,7 +145,8 @@ pub(crate) enum VideoItem {
 impl VideoItem {
     pub(crate) fn needs_receipt(&self) -> bool {
         matches!(self, Self::Ordered(_, message)
-            if matches!(&message.union, Some(message::Union::VideoFrame(vf)) if !vf.latest_desktop))
+            if matches!(&message.union, Some(message::Union::VideoFrame(vf))
+                if !vf.latest_desktop && !crate::desktop_blocks::regions::is_frame(vf)))
     }
 
     pub(crate) fn take(self) -> Picture {
@@ -205,6 +241,8 @@ mod tests {
                 })
                 .unwrap();
             let mut headers = CodecHeaders::default();
+            assert!(standalone_picture(&coded(hevc, sample)));
+            assert!(!standalone_picture(&coded(hevc, &sample[idr..])));
             assert!(!headers.prepare(&mut coded(hevc, &sample[idr..])));
             assert!(headers.prepare(&mut coded(hevc, sample)));
             let mut retained = coded(hevc, &sample[idr..]);

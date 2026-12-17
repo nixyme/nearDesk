@@ -13,6 +13,10 @@ struct Schedule {
     next_unix: u64,
 }
 
+// Persist the regular interval and first retry. Longer backoff belongs to the
+// live worker. Ignore older clients' 15-minute schedules after an upgrade.
+const MAX_INTERVAL_SECS: u64 = 60;
+
 /// One network check per installation profile, even when UI, tray and server coexist.
 /// An abandoned check releases its OS lease without advancing the next check time.
 pub struct PollPermit {
@@ -41,7 +45,7 @@ impl PollPermit {
                 s.source == source
                     && s.checked_unix <= now
                     && now < s.next_unix
-                    && s.next_unix.saturating_sub(s.checked_unix) <= 60
+                    && s.next_unix.saturating_sub(s.checked_unix) <= MAX_INTERVAL_SECS
             })
         {
             return Ok(None);
@@ -55,7 +59,7 @@ impl PollPermit {
     }
 
     pub fn finish(self, next_unix: u64) -> Result<()> {
-        if next_unix < self.checked_unix || next_unix - self.checked_unix > 60 {
+        if next_unix < self.checked_unix || next_unix - self.checked_unix > MAX_INTERVAL_SECS {
             return Err("invalid update poll deadline".into());
         }
         atomic_write(
@@ -110,6 +114,25 @@ mod tests {
         assert!(PollPermit::acquire(&root, "source-a", 99, false)
             .unwrap()
             .is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_ignores_legacy_deadline_but_shares_first_retry() {
+        let root = directory();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("poll.json"),
+            br#"{"source":"feed","checked_unix":100,"next_unix":1000}"#,
+        )
+        .unwrap();
+        PollPermit::acquire(&root, "feed", 102, false)
+            .unwrap()
+            .unwrap()
+            .finish(162)
+            .unwrap();
+        assert!(PollPermit::acquire(&root, "feed", 161, false).unwrap().is_none());
+        assert!(PollPermit::acquire(&root, "feed", 162, false).unwrap().is_some());
         fs::remove_dir_all(root).unwrap();
     }
 

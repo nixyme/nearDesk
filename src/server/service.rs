@@ -74,6 +74,12 @@ impl EmptyExtraFieldService {
 }
 
 impl ServiceTmpl<ConnInner> {
+    pub(super) fn all_support_desktop_regions(&self) -> bool {
+        let service = self.0.read().unwrap();
+        service.has_subscribes() && service.subscribes.values()
+            .chain(service.new_subscribes.values()).all(|sub| sub.region_credit > 0)
+    }
+
     pub(super) fn all_support_latest_desktop(&self) -> bool {
         let service = self.0.read().unwrap();
         service.has_subscribes() && service.subscribes.values()

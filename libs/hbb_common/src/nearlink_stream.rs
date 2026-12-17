@@ -61,6 +61,8 @@
 //! again, while the stream is open. An idle `Link::recv` returns a timeout, not a death signal;
 //! session-level receive deadlines decide when to close a silent peer. Dropping the stream or
 //! either worker exiting cancels the workers and makes the receive side reach EOF.
+//! Desktop streams send a best-effort authenticated FIN on local drop. Lost FINs
+//! and older peers still rely on the same session-level deadlines.
 //!
 //! **The engine had to change with this layer, and they must move together.** The engine's replay
 //! check used to reject any datagram below the newest sequence number seen, which made ordinary
@@ -75,9 +77,14 @@
 
 #[path = "nearlink_stream/lifecycle.rs"]
 mod lifecycle;
+#[path = "nearlink_stream/pacing.rs"]
+mod pacing;
+#[cfg(windows)]
+#[path = "windows_timer.rs"]
+pub mod windows_timer;
 
 use lifecycle::{CancelOnDrop, OutboundFrame, SendBudget};
-use crate::{bytes_codec::BytesCodec, ResultType};
+use crate::{bytes_codec::BytesCodec, traffic_lane::TrafficLane, ResultType};
 use bytes::{Bytes, BytesMut};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Error, ErrorKind};
@@ -86,7 +93,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio_util::codec::{Decoder, Encoder};
+use tokio_util::codec::Decoder;
 use tokio_util::sync::CancellationToken;
 
 /// How long the receive thread waits for a datagram before checking its own timers.
@@ -131,7 +138,8 @@ const CHANNEL_DEPTH: usize = 64;
 
 /// Channel messages, including ACKs. Budget waits happen before enqueueing a frame, so a full
 /// frame budget cannot stop ACKs from reaching the sender and releasing that same budget.
-const SEND_QUEUE_DEPTH: usize = 128;
+const CONTROL_RESERVE_FRAMES: usize = 32;
+const SEND_QUEUE_DEPTH: usize = SEND_BUFFER_FRAMES + CONTROL_RESERVE_FRAMES + 96;
 
 /// Total encoded payload retained across the channel and retransmit queue, plus a conservative
 /// four-byte framing allowance per frame. The separate frame limit also bounds tiny-frame metadata.
@@ -221,12 +229,113 @@ const CWND_SHRINK_INTERVAL: Duration = Duration::from_millis(50);
 const KIND_DATA: u8 = 1;
 const KIND_ACK: u8 = 2;
 const KIND_ACK_REQUEST: u8 = 3;
+const KIND_REPLACE_VIDEO: u8 = 4;
+const LANE_OFFER: &[u8] = b"\xf0NDL\x01";
+const LANE_ACCEPT: &[u8] = b"\xf1NDL\x01";
+// A best-effort FIN inside the authenticated Link. Old readers ignore lane 15.
+// Include the three reliable lanes' next IDs so a reordered FIN cannot cut off
+// their last datagrams. Lossy audio never holds a closing session open.
+const STREAM_FIN: &[u8; 5] = b"\xf2NDL\x01";
+const RELIABLE_LANES: [usize; 3] = [
+    TrafficLane::Control as usize, TrafficLane::Video as usize, TrafficLane::Bulk as usize,
+];
+
+fn stream_fin(next: [u32; 3]) -> [u8; 17] {
+    let mut packet = [0; 17];
+    packet[..5].copy_from_slice(STREAM_FIN);
+    for (slot, id) in packet[5..].chunks_exact_mut(4).zip(next) {
+        slot.copy_from_slice(&id.to_be_bytes());
+    }
+    packet
+}
+
+#[derive(Default)]
+struct StreamState {
+    progress: AtomicU64,
+    local_close: AtomicBool,
+    watch_forward: AtomicBool,
+}
+
+// A short-lived SSH proxy can exit before its worker sends FIN. The receiving
+// host must release the forwarding socket even when both applications are idle.
+// Reuse authenticated ACK requests, never inject bytes into the forwarded stream.
+struct ForwardWatch {
+    due: Instant,
+    progress: u64,
+    unanswered: u8,
+}
+
+impl ForwardWatch {
+    const INTERVAL: Duration = Duration::from_secs(10);
+    const PROBES: u8 = 3;
+
+    fn new(now: Instant) -> Self {
+        Self { due: now + Self::INTERVAL, progress: 0, unanswered: 0 }
+    }
+
+    fn on_silence(&mut self, now: Instant, state: &StreamState, link: &impl PacketLink) -> bool {
+        // Count actual probe intervals. A scheduler stall or a suspended PC
+        // must not consume the whole allowance in a single wakeup.
+        self.due = now + Self::INTERVAL;
+        if !state.watch_forward.load(Ordering::Relaxed) {
+            return true;
+        }
+        let progress = state.progress.load(Ordering::Relaxed);
+        if self.progress != progress {
+            self.progress = progress;
+            self.unanswered = 0;
+        } else if self.unanswered == Self::PROBES {
+            return false;
+        } else {
+            let _ = link.send(&[KIND_ACK_REQUEST]);
+            self.unanswered += 1;
+        }
+        true
+    }
+}
+
+const AUDIO_MAX_CHUNKS: u16 = 32;
+const AUDIO_LIFETIME: Duration = Duration::from_millis(60);
 
 /// What the async side and the reader thread tell the sender thread.
 enum ToSender {
     Frame(OutboundFrame),
     /// Cumulative ack plus per-frame hole bitmaps (`frame id`, missing-chunk bitmap).
     Ack { cum: u32, entries: Vec<(u32, Vec<u8>)> },
+}
+
+#[derive(Default)]
+struct LaneHandoff {
+    last_legacy: [Option<u32>; 4],
+    waiting: [VecDeque<OutboundFrame>; 4],
+}
+
+impl LaneHandoff {
+    fn route<L: PacketLink>(&mut self, lanes: &mut [Sender<L>; 4], lane: usize, msg: ToSender, ready: bool) {
+        match msg {
+            ToSender::Frame(frame) if lane != 0 && !ready => {
+                self.last_legacy[lane] = Some(lanes[0].next_id);
+                lanes[0].handle(ToSender::Frame(frame));
+            }
+            ToSender::Frame(frame) if lane != 0 && self.last_legacy[lane].is_some() => {
+                // These frames retain their byte and frame reservations while the old lane drains.
+                self.waiting[lane].push_back(frame);
+            }
+            ToSender::Ack { cum, entries } if lane == 0 => {
+                lanes[0].on_ack(cum, entries);
+                let first_pending = lanes[0].flight.front().map_or(lanes[0].next_id, |f| f.id);
+                for (class, sender) in lanes.iter_mut().enumerate().skip(1) {
+                    if self.last_legacy[class].is_some_and(|id| id_before(id, first_pending)) {
+                        self.last_legacy[class] = None;
+                        for frame in self.waiting[class].drain(..) {
+                            sender.handle(ToSender::Frame(frame));
+                        }
+                    }
+                }
+            }
+            other => lanes[lane].handle(other),
+        }
+    }
 }
 
 /// An already authenticated datagram session. Implementations must remain attached to that
@@ -256,18 +365,26 @@ pub struct NearlinkStream<L: PacketLink = nearlink_engine::Link> {
     /// Whole framed messages from the peer, reassembled and in order. Deframed by `next_timeout`.
     rx: mpsc::Receiver<BytesMut>,
     /// Frames and incoming ACKs for the sender worker.
-    tx: mpsc::Sender<ToSender>,
+    tx: mpsc::Sender<(usize, ToSender)>,
     budget: SendBudget,
+    control_reserve: SendBudget,
+    lanes_ready: Arc<AtomicBool>,
     desktop_pacing: Arc<AtomicBool>,
     cancel: CancellationToken,
     /// Admission deadline, in milliseconds; zero leaves it to the session's cancellation policy.
     send_timeout: u64,
     /// The same codec the TCP transport uses, in both directions.
     codec: BytesCodec,
-    /// Counts segments received, for `rx_progress`.
-    progress: Arc<AtomicU64>,
+    /// Segment count and local shutdown signal shared with the workers.
+    state: Arc<StreamState>,
     /// The address this end's link is bound to, for the session's local-address bookkeeping.
     local: SocketAddr,
+}
+
+impl NearlinkStream<nearlink_engine::Link> {
+    pub fn receive_loss_percent(&self) -> Option<f64> {
+        self.link.receive_loss_percent()
+    }
 }
 
 impl<L: PacketLink> NearlinkStream<L> {
@@ -277,29 +394,45 @@ impl<L: PacketLink> NearlinkStream<L> {
     /// function does no authentication, and pretending otherwise would put the trust decision in a
     /// constructor instead of in the signalling/identity check that earned it.
     pub fn open(link: L) -> ResultType<Self> {
+        Self::open_inner(link, READ_SLICE, false)
+    }
+
+    pub fn open_with_service_slice(link: L, slice: Duration) -> ResultType<Self> {
+        Self::open_inner(link, slice, true)
+    }
+
+    fn open_inner(link: L, slice: Duration, negotiate: bool) -> ResultType<Self> {
+        let slice = slice.max(Duration::from_millis(1));
         let local = link.local_addr();
         let link = Arc::new(link);
         let (tx, rx) = mpsc::channel::<BytesMut>(CHANNEL_DEPTH);
-        let (stx, srx) = mpsc::channel::<ToSender>(SEND_QUEUE_DEPTH);
-        let progress = Arc::new(AtomicU64::new(0));
+        let (stx, srx) = mpsc::channel(SEND_QUEUE_DEPTH);
+        let state = Arc::new(StreamState::default());
         let cancel = CancellationToken::new();
+        let lanes_ready = Arc::new(AtomicBool::new(false));
+        let peer_lanes = lanes_ready.clone();
 
         // Receiver: owns the socket's read side, reassembles frames by identifier, answers ACKs.
         let reader_link = link.clone();
-        let reader_progress = progress.clone();
+        let reader_state = state.clone();
         let reader_to_sender = stx.clone();
         let trace = std::env::var("ND_STREAM_TRACE").is_ok();
         let reader_guard = CancelOnDrop(cancel.clone());
         std::thread::Builder::new().name("nearlink-reader".into()).spawn(move || {
             let _guard = reader_guard;
             let reader_cancel = &_guard.0;
-            let mut reasm = Reassembler::new();
-            let mut ack_timer = AckTimer::new(Instant::now());
+            let mut lanes: [(Reassembler, AckTimer); 4] = std::array::from_fn(|_| (Reassembler::new(), AckTimer::new(Instant::now())));
+            let mut ack = Vec::with_capacity(7);
+            let mut closing: Option<([u8; 17], Instant)> = None;
+            let mut offers_left = if negotiate { 12 } else { 0 };
+            let mut next_offer = Instant::now();
+            let mut watch = ForwardWatch::new(next_offer);
             let (mut acks_out, mut last_trace) = (0u64, Instant::now());
             while !reader_cancel.is_cancelled() {
                 if trace && last_trace.elapsed() >= Duration::from_millis(300) {
+                    let reasm = &lanes[0].0;
                     last_trace = Instant::now();
-                    let holes = reasm.current.as_ref().map(|f| f.chunks.len() - f.received as usize);
+                    let holes = reasm.current.as_ref().map(|f| usize::from(f.count - f.received));
                     eprintln!(
                         "rx: next_id={} current_holes={:?} future={} future_bytes={} delivered_q={} acks_out={}",
                         reasm.next_id,
@@ -313,18 +446,72 @@ impl<L: PacketLink> NearlinkStream<L> {
                 // Incoming ACKs are not receive-side progress. Check repair deadlines
                 // even on a busy duplex link, and do not round a 5 ms gap to a read slice.
                 let now = Instant::now();
-                if let Some(reason) = ack_timer.due(now, reasm.in_progress()) {
-                    let _ = reader_link.send(&reasm.ack_packet(reason));
-                    ack_timer.sent(Instant::now());
-                    acks_out += 1;
+                let mut wait = slice;
+                if let Some((last, deadline)) = &closing {
+                    if now >= *deadline || *last == stream_fin(RELIABLE_LANES.map(|i| lanes[i].0.next_id)) {
+                        return;
+                    }
+                    wait = wait.min(*deadline - now);
                 }
-                match reader_link.recv(ack_timer.read_timeout(Instant::now(), reasm.in_progress())) {
-                    Ok(Some(datagram)) => {
-                        reader_progress.fetch_add(1, Ordering::Relaxed);
+                if offers_left > 0 && now >= next_offer && !peer_lanes.load(Ordering::Acquire) {
+                    let _ = reader_link.send(LANE_OFFER);
+                    next_offer = now + Duration::from_millis(if offers_left > 9 { 100 } else { 500 });
+                    offers_left -= 1;
+                }
+                for (lane, (reasm, ack_timer)) in lanes.iter_mut().enumerate() {
+                    if lane == TrafficLane::Audio as usize { continue; }
+                    if let Some(reason) = ack_timer.due(now, reasm.in_progress()) {
+                        reasm.write_ack(reason, lane, &mut ack);
+                        let _ = reader_link.send(&ack);
+                        ack_timer.sent(now);
+                        acks_out += 1;
+                    }
+                    wait = wait.min(ack_timer.read_timeout(now, reasm.in_progress(), slice));
+                }
+                match reader_link.recv(wait) {
+                    Ok(Some(mut datagram)) => {
+                        reader_state.progress.fetch_add(1, Ordering::Relaxed);
+                        if negotiate && (datagram == LANE_OFFER || datagram == LANE_ACCEPT) {
+                            if datagram == LANE_OFFER { let _ = reader_link.send(LANE_ACCEPT); }
+                            peer_lanes.store(true, Ordering::Release);
+                            continue;
+                        }
+                        let Some(kind) = datagram.first_mut() else { continue };
+                        let lane = usize::from(*kind >> 4);
+                        if lane >= lanes.len() {
+                            if negotiate && closing.is_none() && datagram.starts_with(STREAM_FIN) {
+                                if let Ok(packet) = std::convert::TryInto::try_into(datagram.as_slice()) {
+                                    // A missing tail is no longer repairable after the peer exits.
+                                    // Repeated FINs must never extend the grace period.
+                                    closing = Some((packet, Instant::now() + MAX_RTO));
+                                }
+                            }
+                            continue;
+                        }
+                        if lane > 0 && !negotiate { continue; }
+                        let replace = *kind == ((TrafficLane::Video as u8) << 4 | KIND_REPLACE_VIDEO);
+                        *kind = if replace { KIND_DATA } else { *kind & 0xf };
+                        let (reasm, ack_timer) = &mut lanes[lane];
                         match Segment::parse(&datagram) {
                             Some(Segment::Data { frame, idx, count, payload }) => {
+                                if replace && id_before(reasm.next_id, frame) {
+                                    if !valid_chunk(idx, count, payload.len()) { continue; }
+                                    reasm.supersede_before(frame);
+                                }
+                                if lane == TrafficLane::Audio as usize {
+                                    if count == 0 || count > AUDIO_MAX_CHUNKS || idx >= count || payload.len() > SEND_CHUNK { continue; }
+                                    if id_before(reasm.next_id, frame) {
+                                        reasm.current = None;
+                                        reasm.next_id = frame;
+                                    }
+                                    reasm.feed(frame, idx, count, payload);
+                                    if let Some(audio) = reasm.next_delivered() {
+                                        if !lifecycle::deliver(&tx, audio, reader_cancel) { return; }
+                                    }
+                                    continue;
+                                }
                                 ack_timer.last_data = Instant::now();
-                                let outcome = reasm.feed(frame, idx, count, payload.to_vec());
+                                let outcome = reasm.feed(frame, idx, count, payload);
                                 ack_timer.pending |= outcome.gap || outcome.dup;
                                 // A completed frame's ACK is sent unconditionally, limiter be
                                 // damned: it is the one ACK that releases the sender's window,
@@ -338,7 +525,8 @@ impl<L: PacketLink> NearlinkStream<L> {
                                     || ((outcome.gap || outcome.dup)
                                         && ack_timer.last_ack.elapsed() >= ACK_MIN_INTERVAL)
                                 {
-                                    let _ = reader_link.send(&reasm.ack_packet(AckReason::Arrival));
+                                    reasm.write_ack(AckReason::Arrival, lane, &mut ack);
+                                    let _ = reader_link.send(&ack);
                                     ack_timer.sent(Instant::now());
                                     acks_out += 1;
                                 }
@@ -352,12 +540,13 @@ impl<L: PacketLink> NearlinkStream<L> {
                             }
                             Some(Segment::Ack { cum, entries }) => {
                                 // Forwarded, not acted on here: the sender owns flight state.
-                                if !lifecycle::deliver(&reader_to_sender, ToSender::Ack { cum, entries }, reader_cancel) {
+                                if !lifecycle::deliver(&reader_to_sender, (lane, ToSender::Ack { cum, entries }), reader_cancel) {
                                     return;
                                 }
                             }
                             Some(Segment::AckRequest) => {
-                                let _ = reader_link.send(&reasm.ack_packet(AckReason::Refresh));
+                                reasm.write_ack(AckReason::Refresh, lane, &mut ack);
+                                let _ = reader_link.send(&ack);
                                 ack_timer.sent(Instant::now());
                                 acks_out += 1;
                             }
@@ -367,7 +556,14 @@ impl<L: PacketLink> NearlinkStream<L> {
                             }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if now >= watch.due && closing.is_none()
+                            && !watch.on_silence(now, &reader_state, &*reader_link)
+                        {
+                            log::info!("nearlink stream: forwarded peer stopped answering");
+                            return;
+                        }
+                    }
                     Err(error) => {
                         // The engine reports timeouts as Ok(None); only a real socket error
                         // reaches here. Ending the stream silently would leave the session's
@@ -382,15 +578,19 @@ impl<L: PacketLink> NearlinkStream<L> {
         // The guard also cancels the reader if spawning the sender fails.
         let sender = Sender::new(link.clone(), cancel.clone());
         let desktop_pacing = sender.desktop_pacing.clone();
+        let negotiated = lanes_ready.clone();
+        let sender_state = state.clone();
         let sender_guard = CancelOnDrop(cancel.clone());
         std::thread::Builder::new().name("nearlink-sender".into()).spawn(move || {
             let _guard = sender_guard;
-            sender.run(srx);
+            sender.run(srx, negotiated, negotiate.then_some(&sender_state));
         })?;
 
         Ok(Self {
-            link, rx, tx: stx, codec: BytesCodec::new(), progress, local,
+            link, rx, tx: stx, codec: BytesCodec::new(), state, local,
             budget: SendBudget::new(SEND_BUFFER_BYTES, SEND_BUFFER_FRAMES),
+            control_reserve: SendBudget::new(256 * 1024, CONTROL_RESERVE_FRAMES),
+            lanes_ready,
             desktop_pacing,
             cancel, send_timeout: 0,
         })
@@ -413,22 +613,39 @@ impl<L: PacketLink> NearlinkStream<L> {
     /// accepts the bytes, not after the peer has them. Order is the queue's order; delivery is the
     /// reliability layer's problem.
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        self.write_frame(bytes, false).await
+        self.write_frame(bytes, false, TrafficLane::Control, None).await
     }
 
     /// Complete after the last chunk first enters the link. The owned write can be
     /// polled alongside reads; retransmission and congestion control stay on the worker.
     pub fn send_paced(&self, msg: &impl protobuf::Message) -> ResultType<futures::future::BoxFuture<'static, ResultType<()>>> {
-        Ok(Box::pin(self.write_frame(Bytes::from(msg.write_to_bytes()?), true)))
+        self.send_picture(msg, None)
+    }
+
+    pub fn send_picture(&self, msg: &impl protobuf::Message, independent_display: Option<i32>) -> ResultType<futures::future::BoxFuture<'static, ResultType<()>>> {
+        let bytes = Bytes::from(msg.write_to_bytes()?);
+        let lane = TrafficLane::message(msg, &bytes);
+        Ok(Box::pin(self.write_frame(bytes, true, lane, independent_display)))
     }
 
     /// Ordinary ordered admission, with no mutable stream borrow held while it waits.
     pub fn queue_message(&self, msg: &impl protobuf::Message) -> ResultType<futures::future::BoxFuture<'static, ResultType<()>>> {
-        Ok(Box::pin(self.write_frame(Bytes::from(msg.write_to_bytes()?), false)))
+        let bytes = Bytes::from(msg.write_to_bytes()?);
+        let lane = TrafficLane::message(msg, &bytes);
+        Ok(Box::pin(self.write_frame(bytes, false, lane, None)))
     }
 
-    fn write_frame(&self, bytes: Bytes, paced: bool) -> impl std::future::Future<Output = ResultType<()>> + Send + 'static {
-        let budget = self.budget.clone();
+    fn write_frame(&self, bytes: Bytes, paced: bool, class: TrafficLane, independent_display: Option<i32>) -> impl std::future::Future<Output = ResultType<()>> + Send + 'static {
+        let ready = self.lanes_ready.load(Ordering::Acquire);
+        // Oversized audio from a different codec can still use reliable framing.
+        let class = if class == TrafficLane::Audio && bytes.len().saturating_add(4) > SEND_CHUNK * usize::from(AUDIO_MAX_CHUNKS) {
+            TrafficLane::Control
+        } else { class };
+        let lane = class as usize;
+        let expires = (ready && class == TrafficLane::Audio).then(|| Instant::now() + AUDIO_LIFETIME);
+        let budget = if ready && lane <= 1 && bytes.len() + 4 <= 256 * 1024 {
+            self.control_reserve.clone()
+        } else { self.budget.clone() };
         let mut codec = self.codec;
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
@@ -441,8 +658,7 @@ impl<L: PacketLink> NearlinkStream<L> {
             }
             let admission = async {
                 let reservation = budget.reserve((bytes.len() + 4) as u32).await;
-                let mut framed = BytesMut::with_capacity(bytes.len() + 4);
-                codec.encode(bytes, &mut framed)?;
+                let framed = codec.frame(bytes)?;
                 if framed.len() > MAX_FRAME_BYTES {
                     return Err(frame_too_large(framed.len()));
                 }
@@ -451,13 +667,15 @@ impl<L: PacketLink> NearlinkStream<L> {
                 if framed.is_empty() {
                     return Ok(());
                 }
-                let mut frame = reservation.frame(framed.freeze());
+                let mut frame = reservation.frame(framed);
+                frame.expires = expires;
+                frame.replaceable_display = independent_display;
                 let first_sent = paced.then(|| {
                     let (sent, wait) = tokio::sync::oneshot::channel();
                     frame.first_sent = Some(sent);
                     wait
                 });
-                tx.send(ToSender::Frame(frame)).await.map_err(|_| send_queue_closed())?;
+                tx.send((lane, ToSender::Frame(frame))).await.map_err(|_| send_queue_closed())?;
                 if let Some(wait) = first_sent {
                     wait.await.map_err(|_| send_queue_closed())?;
                 }
@@ -470,7 +688,9 @@ impl<L: PacketLink> NearlinkStream<L> {
                     result = admission => result,
                 }
             };
-            if send_timeout == 0 {
+            if let Some(expires) = expires {
+                tokio::time::timeout_at(expires.into(), send).await.unwrap_or(Ok(()))
+            } else if send_timeout == 0 {
                 send.await
             } else {
                 tokio::time::timeout(Duration::from_millis(send_timeout), send)
@@ -490,7 +710,7 @@ impl<L: PacketLink> NearlinkStream<L> {
 
     /// Sends one protobuf message, as the other transports do.
     pub async fn send(&mut self, msg: &impl protobuf::Message) -> ResultType<()> {
-        self.send_bytes(Bytes::from(msg.write_to_bytes()?)).await
+        self.queue_message(msg)?.await
     }
 
     /// Receives one message, waiting at most `ms`.
@@ -527,6 +747,12 @@ impl<L: PacketLink> NearlinkStream<L> {
         self.codec.set_raw();
     }
 
+    /// Only the server that owns the forwarded socket probes. A quiet healthy
+    /// tunnel retains its ordinary application idle policy.
+    pub fn watch_forwarded_peer(&self) {
+        self.state.watch_forward.store(true, Ordering::Relaxed);
+    }
+
     /// Accepted and ignored. See the module documentation: nearlink encrypts the link, so applying
     /// RustDesk's secretbox as well would buy nothing and add a second thing to keep correct.
     ///
@@ -551,12 +777,13 @@ impl<L: PacketLink> NearlinkStream<L> {
     /// Segments received so far, duplicates included. Unlike the TCP transport this can answer,
     /// because each datagram is a discrete message rather than a byte stream.
     pub fn rx_progress(&self) -> Option<u64> {
-        Some(self.progress.load(Ordering::Relaxed))
+        Some(self.state.progress.load(Ordering::Relaxed))
     }
 
     /// Payload accepted and not yet cumulatively acknowledged. See [`Stream::queued_bytes`].
     pub fn queued_bytes(&self) -> usize {
         SEND_BUFFER_BYTES.saturating_sub(self.budget.available_bytes())
+            + (256 * 1024usize).saturating_sub(self.control_reserve.available_bytes())
     }
 
     /// The address this end is bound to.
@@ -576,7 +803,10 @@ impl<L: PacketLink> NearlinkStream<L> {
 
 impl<L: PacketLink> Drop for NearlinkStream<L> {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        if !self.cancel.is_cancelled() {
+            self.state.local_close.store(true, Ordering::Release);
+            self.cancel.cancel();
+        }
     }
 }
 
@@ -639,10 +869,10 @@ impl AckTimer {
         self.next(in_progress).and_then(|(deadline, reason)| (now >= deadline).then_some(reason))
     }
 
-    fn read_timeout(&self, now: Instant, in_progress: bool) -> Duration {
-        self.next(in_progress).map_or(READ_SLICE,
+    fn read_timeout(&self, now: Instant, in_progress: bool, slice: Duration) -> Duration {
+        self.next(in_progress).map_or(slice,
             // Socket read timeouts reject zero; the deadline may pass between checks.
-            |(deadline, _)| deadline.saturating_duration_since(now).clamp(Duration::from_millis(1), READ_SLICE))
+            |(deadline, _)| deadline.saturating_duration_since(now).clamp(Duration::from_millis(1), slice))
     }
 
     fn sent(&mut self, now: Instant) {
@@ -651,8 +881,17 @@ impl AckTimer {
     }
 }
 
+fn valid_chunk(idx: u16, count: u16, len: usize) -> bool {
+    idx < count && usize::from(count) <= MAX_FRAME_BYTES.div_ceil(SEND_CHUNK)
+        && len <= SEND_CHUNK && usize::from(idx) * SEND_CHUNK + len <= MAX_FRAME_BYTES
+}
+
 struct PartialFrame {
-    chunks: Vec<Option<Vec<u8>>>,
+    count: u16,
+    // In-order fragments go straight into the buffer delivered to the decoder.
+    prefix: BytesMut,
+    next: u16,
+    pending: BTreeMap<u16, Vec<u8>>,
     observed_end: u16,
     received: u16,
     bytes: usize,
@@ -660,49 +899,52 @@ struct PartialFrame {
 
 impl PartialFrame {
     fn new(count: u16) -> Self {
-        Self { chunks: (0..count).map(|_| None).collect(), observed_end: 0, received: 0, bytes: 0 }
+        Self {
+            count, prefix: BytesMut::new(), next: 0, pending: BTreeMap::new(),
+            observed_end: 0, received: 0, bytes: 0,
+        }
     }
 
-    /// Inserts a chunk; returns whether the frame is now complete.
-    fn insert(&mut self, idx: u16, payload: Vec<u8>) -> bool {
-        if (idx as usize) >= self.chunks.len() {
+    fn insert(&mut self, idx: u16, payload: &[u8], head: bool) -> bool {
+        if idx < self.next {
             return false;
         }
-        if self.chunks[idx as usize].is_none() {
-            self.bytes += payload.len();
-            self.chunks[idx as usize] = Some(payload);
-            self.received += 1;
-            self.observed_end = self.observed_end.max(idx + 1);
-        }
-        self.received == self.chunks.len() as u16
-    }
-
-    /// The first index still missing, if any.
-    fn first_hole(&self) -> Option<u16> {
-        self.chunks.iter().position(|c| c.is_none()).map(|i| i as u16)
-    }
-
-    /// Concatenates the chunks into the complete framed message.
-    fn assemble(&self) -> BytesMut {
-        let mut out = BytesMut::with_capacity(self.bytes);
-        for c in &self.chunks {
-            if let Some(c) = c {
-                out.extend_from_slice(c);
+        if idx == self.next {
+            if idx == 0 {
+                // Do not let a single fragment reserve a whole speculative frame.
+                let cap = if head { 256 * 1024 } else { SEND_CHUNK };
+                self.prefix.reserve((usize::from(self.count - 1) * SEND_CHUNK + payload.len()).min(cap));
             }
+            self.prefix.extend_from_slice(payload);
+            self.next += 1;
+            while !self.pending.is_empty() {
+                let Some(bytes) = self.pending.remove(&self.next) else { break };
+                self.prefix.extend_from_slice(&bytes);
+                self.next += 1;
+            }
+        } else if let std::collections::btree_map::Entry::Vacant(entry) = self.pending.entry(idx) {
+            entry.insert(payload.to_vec());
+        } else {
+            return false;
         }
-        out
+        self.bytes += payload.len();
+        self.received += 1;
+        self.observed_end = self.observed_end.max(idx + 1);
+        self.next == self.count
     }
 
-    /// A bitmap of the missing chunks, packed MSB-first per byte.
-    fn missing_bitmap(&self, end: usize) -> Vec<u8> {
-        let len = self.chunks.len().div_ceil(8);
-        let mut bm = vec![0u8; len];
-        for (i, c) in self.chunks[..end].iter().enumerate() {
-            if c.is_none() {
-                bm[i / 8] |= 1 << (7 - (i % 8));
-            }
+    /// Keep the full wire width, reporting only the holes below the observed end.
+    fn append_missing(&self, packet: &mut Vec<u8>, end: usize) {
+        let start = packet.len();
+        packet.resize(start + usize::from(self.count).div_ceil(8), 0);
+        let bitmap = &mut packet[start..];
+        for i in usize::from(self.next)..end {
+            bitmap[i / 8] |= 1 << (7 - i % 8);
         }
-        bm
+        for &idx in self.pending.keys() {
+            let i = usize::from(idx);
+            bitmap[i / 8] &= !(1 << (7 - i % 8));
+        }
     }
 }
 
@@ -726,62 +968,82 @@ impl Reassembler {
         self.delivered.pop_front()
     }
 
-    fn feed(&mut self, frame: u32, idx: u16, count: u16, payload: Vec<u8>) -> FeedOutcome {
+    // An independent picture only supersedes older frames. Later pictures may
+    // already have arrived and been acknowledged on this lane.
+    fn supersede_before(&mut self, frame: u32) {
+        self.current = None;
+        self.next_id = frame;
+        let bytes = &mut self.future_bytes;
+        self.future.retain(|&id, partial| {
+            if id_before(id, frame) {
+                *bytes -= partial.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.promote();
+    }
+
+    fn promote(&mut self) {
+        while let Some(next) = self.future.remove(&self.next_id) {
+            self.future_bytes -= next.bytes;
+            if next.next != next.count {
+                self.current = Some(next);
+                break;
+            }
+            self.delivered.push_back(next.prefix);
+            self.next_id = self.next_id.wrapping_add(1);
+        }
+    }
+
+    fn feed(&mut self, frame: u32, idx: u16, count: u16, payload: &[u8]) -> FeedOutcome {
         let mut outcome = FeedOutcome { completed: false, gap: false, dup: false };
-        if count == 0 || idx >= count || payload.len() > SEND_CHUNK {
+        if !valid_chunk(idx, count, payload.len()) {
             return outcome;
         }
-        if frame < self.next_id {
+        if id_before(frame, self.next_id) {
             // Already delivered; a duplicate of something the sender never heard acknowledged.
             outcome.dup = true;
             return outcome;
         }
         if frame == self.next_id {
             let f = self.current.get_or_insert_with(|| PartialFrame::new(count));
-            if f.chunks.len() != count as usize {
+            if f.count != count {
                 // The same frame id declared two different sizes: believe the first, drop the rest.
                 return outcome;
             }
-            let done = f.insert(idx, payload);
+            let done = f.insert(idx, payload, true);
             outcome.gap = !done && (f.received < f.observed_end || !self.future.is_empty());
             if done {
                 outcome.completed = true;
                 let f = self.current.take().unwrap();
-                self.delivered.push_back(f.assemble());
+                self.delivered.push_back(f.prefix);
                 self.next_id = self.next_id.wrapping_add(1);
-                // A buffered future frame may already be complete; promote as far as they are.
-                while let Some(next) = self.future.remove(&self.next_id) {
-                    self.future_bytes = self.future_bytes.saturating_sub(next.bytes);
-                    if next.first_hole().is_none() {
-                        self.delivered.push_back(next.assemble());
-                        self.next_id = self.next_id.wrapping_add(1);
-                    } else {
-                        self.current = Some(next);
-                        break;
-                    }
-                }
+                self.promote();
             }
         } else {
-            // A frame ahead of the current one: buffer it, bounded by worst-case frame size.
-            if count as usize * SEND_CHUNK > MAX_FRAME_BYTES
-                || self.future.len() >= MAX_FUTURE_FRAMES
-                || self.future_bytes + count as usize * SEND_CHUNK > MAX_FRAME_BYTES
-            {
+            // Count the incoming chunk once. At the frame limit, filling holes
+            // in a frame already admitted must still be possible.
+            if self.future_bytes + payload.len() > MAX_FRAME_BYTES {
                 return outcome;
             }
-            if !self.future.contains_key(&frame) {
-                self.future.insert(frame, PartialFrame::new(count));
-            }
-            let f = self.future.get_mut(&frame).unwrap();
-            if f.chunks.len() != count as usize {
+            let full = self.future.len() >= MAX_FUTURE_FRAMES;
+            let f = match self.future.entry(frame) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if full {
+                        return outcome;
+                    }
+                    e.insert(PartialFrame::new(count))
+                }
+            };
+            if f.count != count {
                 return outcome;
             }
-            let plen = payload.len();
-            let fresh = f.chunks[idx as usize].is_none();
-            f.insert(idx, payload);
-            if fresh {
-                self.future_bytes += plen;
-            }
+            let previous = f.bytes;
+            f.insert(idx, payload, false);
+            self.future_bytes += f.bytes - previous;
             // First transmissions are ordered. A later frame makes the earlier frame's missing
             // tail eligible for repair, even if the later frame itself arrived intact.
             // With no head at all, wait for distinct overtaking chunks before spending
@@ -791,11 +1053,19 @@ impl Reassembler {
         outcome
     }
 
+    #[cfg(test)]
+    fn ack_packet(&self, reason: AckReason) -> Vec<u8> {
+        let mut packet = Vec::new();
+        self.write_ack(reason, 0, &mut packet);
+        packet
+    }
+
     /// Keep the bitmap length understood by existing senders. While data is arriving, only
     /// holes below an observed chunk are losses. A later frame or an idle refresh can also
     /// identify a lost tail. The head of the line gets first use of the datagram budget.
-    fn ack_packet(&self, reason: AckReason) -> Vec<u8> {
-        let mut packet = vec![KIND_ACK];
+    fn write_ack(&self, reason: AckReason, lane: usize, packet: &mut Vec<u8>) {
+        packet.clear();
+        packet.push(KIND_ACK | (lane as u8) << 4);
         packet.extend_from_slice(&self.next_id.to_be_bytes());
         let count_at = packet.len();
         packet.extend_from_slice(&0u16.to_be_bytes());
@@ -808,39 +1078,46 @@ impl Reassembler {
             packet.extend_from_slice(&MISSING_HEAD_BITMAP);
             entries += 1;
         }
-        let newest = self.future.keys().next_back().copied().unwrap_or(self.next_id);
+        if self.future.is_empty() && self.current.is_none() {
+            return;
+        }
+        // A wrapped frame zero is newer than MAX, even though BTreeMap sorts it first.
+        let future = self.future.range(self.next_id..).chain(self.future.range(..self.next_id));
+        let newest = future.clone().next_back().map_or(self.next_id, |(&id, _)| id);
         let head = self.current.as_ref().map(|frame| (self.next_id, frame));
-        for (id, frame) in head.into_iter().chain(self.future.iter().map(|(&id, f)| (id, f))) {
+        for (id, frame) in head.into_iter().chain(future.map(|(&id, f)| (id, f))) {
             let end = if id != newest || matches!(reason, AckReason::Refresh) {
-                frame.chunks.len()
+                usize::from(frame.count)
             } else {
                 usize::from(frame.observed_end)
             };
-            let bitmap_bytes = frame.chunks.len().div_ceil(8);
+            let bitmap_bytes = usize::from(frame.count).div_ceil(8);
             // A data chunk already fits a single encrypted Link packet on every supported path.
             if usize::from(frame.received) == end || packet.len() + 6 + bitmap_bytes > SEND_CHUNK {
                 continue;
             }
             packet.extend_from_slice(&id.to_be_bytes());
             packet.extend_from_slice(&(bitmap_bytes as u16).to_be_bytes());
-            packet.extend_from_slice(&frame.missing_bitmap(end));
+            frame.append_missing(packet, end);
             entries += 1;
             if usize::from(entries) == MAX_ACK_ENTRIES {
                 break;
             }
         }
         packet[count_at..count_at + 2].copy_from_slice(&entries.to_be_bytes());
-        packet
     }
 }
 
 /// Sender-side flight bookkeeping.
 struct Sender<L: PacketLink = nearlink_engine::Link> {
     link: Arc<L>,
+    lane: u8,
     desktop_pacing: Arc<AtomicBool>,
     cancel: CancellationToken,
     next_id: u32,
     flight: VecDeque<FlightFrame>,
+    // The link consumes each datagram synchronously. Reuse its storage for repairs too.
+    segment: Vec<u8>,
     /// Bytes of frames in `flight` that have been transmitted and not acknowledged.
     unacked: usize,
     cwnd: usize,
@@ -855,6 +1132,7 @@ struct Sender<L: PacketLink = nearlink_engine::Link> {
 
 struct FlightFrame {
     id: u32,
+    data_kind: u8,
     frame: OutboundFrame,
     chunks: u16,
     /// Next chunk never transmitted (the pacing position).
@@ -873,12 +1151,12 @@ struct FlightFrame {
 }
 
 impl FlightFrame {
-    fn send_repairs<L: PacketLink>(&mut self, link: &L, cancel: &CancellationToken, budget: usize) -> usize {
+    fn send_repairs<L: PacketLink>(&mut self, link: &L, segment: &mut Vec<u8>, cancel: &CancellationToken, budget: usize) -> usize {
         let mut sent = 0;
         while sent < budget {
             let Some(&idx) = self.repair.front() else { break };
             if cancel.is_cancelled()
-                || !send_segment(link, self.id, idx, self.chunks, chunk_at(&self.frame.data, usize::from(idx)))
+                || !send_segment(link, segment, self.data_kind, self.id, idx, self.chunks, chunk_at(&self.frame.data, usize::from(idx)))
             {
                 break;
             }
@@ -900,10 +1178,12 @@ impl<L: PacketLink> Sender<L> {
         let rto = clamp_rto(link_rtt);
         Self {
             link,
+            lane: 0,
             desktop_pacing: Arc::new(AtomicBool::new(false)),
             cancel,
             next_id: 0,
             flight: VecDeque::new(),
+            segment: Vec::new(),
             unacked: 0,
             cwnd: INITIAL_CWND,
             last_shrink: Instant::now() - CWND_SHRINK_INTERVAL,
@@ -912,68 +1192,130 @@ impl<L: PacketLink> Sender<L> {
         }
     }
 
-    fn run(mut self, mut rx: mpsc::Receiver<ToSender>) {
+    fn run(
+        self, mut rx: mpsc::Receiver<(usize, ToSender)>,
+        negotiated: Arc<AtomicBool>, state: Option<&StreamState>,
+    ) {
+        let cancel = self.cancel.clone();
+        let desktop = self.desktop_pacing.clone();
+        let mut lanes: [Sender<L>; 4] = std::array::from_fn(|index| {
+            let mut sender = Self::new(self.link.clone(), cancel.clone());
+            sender.lane = index as u8;
+            sender.desktop_pacing = desktop.clone();
+            sender
+        });
+        lanes[0] = self;
+        let mut handoff = LaneHandoff::default();
         let trace = std::env::var("ND_STREAM_TRACE").is_ok();
+        let mut pacing = pacing::PacingClock::default();
+        #[cfg(windows)]
+        let mut timer = None;
         let (mut firsts, mut copies, mut retxs, mut acks_in, mut last_trace) = (0u64, 0u64, 0u64, 0u64, Instant::now());
-        while !self.cancel.is_cancelled() {
+        while !cancel.is_cancelled() {
             if trace && last_trace.elapsed() >= Duration::from_millis(300) {
                 last_trace = Instant::now();
                 eprintln!(
                     "tx: flight={} front={:?} unacked={} cwnd={} rto={:?} next_id={} firsts={} copies={} retxs={} acks_in={}",
-                    self.flight.len(),
-                    self.flight.front().map(|f| (f.id, f.chunks, f.next_chunk)),
-                    self.unacked,
-                    self.cwnd,
-                    self.rto,
-                    self.next_id,
+                    lanes.iter().map(|l| l.flight.len()).sum::<usize>(),
+                    lanes[0].flight.front().map(|f| (f.id, f.chunks, f.next_chunk)),
+                    lanes.iter().map(|l| l.unacked).sum::<usize>(),
+                    lanes[0].cwnd,
+                    lanes[0].rto,
+                    lanes[0].next_id,
                     firsts,
                     copies,
                     retxs,
                     acks_in
                 );
             }
-            if self.flight.is_empty() {
+            if lanes.iter().all(|lane| lane.flight.is_empty()) {
+                pacing = pacing::PacingClock::default();
+                #[cfg(windows)]
+                drop(timer.take());
                 // Nothing queued, nothing in flight: park until there is. This is the common
                 // state of an interactive session, and a busy loop here would be a bug.
                 let msg = futures::executor::block_on(async {
                     tokio::select! {
                         biased;
-                        _ = self.cancel.cancelled() => None,
+                        _ = cancel.cancelled() => None,
                         msg = rx.recv() => msg,
                     }
                 });
                 match msg {
-                    Some(msg) => self.handle(msg),
+                    Some((lane, msg)) => handoff.route(&mut lanes, lane, msg, negotiated.load(Ordering::Acquire)),
                     None => break,
                 }
             }
-            while !self.cancel.is_cancelled() {
-                let Ok(msg) = rx.try_recv() else { break };
+            for _ in 0..SEND_QUEUE_DEPTH {
+                let Ok((lane, msg)) = rx.try_recv() else { break };
                 if matches!(msg, ToSender::Ack { .. }) {
                     acks_in += 1;
                 }
-                self.handle(msg);
+                handoff.route(&mut lanes, lane, msg, negotiated.load(Ordering::Acquire));
             }
-            retxs += self.pace_large_repairs() as u64;
-            let sent = self.pace();
-            firsts += sent as u64;
-            copies += self.pace_small_copies(Instant::now()) as u64;
-            retxs += self.check_rto() as u64;
-            if !self.flight.is_empty() || sent > 0 {
-                std::thread::sleep(SENDER_TICK);
+            if lanes.iter().all(|lane| lane.flight.is_empty()) {
+                continue;
             }
+            let ticks = pacing.ticks(Instant::now());
+            let mut burst = if desktop.load(Ordering::Relaxed) {
+                DESKTOP_PACING_BURST * ticks
+            } else { PACING_BURST * ticks.min(1) };
+            let bulk_pending = !lanes[3].flight.is_empty();
+            for lane in &mut lanes {
+                if lane.lane == TrafficLane::Audio as u8 {
+                    let now = Instant::now();
+                    while lane.flight.front().is_some_and(|f| f.frame.expires.is_some_and(|end| now >= end)) {
+                        let expired = lane.flight.pop_front().unwrap();
+                        lane.unacked = lane.unacked.saturating_sub((usize::from(expired.next_chunk) * SEND_CHUNK).min(expired.frame.data.len()));
+                    }
+                }
+                if lane.flight.is_empty() { continue; }
+                let reserved = usize::from(lane.lane == TrafficLane::Video as u8 && bulk_pending);
+                let sent = lane.pace_burst(burst.saturating_sub(reserved));
+                burst -= sent;
+                firsts += sent as u64;
+                if lane.lane == TrafficLane::Audio as u8 {
+                    while lane.flight.front().is_some_and(|f| f.next_chunk == f.chunks) {
+                        let done = lane.flight.pop_front().unwrap();
+                        lane.unacked = lane.unacked.saturating_sub(done.frame.data.len());
+                    }
+                } else {
+                    retxs += lane.pace_large_repairs(ticks) as u64;
+                    copies += lane.pace_small_copies(Instant::now()) as u64;
+                    retxs += lane.check_rto() as u64;
+                }
+            }
+            #[cfg(windows)]
+            timer.get_or_insert_with(windows_timer::SessionTimer::new).sleep(SENDER_TICK);
+            #[cfg(not(windows))]
+            std::thread::sleep(SENDER_TICK);
+        }
+        // Only the local owner initiates close. Never block the async runtime
+        // in Drop, and never wait for a reply or retransmit on a closed Link.
+        if state.is_some_and(|s| s.local_close.load(Ordering::Acquire)) {
+            let last = stream_fin(RELIABLE_LANES.map(|i| lanes[i].next_id));
+            let _ = lanes[0].link.send(&last);
         }
     }
 
     fn handle(&mut self, msg: ToSender) {
         match msg {
             ToSender::Frame(frame) => {
+                let supersedes = self.lane == TrafficLane::Video as u8 && frame.replaceable_display.is_some()
+                    && !self.flight.is_empty() && self.flight.iter().all(|previous| {
+                        previous.frame.first_sent.is_none() && previous.frame.replaceable_display == frame.replaceable_display
+                    });
+                if supersedes {
+                    self.flight.clear();
+                    self.unacked = 0;
+                }
                 let chunks = frame.data.len().div_ceil(SEND_CHUNK) as u16;
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1);
                 let now = Instant::now();
                 self.flight.push_back(FlightFrame {
                     id,
+                    data_kind: self.lane << 4 | if supersedes { KIND_REPLACE_VIDEO } else { KIND_DATA },
                     frame,
                     chunks,
                     next_chunk: 0,
@@ -991,12 +1333,13 @@ impl<L: PacketLink> Sender<L> {
         }
     }
 
-    fn pace_large_repairs(&mut self) -> usize {
+    fn pace_large_repairs(&mut self, ticks: usize) -> usize {
+        let budget = REPAIR_CHUNKS_PER_TICK * ticks;
         let mut sent = 0;
         for f in &mut self.flight {
             if !f.repair.is_empty() {
-                sent += f.send_repairs(&*self.link, &self.cancel, REPAIR_CHUNKS_PER_TICK - sent);
-                if sent == REPAIR_CHUNKS_PER_TICK { break; }
+                sent += f.send_repairs(&*self.link, &mut self.segment, &self.cancel, budget - sent);
+                if sent == budget { break; }
             }
         }
         sent
@@ -1012,15 +1355,19 @@ impl<L: PacketLink> Sender<L> {
     /// chunks: the hole could never be filled, so the cum ACK could never advance, so the window
     /// could never reopen. The window governs how far ahead of the head of the line the sender
     /// may run, not whether it may finish what it started.
-    fn pace(&mut self) -> usize {
+    #[cfg(test)]
+    fn pace(&mut self, ticks: usize) -> usize {
         let burst = if self.desktop_pacing.load(Ordering::Relaxed) {
-            DESKTOP_PACING_BURST
+            DESKTOP_PACING_BURST * ticks
         } else {
-            PACING_BURST
+            PACING_BURST * ticks.min(1)
         };
+        self.pace_burst(burst)
+    }
+
+    fn pace_burst(&mut self, burst: usize) -> usize {
         let mut sent = 0;
         'outer: for i in 0..self.flight.len() {
-            let link = self.link.clone();
             let f = &mut self.flight[i];
             while (f.next_chunk as usize) < f.chunks as usize {
                 if self.cancel.is_cancelled() { return sent; }
@@ -1028,7 +1375,7 @@ impl<L: PacketLink> Sender<L> {
                 if (i > 0 && self.unacked + sz > self.cwnd) || sent >= burst {
                     break 'outer;
                 }
-                if send_segment(&*link, f.id, f.next_chunk, f.chunks, chunk_at(&f.frame.data, f.next_chunk as usize)) {
+                if send_segment(&*self.link, &mut self.segment, f.data_kind, f.id, f.next_chunk, f.chunks, chunk_at(&f.frame.data, f.next_chunk as usize)) {
                     sent += 1;
                     self.unacked += sz;
                     f.next_chunk += 1;
@@ -1057,7 +1404,7 @@ impl<L: PacketLink> Sender<L> {
             }
             let age = now.saturating_duration_since(frame.last_activity);
             if age < EARLY_COPY_DELAY || age >= self.rto { continue; }
-            if send_segment(&*self.link, frame.id, 0, 1, &frame.frame.data) {
+            if send_segment(&*self.link, &mut self.segment, frame.data_kind, frame.id, 0, 1, &frame.frame.data) {
                 frame.early_copy_sent = true;
                 sent += 1;
                 // The same frame ID gives exactly-once delivery and releases the
@@ -1084,7 +1431,6 @@ impl<L: PacketLink> Sender<L> {
             if desktop && retransmitted >= REPAIR_CHUNKS_PER_TICK {
                 break;
             }
-            let link = self.link.clone();
             let f = &mut self.flight[i];
             if f.next_chunk == 0 || !f.repair.is_empty() {
                 continue; // The frame is waiting for its window or already has a repair scheduled.
@@ -1108,7 +1454,7 @@ impl<L: PacketLink> Sender<L> {
                 };
                 for idx in 0..count {
                     if self.cancel.is_cancelled() { return retransmitted; }
-                    if send_segment(&*link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
+                    if send_segment(&*self.link, &mut self.segment, f.data_kind, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
                         retransmitted += 1;
                     }
                 }
@@ -1124,7 +1470,7 @@ impl<L: PacketLink> Sender<L> {
                 // do not probe a body still being paced or restart its original deadline.
                 for idx in [0, f.chunks - 1] {
                     if self.cancel.is_cancelled() { return retransmitted + probe_sent; }
-                    if send_segment(&*link, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
+                    if send_segment(&*self.link, &mut self.segment, f.data_kind, f.id, idx, f.chunks, chunk_at(&f.frame.data, idx as usize)) {
                         probe_sent += 1;
                     }
                 }
@@ -1150,13 +1496,13 @@ impl<L: PacketLink> Sender<L> {
                 f.small_probes += 1;
                 f.retransmitted = true;
                 f.last_bitmap_retx = now;
-                if send_segment(&*link, f.id, 0, 1, &f.frame.data) {
+                if send_segment(&*self.link, &mut self.segment, f.data_kind, f.id, 0, 1, &f.frame.data) {
                     probe_sent = 1;
                 }
             }
         }
         if request_ack && !self.cancel.is_cancelled() {
-            let _ = self.link.send(&[KIND_ACK_REQUEST]);
+            let _ = self.link.send(&[KIND_ACK_REQUEST | (self.lane << 4)]);
         }
         if retransmitted > 0 {
             self.rto = (self.rto * 2).min(RTO_CEILING);
@@ -1216,7 +1562,6 @@ impl<L: PacketLink> Sender<L> {
         // them instead of one per frame. Per-frame rate limiting stands: refreshed NACKs repeat
         // until the chunks land, and answering each refresh with a resend would multiply the
         // retransmits by the refresh rate.
-        let link = self.link.clone();
         let desktop = self.desktop_pacing.load(Ordering::Relaxed);
         for (id, bitmap) in &entries {
             let Some(i) = self.flight.iter().position(|f| f.id == *id) else {
@@ -1247,7 +1592,7 @@ impl<L: PacketLink> Sender<L> {
                 f.timeout_probe_sent = false;
                 f.last_bitmap_retx = now;
             } else {
-                f.send_repairs(&*link, &self.cancel, f.repair.len());
+                f.send_repairs(&*self.link, &mut self.segment, &self.cancel, f.repair.len());
             }
         }
     }
@@ -1281,14 +1626,15 @@ fn chunk_at(data: &[u8], idx: usize) -> &[u8] {
     &data[start..start + chunk_size(data, idx)]
 }
 
-fn send_segment<L: PacketLink>(link: &L, id: u32, idx: u16, count: u16, payload: &[u8]) -> bool {
-    let mut seg = Vec::with_capacity(SEGMENT_HEADER + payload.len());
-    seg.push(KIND_DATA);
+fn send_segment<L: PacketLink>(link: &L, seg: &mut Vec<u8>, data_kind: u8, id: u32, idx: u16, count: u16, payload: &[u8]) -> bool {
+    seg.clear();
+    seg.reserve(SEGMENT_HEADER + payload.len());
+    seg.push(data_kind);
     seg.extend_from_slice(&id.to_be_bytes());
     seg.extend_from_slice(&idx.to_be_bytes());
     seg.extend_from_slice(&count.to_be_bytes());
     seg.extend_from_slice(payload);
-    link.send(&seg).is_ok()
+    link.send(seg).is_ok()
 }
 
     /// One parsed datagram from the peer.

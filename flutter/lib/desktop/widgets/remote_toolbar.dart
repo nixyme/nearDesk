@@ -1,4 +1,3 @@
-import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'dart:convert';
 import 'dart:async';
 
@@ -212,12 +211,10 @@ class _ToolbarDockingOptions {
   bool multiEdgeEnabled;
 }
 
-final _toolbarDockingOptionsBySession = <String, _ToolbarDockingOptions>{};
-
-String _toolbarDockingCacheKey(SessionID sessionId) => sessionId.toString();
+final _toolbarDockingOptionsBySession = Expando<_ToolbarDockingOptions>();
 
 _ToolbarDockingOptions? _cachedToolbarDockingOptions(SessionID sessionId) =>
-    _toolbarDockingOptionsBySession[_toolbarDockingCacheKey(sessionId)];
+    _toolbarDockingOptionsBySession[sessionId];
 
 void _cacheToolbarDockingOptions({
   required SessionID sessionId,
@@ -225,10 +222,9 @@ void _cacheToolbarDockingOptions({
   required double fraction,
   required bool multiEdgeEnabled,
 }) {
-  final key = _toolbarDockingCacheKey(sessionId);
-  final cached = _toolbarDockingOptionsBySession[key];
+  final cached = _toolbarDockingOptionsBySession[sessionId];
   if (cached == null) {
-    _toolbarDockingOptionsBySession[key] = _ToolbarDockingOptions(
+    _toolbarDockingOptionsBySession[sessionId] = _ToolbarDockingOptions(
       edge: edge,
       fraction: fraction,
       multiEdgeEnabled: multiEdgeEnabled,
@@ -249,6 +245,8 @@ class ToolbarState {
   // Track initialization state to prevent flickering
   final RxBool initialized = false.obs;
   bool _isInitializing = false;
+  bool _recoveryHintShown = false;
+  final _shortcutKeys = <PhysicalKeyboardKey>{};
 
   ToolbarState() {
     _pin = RxBool(false);
@@ -302,6 +300,30 @@ class ToolbarState {
   switchHide(SessionID sessionId) async {
     bind.sessionToggleOption(sessionId: sessionId, value: kOptionHideToolbar);
     hide.value = !hide.value;
+    if (hide.value && !_recoveryHintShown) {
+      _recoveryHintShown = true;
+      showToast('${translate('Show Toolbar')} · Ctrl+Alt+Shift+T');
+    }
+  }
+
+  KeyEventResult handleRecoveryKey(KeyEvent event, SessionID sessionId) {
+    if (_shortcutKeys.contains(event.physicalKey)) {
+      if (event is KeyUpEvent) _shortcutKeys.remove(event.physicalKey);
+      if (event is! KeyDownEvent) return KeyEventResult.handled;
+    }
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final keyboard = HardwareKeyboard.instance;
+    if (const SingleActivator(LogicalKeyboardKey.keyT,
+            control: true, alt: true, shift: true).accepts(event, keyboard)) {
+      switchHide(sessionId);
+    } else if (const SingleActivator(LogicalKeyboardKey.enter,
+            control: true, alt: true).accepts(event, keyboard)) {
+      if (stateGlobal.fullscreen.value) stateGlobal.setFullscreen(false);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    _shortcutKeys.add(event.physicalKey);
+    return KeyEventResult.handled;
   }
 
   switchPin() async {
@@ -325,10 +347,10 @@ class ToolbarState {
 }
 
 class _ToolbarTheme {
-  static const Color activeColor = DeskTokens.accent;
-  static const Color hoverActiveColor = Color(0xFF0D4936);
-  static const inactiveColor = Color(0xFF3C5048);
-  static const hoverInactiveColor = DeskTokens.rail;
+  static const Color activeColor = Color(0xFF18181B);
+  static const Color hoverActiveColor = Color(0xFF2B2B33);
+  static const inactiveColor = Color(0xFF52525B);
+  static const hoverInactiveColor = Color(0xFF27272E);
 
   static const Color redColor = Colors.redAccent;
   static const Color hoverRedColor = Colors.red;
@@ -460,6 +482,7 @@ class RemoteToolbar extends StatefulWidget {
 }
 
 class _RemoteToolbarState extends State<RemoteToolbar> {
+  bool _hoverRecovery = false;
   late Debouncer<int> _debouncerHide;
   bool _isCursorOverImage = false;
   final _fraction = 0.5.obs;
@@ -690,9 +713,22 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
           !_dockingOptionsInitialized.value) {
         return const SizedBox.shrink();
       }
-      // If toolbar is hidden, return empty widget
       if (hide.value) {
-        return const SizedBox.shrink();
+        return Align(alignment: Alignment.topCenter, child: MouseRegion(
+          onEnter: (_) => setState(() => _hoverRecovery = true),
+          onExit: (_) => setState(() => _hoverRecovery = false),
+          child: _hoverRecovery
+              ? Material(child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  IconButton(icon: const Icon(Icons.expand_more),
+                      tooltip: translate('Show Toolbar'),
+                      onPressed: () => widget.state.switchHide(widget.ffi.sessionId)),
+                  if (stateGlobal.fullscreen.value)
+                    IconButton(icon: const Icon(Icons.fullscreen_exit),
+                        tooltip: translate('Exit Fullscreen'),
+                        onPressed: () => _setFullscreen(false)),
+                ]))
+              : const SizedBox(width: 84, height: 5),
+        ));
       }
       final edge = _edge.value;
       final isHorizontal = _isHorizontalEdge(edge);
@@ -2156,7 +2192,7 @@ class _RectValueThumbShape extends SliderComponentShape {
     );
     final Color? evaluatedColor = colorTween.evaluate(enableAnimation);
     final Color? thumbColor = sliderTheme.thumbColor;
-    final Color fillColor = evaluatedColor ?? thumbColor ?? Colors.blueAccent;
+    final Color fillColor = evaluatedColor ?? thumbColor ?? const Color(0xFF18181B);
 
     final RRect rrect = RRect.fromRectAndRadius(
       Rect.fromCenter(center: center, width: width, height: height),

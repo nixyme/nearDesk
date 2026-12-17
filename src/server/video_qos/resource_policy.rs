@@ -49,46 +49,10 @@ impl VideoQoS {
         if !self.displays.get(name)?.support_changing_quality {
             return None;
         }
-        // A still picture has the link to itself: repair it at least to the static
-        // quality floor immediately, then let the resource budget carry the repair the
-        // rest of the way toward the probe ceiling as clean feedback and spare encode
-        // time arrive. The valve and the latency cap above still refuse a repair on a
-        // congested path, and the delivery receipts brake the next real picture if this
-        // burst queued. Before the first encoder report the ceiling stays at the floor,
-        // so a cold start cannot ask for an unmeasured rate.
-        let base = self.ratio();
-        let floor = base
-            .max(scrap::performance::STATIC_QUALITY)
-            .max(quality);
-        // The still-picture repair may spend what a moving picture has already
-        // proven: the QoS rate (probe included) is what the path carried with real
-        // frames. A theoretical probe ceiling would let a still screen claim
-        // capacity that motion has not tested, trading the frame floor for pixels.
-        let ceiling = if self.bitrate_store > 0 {
-            base
-        } else {
-            scrap::performance::STATIC_QUALITY
-        };
-        // An explicit lower or custom image quality is the user's ceiling. The upward
-        // probe already refuses it; the still-picture repair must not climb past the
-        // chosen rate either, or choosing Low to save bandwidth would still spend the
-        // full probe ceiling. The static floor itself still applies.
-        let ceiling = match self.explicit_quality() {
-            Some(quality) if quality != scrap::codec::Quality::Best => {
-                ceiling.min(quality.ratio().max(floor))
-            }
-            _ => ceiling,
-        }
-        .max(floor);
-        // Every viewer must have confirmed clean delivery before the shared encoder is
-        // repaired above the floor; an unmeasured or congested viewer is not a reason to
-        // spend extra rate that may queue on its path.
+        // A still screen cannot earn a higher motion rate. Repair once at the
+        // codec's static target, retaining a higher rate already proved on the path.
         self.resource_feedback_at()?;
-        // The repair goes straight to its target. The refinement budget used to ramp it
-        // over many seconds, which is exactly the delay a viewer sees between stopping
-        // and a sharp picture; the valve and the latency cap still refuse a repair on a
-        // congested path, and the receipts brake the next real picture if this queued.
-        Some(ceiling)
+        Some(self.ratio().max(quality).max(scrap::performance::STATIC_QUALITY))
     }
 
     pub fn qf_compression_speed(

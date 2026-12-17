@@ -31,6 +31,29 @@ impl Drop for Temp {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn existing_read_only_lease_remains_exclusive_without_writing() {
+    let temp = Temp::new();
+    let path = temp.0.join("request.lock");
+    fs::write(&path, b"existing lease").unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    let acquired = Lease::acquire(&path);
+    if let Ok(owner) = &acquired {
+        assert!(owner.holds(&path));
+        let competing = Lease::acquire(&path).err().unwrap();
+        assert_eq!(competing.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(32));
+    }
+    let result = acquired.map(drop);
+    fs::set_permissions(&path, original).unwrap();
+    result.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"existing lease");
+    assert!(Lease::acquire(&path).is_ok());
+}
+
 fn key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap()
 }

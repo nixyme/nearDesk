@@ -5,7 +5,7 @@ use crate::{
     },
     ffmpeg::{init_av_log, AVPixelFormat},
     ffmpeg_ram::{
-        ffmpeg_linesize_offset_length, ffmpeg_ram_encode, ffmpeg_ram_free_encoder,
+        ffmpeg_linesize_offset_length, ffmpeg_ram_encode, ffmpeg_ram_encode_idr, ffmpeg_ram_free_encoder,
         ffmpeg_ram_new_encoder, ffmpeg_ram_set_bitrate, CodecInfo, AV_NUM_DATA_POINTERS,
     },
 };
@@ -114,9 +114,14 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, data: &[u8], ms: i64) -> Result<&mut Vec<EncodeFrame>, i32> {
+        self.encode_frame(data, ms, false)
+    }
+
+    pub fn encode_frame(&mut self, data: &[u8], ms: i64, force_idr: bool) -> Result<&mut Vec<EncodeFrame>, i32> {
         unsafe {
             (&mut *self.frames).clear();
-            let result = ffmpeg_ram_encode(
+            let call = if force_idr { ffmpeg_ram_encode_idr } else { ffmpeg_ram_encode };
+            let result = call(
                 self.codec,
                 (*data).as_ptr(),
                 data.len() as _,
@@ -126,7 +131,11 @@ impl Encoder {
             if result != 0 {
                 return Err(result);
             }
-            Ok(&mut *self.frames)
+            let frames = &mut *self.frames;
+            if force_idr && !frames.first().is_some_and(|frame| frame.key != 0 && frame.pts == ms) {
+                return Err(-1);
+            }
+            Ok(frames)
         }
     }
 

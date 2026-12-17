@@ -54,7 +54,6 @@ impl AudioHandler {
         // Dropping CPAL may join its worker; run this on the owner, not its callback.
         self.audio_stream = None;
         self.playback_recovery.report_pending();
-        self.playback_status.report_errors();
         let recovery = std::mem::take(self).playback_recovery;
         self.playback_recovery.format = recovery.format;
         self.playback_recovery.retry_at = recovery.retry_at;
@@ -113,6 +112,8 @@ impl AudioHandler {
         self.start_audio(format)?;
         self.channels = channel_count;
         self.audio_decoder = Some((decoder, buffer));
+        self.last_audio_sequence = 0;
+        self.last_audio_samples = 0;
         Ok(())
     }
 

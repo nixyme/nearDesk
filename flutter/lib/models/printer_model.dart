@@ -12,7 +12,7 @@ class PrinterOptions {
       required this.printerNames,
       required this.printerName});
 
-  static PrinterOptions load() {
+  static Future<PrinterOptions> load() async {
     var action = bind.mainGetLocalOption(key: kKeyPrinterIncomingJobAction);
     if (![
       kValuePrinterIncomingJobDismiss,
@@ -22,7 +22,7 @@ class PrinterOptions {
       action = kValuePrinterIncomingJobDefault;
     }
 
-    final printerNames = getPrinterNames();
+    final printerNames = await getPrinterNames();
     var selectedPrinterName = bind.mainGetLocalOption(key: kKeyPrinterSelected);
     if (!printerNames.contains(selectedPrinterName)) {
       if (action == kValuePrinterIncomingJobSelected) {

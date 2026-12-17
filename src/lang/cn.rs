@@ -809,6 +809,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Connection unavailable, retrying...", "连接暂不可用，正在重试…"),
         ("Automatically update NearDesk", "自动更新 NearDesk"),
         ("Download updates and install when no sessions or transfers are active", "自动下载，在没有远控会话或文件传输时安装"),
+        ("Waiting for the current session to end", "等待当前会话结束"),
+        ("Preparing to install update", "正在准备安装"),
+        ("Installation will start when remote control, manual transfers and other sessions end", "远控、手动文件传输等会话结束后将自动安装"),
+        ("Folder sync will resume automatically after the update", "更新后，文件夹同步会自动继续"),
+        ("Retry installation", "重试安装"),
         ("Will update when idle", "等待空闲后自动更新"),
         ("Last known IP", "最近已知 IP"),
     ].iter().cloned().collect();

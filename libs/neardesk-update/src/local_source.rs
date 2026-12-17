@@ -260,12 +260,11 @@ mod tests {
             .expect("the published release must verify under the pinned key");
         let sequence = source.release().manifest().sequence;
         let version = source.release().manifest().version.clone();
-        let component = source.release().manifest().components[0].id.clone();
 
         let store_dir = TempDir::new();
         let store = Store::open(&store_dir.0).expect("writer store");
         let staged = source.stage_into(&store).expect("stage");
-        assert!(staged.join(&component).join("layer.json").is_file());
+        assert_eq!(store.verify_staged(source.release()).expect("verify staged files"), staged);
         assert!(sequence > 0 && !version.is_empty());
 
         // The same release, this time through the push path: a staging copy is renamed into

@@ -9,12 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const OBJECT_CHUNK: u64 = 256 * 1024;
+const OBJECT_CHUNK: u64 = 2 * 1024 * 1024;
+const ACTIVE_OBJECT_CHUNK: u64 = 256 * 1024;
+const ACTIVE_BYTES_PER_SECOND: u64 = 64 * 1024;
 const INITIAL_OBJECT_CHUNK: u64 = 64 * 1024;
 
 fn next_chunk_size(bytes: u64, elapsed: Duration) -> u64 {
     // Target two seconds per request. A slow link must make durable progress inside the
-    // ten-second cancellation bound; fast links retain the existing 256 KiB request size.
+    // ten-second cancellation bound. Fast idle links need fewer round trips.
     let rate = bytes as f64 / elapsed.as_secs_f64().max(0.001);
     ((rate * 2.0) as u64).clamp(16 * 1024, OBJECT_CHUNK)
 }
@@ -30,8 +32,8 @@ pub(super) struct ObjectDownload {
     chunk: Cursor<Vec<u8>>,
     next_read: Instant,
     proceed: Box<dyn Fn() -> bool>,
-    rate: Box<dyn Fn() -> u64>,
-    bytes_per_second: u64,
+    active: Box<dyn Fn() -> bool>,
+    paced: bool,
     request_bytes: u64,
 }
 
@@ -42,7 +44,7 @@ impl ObjectDownload {
         size: u64,
         offset: u64,
         proceed: impl Fn() -> bool + 'static,
-        rate: impl Fn() -> u64 + 'static,
+        active: impl Fn() -> bool + 'static,
     ) -> Self {
         Self {
             client,
@@ -52,13 +54,17 @@ impl ObjectDownload {
             chunk: Cursor::new(Vec::new()),
             next_read: Instant::now(),
             proceed: Box::new(proceed),
-            rate: Box::new(rate),
-            bytes_per_second: 1,
+            active: Box::new(active),
+            paced: false,
             request_bytes: INITIAL_OBJECT_CHUNK,
         }
     }
 
     fn refill(&mut self) -> Result<()> {
+        self.paced = (self.active)();
+        if self.paced {
+            self.request_bytes = self.request_bytes.min(ACTIVE_OBJECT_CHUNK);
+        }
         let started = Instant::now();
         let end = (self.offset + self.request_bytes).min(self.size) - 1;
         let response = self
@@ -101,14 +107,15 @@ impl ObjectDownload {
         {
             return Err("artifact response length differs from the requested range".into());
         }
-        let mut bytes = Vec::with_capacity(expected as usize);
-        response.take(expected + 1).read_to_end(&mut bytes)?;
+        let bytes = self.chunk.get_mut();
+        bytes.clear();
+        bytes.reserve(expected as usize + 1);
+        response.take(expected + 1).read_to_end(bytes)?;
         if bytes.len() as u64 != expected {
             return Err("incomplete or oversized artifact range".into());
         }
         self.request_bytes = next_chunk_size(expected, started.elapsed());
-        self.bytes_per_second = (self.rate)().max(1);
-        self.chunk = Cursor::new(bytes);
+        self.chunk.set_position(0);
         Ok(())
     }
 }
@@ -126,16 +133,20 @@ impl Read for ObjectDownload {
         if self.offset == self.size {
             return Ok(0);
         }
-        std::thread::sleep(self.next_read.saturating_duration_since(Instant::now()));
+        if self.paced {
+            std::thread::sleep(self.next_read.saturating_duration_since(Instant::now()));
+        }
         if self.chunk.position() == self.chunk.get_ref().len() as u64 {
             self.refill()
                 .map_err(|error| io::Error::other(error.to_string()))?;
         }
-        let limit = buffer.len().min(16 * 1024);
+        let limit = if self.paced { buffer.len().min(16 * 1024) } else { buffer.len() };
         let count = self.chunk.read(&mut buffer[..limit])?;
         self.offset += count as u64;
-        self.next_read =
-            Instant::now() + Duration::from_secs_f64(count as f64 / self.bytes_per_second as f64);
+        if self.paced {
+            self.next_read = Instant::now()
+                + Duration::from_secs_f64(count as f64 / ACTIVE_BYTES_PER_SECOND as f64);
+        }
         Ok(count)
     }
 }
@@ -158,7 +169,6 @@ impl Network {
             self.client = Some(
                 Client::builder()
                     .use_rustls_tls()
-                    .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(60))

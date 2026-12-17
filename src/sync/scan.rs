@@ -8,6 +8,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use super::ignore::IgnoreRules;
+#[cfg(windows)]
+#[path = "scan_cache.rs"]
+mod scan_cache;
 #[cfg(test)]
 use super::BLOCK_SIZE;
 
@@ -50,11 +53,11 @@ pub struct FolderIndex {
         deserialize_with = "deserialize_paths"
     )]
     pub vault_dirs: BTreeSet<String>,
-    /// Paths that exist on disk but could not be read during this scan because another
-    /// program holds them (browser caches, databases). They are absent from `files` so no
-    /// content is transferred, and `diff` treats them as off-limits on both sides: a
-    /// transient lock must never look like a deletion. The set travels with the index so
-    /// the other side also holds its copy instead of acting on the gap.
+    /// Local-only gate for serving clients that only protect individual locked files.
+    #[serde(skip)]
+    pub(super) skipped_directory: bool,
+    /// A path that could not be read protects itself and all its descendants on both
+    /// replicas. The absence of an indexed child is not evidence of deletion.
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -162,27 +165,75 @@ fn deserialize_files<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Files)
 }
 
-/// Scans and stream-hashes every included file. Even a nanosecond mtime can be restored
-/// after an edit; reusing hashes safely requires a reliable filesystem change journal,
-/// which this portable scanner does not have. A snapshot is an observation, not a cache key.
+/// Reuse hashes only for an unchanged, write-excluded NTFS file in a continuous journal.
 pub fn scan(root: &Path, rules: &IgnoreRules) -> io::Result<FolderIndex> {
+    scan_while(root, rules, &|| true)
+}
+
+/// The live connection or local job already carries cancellation. Consult it in
+/// memory, including between blocks of a large file. Never return a partial index.
+struct ScanBuffer<'a> {
+    bytes: Vec<u8>,
+    connected: &'a dyn Fn() -> bool,
+}
+
+impl<'a> ScanBuffer<'a> {
+    fn new(connected: &'a dyn Fn() -> bool) -> Self {
+        Self { bytes: vec![0; super::BLOCK_SIZE], connected }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        check_connected(self.connected)
+    }
+
+    fn hash(&mut self, file: &mut std::fs::File) -> io::Result<Vec<String>> {
+        self.hash_with(file, hex::encode)
+    }
+
+    fn hash_with<T>(&mut self, file: &mut std::fs::File, encode: impl Fn([u8; 16]) -> T) -> io::Result<Vec<T>> {
+        let connected = self.connected;
+        super::blocks::hash_reader_with(file, &mut self.bytes, encode, || check_connected(connected))
+    }
+}
+
+fn check_connected(connected: &dyn Fn() -> bool) -> io::Result<()> {
+    if !connected() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "folder sync scan cancelled"));
+    }
+    Ok(())
+}
+
+pub(super) fn scan_while(root: &Path, rules: &IgnoreRules, connected: &dyn Fn() -> bool) -> io::Result<FolderIndex> {
+    check_connected(connected)?;
+    scan_with_window(root, rules, super::journal::window(root), &mut ScanBuffer::new(connected))
+}
+
+fn scan_with_window(root: &Path, rules: &IgnoreRules, window: Option<(super::journal::Cursor, i64)>, buffer: &mut ScanBuffer) -> io::Result<FolderIndex> {
     let mut index = FolderIndex::default();
     rules.validate()?;
-    let mut observation = super::journal::Observation::start(root)?;
+    let mut observation = super::journal::Observation::start(root, window.map(|(end, _)| end))?;
     observation.ignore = rules.clone();
     index.observation = Some(observation);
     walk(
         root,
         root,
+        std::fs::read_dir(root).map_err(|e| at_path(root, e))?,
         rules,
         &mut index,
         &mut super::limits::IndexBudget::default(),
-        &mut vec![0; super::BLOCK_SIZE],
+        buffer,
         false,
+        window,
     )?;
+    buffer.check()?;
     index.validate()?;
     if index.observation.as_ref().map(|o| o.root) != Some(super::journal::object(root)?) {
         return Err(io::Error::other("sync root changed during scan"));
+    }
+    if let Some((end, _)) = window {
+        if !super::journal::window(root).is_some_and(|(now, first)| now.journal == end.journal && first <= end.next) {
+            return scan_with_window(root, rules, None, buffer);
+        }
     }
     Ok(index)
 }
@@ -190,11 +241,13 @@ pub fn scan(root: &Path, rules: &IgnoreRules) -> io::Result<FolderIndex> {
 fn walk(
     root: &Path,
     dir: &Path,
+    entries: std::fs::ReadDir,
     rules: &IgnoreRules,
     index: &mut FolderIndex,
     budget: &mut super::limits::IndexBudget,
-    hash_buffer: &mut [u8],
+    hash_buffer: &mut ScanBuffer,
     inside_vault: bool,
+    window: Option<(super::journal::Cursor, i64)>,
 ) -> io::Result<()> {
     let inside_vault = inside_vault || super::vault::on_disk(dir);
     if inside_vault && dir != root {
@@ -202,8 +255,8 @@ fn walk(
         budget.admit(&rel, 0)?;
         index.vault_dirs.insert(rel);
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| at_path(dir, e))?;
     for entry in entries {
+        hash_buffer.check()?;
         let entry = entry.map_err(|e| at_path(dir, e))?;
         let name = entry.file_name().into_string().map_err(|_| {
             io::Error::new(
@@ -227,8 +280,35 @@ fn walk(
             continue;
         }
         super::paths::validate(&rel)?;
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| at_path(&path, e))?;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if unavailable(&error) => {
+                let Ok(kind) = entry.file_type() else { return Err(at_path(&path, error)) };
+                if !kind.is_file() && (!kind.is_dir() || inside_vault) {
+                    return Err(at_path(&path, error));
+                }
+                budget.admit(&rel, 0)?;
+                index.skipped_directory |= kind.is_dir();
+                index.unreadable.insert(rel);
+                continue;
+            }
+            Err(error) => return Err(at_path(&path, error)),
+        };
         if super::paths::is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
+            // Keep directory trees atomic. A skipped leaf must never look like a deletion.
+            #[cfg(windows)]
+            let leaf = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_DIRECTORY == 0
+            };
+            #[cfg(not(windows))]
+            let leaf = !meta.file_type().is_symlink()
+                || std::fs::metadata(&path).is_ok_and(|target| target.is_file());
+            if leaf && !inside_vault {
+                budget.admit(&rel, 0)?;
+                index.unreadable.insert(rel);
+                continue;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -238,51 +318,58 @@ fn walk(
             ));
         }
         if meta.is_dir() {
-            let dir_id = super::journal::object(&path)?;
-            index.observation.as_mut().unwrap().objects.insert(rel, dir_id);
-            walk(root, &path, rules, index, budget, hash_buffer, inside_vault)?;
-        } else if meta.is_file() {
-            let object = super::journal::object(&path)?;
-            let modified = meta.modified().map_err(|e| at_path(&path, e))?;
-            let mtime = modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            budget.admit(&rel, meta.len().div_ceil(super::BLOCK_SIZE as u64))?;
-            let blocks = match std::fs::File::open(&path)
-                .and_then(|mut file| super::blocks::hash_reader(&mut file, hash_buffer))
-            {
-                Ok(blocks) => blocks,
-                // A file another program holds must not fail the whole folder. Omitting
-                // it while naming it in `unreadable` keeps both sides from mistaking the
-                // gap for a deletion; the file syncs on the first scan after it unlocks.
-                Err(error) if transient_read_error(&error) => {
-                    index.unreadable.insert(rel.clone());
+            // Admit a child only after both its identity and its listing are available.
+            // A root failure or a failed iterator halfway through a listing still aborts.
+            let open = super::journal::object(&path)
+                .and_then(|id| std::fs::read_dir(&path).map(|entries| (id, entries)));
+            let (dir_id, children) = match open {
+                Ok(pair) => pair,
+                Err(error) if !inside_vault && unavailable(&error) => {
+                    budget.admit(&rel, 0)?;
+                    index.skipped_directory = true;
+                    index.unreadable.insert(rel);
                     continue;
                 }
                 Err(error) => return Err(at_path(&path, error)),
             };
-            let after = std::fs::symlink_metadata(&path).map_err(|e| at_path(&path, e))?;
-            if super::paths::is_link(&after)
-                || super::journal::object(&path)? != object
-                || after.len() != meta.len()
-                || after.modified()? != modified
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("sync file changed while scanning: {}", path.display()),
-                ));
-            }
+            index.observation.as_mut().unwrap().objects.insert(rel, dir_id);
+            walk(root, &path, children, rules, index, budget, hash_buffer, inside_vault, window)?;
+        } else {
+            budget.admit(&rel, meta.len().div_ceil(super::BLOCK_SIZE as u64))?;
+            // The metadata handles before and after hashing can be denied independently
+            // of opening the data stream. Treat all three as a single observation.
+            let mut read = || -> io::Result<_> {
+                let object = super::journal::object(&path)?;
+                let modified = meta.modified()?;
+                #[cfg(windows)]
+                let blocks = scan_cache::hashes(&path, object, window, hash_buffer)?;
+                #[cfg(not(windows))]
+                let blocks = hash_buffer.hash(&mut std::fs::File::open(&path)?)?;
+                let after = std::fs::symlink_metadata(&path)?;
+                if super::paths::is_link(&after)
+                    || super::journal::object(&path)? != object
+                    || after.len() != meta.len()
+                    || after.modified()? != modified
+                {
+                    return Ok(None);
+                }
+                Ok(Some((object, modified, blocks)))
+            };
+            let (object, modified, blocks) = match read() {
+                Ok(Some(observed)) => observed,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(error) if !unavailable(&error) => return Err(at_path(&path, error)),
+                _ => {
+                    index.unreadable.insert(rel);
+                    continue;
+                }
+            };
+            let mtime = modified.duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let observation = index.observation.as_mut().unwrap();
             observation.modified.insert(rel.clone(), (mtime.as_secs(), mtime.subsec_nanos()));
             observation.objects.insert(rel.clone(), object);
-            index.files.insert(
-                rel,
-                FileIndexEntry {
-                    size: meta.len(),
-                    mtime: mtime.as_secs(),
-                    blocks,
-                },
-            );
+            index.files.insert(rel, FileIndexEntry { size: meta.len(), mtime: mtime.as_secs(), blocks });
         }
     }
     Ok(())
@@ -295,12 +382,17 @@ fn at_path(path: &Path, error: io::Error) -> io::Error {
 /// Errors a program holding a file produces when we try to read it. `ERROR_LOCK_VIOLATION`
 /// (33) and `ERROR_SHARING_VIOLATION` (32) arrive as uncategorized on Windows; access
 /// denied (5) covers files whose ACL forbids the scanning account.
-fn transient_read_error(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied
+fn unavailable(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound)
         || matches!(error.raw_os_error(), Some(32 | 33))
 }
 
 impl FolderIndex {
+    pub(super) fn unreadable_at(&self, path: &str) -> bool {
+        !self.unreadable.is_empty() && (self.unreadable.contains(path)
+            || path.match_indices('/').any(|(i, _)| self.unreadable.contains(&path[..i])))
+    }
+
     /// Validate persisted, local and remote indexes before they can participate in a diff.
     pub fn validate(&self) -> io::Result<()> {
         if self.pending_missing.len() > super::limits::MAX_FILES || self.pending_missing.iter().any(|(path, key)| {
@@ -313,11 +405,16 @@ impl FolderIndex {
         for observation in self.observation.iter().chain(&self.peer_observation) {
             observation.validate()?;
         }
+        if !self.unreadable.is_empty() && self.observation.as_ref().is_some_and(|o|
+            o.objects.keys().any(|path| self.unreadable_at(path)))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "observation inside an unreadable path"));
+        }
         let mut budget = super::limits::IndexBudget::default();
         for path in &self.vault_dirs {
             budget.admit(path, 0)?;
             super::paths::validate(path)?;
-            if self.files.contains_key(path)
+            if self.files.contains_key(path) || self.unreadable_at(path)
                 || path
                     .match_indices('/')
                     .any(|(i, _)| self.files.contains_key(&path[..i]))
@@ -333,9 +430,9 @@ impl FolderIndex {
             super::paths::validate(path)?;
             if self.files.contains_key(path)
                 || self.vault_dirs.contains(path)
-                || path
-                    .match_indices('/')
-                    .any(|(i, _)| self.files.contains_key(&path[..i]))
+                || path.match_indices('/').any(|(i, _)| {
+                    self.files.contains_key(&path[..i]) || self.unreadable.contains(&path[..i])
+                })
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -347,10 +444,10 @@ impl FolderIndex {
             budget.admit(path, entry.blocks.len() as u64)?;
             super::paths::validate(path)?;
             for (offset, _) in path.match_indices('/') {
-                if self.files.contains_key(&path[..offset]) {
+                if self.files.contains_key(&path[..offset]) || self.unreadable.contains(&path[..offset]) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "sync path is both a file and a parent directory",
+                        "sync path has a file or unreadable parent",
                     ));
                 }
             }
@@ -402,7 +499,11 @@ pub fn store_index(root: &Path, index: &FolderIndex, suffix: &str) -> io::Result
         .create_new(true)
         .open(&temp)?;
     let result = (|| {
-        {
+        if index.needs_large_index() {
+            let mut out = super::limits::SnapshotWriter::new(&mut file);
+            out.write_all(super::snapshot::MAGIC)?;
+            super::snapshot::write(index, out)?;
+        } else {
             let mut writer = io::BufWriter::new(super::limits::SnapshotWriter::new(&mut file));
             serde_json::to_writer(&mut writer, index)?;
             writer.flush()?;
@@ -438,8 +539,11 @@ pub(super) fn load_optional_index(root: &Path, suffix: &str) -> io::Result<Optio
     if data.len() as u64 > super::limits::MAX_SNAPSHOT_BYTES {
         return Err(super::limits::snapshot_limit());
     }
-    let index: FolderIndex =
-        serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let index: FolderIndex = if let Some(encoded) = data.strip_prefix(super::snapshot::MAGIC) {
+        super::snapshot::read(encoded)?
+    } else {
+        serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    };
     index.validate()?;
     Ok(Some(index))
 }
@@ -469,6 +573,29 @@ pub(super) fn index_exists(root: &Path, suffix: &str) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cancellation_discards_partial_indexes_and_stops_hashing_between_blocks() {
+        use std::{cell::Cell, io::Seek};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one", "two", "three"] {
+            fs::write(dir.path().join(name), b"data").unwrap();
+        }
+        let checks = Cell::new(0);
+        let error = scan_while(dir.path(), &IgnoreRules::default(), &|| {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(scan(dir.path(), &IgnoreRules::default()).unwrap().files.len(), 3);
+
+        let path = dir.path().join("large");
+        fs::write(&path, vec![5; 3 * BLOCK_SIZE]).unwrap();
+        let mut file = fs::File::open(path).unwrap();
+        let error = ScanBuffer::new(&|| false).hash(&mut file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(file.stream_position().unwrap(), BLOCK_SIZE as u64);
+    }
 
     #[test]
     fn failed_scan_and_corrupt_history_are_not_empty_indexes() {

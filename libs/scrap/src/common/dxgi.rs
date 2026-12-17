@@ -60,6 +60,18 @@ impl TraitCapturer for Capturer {
         }
     }
 
+    fn frame_for_blocks(&mut self, timeout: Duration) -> io::Result<(Frame<'_>, Option<crate::CaptureRegions>)> {
+        match self.inner.frame_for_blocks(timeout.as_millis() as _) {
+            Err(error) if error.kind() == TimedOut => Err(WouldBlock.into()),
+            other => other,
+        }
+    }
+
+    #[cfg(feature = "vram")]
+    fn with_last_bgra(&mut self, read: &mut dyn FnMut(&[u8], usize)) -> io::Result<()> {
+        self.inner.with_last_bgra(read)
+    }
+
     fn is_gdi(&self) -> bool {
         self.inner.is_gdi()
     }

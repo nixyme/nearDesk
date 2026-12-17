@@ -139,7 +139,7 @@ fn run_round(
     // old agreement so nothing is silently forgotten.
     let refreshed = scan::scan(root, &rules)?;
     scan::store_index(root, &refreshed, "sync")?;
-    if report.ok() {
+    if report.ok() && refreshed.unreadable.is_empty() && theirs.unreadable.is_empty() {
         let mut merged = theirs.clone();
         for (p, e) in refreshed.files {
             merged.files.entry(p).or_insert(e);

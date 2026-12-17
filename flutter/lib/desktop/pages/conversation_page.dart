@@ -12,6 +12,7 @@ import '../../models/contact_model.dart';
 import '../../models/contact_ssh.dart';
 import '../../models/contact_workspace_bridge.dart';
 import '../../models/received_files.dart';
+import '../../models/platform_model.dart' show bind;
 import '../widgets/tabbar_widget.dart' show startDragging;
 import 'contact_conversation_view.dart';
 import 'contact_tools_panel.dart';
@@ -34,6 +35,7 @@ class _ConversationPageState extends State<ConversationPage>
   late WorkspaceHost _host;
   List<ContactMessage> _entries = [];
   Timer? _timer;
+  Timer? _receiveProgress;
   StreamSubscription<String>? _changes;
   StreamSubscription<FileSystemEvent>? _history;
   String? _historyPath, _checkedHistoryPath;
@@ -71,7 +73,17 @@ class _ConversationPageState extends State<ConversationPage>
     _changes = ContactWorkspaceBridge.changes.where((peer) => peer == widget.id)
         .listen((_) => _changed());
     _reload();
-    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _reload());
+    _enableFallback();
+  }
+
+  void _enableFallback() {
+    _timer ??= Timer.periodic(const Duration(seconds: 2), (_) => _reload());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.embedded && TickerMode.of(context) && !_loading) _changed();
   }
 
   @override
@@ -93,6 +105,7 @@ class _ConversationPageState extends State<ConversationPage>
   @override
   void dispose() {
     _timer?.cancel();
+    _receiveProgress?.cancel();
     _changes?.cancel();
     _history?.cancel();
     if (widget.embedded) {
@@ -113,24 +126,37 @@ class _ConversationPageState extends State<ConversationPage>
   }
 
   void _watchHistory(String? file) {
-    if (kIsWeb || file == null || _historyPath == file) return;
+    if (kIsWeb || _historyPath == file) return;
+    _historyPath = null;
     _history?.cancel();
+    if (file == null) {
+      _enableFallback();
+      return;
+    }
     _historyPath = file;
+    void lost() {
+      if (!mounted || _historyPath != file) return;
+      _historyPath = null;
+      _checkedHistoryPath = null;
+      _enableFallback();
+    }
     try {
       // The connection manager writes incoming receipts in a separate process.
       _history = contactHistoryChanges(file).listen(
         (_) => _changed(),
-        onError: (Object _) { if (_historyPath == file) _historyPath = null; },
-        onDone: () { if (_historyPath == file) _historyPath = null; },
+        onError: (Object _) => lost(),
+        onDone: lost,
         cancelOnError: true,
       );
+      _timer?.cancel();
+      _timer = null;
       // A receipt can land after the first snapshot was read but before the watch began.
       if (_checkedHistoryPath != file) {
         _checkedHistoryPath = file;
         _refreshAgain = true;
       }
     } on FileSystemException {
-      _historyPath = null;
+      lost();
     }
   }
 
@@ -152,6 +178,12 @@ class _ConversationPageState extends State<ConversationPage>
       final outgoingBytes = response['transfer_bytes'] as Map? ?? const {};
       final paused = response['transfer_paused'] as Map? ?? const {};
       final incomingBytes = thread['receiving_finished'] as Map? ?? const {};
+      if ((thread['entries'] as List).any((e) => e['dir'] == 'in' && e['status'] == 'receiving')) {
+        _receiveProgress ??= Timer.periodic(const Duration(seconds: 1), (_) => _changed());
+      } else {
+        _receiveProgress?.cancel();
+        _receiveProgress = null;
+      }
       final incoming = (thread['receiving_bps'] as Map? ?? const {}).map(
           (id, speed) => MapEntry(id, '接收中 · ${readableFileSize((speed as num).toDouble())}/s'));
       setState(() {
@@ -178,7 +210,8 @@ class _ConversationPageState extends State<ConversationPage>
         _loading = false;
         _pollError = null;
       });
-      if (!_refreshAgain && _focused && (thread['unread'] as num) > 0) {
+      if (!_refreshAgain && _focused && (!widget.embedded || TickerMode.of(context))
+          && (thread['unread'] as num) > 0) {
         unawaited(_markRead(Map<String, dynamic>.from(thread['versions'])));
       }
     } catch (error) {
@@ -230,10 +263,10 @@ class _ConversationPageState extends State<ConversationPage>
     }
   }
 
-  Future<void> _send(String text) async {
+  Future<void> _send(String text, {bool markdown = false}) async {
     setState(() => _sending = true);
     try {
-      await _act('send-text', {'text': text});
+      await _act('send-text', {'text': text, 'markdown': markdown});
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -254,6 +287,34 @@ class _ConversationPageState extends State<ConversationPage>
       }
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _image(bool screenshot) async {
+    String? draft;
+    try {
+      final path = await bind.mainConversationImageDraft(screenshot: screenshot);
+      draft = path;
+      if (!mounted) return;
+      final approved = await showDialog<bool>(context: context, builder: (dialog) =>
+          AlertDialog(title: Text('将图片发送给 ${_host.name}'),
+            content: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 560, maxHeight: 360),
+                child: Image.file(File(path), cacheWidth: 900, fit: BoxFit.contain)),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('发送图片')),
+            ]));
+      if (approved != true || !mounted) return;
+      await ContactWorkspaceBridge.request('send-files', widget.id, {'paths': [path], 'image_draft': true});
+      draft = null; // The transfer owner now removes it on completion or cancellation.
+      _changed();
+    } catch (error) {
+      if (mounted) setState(() => _error = '图片发送失败：$error');
+    } finally {
+      if (draft != null) {
+        try { await bind.mainConversationDiscardImage(path: draft); }
+        catch (error) { debugPrint('无法移除图片草稿：$error'); }
+      }
     }
   }
 
@@ -309,6 +370,8 @@ class _ConversationPageState extends State<ConversationPage>
         loading: _loading,
         sending: _sending,
         onSend: _send,
+        onSendMarkdown: (text) => _send(text, markdown: true),
+        onImage: _image,
         onAttachFiles: () => _files(),
         onAttachFolder: () => _files(folder: true),
         onOpenReceived: _openReceived,

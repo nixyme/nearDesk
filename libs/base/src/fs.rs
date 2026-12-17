@@ -20,12 +20,14 @@ use crate::message_proto::*;
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    compress::{compress, decompress},
+    bytes::{Bytes, BytesMut},
+    compress::{compress, decompress_into},
     config::Config,
     get_version_number, ResultType, Stream,
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
+mod quick_resume;
 
 pub fn get_next_job_id() -> i32 {
     NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst)
@@ -148,6 +150,7 @@ pub fn get_home_as_string() -> String {
 /// The receiver resolves this to [`inbox_dir`] and the two never confuse it with a path: `:`
 /// cannot appear in a portable path component's first byte.
 pub const QUICK_INBOX: &str = ":quick-inbox";
+pub const FILE_BLOCK_BYTES: usize = 128 * 1024;
 
 /// Where quick transfers land on this machine: the OS download folder when it names one, the
 /// home directory otherwise. Decided receiver-side on purpose; a sender never sees the result.
@@ -417,10 +420,11 @@ impl DataStream {
         Ok(())
     }
 
-    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    async fn read_block(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
+        let remaining = (FILE_BLOCK_BYTES - buf.len()) as u64;
         match self {
-            DataStream::FileStream(fs) => fs.read(buf).await,
-            DataStream::BufStream(bs) => bs.read(buf).await,
+            DataStream::FileStream(fs) => fs.take(remaining).read_buf(buf).await,
+            DataStream::BufStream(bs) => bs.take(remaining).read_buf(buf).await,
         }
     }
 }
@@ -453,6 +457,15 @@ pub struct TransferJob {
 
     #[serde(skip_serializing)]
     data_stream: Option<DataStream>,
+    #[serde(skip_serializing)]
+    opened_source: bool,
+    #[serde(skip_serializing)]
+    // Read jobs fill this from disk. Write jobs reuse it for bounded decompression.
+    block_buffer: BytesMut,
+    #[serde(skip_serializing)]
+    compression_skip: u8,
+    #[serde(skip_serializing)]
+    finalized: Option<(i32, PathBuf)>,
     pub total_size: u64,
     finished_size: u64,
     transferred: u64,
@@ -471,6 +484,10 @@ pub struct TransferJob {
     /// write decided. `None` when no dedup was needed or the job is not a quick one.
     #[serde(skip_serializing)]
     current_dedup: Option<PathBuf>,
+    #[serde(skip_serializing)]
+    pub quick_resume_owner: Option<String>,
+    #[serde(skip_serializing)]
+    quick_stage: Option<quick_resume::Stage>,
     #[serde(skip_serializing)]
     digest: FileDigest,
 }
@@ -511,9 +528,30 @@ fn get_ext(name: &str) -> &str {
 
 #[inline]
 fn is_compressed_file(name: &str) -> bool {
-    let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
+    let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "zst",
+        "png", "jpg", "jpeg", "webp", "avif", "mp4", "m4v", "mov", "mkv", "webm", "mp3", "flac"];
     let ext = get_ext(name);
-    compressed_exts.contains(&ext)
+    compressed_exts.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+// After a full block fails to compress, cheaply check for a content change.
+// A low-diversity sample (e.g. a text or zero-filled region) resumes compression
+// immediately. Reprobe after at most 1 MiB even for high-diversity patterns.
+fn try_compression(skip: &mut u8, data: &[u8]) -> bool {
+    if *skip == 0 || data.len() != FILE_BLOCK_BYTES {
+        return true;
+    }
+    for start in [0, data.len() / 2, data.len() - 512] {
+        let mut seen = [0u64; 4];
+        for &byte in &data[start..start + 512] {
+            seen[usize::from(byte) >> 6] |= 1u64 << (byte & 63);
+        }
+        if seen.iter().map(|s| s.count_ones()).sum::<u32>() < 192 {
+            return true;
+        }
+    }
+    *skip -= 1;
+    false
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -697,6 +735,21 @@ impl TransferJob {
         }
     }
 
+    /// Only this open file may supply bytes for the authorized one-file job.
+    pub fn from_open_file(id: i32, remote: String, path: PathBuf, file: std::fs::File,
+        enable_overwrite_detection: bool) -> ResultType<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() { bail!("Expected a regular file"); }
+        let size = metadata.len();
+        let entry = FileEntry { entry_type: FileType::File.into(), size,
+            modified_time: metadata.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_secs(), ..Default::default() };
+        Ok(Self { id, r#type: JobType::Generic, remote, data_source: DataSource::FilePath(path),
+            files: vec![entry], total_size: size, enable_overwrite_detection, opened_source: true,
+            data_stream: Some(DataStream::FileStream(File::from_std(file))), ..Default::default() })
+    }
+
+    pub fn can_restore_from_path(&self) -> bool { !self.opened_source }
+
     #[inline]
     pub fn files(&self) -> &Vec<FileEntry> {
         &self.files
@@ -787,6 +840,9 @@ impl TransferJob {
 
     /// Finish the disk write before reporting success or opening the next file.
     pub async fn finish_write(&mut self) -> ResultType<()> {
+        if self.quick_stage.is_some() {
+            return self.finish_quick_stage().await;
+        }
         if self.r#type == JobType::Printer || self.data_stream.is_none() {
             return Ok(());
         }
@@ -806,14 +862,22 @@ impl TransferJob {
         let download = format!("{}.download", get_string(&path));
         let digest = format!("{}.digest", get_string(&path));
         tokio::fs::rename(download, &path).await?;
-        tokio::task::spawn_blocking(move || filetime::set_file_mtime(
-            path, filetime::FileTime::from_unix_time(modified as _, 0))).await??;
+        let path = tokio::task::spawn_blocking(move || {
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(modified as _, 0))?;
+            Ok::<_, std::io::Error>(path)
+        }).await??;
         match tokio::fs::remove_file(digest).await {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
+        self.finalized = Some((self.file_num, path));
         Ok(())
+    }
+
+    /// Published only after a successful rename, including a last-minute collision.
+    pub fn finalized_destination(&self) -> Option<&(i32, PathBuf)> {
+        self.finalized.as_ref()
     }
 
     /// The destination actually selected by the receiver, including collision renames.
@@ -833,6 +897,10 @@ impl TransferJob {
     }
 
     pub fn remove_download_file(&self) {
+        if let Some(stage) = &self.quick_stage {
+            let _ = std::fs::remove_file(&stage.path);
+            return;
+        }
         if self.r#type == JobType::Printer {
             return;
         }
@@ -868,6 +936,9 @@ impl TransferJob {
     pub async fn write(&mut self, block: FileTransferBlock) -> ResultType<()> {
         if block.id != self.id {
             bail!("Wrong id");
+        }
+        if self.quick_stage.as_ref().is_some_and(|stage| stage.pending || block.file_num != self.file_num) {
+            bail!("Quick transfer block arrived before its digest was confirmed");
         }
         if matches!(self.data_source, DataSource::FilePath(_))
             && (block.file_num < 0 || block.file_num as usize >= self.files.len()) {
@@ -938,23 +1009,27 @@ impl TransferJob {
                 }
             }
         }
-        if block.compressed {
-            let tmp = decompress(&block.data);
-            self.data_stream
-                .as_mut()
-                .ok_or(anyhow!("data stream is None"))?
-                .write_all(&tmp)
-                .await?;
-            self.finished_size += tmp.len() as u64;
+        let wire_bytes = block.data.len();
+        let payload = if block.compressed {
+            let data = block.data;
+            let mut buffer = std::mem::take(&mut self.block_buffer);
+            let (buffer, len) = tokio::task::spawn_blocking(move || {
+                buffer.resize(FILE_BLOCK_BYTES, 0);
+                let len = decompress_into(&data, &mut buffer[..])?;
+                Ok::<_, std::io::Error>((buffer, len))
+            }).await??;
+            self.block_buffer = buffer;
+            &self.block_buffer[..len]
         } else {
-            self.data_stream
-                .as_mut()
-                .ok_or(anyhow!("file is None"))?
-                .write_all(&block.data)
-                .await?;
-            self.finished_size += block.data.len() as u64;
-        }
-        self.transferred += block.data.len() as u64;
+            &block.data[..]
+        };
+        self.data_stream
+            .as_mut()
+            .ok_or_else(|| anyhow!("data stream is None"))?
+            .write_all(payload)
+            .await?;
+        self.finished_size += payload.len() as u64;
+        self.transferred += wire_bytes as u64;
         Ok(())
     }
 
@@ -979,6 +1054,8 @@ impl TransferJob {
                     return Ok(true);
                 };
                 if self.data_stream.is_none() {
+                    self.compression_skip = 0;
+                    if self.opened_source { bail!("Authorized source handle is no longer available"); }
                     match File::open(Self::join(p, &self.files[file_num].name)).await {
                         Ok(file) => {
                             self.data_stream = Some(DataStream::FileStream(file));
@@ -1098,16 +1175,16 @@ impl TransferJob {
             }
             DataSource::MemoryCursor(..) => "",
         };
-        const BUF_SIZE: usize = 128 * 1024;
-        let mut buf: Vec<u8> = vec![0; BUF_SIZE];
-        let mut compressed = false;
-        let mut offset: usize = 0;
+        self.block_buffer.clear();
+        if self.block_buffer.capacity() < FILE_BLOCK_BYTES {
+            self.block_buffer.reserve(2 * FILE_BLOCK_BYTES);
+        }
         loop {
             match self
                 .data_stream
                 .as_mut()
                 .ok_or(anyhow!("data stream is None"))?
-                .read(&mut buf[offset..])
+                .read_block(&mut self.block_buffer)
                 .await
             {
                 Err(err) => {
@@ -1118,14 +1195,15 @@ impl TransferJob {
                     return Err(err.into());
                 }
                 Ok(n) => {
-                    offset += n;
-                    if n == 0 || offset == BUF_SIZE {
+                    if n == 0 || self.block_buffer.len() == FILE_BLOCK_BYTES {
                         break;
                     }
                 }
             }
         }
-        unsafe { buf.set_len(offset) };
+        let offset = self.block_buffer.len();
+        let mut buf = self.block_buffer.split_to(offset).freeze();
+        let mut compressed = false;
         if offset == 0 {
             if matches!(self.data_source, DataSource::MemoryCursor(_)) {
                 self.data_stream.take();
@@ -1137,19 +1215,25 @@ impl TransferJob {
             self.file_is_waiting = false;
         } else {
             self.finished_size += offset as u64;
-            if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
-                let tmp = compress(&buf);
-                if tmp.len() < buf.len() {
-                    buf = tmp;
-                    compressed = true;
-                }
+            if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name)
+                && try_compression(&mut self.compression_skip, &buf)
+            {
+                (buf, compressed) = tokio::task::spawn_blocking(move || {
+                    let tmp = compress(&buf);
+                    if !tmp.is_empty() && tmp.len() < buf.len() {
+                        (Bytes::from(tmp), true)
+                    } else {
+                        (buf, false)
+                    }
+                }).await?;
+                self.compression_skip = if !compressed && offset == FILE_BLOCK_BYTES { 7 } else { 0 };
             }
             self.transferred += buf.len() as u64;
         }
         Ok(Some(FileTransferBlock {
             id: self.id,
             file_num: file_num as _,
-            data: buf.into(),
+            data: buf,
             compressed,
             ..Default::default()
         }))
@@ -1252,6 +1336,14 @@ impl TransferJob {
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
         if file_num >= self.files.len() {
+            return;
+        }
+        if self.opened_source {
+            if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+                if offset <= self.total_size && file.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
+                    self.finished_size += offset;
+                }
+            }
             return;
         }
         if let DataSource::FilePath(p) = &self.data_source {
@@ -1707,6 +1799,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn authorized_transfer_keeps_the_open_file_after_a_rename() {
+        let dir = TestTempDir::new("pinned-source");
+        std::fs::create_dir(&dir.path).unwrap();
+        let path = dir.join("selected.zip");
+        std::fs::write(&path, b"original").unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let mut job = TransferJob::from_open_file(1, ":quick-inbox/selected.zip".into(),
+            path.clone(), handle, false).unwrap();
+        std::fs::rename(&path, dir.join("old.zip")).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        assert!(!job.can_restore_from_path());
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            assert!(!job.open_data_stream().await.unwrap());
+            job.set_stream_offset(0, 3).await;
+            assert_eq!(&job.read().await.unwrap().unwrap().data[..], b"ginal");
+        });
+    }
+
     impl Drop for TestTempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -2018,6 +2129,96 @@ mod tests {
         assert!(!job.read_block_ready());
     }
 
+    #[test]
+    fn compression_sampling_restarts_on_text_short_blocks_and_periodic_probe() {
+        let mut skip = 7;
+        let mut bytes: Vec<_> = (0..FILE_BLOCK_BYTES).map(|i| i as u8).collect();
+        for _ in 0..7 { assert!(!try_compression(&mut skip, &bytes)); }
+        assert!(try_compression(&mut skip, &bytes));
+        skip = 7;
+        assert!(try_compression(&mut skip, &bytes[..1024]));
+        bytes[FILE_BLOCK_BYTES / 2..].fill(b'a');
+        assert!(try_compression(&mut skip, &bytes));
+    }
+
+    #[tokio::test]
+    #[ignore = "throughput measurement with a synthetic 64 MiB file"]
+    async fn file_block_benchmark() {
+        let dir = TestTempDir::new("block_bench");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        let mut data = vec![0u8; 64 << 20];
+        let mut seed = 0x9e3779b9u32;
+        for chunk in data.chunks_exact_mut(4) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            chunk.copy_from_slice(&seed.to_le_bytes());
+        }
+        std::fs::write(dir.join("synthetic.bin"), &data).unwrap();
+        // Alternate the order to avoid attributing a warm file cache to either policy.
+        for order in 0..8 {
+            let adaptive = matches!(order % 4, 1 | 2);
+            let mut job = TransferJob::new_read(7, JobType::Generic, String::new(),
+                DataSource::FilePath(dir.path.clone()), 0, false, false, false).unwrap();
+            job.init_data_stream_for_cm().await.unwrap();
+            let start = std::time::Instant::now();
+            for expected in data.chunks(FILE_BLOCK_BYTES) {
+                if !adaptive { job.compression_skip = 0; }
+                let block = job.read().await.unwrap().unwrap();
+                assert!(!block.compressed);
+                assert_eq!(&block.data[..], expected);
+            }
+            println!("file block read + encode + verify adaptive={adaptive}: {:.1} MiB/s", 64.0 / start.elapsed().as_secs_f64());
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_receive_reuses_storage_and_commits_only_valid_bytes() {
+        let dir = TestTempDir::new("compressed_bounds");
+        let mut job = TransferJob::new_write(1, JobType::Generic, "".into(),
+            DataSource::FilePath(dir.path.clone()), 0, false, false, false);
+        job.set_files(vec![new_file_entry("test.data")]).unwrap();
+        let block = |raw: &[u8]| FileTransferBlock {
+            id: 1, file_num: 0, compressed: true, data: compress(raw).into(), ..Default::default()
+        };
+        let mut expected = vec![0xab; FILE_BLOCK_BYTES];
+        let first = block(&expected);
+        let tail = block(b"tail");
+        let wire = first.data.len() + tail.data.len();
+        job.write(first).await.unwrap();
+        let ptr = job.block_buffer.as_ptr();
+        job.write(tail).await.unwrap();
+        assert_eq!(job.block_buffer.as_ptr(), ptr);
+        expected.extend_from_slice(b"tail");
+        assert!(job.write(block(&vec![1; FILE_BLOCK_BYTES + 1])).await.is_err());
+        assert_eq!(job.finished_size, expected.len() as u64);
+        assert_eq!(job.transferred, wire as u64);
+        job.finish_write().await.unwrap();
+        assert!(std::fs::read(dir.join("test.data")).unwrap() == expected);
+    }
+
+    #[tokio::test]
+    #[ignore = "file receive throughput including worker handoff and disk writes"]
+    async fn compressed_file_receive_benchmark() {
+        let dir = TestTempDir::new("compressed_receive");
+        let mut job = TransferJob::new_write(1, JobType::Generic, "".into(),
+            DataSource::FilePath(dir.path.clone()), 0, false, false, false);
+        job.set_files(vec![new_file_entry("compressed.data")]).unwrap();
+        let raw: Vec<_> = (0..FILE_BLOCK_BYTES).map(|i| (i % 251) as u8).collect();
+        let data = Bytes::from(compress(&raw));
+        let start = std::time::Instant::now();
+        for _ in 0..512 {
+            job.write(FileTransferBlock { id: 1, file_num: 0, compressed: true,
+                data: data.clone(), ..Default::default() }).await.unwrap();
+        }
+        job.finish_write().await.unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        let bytes = std::fs::read(dir.join("compressed.data")).unwrap();
+        assert_eq!(bytes.len(), 512 * raw.len());
+        assert!(bytes.chunks(raw.len()).all(|chunk| chunk == raw));
+        println!("compressed_receive_mib_s={:.1}", 64.0 / elapsed);
+    }
+
     #[tokio::test]
     async fn paused_read_job_keeps_its_offset_for_resume() {
         // A paused upload must not restart: the open file cursor is the resume point, and the
@@ -2107,6 +2308,59 @@ mod tests {
             std::fs::read(&arrivals[0]).expect("read arrival"),
             b"new content"
         );
+    }
+
+    #[tokio::test]
+    async fn quick_resume_validates_the_prefix_and_lands_beside_a_collision() {
+        for change_source in [false, true] {
+            let dir = TestTempDir::new("quick_resume");
+            std::fs::create_dir_all(&dir.path).unwrap();
+            let source = dir.join("source.zip");
+            let target = dir.join("target.zip");
+            let mut bytes = vec![42u8; FILE_BLOCK_BYTES + 1024];
+            std::fs::write(&source, &bytes).unwrap();
+            std::fs::write(&target, b"keep").unwrap();
+            let sender = || TransferJob::new_read(8, JobType::Generic, ":quick-inbox/target.zip".into(),
+                DataSource::FilePath(source.clone()), 0, false, false, true).unwrap();
+            let receiver = |job: &TransferJob| {
+                let mut out = TransferJob::new_write(8, JobType::Generic, String::new(),
+                    DataSource::FilePath(target.clone()), 0, false, false, true);
+                out.set_files(job.files().clone()).unwrap();
+                out.quick_resume_owner = Some("verified-source-key".into());
+                out.auto_dedup = true;
+                out
+            };
+            let digest = FileTransferDigest { id: 8, file_size: bytes.len() as u64, last_modified: 100, ..Default::default() };
+            let mut send = sender();
+            let mut receive = receiver(&send);
+            send.init_data_stream_for_cm().await.unwrap();
+            let first = receive.offer_quick_resume(digest.clone()).await.unwrap();
+            let ack = send.confirm_quick_source(&first).await.unwrap();
+            receive.accept_quick_offset(0, ack.quick_offset()).await.unwrap();
+            receive.write(send.read().await.unwrap().unwrap()).await.unwrap();
+            if let Some(DataStream::FileStream(file)) = &mut receive.data_stream { file.flush().await.unwrap(); }
+            drop(receive);
+            drop(send);
+            if change_source {
+                bytes[0] = 7;
+                std::fs::write(&source, &bytes).unwrap();
+            }
+            let mut send = sender();
+            let mut receive = receiver(&send);
+            send.init_data_stream_for_cm().await.unwrap();
+            let offer = receive.offer_quick_resume(digest).await.unwrap();
+            assert_eq!(offer.transferred_size, FILE_BLOCK_BYTES as u64);
+            let ack = send.confirm_quick_source(&offer).await.unwrap();
+            assert_eq!(ack.quick_offset(), if change_source { 0 } else { FILE_BLOCK_BYTES as u64 });
+            receive.accept_quick_offset(0, ack.quick_offset()).await.unwrap();
+            while let Some(block) = send.read().await.unwrap() { receive.write(block).await.unwrap(); }
+            receive.finish_write().await.unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            let (number, path) = receive.finalized_destination().unwrap();
+            assert_eq!(*number, 0);
+            assert_ne!(path, &target);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[tokio::test]

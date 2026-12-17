@@ -7,7 +7,12 @@ const MAX_PENDING: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind { Index, Block, Mutation }
-struct Entry<T> { kind: Kind, sender: mpsc::SyncSender<T> }
+struct Entry<T> {
+    kind: Kind,
+    sender: mpsc::SyncSender<T>,
+    // Owned by the pending request, so cancellation also frees an incomplete index.
+    index: Option<Box<super::IndexParts>>,
+}
 struct State<T> { next: i32, pending: HashMap<i32, Entry<T>> }
 
 pub(super) struct Replies<T> { state: Arc<Mutex<State<T>>> }
@@ -22,12 +27,16 @@ impl<T> Replies<T> {
     }
     pub fn requests(&self) -> Requests<T> { Requests { state: Arc::downgrade(&self.state) } }
     pub fn deliver(&self, id: i32, kind: Kind, reply: T) -> bool {
-        let sender = {
+        self.deliver_with(id, kind, |_| Some(reply))
+    }
+    pub fn deliver_with(&self, id: i32, kind: Kind, build: impl FnOnce(&mut Option<Box<super::IndexParts>>) -> Option<T>) -> bool {
+        let (sender, reply) = {
             let mut state = self.state.lock().unwrap();
-            if !state.pending.get(&id).is_some_and(|entry| entry.kind == kind) { return false; }
-            state.pending.remove(&id).map(|entry| entry.sender)
+            let Some(entry) = state.pending.get_mut(&id).filter(|e| e.kind == kind) else { return false };
+            let Some(reply) = build(&mut entry.index) else { return true };
+            (state.pending.remove(&id).unwrap().sender, reply)
         };
-        sender.is_some_and(|sender| sender.try_send(reply).is_ok())
+        sender.try_send(reply).is_ok()
     }
 }
 impl<T> Requests<T> {
@@ -41,7 +50,7 @@ impl<T> Requests<T> {
         let id = state.next;
         state.next += 1;
         let (sender, receiver) = mpsc::sync_channel(1);
-        state.pending.insert(id, Entry { kind, sender });
+        state.pending.insert(id, Entry { kind, sender, index: None });
         Ok(Pending { id, state: self.state.clone(), receiver })
     }
 }

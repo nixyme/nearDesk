@@ -1,14 +1,14 @@
 use super::{send_f32, GenericService};
+use crate::audio_pcm_queue::PcmPackets;
 use hbb_common::{
     anyhow::{bail, Context, Result},
     log,
 };
-use magnum_opus::{Application::LowDelay, Channels, Encoder};
+use magnum_opus::{Channels, Encoder};
 use std::{
-    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, TryLockError,
+        Arc, OnceLock,
     },
     thread::{JoinHandle, Thread},
 };
@@ -22,7 +22,6 @@ const CAPTURE_ENCODER_THREAD_NAME: &str = "audio-encoder";
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct CapturePcmLoss {
     pub(super) dropped: usize,
-    pub(super) contention_dropped: usize,
     pub(super) oversized: usize,
     pub(super) recycle_failures: usize,
 }
@@ -34,7 +33,6 @@ impl CapturePcmLoss {
 
     pub(super) fn add(&mut self, other: Self) {
         self.dropped += other.dropped;
-        self.contention_dropped += other.contention_dropped;
         self.oversized += other.oversized;
         self.recycle_failures += other.recycle_failures;
     }
@@ -58,19 +56,13 @@ impl CapturePcmStats {
 }
 
 struct CapturePcmHandoff {
-    buffers: Mutex<CapturePcmBuffers>,
+    packets: PcmPackets,
     wake_thread: OnceLock<Thread>,
     other_dropped: AtomicUsize,
-    contention_dropped: AtomicUsize,
     oversized: AtomicUsize,
     recycle_failures: AtomicUsize,
     max_queued_packets: AtomicUsize,
     max_samples: usize,
-}
-
-struct CapturePcmBuffers {
-    available: Vec<Vec<f32>>,
-    ready: VecDeque<(usize, Vec<f32>)>,
 }
 
 pub(super) struct CapturePcmSender {
@@ -121,25 +113,14 @@ pub(super) fn new_pcm_handoff(
         bail!("Audio capture PCM handoff requires nonzero capacity and packet size");
     }
     let handoff = Arc::new(CapturePcmHandoff {
-        buffers: Mutex::new(CapturePcmBuffers {
-            available: Vec::with_capacity(capacity),
-            ready: VecDeque::with_capacity(capacity),
-        }),
+        packets: PcmPackets::new(capacity, max_samples),
         wake_thread: OnceLock::new(),
         other_dropped: AtomicUsize::new(0),
-        contention_dropped: AtomicUsize::new(0),
         oversized: AtomicUsize::new(0),
         recycle_failures: AtomicUsize::new(0),
         max_queued_packets: AtomicUsize::new(0),
         max_samples,
     });
-    {
-        // Initialize the mutex on this thread, including on platforms with lazy allocation.
-        let mut buffers = handoff.buffers.lock().unwrap();
-        for _ in 0..capacity {
-            buffers.available.push(Vec::with_capacity(max_samples));
-        }
-    }
     Ok((
         CapturePcmSender {
             handoff: handoff.clone(),
@@ -165,47 +146,11 @@ impl CapturePcmSender {
             self.wake();
             return;
         }
-        // Do not wait for a descheduled worker. Contention rejects the current
-        // packet even if buffers are available; this is separate from drop-oldest
-        // when the buffer pool is exhausted.
-        let mut buffers = match self.handoff.buffers.try_lock() {
-            Ok(buffers) => buffers,
-            Err(TryLockError::WouldBlock) => {
-                self.handoff
-                    .contention_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                self.wake();
-                return;
-            }
-            Err(TryLockError::Poisoned(error)) => {
-                self.handoff.other_dropped.fetch_add(1, Ordering::Relaxed);
-                log::error!("Audio capture PCM handoff is poisoned: {error}");
-                self.wake();
-                return;
-            }
-        };
-        if let Some(mut buffer) = self.take_buffer(&mut buffers) {
-            buffer.clear();
-            buffer.extend_from_slice(input);
-            buffers.ready.push_back((sequence, buffer));
-            self.handoff
-                .max_queued_packets
-                .fetch_max(buffers.ready.len(), Ordering::Relaxed);
-        } else {
+        if self.handoff.packets.push(sequence, input) {
             self.handoff.other_dropped.fetch_add(1, Ordering::Relaxed);
         }
-        drop(buffers);
+        self.handoff.max_queued_packets.fetch_max(self.handoff.packets.ready.len(), Ordering::Relaxed);
         self.wake();
-    }
-
-    fn take_buffer(&self, buffers: &mut CapturePcmBuffers) -> Option<Vec<f32>> {
-        buffers.available.pop().or_else(|| {
-            let buffer = buffers.ready.pop_front().map(|(_, buffer)| buffer);
-            if buffer.is_some() {
-                self.handoff.other_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            buffer
-        })
     }
 
     fn wake(&self) {
@@ -232,30 +177,22 @@ impl CapturePcmReceiver {
     }
 
     fn pop_packet(&self) -> Option<(usize, Vec<f32>)> {
-        self.handoff.buffers.lock().unwrap().ready.pop_front()
+        self.handoff.packets.ready.pop()
     }
 
-    pub(super) fn recycle(&self, mut buffer: Vec<f32>) {
-        buffer.clear();
-        let mut buffers = self.handoff.buffers.lock().unwrap();
-        if buffers.available.len() == buffers.available.capacity() {
-            self.handoff
-                .recycle_failures
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            buffers.available.push(buffer);
+    pub(super) fn recycle(&self, buffer: Vec<f32>) {
+        if !self.handoff.packets.recycle(buffer) {
+            self.handoff.recycle_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.handoff.buffers.lock().unwrap().ready.is_empty()
+        self.handoff.packets.ready.is_empty()
     }
 
     pub(super) fn take_loss(&self) -> CapturePcmLoss {
-        let contention_dropped = self.handoff.contention_dropped.swap(0, Ordering::Relaxed);
         CapturePcmLoss {
-            dropped: self.handoff.other_dropped.swap(0, Ordering::Relaxed) + contention_dropped,
-            contention_dropped,
+            dropped: self.handoff.other_dropped.swap(0, Ordering::Relaxed),
             oversized: self.handoff.oversized.swap(0, Ordering::Relaxed),
             recycle_failures: self.handoff.recycle_failures.swap(0, Ordering::Relaxed),
         }
@@ -274,7 +211,7 @@ pub(super) fn start_capture_encoder(
     service: GenericService,
 ) -> Result<(CapturePcmSender, CaptureEncoderWorker)> {
     let (sender, receiver) = new_pcm_handoff(CAPTURE_PCM_QUEUE_PACKETS, config.max_packet_samples)?;
-    let encoder = Encoder::new(config.sample_rate, config.encode_channel, LowDelay)?;
+    let encoder = super::packet_encoder(config.sample_rate, config.encode_channel)?;
     let stop = Arc::new(AtomicBool::new(false));
     let context = CaptureEncoderContext {
         receiver,

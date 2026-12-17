@@ -3,7 +3,7 @@ use neardesk_update::{atomic_write, checked_path, HostHealthChallenge, HostHealt
 use std::{
     fs,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static READY: AtomicU8 = AtomicU8::new(0);
@@ -30,17 +30,23 @@ fn start_reporter() {
     }
     if let Err(error) = std::thread::Builder::new()
         .name("update-startup-health".into())
-        .spawn(|| report_until_complete(record, || std::thread::sleep(Duration::from_secs(5))))
+        .spawn(|| {
+            let started = Instant::now();
+            let epoch = SystemTime::now();
+            report_until_complete(
+                || record((epoch + started.elapsed()).duration_since(UNIX_EPOCH)?.as_secs()),
+                || std::thread::sleep(Duration::from_secs(5)),
+            );
+        })
     {
         log::warn!("cannot start update health reporter: {error}");
     }
 }
 
-// Stay within the existing one-minute challenge. A file that Windows temporarily
-// cannot open or replace can yield a valid heartbeat on the next sample.
+// A file that Windows temporarily cannot replace can yield a heartbeat on the next sample.
 fn report_until_complete(mut record: impl FnMut() -> Result<bool>, mut wait: impl FnMut()) {
     let mut warned = false;
-    for _ in 0..12 {
+    for _ in 0..20 {
         match record() {
             Ok(false) => break,
             Ok(true) => warned = false,
@@ -54,7 +60,7 @@ fn report_until_complete(mut record: impl FnMut() -> Result<bool>, mut wait: imp
     }
 }
 
-fn record() -> Result<bool> {
+fn record(now: u64) -> Result<bool> {
     let Some(state) = super::activity::managed_directory().map_err(|error| error.to_string())?
     else {
         return Ok(false);
@@ -69,7 +75,6 @@ fn record() -> Result<bool> {
         return Err("invalid host health request".into());
     }
     let challenge: HostHealthChallenge = serde_json::from_slice(&fs::read(request)?)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     if challenge.expires_unix <= now {
         return Ok(false);
     }

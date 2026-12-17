@@ -1,6 +1,26 @@
 import 'package:flutter/foundation.dart';
 
 String? contactConnectionCode(String input) {
+  final address = input.trim();
+  if (address.contains('.') || address.contains(':')) {
+    final literal = address.startsWith('[') && address.endsWith(']')
+        ? address.substring(1, address.length - 1)
+        : address;
+    if (literal.contains(':')) {
+      try {
+        Uri.parseIPv6Address(literal);
+        return literal;
+      } on FormatException {
+        return null;
+      }
+    }
+    try {
+      Uri.parseIPv4Address(address);
+      return address;
+    } on FormatException {
+      return null;
+    }
+  }
   final code = input.replaceAll(' ', '').trim();
   return RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$').hasMatch(code) ? code : null;
 }

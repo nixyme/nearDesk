@@ -65,6 +65,13 @@ void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
 bool set_lantency_free(void *priv_data, const std::string &name) {
   int ret;
 
+  // Use random-access pictures when callers explicitly request a refresh.
+  for (const char *option : {"forced-idr", "forced_idr"}) {
+    if (av_opt_find(priv_data, option, nullptr, 0, 0) &&
+        av_opt_set_int(priv_data, option, 1, 0) < 0)
+      return false;
+  }
+
   if (name.find("nvenc") != std::string::npos) {
     if ((ret = av_opt_set(priv_data, "delay", "0", 0)) < 0) {
       LOG_ERROR(std::string("nvenc set_lantency_free failed, ret = ") + av_err2str(ret));

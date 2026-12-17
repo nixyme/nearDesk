@@ -95,6 +95,16 @@ fn thread(peer: &str) -> std::io::Result<Vec<ConversationRecord>> {
     let mut entries = super::fold_jsonl(&super::file_for(peer), |r: &ConversationRecord| {
         r.id.as_str()
     })?;
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    for row in &mut entries {
+        if let Some((meta, body)) = super::agent::messages::decode(&row.id, &row.text) {
+            let label = match meta.kind.as_str() {
+                "progress" => " · 进展", "done" => " · 完成", "blocked" => " · 受阻",
+                "need_approval" => " · 等待批准", "agent_instruction" => " · 协作请求", _ => "",
+            };
+            row.text = format!("[NearDesk AI{label}] {body}");
+        }
+    }
     let events = super::fold_jsonl(&event_log::events_file(peer), |e: &event_log::Event| {
         e.id.as_str()
     })?;
@@ -190,6 +200,24 @@ impl ContactProfile {
             .or_else(folder_name)
             .unwrap_or_default()
     }
+}
+
+pub(crate) fn verified_chat_key(peer: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let profile = ContactProfile::read(peer)?;
+    Ok(profile.verified_key())
+}
+
+impl ContactProfile {
+    fn verified_key(&self) -> Option<Vec<u8>> {
+        self.options.as_ref()?.get(crate::contact_access::IDENTITY)?.as_str()
+            .and_then(|key| hex::decode(key).ok()).filter(|key| key.len() == 32)
+    }
+}
+
+pub(super) fn profile_is_paired(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path).ok()
+        .and_then(|text| hbb_common::toml::from_str::<ContactProfile>(&text).ok())
+        .and_then(|profile| profile.verified_key()).is_some()
 }
 
 fn display_name<'a>(name: &'a str, peer: &str) -> Option<&'a str> {
@@ -302,6 +330,13 @@ pub struct CmHistory {
 }
 
 impl CmHistory {
+    pub fn receive_chat(&self, id: &str, text: &str, markdown: bool, device_key: &str) -> hbb_common::ResultType<bool> {
+        if verified_chat_key(&self.peer)?.is_some_and(|key| hex::encode(key) != device_key) {
+            hbb_common::bail!("联系人设备签名不匹配");
+        }
+        super::outbox::receive(&self.peer, id, text, markdown)
+    }
+
     pub fn incoming(&mut self, data: &crate::ipc::Data) {
         use crate::ipc::{Data, FS};
         if let Data::Login { peer_id, name, peer_platform, peer_ip, authorized, .. } = data {
@@ -358,12 +393,10 @@ impl CmHistory {
         crate::peer_history::remember_incoming(&self.peer, name, platform, ip);
     }
 
-    pub fn capture_file_destinations(&mut self, jobs: &[base::fs::TransferJob]) {
-        for job in jobs {
+    pub fn capture_file_destination(&mut self, job: &base::fs::TransferJob) {
+        if let Some((index, path)) = job.finalized_destination() {
             if self.files.pending.contains_key(&job.id) {
-                if let Some(path) = job.current_receive_path() {
-                    self.files.destinations.entry(job.id).or_default().insert(job.file_num, path);
-                }
+                self.files.destinations.entry(job.id).or_default().insert(*index, path.clone());
             }
         }
     }
@@ -803,6 +836,7 @@ mod tests {
             files: vec![("boot.log".into(), 0), ("flight.log".into(), 0)],
             overwrite_detection: false,
             auto_dedup: true,
+            quick_resume_owner: None,
             total_size: 4096,
             conn_id: 1,
         }));

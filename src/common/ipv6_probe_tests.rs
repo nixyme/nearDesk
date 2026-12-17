@@ -6,6 +6,10 @@ use hbb_common::tokio::{
 };
 use std::future::pending;
 
+async fn binding_probe(socket: &UdpSocket, local: SocketAddr) -> Result<(), ProbeFailure> {
+    binding_probe_with(socket, local, Duration::from_millis(100), 7).await
+}
+
 fn local_addr() -> SocketAddr {
     SocketAddr::new("2001:4860::42".parse().unwrap(), 43123)
 }
@@ -239,7 +243,7 @@ async fn cache_is_singleflight_and_cancellation_releases_lease() {
     let _ = first.await;
     assert!(!cache.lock().unwrap().in_flight);
     successful_probe(cache.clone()).await.unwrap();
-    assert_eq!(cache.lock().unwrap().verified.unwrap().0, candidate_addr());
+    assert_eq!(cache.lock().unwrap().verified[0].0, candidate_addr());
 }
 
 #[tokio::test(start_paused = true)]
@@ -413,7 +417,7 @@ async fn real_udp_silence_finishes_within_probe_deadline() {
     // budget: the verdict must be reached while budget remains, so that a blocked endpoint still
     // fails over to the next attempt in time instead of consuming the whole window.
     assert!(now.elapsed() < PROBE_TIMEOUT, "silence should not consume the whole budget");
-    assert!(now.elapsed() >= BINDING_TIMEOUT, "silence should not be declared instantly");
+    assert!(now.elapsed() >= Duration::from_millis(700), "silence should not be declared instantly");
     assert!(!cache.lock().unwrap().in_flight);
     assert!(cache.lock().unwrap().candidate(Instant::now()).is_none());
     // And the silence is classified rather than merely recorded — this is the "blocked" verdict,
@@ -542,7 +546,7 @@ async fn both_failed_probes_do_not_publish_an_address() {
 #[ignore = "requires a working external IPv6 UDP path; run explicitly on the diagnostic host"]
 async fn live_dns_independent_ipv6_probe() {
     let start = Instant::now();
-    let result = timeout(PROBE_TIMEOUT, discover_without_dns())
+    let result = timeout(PROBE_TIMEOUT, discover_without_dns((Duration::from_millis(300), 3)))
         .await
         .unwrap()
         .unwrap();
@@ -670,6 +674,32 @@ fn a_fresh_cache_is_unverified_not_broken() {
     // "Not measured yet" must not read as a fault. An assistant that presents the absence of a
     // measurement as a broken network sends the user off to fix nothing.
     assert_eq!(ProbeCache::default().state, Ipv6State::Unverified);
+}
+
+#[tokio::test(start_paused = true)]
+async fn address_failover_keeps_verified_alternatives_in_the_same_network() {
+    let cache = Arc::new(Mutex::new(ProbeCache::default()));
+    let first = candidate_addr();
+    let second: SocketAddr = "[2606:4700::42]:0".parse().unwrap();
+    let (results, rx) = tokio::sync::mpsc::unbounded_channel();
+    let discoveries = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|addr| (Ok(addr), rx))
+    });
+    let probe = start_probes(cache.clone(), discoveries).unwrap();
+    results.send(first).unwrap();
+    assert_eq!(wait_for_candidate(cache.clone()).await, Some(first));
+    results.send(SocketAddr::new(first.ip(), 4567)).unwrap();
+    results.send(second).unwrap();
+    drop(results);
+    probe.await.unwrap();
+    let mut cache = cache.lock().unwrap();
+    assert_eq!(cache.verified.len(), 2);
+    cache.remove_address(first);
+    assert_eq!(cache.candidate(Instant::now()), Some(second));
+    assert_eq!(cache.state, Ipv6State::V6Ready);
+    cache.invalidate();
+    assert_eq!(cache.candidate(Instant::now()), None);
+    assert_eq!(cache.state, Ipv6State::Unverified);
 }
 
 #[test]

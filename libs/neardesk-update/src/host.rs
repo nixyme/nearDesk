@@ -16,6 +16,8 @@ use std::{
 };
 
 const STATE_DIRECTORY: &str = ".neardesk-update";
+#[path = "host_requests.rs"]
+mod requests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -273,11 +275,12 @@ impl HostInstallation {
         self.save(&journal)
     }
 
-    /// A queued maintenance request drains existing sessions without admitting another one.
-    /// Their remaining operations may still take shared guards until the last session exits.
+    /// Give the updater time to drain sessions. An indefinitely busy host must
+    /// still be reachable while an upgrade waits for its first idle window.
     pub fn enter_session(&self) -> Result<ActivityGuard> {
         let guard = self.enter_operation()?;
-        if checked_path(&self.state, "request.json")?.try_exists()? {
+        let request = checked_path(&self.state, "request.json")?;
+        if request.try_exists()? && !self.waiting_for_idle_too_long(&request)? {
             return Err("a host update is queued; reconnect after the update".into());
         }
         Ok(guard)
@@ -572,7 +575,8 @@ impl HostInstallation {
         journal.phase = HostPhase::Applying;
         self.save(&journal)?;
         for (relative, entry) in &files {
-            self.install_file(&release, relative, entry)?;
+            self.install_file(&release, relative, entry)
+                .map_err(|error| format!("install {relative}: {error}"))?;
         }
         for relative in journal
             .originals
@@ -659,24 +663,25 @@ impl HostInstallation {
                     &self.transaction_path(&release, "backup", relative)?,
                     &original.sha256,
                     original.size,
-                )?;
+                ).map_err(|error| format!("verify rollback backup {relative}: {error}"))?;
             }
         }
         for (relative, original) in &journal.originals {
             let target = checked_path(&self.root, relative)?;
             match original {
+                Some(original) if verify_file(&target, &original.sha256, original.size).is_ok() => (),
                 Some(original) => copy_verified(
                     &self.transaction_path(&release, "backup", relative)?,
                     &target,
                     &original.sha256,
                     original.size,
-                )?,
+                ).map_err(|error| format!("restore {relative}: {error}"))?,
                 None => remove_if_present(&target)?,
             }
         }
         self.verify_originals(&journal)?;
         journal.phase = HostPhase::RolledBack;
-        self.save(&journal)?;
+        self.save(&journal).map_err(|error| format!("record verified rollback: {error}"))?;
         Ok(true)
     }
 

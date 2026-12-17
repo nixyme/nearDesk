@@ -39,9 +39,7 @@ use hbb_common::serde_json::{self, Value};
 use hbb_common::{bail, ResultType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 /// How many events one peer keeps. Large because this is a work log rather than a chat view;
 /// trimming only starts at this count.
@@ -175,17 +173,6 @@ pub fn cursor_file() -> PathBuf {
     super::peers_dir().join("agent-inbox.json")
 }
 
-static ID_COUNTER: Mutex<u64> = Mutex::new(0);
-
-fn fresh_id(ts: i64) -> String {
-    let c = {
-        let mut guard = ID_COUNTER.lock().unwrap();
-        *guard += 1;
-        *guard
-    };
-    format!("{ts}-{c}")
-}
-
 /// Appends an event, assigning id and timestamp when absent.
 ///
 /// Returns the event as stored — the id is what a caller must quote if it later needs to refer
@@ -204,21 +191,13 @@ pub fn post(mut event: Event) -> ResultType<Event> {
         event.ts = super::now_millis();
     }
     if event.id.is_empty() {
-        event.id = fresh_id(event.ts);
+        event.id = uuid::Uuid::new_v4().to_string();
     }
     let path = events_file(&event.peer);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut line = serde_json::to_string(&event)?;
-    line.push('\n');
-    {
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(line.as_bytes())?;
-        file.sync_data().ok();
-    }
+    let _lock = super::journal::lock(&path)?;
+    super::journal::append_row(&path, &event)?;
     if std::fs::metadata(&path).map(|m| m.len() >= TRIM_THRESHOLD_BYTES).unwrap_or(false) {
-        trim(&path);
+        trim(&path)?;
     }
     Ok(event)
 }
@@ -259,6 +238,7 @@ pub fn unseen_count() -> usize {
 /// Passing the last event returned by [`unseen`] is the normal use; a smaller cursor is honoured
 /// too, which makes "mark these five as read" expressible.
 pub fn mark_seen(peer: &str, ts: i64, id: &str) -> ResultType<()> {
+    let _lock = super::journal::lock(&cursor_file())?;
     let mut cursor = read_cursor();
     let entry = cursor
         .peers
@@ -294,6 +274,7 @@ pub fn mark_all_seen() -> ResultType<usize> {
 /// Removes one peer's event log.
 pub fn clear(peer: &str) -> ResultType<()> {
     let path = events_file(peer);
+    let _lock = super::journal::lock(&path)?;
     if path.exists() {
         std::fs::remove_file(path)?;
     }
@@ -342,9 +323,7 @@ fn write_cursor(cursor: &CursorFile) -> ResultType<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(cursor)?)?;
-    std::fs::rename(&tmp, &path)?;
+    super::journal::replace_rows(&path, std::slice::from_ref(cursor))?;
     Ok(())
 }
 
@@ -361,24 +340,14 @@ fn fold_file(path: &std::path::Path) -> Vec<Event> {
     super::fold_jsonl(path, |event: &Event| event.id.as_str()).unwrap_or_default()
 }
 
-fn trim(path: &std::path::Path) {
-    let mut events = fold_file(path);
+fn trim(path: &std::path::Path) -> std::io::Result<()> {
+    let mut events = super::fold_jsonl(path, |event: &Event| event.id.as_str())?;
     if events.len() <= MAX_EVENTS_PER_PEER {
-        return;
+        return Ok(());
     }
     sort_events(&mut events);
     let kept = &events[events.len() - MAX_EVENTS_PER_PEER..];
-    let tmp = path.with_extension("jsonl.tmp");
-    let Ok(mut file) = std::fs::File::create(&tmp) else {
-        return;
-    };
-    for event in kept {
-        if writeln!(file, "{}", serde_json::to_string(event).unwrap_or_default()).is_err() {
-            return;
-        }
-    }
-    file.sync_data().ok();
-    let _ = std::fs::rename(&tmp, path);
+    super::journal::replace_rows(path, kept)
 }
 
 /// Peers that have an event file on disk.
@@ -415,6 +384,7 @@ fn decode_peer(stem: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use crate::conversation::test_support::StoreDir;
 
     /// A scratch store plus a peer id for it.

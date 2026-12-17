@@ -41,7 +41,7 @@ pub use disk::{atomic_write, checked_path, Lease};
 pub use host::{HostInstallation, HostPhase};
 pub use local_source::DirectorySource;
 #[cfg(windows)]
-pub use managed::start_recovery_task;
+pub use managed::{check_recovery_task, start_recovery_task};
 pub use managed::{HostHealthChallenge, HostHealthReceipt, HostRequest, ManagedHost};
 pub use manifest::{
     sha256, Component, ComponentKind, FileEntry, Manifest, VerifiedRelease, MAX_MANIFEST_BYTES,

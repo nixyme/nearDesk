@@ -5,6 +5,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/desktop/widgets/mcp_registration.dart';
 
 void main() {
+  testWidgets('registers the selected local client and reports the reload step', (tester) async {
+    String? selected;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: McpRegistrationCard(
+        register: (client) async { selected = client; }))));
+    await tester.tap(find.byKey(const ValueKey('register-local-mcp')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    expect(selected, 'codex');
+    expect(find.textContaining('重新打开该客户端'), findsOneWidget);
+  });
   testWidgets('copies generated prompt exactly and only claims it was copied',
       (tester) async {
     String? copied;

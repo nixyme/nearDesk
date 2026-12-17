@@ -5,6 +5,7 @@ import 'package:flutter_hbb/common.dart' show gFFI;
 import 'package:get/get.dart';
 import 'folder_sync_model.dart';
 import 'folder_sync_access.dart';
+import 'file_model.dart' show FileFetcher;
 import 'model.dart';
 import 'platform_model.dart';
 import 'session_reconnect.dart';
@@ -38,7 +39,19 @@ Future<String> readFolderSyncRecords({
   return stored;
 }
 
-FolderSyncModel createFolderSyncModel({String Function(String peer)? peerHostname}) => FolderSyncModel(
+int _schedulerGeneration = 0;
+
+FolderSyncModel createFolderSyncModel({String Function(String peer)? peerHostname, bool worker = false}) {
+  final generation = ++_schedulerGeneration;
+  return FolderSyncModel(
+    claimScheduler: !Platform.isWindows ? null : (busy) {
+      final acquired = platformFFI.claimSyncScheduler(worker);
+      if (worker && !acquired && !busy) exit(0);
+      return acquired;
+    },
+    releaseScheduler: !Platform.isWindows ? null : () {
+      if (generation == _schedulerGeneration) platformFFI.releaseSyncScheduler();
+    },
     read: () => readFolderSyncRecords(
         deviceId: gFFI.serverModel.getOrFetchDeviceId,
         records: () => bind.mainGetCommon(key: syncFoldersOption),
@@ -61,10 +74,14 @@ FolderSyncModel createFolderSyncModel({String Function(String peer)? peerHostnam
     watch: (root) => Directory(root).watch(recursive: true),
     execute: NativeFolderSyncRun.new,
     localExecute: LocalFolderSyncRun.new);
+}
 
 class NativeFolderSyncRun extends FolderSyncRun {
   final FolderPair? _pair;
   final String _peer;
+  final Future<void> Function(FileFetcher, bool)? _browse;
+  Completer<void>? _browseClosed;
+  Future<void>? _closing;
   late final _ffi = FFI(null);
   final _ready = Completer<void>();
   final _loginRetry = FolderSyncLoginRetry();
@@ -76,7 +93,9 @@ class NativeFolderSyncRun extends FolderSyncRun {
   late final Future<Map<String, dynamic>> _result;
   NativeFolderSyncRun(FolderPair pair) : this._(pair.peer, pair);
   NativeFolderSyncRun.contactRelease(String peer) : this._(peer, null);
-  NativeFolderSyncRun._(this._peer, this._pair) { _result = _execute(); }
+  NativeFolderSyncRun.browse(String peer, Future<void> Function(FileFetcher, bool) browse)
+      : this._(peer, null, browse);
+  NativeFolderSyncRun._(this._peer, this._pair, [this._browse]) { _result = _execute(); }
   @override
   Future<Map<String, dynamic>> get result => _result;
 
@@ -87,7 +106,7 @@ class NativeFolderSyncRun extends FolderSyncRun {
       Get.put<FFI>(_ffi, tag: 'folder-sync-${_ffi.sessionId}');
       _registered = true;
       _ffi.backgroundFileTask = true;
-      _ffi.backgroundReleaseCheck = _pair == null;
+      _ffi.backgroundReleaseCheck = _pair == null && _browse == null;
       _readyWorker = ever(_ffi.ffiModel.pi.isSet, (ready) {
         if (ready == true && !_ready.isCompleted) {
           _loginRetry.finish();
@@ -114,6 +133,15 @@ class NativeFolderSyncRun extends FolderSyncRun {
           onTimeout: () => throw TimeoutException('连接超时，请确认对方在线并允许文件访问'));
       if (_closed) throw StateError(_failure ?? '同步已取消');
       final pair = _pair;
+      final browse = _browse;
+      if (browse != null) {
+        attempt.finish();
+        _browseClosed = Completer<void>();
+        await Future.any([_browseClosed!.future,
+            browse(_ffi.fileModel.fileFetcher, _ffi.ffiModel.pi.platform == 'Windows')]);
+        if (_failure != null) throw StateError(_failure!);
+        return {};
+      }
       if (pair == null) {
         return await contactReleaseChecks.check(_peer, _ffi.ffiModel.pi.contactRelease, _ffi.sessionId);
       }
@@ -130,7 +158,9 @@ class NativeFolderSyncRun extends FolderSyncRun {
     } finally {
       _attempt?.finish();
       cancel();
-      if (_registered) await Get.delete<FFI>(tag: 'folder-sync-${_ffi.sessionId}');
+      try { await _closing; } finally {
+        if (_registered) await Get.delete<FFI>(tag: 'folder-sync-${_ffi.sessionId}');
+      }
     }
   }
 
@@ -143,9 +173,20 @@ class NativeFolderSyncRun extends FolderSyncRun {
     _readyWorker?.dispose();
     if (!_ready.isCompleted) _ready.complete();
     if (!_registered) return;
+    if (_browse != null) {
+      _ffi.fileModel.fileFetcher.beginRemoteSession();
+      _browseClosed?.complete();
+    }
     _ffi.onWorkspaceSyncProgress = null;
-    if (!_ffi.backgroundReleaseCheck) unawaited(_ffi.fileModel.close());
-    unawaited(_ffi.close());
+    _closing = _closeSession();
+  }
+
+  Future<void> _closeSession() async {
+    try {
+      if (!_ffi.backgroundReleaseCheck) await _ffi.fileModel.close();
+    } finally {
+      await _ffi.close();
+    }
   }
 }
 
@@ -188,11 +229,25 @@ class LocalFolderSyncRun extends FolderSyncRun {
           // before a replacement round may start.
         }
       }
+      final elapsed = Stopwatch()..start();
+      int lastUs = 0, lastUp = 0, lastDown = 0;
       while (true) {
         final raw =
             await bind.mainGetCommon(key: 'workspace-sync-local-poll:$_job');
         final value = raw.isEmpty ? null : jsonDecode(raw);
         if (value is Map && value['state'] == 'running') {
+          final now = elapsed.elapsedMicroseconds;
+          final interval = now - lastUs;
+          final up = value['uploaded_bytes'] as int? ?? 0;
+          final down = value['downloaded_bytes'] as int? ?? 0;
+          if (interval > 0) {
+            onProgress?.call((up - lastUp) * 1000000 ~/ interval,
+                (down - lastDown) * 1000000 ~/ interval,
+                value['staged_bytes'] as int? ?? 0, value['total_bytes'] as int?);
+          }
+          lastUs = now;
+          lastUp = up;
+          lastDown = down;
           await Future<void>.delayed(const Duration(milliseconds: 250));
           continue;
         }

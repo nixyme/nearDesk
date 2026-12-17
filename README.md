@@ -78,7 +78,7 @@ Please download Sciter dynamic library yourself.
   - Windows: vcpkg install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
   - Linux/macOS: vcpkg install libvpx libyuv opus aom
 
-- run `cargo run`
+- run `cargo run --no-default-features --features use_dasp,legacy-sciter` for the Sciter desktop UI
 
 ## [Build](https://rustdesk.com/docs/en/dev/build/)
 
@@ -145,7 +145,7 @@ cd rustdesk
 mkdir -p target/debug
 wget https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.lnx/x64/libsciter-gtk.so
 mv libsciter-gtk.so target/debug
-VCPKG_ROOT=$HOME/vcpkg cargo run
+VCPKG_ROOT=$HOME/vcpkg cargo run --no-default-features --features use_dasp,legacy-sciter
 ```
 
 ## How to build with Docker

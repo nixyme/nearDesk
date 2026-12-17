@@ -16,13 +16,63 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Long enough for a slow multi-gigabyte round. A coordinator that crashes without
 /// releasing it blocks the pair only this long; the lease serializes rounds but is not
 /// the data-safety gate (compare-before-replace still protects every write).
 pub(super) const LEASE_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug)]
+pub(super) struct Pair {
+    key: String,
+    holder: String,
+    local: bool,
+    renewed: Instant,
+}
+
+impl Pair {
+    pub fn claim(
+        folder: &str, holder: String, other: &str, peer: &mut dyn super::workspace::WorkspacePeer,
+    ) -> ResultType<Option<Self>> {
+        let pair = Self {
+            key: pair_key(folder, &holder, other)?,
+            local: self_is_authority(&holder, other),
+            holder,
+            renewed: Instant::now(),
+        };
+        Ok(pair.request(peer, false)?.then_some(pair))
+    }
+
+    fn request(&self, peer: &mut dyn super::workspace::WorkspacePeer, release_pair: bool) -> ResultType<bool> {
+        if !self.local {
+            return peer.try_lease(&self.key, &self.holder, LEASE_TTL, release_pair);
+        }
+        if release_pair {
+            release(&self.key, &self.holder)?;
+            Ok(true)
+        } else {
+            acquire(&self.key, &self.holder, LEASE_TTL)
+        }
+    }
+
+    // Piggyback on transfer progress. A stalled or crashed round still expires.
+    pub fn renew(&mut self, peer: &mut dyn super::workspace::WorkspacePeer) -> ResultType<()> {
+        let now = Instant::now();
+        if now.duration_since(self.renewed) >= LEASE_TTL / 3 {
+            if !self.request(peer, false)? {
+                bail!("sync coordination lease lost; retry will rescan");
+            }
+            self.renewed = now;
+        }
+        Ok(())
+    }
+
+    pub fn release(self, peer: &mut dyn super::workspace::WorkspacePeer) -> ResultType<()> {
+        self.request(peer, true).map(drop)
+    }
+}
 
 /// Stable on both ends: folder id plus the two device IDs in sorted order.
 pub(super) fn pair_key(folder_id: &str, self_id: &str, peer_id: &str) -> ResultType<String> {
@@ -168,6 +218,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(acquire_at(&dir, &key, "b", Duration::from_millis(1)).unwrap());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn progress_renews_the_pair_and_stops_if_authority_rejects_it() {
+        use crate::sync::wire_client::SessionReplies;
+        use base::message_proto::{file_action, message, SyncMutationReply};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let session = Arc::new(SessionReplies::new());
+        let replies = session.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut peer = session.peer(Default::default(), Box::new(move |msg| {
+            let Some(message::Union::FileAction(action)) = msg.union else { panic!() };
+            let Some(file_action::Union::SyncMutationRequest(request)) = action.union else { panic!() };
+            let call = count.fetch_add(1, Ordering::Relaxed);
+            let command: serde_json::Value = serde_json::from_str(&request.command).unwrap();
+            assert_eq!(command["key"], pair_key("folder", "b", "a").unwrap());
+            assert_eq!(command["holder"], "b");
+            assert_eq!(command["release"], call == 3);
+            let mut ack = SyncMutationReply::new();
+            ack.id = request.id;
+            ack.data = serde_json::to_vec(&serde_json::json!({"granted":call < 2})).unwrap().into();
+            assert!(replies.route_mutation(ack));
+        }));
+        let mut pair = Pair::claim("folder", "b".into(), "a", &mut peer).unwrap().unwrap();
+        pair.renew(&mut peer).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        pair.renewed -= LEASE_TTL / 3;
+        pair.renew(&mut peer).unwrap();
+        pair.renewed -= LEASE_TTL / 3;
+        assert!(pair.renew(&mut peer).is_err());
+        pair.release(&mut peer).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
     }
 
     #[test]

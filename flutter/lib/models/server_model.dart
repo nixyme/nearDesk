@@ -109,6 +109,9 @@ class ServerModel with ChangeNotifier {
   List<Client> get clients => _clients;
 
   final controller = ScrollController();
+  Timer? _pollTimer;
+  bool _polling = false;
+  bool _disposed = false;
 
   WeakReference<FFI> parent;
 
@@ -116,9 +119,10 @@ class ServerModel with ChangeNotifier {
     _emptyIdShow = translate("Generating ...");
     _serverId = IDTextEditingController(text: _emptyIdShow);
 
-    timerCallback() async {
+    Future<void> readStatus() async {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+      if (_disposed) return;
       final statusNum = connectionStatus['status_num'] as int;
       if (statusNum != _connectStatus) {
         _connectStatus = statusNum;
@@ -129,30 +133,49 @@ class ServerModel with ChangeNotifier {
       // session UI, so it polls the incoming-session list.
       if (isDesktop && desktopType == DesktopType.main) {
         final res = await bind.cmCheckClientsLength(length: _clients.length);
+        if (_disposed) return;
         if (res != null) {
           debugPrint("clients not match!");
           updateClientState(res);
         }
       }
 
-      updatePasswordModel();
+      await updatePasswordModel();
     }
 
-    if (!isTest) {
+    Future<void> poll() async {
+      if (_polling || _disposed) return;
+      _polling = true;
+      try {
+        await readStatus();
+      } finally {
+        _polling = false;
+      }
+    }
+
+    if (!isTest && !isFolderSyncWorker) {
       Future.delayed(Duration.zero, () async {
         if (await bind.optionSynced()) {
-          await timerCallback();
+          await poll();
         }
       });
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
-        await timerCallback();
-      });
+      _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) => poll());
     }
 
     // Initial keyboard status is off on mobile
     if (isMobile) {
       bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _pollTimer?.cancel();
+    _serverId.dispose();
+    _serverPasswd.dispose();
+    controller.dispose();
+    super.dispose();
   }
 
   /// 1. check android permission
@@ -197,6 +220,7 @@ class ServerModel with ChangeNotifier {
       update = true;
     }
     var stopped = await mainGetBoolOption(kOptionStopService);
+    if (_disposed) return;
     final oldPwdText = _serverPasswd.text;
     if (stopped ||
         verificationMethod == kUsePermanentPassword ||
@@ -576,6 +600,7 @@ class ServerModel with ChangeNotifier {
   scrollToBottom() {
     if (isDesktop) return;
     Future.delayed(Duration(milliseconds: 200), () {
+      if (_disposed || !controller.hasClients) return;
       controller.animateTo(controller.position.maxScrollExtent,
           duration: Duration(milliseconds: 200),
           curve: Curves.fastLinearToSlowEaseIn);

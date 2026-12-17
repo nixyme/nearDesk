@@ -1,4 +1,4 @@
-mod transfer_flow;
+pub(crate) mod transfer_flow;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::ipc::Connection;
 #[cfg(not(any(target_os = "ios")))]
@@ -498,6 +498,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 
         // for tmp use, without real conn id
         let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
+        let sync_session = std::sync::Arc::default();
+        let mut binary_sync = false;
         // File timer for processing read_jobs
         let mut file_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
@@ -546,7 +548,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 );
             }
         }
-        let mut read_flight = transfer_flow::ReadFlight::default();
+        let mut read_flight = transfer_flow::Flight::default();
         let mut progress_timer = time::interval(Duration::from_millis(200));
         progress_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut write_progress_dirty = false;
@@ -617,6 +619,20 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::ChatMessage { text } => {
                                     self.cm.new_message(self.conn_id, text);
                                 }
+                                Data::ConversationText { id, text, markdown, device_key } => {
+                                    match self.conversation.receive_chat(&id, &text, markdown, &device_key) {
+                                        Ok(fresh) => {
+                                            let ack = crate::conversation::outbox::wire(base::message_proto::ChatMessage {
+                                                delivery_id: id, receipt: true, ..Default::default()
+                                            });
+                                            if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(&ack) {
+                                                allow_err!(self.stream.send(&Data::RawMessage(bytes)).await);
+                                            }
+                                            if fresh { self.cm.new_message(self.conn_id, text); }
+                                        }
+                                        Err(error) => log::warn!("Could not persist received chat: {error}"),
+                                    }
+                                }
                                 Data::SwitchPermission { name, enabled } => {
                                     // Keep this branch scoped to privacy mode rollback.
                                     // Other CM permission toggles are updated optimistically by the UI itself.
@@ -638,24 +654,44 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     }
                                 }
                                 Data::FS(mut fs) => {
+                                    match &mut fs {
+                                        ipc::FS::WorkspaceIndex { binary, .. } => binary_sync = *binary,
+                                        ipc::FS::WorkspaceMutation { data, binary: true, .. } => {
+                                            if !binary_sync || !data.is_empty() { break; }
+                                            let Ok(bytes) = self.stream.next_raw().await else { break };
+                                            *data = bytes.into();
+                                        }
+                                        _ => {}
+                                    }
                                     let write_ack = match &fs {
                                         ipc::FS::WriteBlock { id, .. } | ipc::FS::WriteDone { id, .. } => Some(*id),
                                         _ => None,
                                     };
-                                    self.conversation.capture_file_destinations(&write_jobs);
+                                    // Only a file boundary can publish the previous file. Avoid
+                                    // revalidating every destination on each 128 KiB IPC block.
+                                    let boundary = match &fs {
+                                        ipc::FS::CheckDigest { id, .. } => Some(*id),
+                                        ipc::FS::WriteBlock { id, file_num, .. }
+                                            if fs::get_job_immutable(*id, &write_jobs)
+                                                .is_some_and(|job| job.file_num != *file_num) => Some(*id),
+                                        _ => None,
+                                    };
                                     let receiving = matches!(&fs, ipc::FS::WriteBlock { .. } | ipc::FS::WriteDone { .. }
-                                        | ipc::FS::WriteError { .. } | ipc::FS::CancelWrite { .. });
+                                        | ipc::FS::WriteError { .. } | ipc::FS::CancelWrite { .. }
+                                        | ipc::FS::CheckDigest { .. } | ipc::FS::SendConfirm(_));
                                     let mut completion = None;
+                                    let history = &mut self.conversation;
                                     let report = |job: &fs::TransferJob, done, cancel, error: &str| {
+                                        if receiving && done { history.capture_file_destination(job); }
                                         completion = Some((job.id(), done, cancel, serialize_transfer_job(job, done, cancel, error)));
                                     };
                                     if let ipc::FS::WriteBlock { id, file_num, data: _, compressed } = fs {
                                         if let Ok(bytes) = self.stream.next_raw().await {
                                             fs = ipc::FS::WriteBlock{id, file_num, data:bytes.into(), compressed};
-                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id).await;
+                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id, &sync_session).await;
                                         }
                                     } else {
-                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id).await;
+                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, report, self.conn_id, &sync_session).await;
                                     }
                                     if let Some((id, done, cancel, log)) = completion {
                                         if receiving {
@@ -663,7 +699,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         }
                                         self.cm.ui_handler.file_transfer_log("transfer", &log);
                                     }
-                                    self.conversation.capture_file_destinations(&write_jobs);
+                                    if let Some(job) = boundary.and_then(|id| fs::get_job_immutable(id, &write_jobs)) {
+                                        self.conversation.capture_file_destination(job);
+                                    }
                                     if let Some(id) = write_ack {
                                         if let Err(error) = self.tx.send(Data::FileWriteAck { id }) {
                                             log::error!("Failed to acknowledge disk write: {error}");
@@ -680,6 +718,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::FileReadAck { id, error } => {
                                     if let Some(terminal) = read_flight.acknowledge(id) {
                                         if !error.is_empty() {
+                                            let terminal = terminal.or_else(|| read_flight.take_terminal(id));
                                             let terminal = fs::remove_job(id, &mut self.read_jobs)
                                                 .map(|job| serialize_transfer_job(&job, false, false, &error))
                                                 .or_else(|| terminal.map(|log| {
@@ -808,6 +847,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
                 Some(data) = self.rx.recv() => {
+                    if let Data::WorkspaceReply { data: bytes } = data {
+                        if let Err(error) = self.stream.send_workspace_reply(bytes, binary_sync).await {
+                            log::warn!("send folder sync reply to service: {error}");
+                            break;
+                        }
+                        continue;
+                    }
                     // For FileBlockFromCM, data is sent separately via send_raw (data field has #[serde(skip)]).
                     // This avoids JSON encoding overhead for large binary data.
                     // This mirrors the WriteBlock pattern in start_ipc (see rx_to_cm handler).
@@ -901,7 +947,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         self.cm.ui_handler.file_transfer_log("transfer", &log);
                     }
                 }
-                _ = file_timer.tick(), if read_flight.is_idle() => {
+                _ = async {
+                    if self.read_jobs.iter().find(|job| !job.is_last_job && !job.paused)
+                        .is_some_and(fs::TransferJob::read_block_ready) {
+                        tokio::task::yield_now().await;
+                    } else {
+                        file_timer.tick().await;
+                    }
+                }, if read_flight.has_room() => {
                     if !self.read_jobs.is_empty() {
                         let conn_id = self.conn_id;
                         if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id, &mut read_flight).await {
@@ -999,6 +1052,7 @@ pub async fn start_listen<T: InvokeUiCM>(
 ) {
     let mut current_id = 0;
     let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
+    let sync_session = std::sync::Arc::default();
     loop {
         match rx.recv().await {
             Some(Data::Login {
@@ -1060,6 +1114,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     &tx,
                     |_, _, _, _| {},
                     current_id,
+                    &sync_session,
                 )
                 .await;
             }
@@ -1092,7 +1147,15 @@ async fn handle_fs(
     tx: &UnboundedSender<Data>,
     mut report: impl FnMut(&fs::TransferJob, bool, bool, &str),
     _conn_id: i32,
+    sync_session: &std::sync::Arc<crate::sync::workspace::Responder>,
 ) {
+    let mut fail_write = |jobs: &mut Vec<fs::TransferJob>, id, file_num, error: String| {
+        if let Some(job) = fs::remove_job(id, jobs) {
+            report(&job, false, false, &error);
+            // Drop the exclusive partial-file handle before notifying a sender that can retry.
+        }
+        send_raw(fs::new_error(id, &error, file_num), tx);
+    };
     // Android is scoped-storage only, so every peer supplied path has to stay inside the
     // app workspace. This is the filesystem boundary, keep it enforced here even though
     // `Connection` rejects out-of-workspace requests earlier as well.
@@ -1149,15 +1212,23 @@ async fn handle_fs(
         }
     }
     match fs {
-        ipc::FS::WorkspaceIndex { id, root, accepts_unreadable_paths } => {
+        ipc::FS::WorkspaceIndex { id, root, accepts_unreadable_paths, accepts_index_parts, accepts_unreadable_subtrees, accepts_streamed_index, .. } => {
             let tx = tx.clone();
-            tokio::spawn(async move { send_raw(crate::sync::workspace::index_response(id, root, accepts_unreadable_paths).await, &tx); });
+            let session = sync_session.clone();
+            tokio::spawn(async move {
+                for reply in crate::sync::workspace::index_responses(
+                    id, root, accepts_unreadable_paths, accepts_index_parts, accepts_unreadable_subtrees, accepts_streamed_index, session,
+                ).await {
+                    send_workspace_reply(reply, &tx);
+                }
+            });
         }
         ipc::FS::WorkspaceBlock { id, root, path, block } => {
             let tx = tx.clone();
-            tokio::spawn(async move { send_raw(crate::sync::workspace::block_response(id, root, path, block).await, &tx); });
+            let session = sync_session.clone();
+            tokio::spawn(async move { send_workspace_reply(crate::sync::workspace::block_response(id, root, path, block, session).await, &tx); });
         }
-        ipc::FS::WorkspaceMutation { id, command, data, sender } => {
+        ipc::FS::WorkspaceMutation { id, command, data, sender, .. } => {
             #[cfg(windows)]
             if let Some(op) = crate::auto_update::contact_source::command(&command) {
                 // Limit each authenticated file connection to one update request in flight.
@@ -1169,8 +1240,9 @@ async fn handle_fs(
                 return;
             }
             let tx = tx.clone();
+            let session = sync_session.clone();
             tokio::spawn(async move {
-                let outcome = tokio::task::spawn_blocking(move || crate::sync::workspace::receive(&command, &data, sender.as_ref()))
+                let outcome = tokio::task::spawn_blocking(move || crate::sync::workspace::receive_staged(&command, &data, sender.as_ref(), &session.staging))
                     .await.map_err(|e| e.to_string()).and_then(|r| r);
                 send_raw(crate::sync::workspace::response(id, outcome), &tx);
             });
@@ -1207,6 +1279,7 @@ async fn handle_fs(
             mut files,
             overwrite_detection,
             auto_dedup,
+            quick_resume_owner,
             total_size,
             conn_id,
         } => {
@@ -1244,6 +1317,7 @@ async fn handle_fs(
                 return;
             }
             job.auto_dedup = auto_dedup;
+            job.quick_resume_owner = quick_resume_owner;
             job.total_size = total_size;
             job.conn_id = conn_id;
             write_jobs.push(job);
@@ -1292,11 +1366,7 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    let error = err.to_string();
-                    send_raw(fs::new_error(id, &error, file_num), &tx);
-                    if let Some(job) = fs::remove_job(id, write_jobs) {
-                        report(&job, false, false, &error);
-                    }
+                    fail_write(write_jobs, id, file_num, err.to_string());
                 }
             }
         }
@@ -1322,6 +1392,19 @@ async fn handle_fs(
                     file_size,
                     ..Default::default()
                 };
+                if job.auto_dedup && job.quick_resume_owner.is_some() {
+                    match job.offer_quick_resume(digest).await {
+                        Ok(offer) => {
+                            let mut response = FileResponse::new();
+                            response.set_digest(offer);
+                            let mut msg = Message::new();
+                            msg.set_file_response(response);
+                            send_raw(msg, tx);
+                        }
+                        Err(error) => fail_write(write_jobs, id, file_num, error.to_string()),
+                    }
+                    return;
+                }
                 if let Some(file) = job.files().get(file_num as usize) {
                     if let fs::DataSource::FilePath(p) = &job.data_source {
                         let path = get_string(&fs::TransferJob::join(p, &file.name));
@@ -1350,7 +1433,7 @@ async fn handle_fs(
                                 }
                             }
                             Err(err) => {
-                                send_raw(fs::new_error(id, err, file_num), &tx);
+                                fail_write(write_jobs, id, file_num, err.to_string());
                             }
                         }
                     }
@@ -1360,7 +1443,13 @@ async fn handle_fs(
         ipc::FS::SendConfirm(bytes) => {
             if let Ok(r) = FileTransferSendConfirmRequest::parse_from_bytes(&bytes) {
                 if let Some(job) = fs::get_job(r.id, write_jobs) {
-                    job.confirm(&r).await;
+                    if let Some(file_transfer_send_confirm_request::Union::QuickOffset(offset)) = r.union {
+                        if let Err(error) = job.accept_quick_offset(r.file_num, offset).await {
+                            fail_write(write_jobs, r.id, r.file_num, error.to_string());
+                        }
+                    } else {
+                        job.confirm(&r).await;
+                    }
                 }
             }
         }
@@ -1562,13 +1651,13 @@ async fn handle_read_jobs_tick(
     jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
     conn_id: i32,
-    flight: &mut transfer_flow::ReadFlight,
+    flight: &mut transfer_flow::Flight,
 ) -> ResultType<()> {
-    if !flight.is_idle() { return Ok(()); }
+    if !flight.has_room() { return Ok(()); }
     let mut finished = Vec::new();
 
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.paused {
             continue;
         }
 
@@ -1857,6 +1946,17 @@ async fn remove_dir(path: String, id: i32, recursive: bool, tx: &UnboundedSender
 }
 
 #[cfg(not(any(target_os = "ios")))]
+fn send_workspace_reply(msg: Message, tx: &UnboundedSender<Data>) {
+    #[cfg(target_os = "android")]
+    send_raw(msg, tx);
+    #[cfg(not(target_os = "android"))]
+    match msg.write_to_bytes() {
+        Ok(bytes) => allow_err!(tx.send(Data::WorkspaceReply { data: bytes })),
+        err => allow_err!(err),
+    }
+}
+
+#[cfg(not(any(target_os = "ios")))]
 fn send_raw(msg: Message, tx: &UnboundedSender<Data>) {
     match msg.write_to_bytes() {
         Ok(bytes) => {
@@ -1951,6 +2051,37 @@ mod tests {
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]
+    fn bad_quick_offset_releases_the_partial_for_immediate_retry() {
+        use base::fs::{DataSource, JobType, TransferJob};
+        use hbb_common::protobuf::Message as _;
+        let dir = tempfile::tempdir().unwrap();
+        let make_job = || {
+            let mut job = TransferJob::new_write(7, JobType::Generic, String::new(),
+                DataSource::FilePath(dir.path().join("target")), 0, false, false, true);
+            job.set_files(vec![FileEntry::default()]).unwrap();
+            job.quick_resume_owner = Some("verified-peer".into());
+            job.auto_dedup = true;
+            job
+        };
+        let (tx, _rx) = unbounded_channel();
+        let mut jobs = vec![make_job()];
+        let mut failed = false;
+        Runtime::new().unwrap().block_on(async {
+            let digest = FileTransferDigest { id: 7, file_size: 8, ..Default::default() };
+            jobs[0].offer_quick_resume(digest.clone()).await.unwrap();
+            let mut request = FileTransferSendConfirmRequest { id: 7, ..Default::default() };
+            request.set_quick_offset(5);
+            handle_fs(ipc::FS::SendConfirm(request.write_to_bytes().unwrap().into()),
+                &mut jobs, &mut Vec::new(), &tx, |_, done, cancel, error| {
+                    failed = !done && !cancel && !error.is_empty();
+                }, 1, &Default::default()).await;
+            assert!(failed && jobs.is_empty());
+            make_job().offer_quick_resume(digest).await.unwrap();
+        });
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "ios")))]
     fn write_completion_is_reported_after_the_file_is_committed_even_if_ipc_closed() {
         use base::fs::{DataSource, JobType, TransferJob};
         let dir = tempfile::tempdir().unwrap();
@@ -1964,12 +2095,12 @@ mod tests {
         let mut results = Vec::new();
         Runtime::new().unwrap().block_on(async {
             handle_fs(ipc::FS::WriteBlock { id: 7, file_num: 0, data: bytes::Bytes::from_static(b"sample"), compressed: false },
-                &mut jobs, &mut Vec::new(), &tx, |_, _, _, _| panic!("premature completion"), 1).await;
+                &mut jobs, &mut Vec::new(), &tx, |_, _, _, _| panic!("premature completion"), 1, &Default::default()).await;
             handle_fs(ipc::FS::WriteDone { id: 7, file_num: 0 },
                 &mut jobs, &mut Vec::new(), &tx, |job, done, cancel, error| {
                     assert_eq!(fs::read(&output).unwrap(), b"sample");
                     results.push((job.id(), done, cancel, error.to_owned()));
-                }, 1).await;
+                }, 1, &Default::default()).await;
         });
         assert_eq!(results, vec![(7, true, false, String::new())]);
         assert!(jobs.is_empty());

@@ -1,5 +1,6 @@
 //! Native NearDesk device IDs, with the product supplying its existing identity and connector.
 //! The standalone SDK configuration remains available for embedding and transport tests.
+pub mod contact_info;
 use crate::{
     development, lock, release, tools, Backends, Collection, Grants, OperationGuardFactory, Remote,
     Route,
@@ -76,6 +77,8 @@ struct Host {
     listen_port: u16,
     #[serde(default)]
     controllers: BTreeMap<String, Policy>,
+    #[serde(default)]
+    contact_system_info: bool,
     #[serde(default)]
     development: development::Settings,
 }
@@ -252,6 +255,7 @@ impl HostUpdatePeer {
 
 struct PreparedHost {
     port: u16,
+    contact_system_info: bool,
     policies: BTreeMap<[u8; 32], Arc<Grants>>,
     development: Arc<development::Development>,
     state_directory: PathBuf,
@@ -301,6 +305,7 @@ fn prepare(path: &Path, activity: Option<OperationGuardFactory>) -> Result<Prepa
     }
     Ok(PreparedHost {
         port: config.listen_port,
+        contact_system_info: config.contact_system_info,
         policies,
         development,
         state_directory: directory,
@@ -311,7 +316,7 @@ pub fn check_host(path: &Path) -> Result<serde_json::Value, String> {
     let host = prepare(path, None)?;
     Ok(
         serde_json::json!({"valid":true,"transport":"native","controllers":host.policies.len(),
-        "listen_port":host.port,"network_started":false}),
+        "listen_port":host.port,"contact_system_info":host.contact_system_info,"network_started":false}),
     )
 }
 
@@ -338,7 +343,16 @@ pub fn run_host_with_maintenance(
     stop: &AtomicBool,
     maintenance: impl Fn() -> bool + Sync,
 ) -> Result<(), String> {
+    run_host_with_contacts(path, identity, update_base, update_store, activity, stop, maintenance, None)
+}
+
+pub fn run_host_with_contacts(
+    path: &Path, identity: Identity, update_base: &Path, update_store: &Path,
+    activity: Option<OperationGuardFactory>, stop: &AtomicBool, maintenance: impl Fn() -> bool + Sync,
+    contact_access: Option<contact_info::ContactInfoAccess>,
+) -> Result<(), String> {
     let host = prepare(path, activity.clone())?;
+    let contact_access = contact_access.filter(|_| host.contact_system_info);
     let _lock = lock::acquire(&host.state_directory.join("agent-native-host.lock"))?;
     let update_base = update_base.canonicalize().map_err(|e| e.to_string())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, host.port))
@@ -367,6 +381,7 @@ pub fn run_host_with_maintenance(
                     }
                     active.fetch_add(1, Ordering::AcqRel);
                     let maintenance = &maintenance;
+                    let contact_access = contact_access.as_ref();
                     let (host, active, identity, update_base, activity, shutdown) = (
                         &host,
                         &active,
@@ -388,10 +403,14 @@ pub fn run_host_with_maintenance(
                             runtime.block_on(async {
                                 let (mut stream, peer) = tokio::time::timeout(
                                     Duration::from_secs(10),
-                                    crate::native_channel::accept(socket, identity, &host.policies),
+                                    crate::native_channel::accept(socket, identity, &host.policies, contact_access),
                                 )
                                 .await
                                 .map_err(|_| "native Agent authentication timed out")??;
+                                if !host.policies.contains_key(&peer) {
+                                    return contact_info::serve(&mut stream, peer,
+                                        contact_access.ok_or("contact information unavailable")?).await;
+                                }
                                 crate::serve_channel(
                                     &mut stream,
                                     peer,

@@ -26,6 +26,10 @@ fn retain_parents<'a>(mut path: &'a str, set: &mut BTreeSet<&'a str>) {
 }
 
 impl<'a> Plan<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.creates.is_empty() && self.removes.is_empty()
+    }
+
     pub fn new(
         mine: &'a FolderIndex,
         theirs: &'a FolderIndex,
@@ -69,7 +73,7 @@ impl<'a> Plan<'a> {
                     !side.modified.contains_key(*name)
                         && !other.is_directory(name)
                         && !vaults.contains(name)
-                        && !opposite.unreadable.contains(*name)
+                        && !opposite.unreadable_at(name)
                 })
                 .collect();
             if candidates.is_empty() {
@@ -246,10 +250,11 @@ impl<'a> Plan<'a> {
         if !a.sync_directories || !b.sync_directories {
             bail!("同步期间对端目录能力已改变");
         }
-        let agreed = |a: &Observation, b: &Observation| {
+        let agreed = |a: &Observation, b: &Observation, other: &FolderIndex| {
             a.objects.keys().all(|p| {
                 if a.modified.contains_key(p)
                     || b.is_directory(p)
+                    || other.unreadable_at(p)
                     || vaults.contains(p)
                     || held.contains(p)
                 {
@@ -263,7 +268,7 @@ impl<'a> Plan<'a> {
                         .is_some_and(|name| name.starts_with(&prefix))
             })
         };
-        if (mode != Mode::Receive && !agreed(a, b)) || (mode != Mode::Send && !agreed(b, a)) {
+        if (mode != Mode::Receive && !agreed(a, b, remote)) || (mode != Mode::Send && !agreed(b, a, local)) {
             bail!("同步期间目录结构已改变，将重新扫描");
         }
         Ok(())

@@ -19,6 +19,12 @@ const MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
 const REFRESH_RETRY: Duration = Duration::from_secs(1);
 const MAX_DECODE_BATCH: usize = 4;
 
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+use hbb_common::windows_timer::{SessionTimer, WakeEvent};
+
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+pub(super) type PresentWait = std::cell::OnceCell<Option<(SessionTimer, std::sync::Arc<WakeEvent>)>>;
+
 struct Queued {
     data: MediaData,
     at: Instant,
@@ -36,12 +42,25 @@ struct State {
     protected: usize,
     recording: bool,
     recording_failed: bool,
+    transit: crate::video_capacity::TransitWindow,
+    codec: Option<std::mem::Discriminant<video_frame::Union>>,
     awaiting_key: bool,
     last_refresh: Option<Instant>,
     closed: bool,
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    timed_wait: Option<std::sync::Arc<WakeEvent>>,
 }
 
 impl State {
+    fn notify(&mut self, ready: &Condvar) {
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        if let Some(wake) = self.timed_wait.take() {
+            wake.notify();
+            return;
+        }
+        ready.notify_one();
+    }
+
     fn remove_front(&mut self) -> Option<Queued> {
         let item = self.items.pop_front()?;
         if let MediaData::VideoFrame(vf) = &item.data {
@@ -61,6 +80,36 @@ impl State {
         self.bytes = 0;
         self.protected = 0;
         self.awaiting_key = true;
+        self.transit = Default::default();
+    }
+
+    // During a decoder stall an intact restart point can already be in the
+    // queue. Keep its whole prediction chain and retire only the old prefix.
+    fn keep_recent_keyframe(&mut self, incoming: &VideoFrame, now: Instant, bytes: usize) -> bool {
+        if self.recording || self.protected != 0 || incoming.latest_desktop
+            || self.items.len() != self.frames || crate::latest_desktop::standalone_picture(incoming)
+        {
+            return false;
+        }
+        let mut retained = bytes;
+        for i in (1..self.items.len()).rev() {
+            let item = &self.items[i];
+            let MediaData::VideoFrame(vf) = &item.data else { return false; };
+            retained = retained.saturating_add(item.bytes);
+            if retained > MAX_PENDING_BYTES || now.saturating_duration_since(item.at) >= MAX_QUEUE_AGE
+                || vf.latest_desktop || vf.display != incoming.display
+                || !crate::latest_desktop::same_picture_codec(vf, incoming)
+            {
+                return false;
+            }
+            if crate::latest_desktop::standalone_picture(vf) {
+                for _ in 0..i {
+                    self.remove_front();
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn refresh_due(&mut self, now: Instant) -> bool {
@@ -85,7 +134,6 @@ pub(crate) struct VideoQueue {
     ready: Condvar,
     capacity: Mutex<crate::video_capacity::WorkWindow>,
     capacity_reading: Mutex<crate::video_capacity::CapacityReading>,
-    transit: Mutex<crate::video_capacity::TransitWindow>,
 }
 
 impl VideoQueue {
@@ -98,16 +146,11 @@ impl VideoQueue {
             ready: Condvar::new(),
             capacity: Default::default(),
             capacity_reading: Default::default(),
-            transit: Default::default(),
         }
     }
 
     pub(crate) fn push_frame(&self, vf: VideoFrame) -> bool {
-        let now = Instant::now();
-        if let Some(pts) = packets(&vf).and_then(|p| p.frames.last()).map(|p| p.pts) {
-            self.transit.lock().unwrap().observe(now, pts);
-        }
-        self.push_at(vf, now)
+        self.push_at(vf, Instant::now())
     }
 
     fn push_at(&self, mut vf: VideoFrame, now: Instant) -> bool {
@@ -116,22 +159,35 @@ impl VideoQueue {
             return false;
         }
         let preserve_blocks = state.recording;
+        let codec = vf.union.as_ref().map(std::mem::discriminant);
+        if codec != state.codec {
+            state.transit = Default::default();
+            state.codec = codec;
+        }
+        if !state.awaiting_key {
+            if let Some(packet) = packets(&vf).and_then(|p| p.frames.last()) {
+                state.transit.observe(now, packet.pts);
+            }
+        }
         if let Some(update) = crate::desktop_blocks::blocks(&vf) {
-            if crate::desktop_blocks::validate(update).is_err() { return true; }
-            if let Some(Queued { data: MediaData::VideoFrame(previous), preserve: false, .. }) =
-                state.items.back_mut().filter(|_| !preserve_blocks) {
-                if let Some(video_frame::Union::DesktopBlocks(pending)) = &mut previous.union {
-                    let old_bytes = crate::desktop_blocks::bytes(pending);
-                    if previous.latest_desktop == vf.latest_desktop
-                        && crate::desktop_blocks::merge(pending, update).is_ok() {
-                        let new_bytes = crate::desktop_blocks::bytes(pending);
-                        if let Some(last) = state.items.back_mut() { last.bytes = new_bytes; last.at = now; }
-                        state.bytes = state.bytes - old_bytes + new_bytes;
-                        self.ready.notify_one();
-                        return false;
+            if let Some(Queued { data: MediaData::VideoFrame(previous), preserve: false, at, bytes }) =
+                state.items.back_mut().filter(|_| !preserve_blocks)
+            {
+                if previous.display == vf.display && previous.latest_desktop == vf.latest_desktop {
+                    if let Some(video_frame::Union::DesktopBlocks(pending)) = &mut previous.union {
+                        // merge validates the update and computes its final byte count before
+                        // modifying the queue. Reuse that count and the cached previous size.
+                        if let Ok(total) = crate::desktop_blocks::merge(pending, update) {
+                            let old = std::mem::replace(bytes, total);
+                            *at = now;
+                            state.bytes = state.bytes - old + total;
+                            state.notify(&self.ready);
+                            return false;
+                        }
                     }
                 }
             }
+            if crate::desktop_blocks::validate(update).is_err() { return true; }
         }
         // A live coded picture starts at a random-access point. Replace work that the
         // decoder hasn't taken yet, within the same display, codec and command boundary.
@@ -147,7 +203,7 @@ impl VideoQueue {
                     last.at = now;
                     last.bytes = bytes;
                     state.bytes = state.bytes - old_bytes + bytes;
-                    self.ready.notify_one();
+                    state.notify(&self.ready);
                     return false;
                 }
             }
@@ -159,9 +215,10 @@ impl VideoQueue {
             .find(|q| matches!(q.data, MediaData::VideoFrame(_)))
             .is_some_and(|q| now.duration_since(q.at) >= MAX_QUEUE_AGE);
         let preserve = state.recording || state.protected > 0;
-        if state.frames >= MAX_PENDING_FRAMES
+        if (state.frames >= MAX_PENDING_FRAMES
             || old
-            || (state.frames > 0 && state.bytes.saturating_add(bytes) > MAX_PENDING_BYTES)
+            || (state.frames > 0 && state.bytes.saturating_add(bytes) > MAX_PENDING_BYTES))
+            && !state.keep_recent_keyframe(&vf, now, bytes)
         {
             state.discard_frames();
             if preserve {
@@ -170,7 +227,7 @@ impl VideoQueue {
                 state.items.push_back(Queued {
                     data: MediaData::RecordScreen(false), at: now, bytes: 0, preserve: false,
                 });
-                self.ready.notify_one();
+                state.notify(&self.ready);
             }
         }
         if state.awaiting_key {
@@ -193,7 +250,7 @@ impl VideoQueue {
             bytes,
             preserve,
         });
-        self.ready.notify_one();
+        state.notify(&self.ready);
         false
     }
 
@@ -207,6 +264,7 @@ impl VideoQueue {
             return Err(SendError(data));
         }
         if matches!(data, MediaData::Reset) {
+            state.transit = Default::default();
             *self.capacity.lock().unwrap() = Default::default();
             *self.capacity_reading.lock().unwrap() = Default::default();
         }
@@ -219,7 +277,7 @@ impl VideoQueue {
             bytes: 0,
             preserve: false,
         });
-        self.ready.notify_one();
+        state.notify(&self.ready);
         Ok(())
     }
 
@@ -254,6 +312,28 @@ impl VideoQueue {
         }
     }
 
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    pub(super) fn ready_before(&self, deadline: Instant, wait: &mut PresentWait) -> bool {
+        wait.get_or_init(|| WakeEvent::new().map(|wake| (SessionTimer::new(), std::sync::Arc::new(wake))));
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.closed { return true; }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false; };
+            if !state.items.is_empty() { return true; }
+            if let Some(Some((timer, wake))) = wait.get_mut() {
+                // Publish the wakeup under the same lock as the empty check. The single
+                // decoder owns the timer; producers only signal while it is parked.
+                state.timed_wait = Some(wake.clone());
+                drop(state);
+                timer.wait(left, Some(wake));
+                state = self.state.lock().unwrap();
+                state.timed_wait = None;
+            } else {
+                state = self.ready.wait_timeout(state, left).unwrap().0;
+            }
+        }
+    }
+
     pub(crate) fn record_capacity(&self, busy: Duration, reset: bool) {
         let mut work = self.capacity.lock().unwrap();
         if reset {
@@ -272,9 +352,10 @@ impl VideoQueue {
         let now = Instant::now();
         let state = self.state.lock().unwrap();
         let awaiting_key = state.awaiting_key || state.closed;
-        let queued = state.items.front().is_some_and(|q| now.saturating_duration_since(q.at) > Duration::from_millis(50));
+        let congested = state.transit.congested(now) || state.items.iter()
+            .find(|q| matches!(q.data, MediaData::VideoFrame(_)))
+            .is_some_and(|q| now.saturating_duration_since(q.at) > Duration::from_millis(50));
         drop(state);
-        let congested = queued || self.transit.lock().unwrap().congested(now);
         let measured = if awaiting_key { None } else {
             crate::video_capacity::estimate(host, self.capacity.lock().unwrap().fps(now), delivered, congested)
         };
@@ -326,7 +407,7 @@ impl VideoQueue {
             .retain(|q| q.preserve || !matches!(q.data, MediaData::VideoFrame(_)));
         state.frames = state.protected;
         state.bytes = state.items.iter().map(|q| q.bytes).sum();
-        self.ready.notify_one();
+        state.notify(&self.ready);
     }
 }
 
@@ -346,7 +427,7 @@ fn payload_bytes(vf: &VideoFrame) -> usize {
 fn restart_from_keyframe(vf: &mut VideoFrame) -> bool {
     if let Some(update) = crate::desktop_blocks::blocks(vf) {
         // A delta for one tile cannot restore changes to other discarded tiles.
-        return crate::desktop_blocks::covers_surface(update);
+        return update.region_stream || crate::desktop_blocks::covers_surface(update);
     }
     use video_frame::Union::*;
     let Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) = &mut vf.union else {

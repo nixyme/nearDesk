@@ -7,6 +7,8 @@ pub type ResultType<T> = anyhow::Result<T>;
 #[allow(dead_code)]
 #[path = "../../hbb_common/src/bytes_codec.rs"]
 mod bytes_codec;
+#[path = "../../hbb_common/src/traffic_lane.rs"]
+mod traffic_lane;
 pub mod cli;
 mod mcp;
 mod realtime;

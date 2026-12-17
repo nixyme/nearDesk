@@ -216,14 +216,26 @@ pub async fn dial(candidates: Vec<SocketAddr>, expected_peer: Vec<u8>, budget: D
     let started = Instant::now();
     let stop = StopDial(Arc::new(AtomicBool::new(false)));
     let worker_stop = stop.0.clone();
-    let result = hbb_common::tokio::task::spawn_blocking(move || {
-        let result = dial_blocking(&candidates, &identity, Some(&expected_peer), budget, worker_stop);
-        (candidates, result)
+    let (environment, link) = hbb_common::tokio::task::spawn_blocking(move || {
+        let environment = base::nearlink_policy::local_environment(crate::common::verified_ipv6());
+        let policy = dial_policy(budget, &environment);
+        let budget = policy.connect_budget().min(Duration::from_millis(policy.direct_timeout_ms));
+        let link = dial_blocking(&candidates, &identity, Some(&expected_peer), budget,
+            worker_stop, policy.punch_interval());
+        (environment, link)
     }).await?;
-    // A dropped future never records a spurious network failure for a losing candidate.
-    let (candidates, link) = result;
-    base::dial_record::record_dial(&candidates, link.is_ok(), started.elapsed());
+    let (success, elapsed) = (link.is_ok(), started.elapsed());
+    hbb_common::tokio::task::spawn_blocking(move || base::dial_record::record_dial(&environment, success, elapsed));
     link
+}
+
+// The product's 4 s handshake allowance predates the strategy SDK's 1.5 s
+// defaults. Preserve it until a layer explicitly requests a different budget.
+fn dial_policy(budget: Duration, environment: &base::nearlink_policy::NetworkEnvironment) -> base::nearlink_policy::StrategyParams {
+    let ms = budget.as_millis().min(u64::MAX as u128) as u64;
+    base::nearlink_policy::product_params_for(base::nearlink_policy::StrategyParams {
+        direct_timeout_ms: ms, connect_budget_ms: ms, ..Default::default()
+    }, environment)
 }
 
 fn dial_blocking(
@@ -232,6 +244,7 @@ fn dial_blocking(
     expected_peer: Option<&[u8]>,
     budget: Duration,
     stop: Arc<AtomicBool>,
+    punch_interval: Duration,
 ) -> ResultType<Link> {
     let _stop_workers = StopDial(stop.clone());
     if candidates.is_empty() {
@@ -241,7 +254,6 @@ fn dial_blocking(
     // Task 23 ②: the strategy layer's `punch_interval_ms` decides this attempt's probe cadence.
     // Read here, per attempt, so an adaptation an agent wrote while the product runs applies to the
     // next dial instead of the next restart.
-    let punch_interval = base::nearlink_policy::punch_interval();
     log::info!("nearLink: dialling with the strategy layer's punch cadence {punch_interval:?}");
     let mut started = 0;
     let mut bind_errors = Vec::new();
@@ -277,6 +289,7 @@ fn dial_blocking(
 
     let deadline = Instant::now() + budget;
     let mut last: Option<hbb_common::anyhow::Error> = None;
+    let mut identity_mismatch = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -287,13 +300,10 @@ fn dial_blocking(
                 if let Some(expected) = expected_peer.filter(|e| e.len() == 32) {
                     let got = link.peer_identity();
                     if got[..] != expected[..] {
-                        // The exit path with the most value: the handshake proved *a* key, and this
-                        // is where we find out it is not the key the rendezvous service signed.
-                        return Err(anyhow!(
-                            "nearLink peer identity mismatch: handshake proved {}, rendezvous signed {}",
-                            hex::encode(&got),
-                            hex::encode(expected)
-                        ));
+                        // A cached LAN address may have been reassigned. Reject this
+                        // link, but let another candidate prove the signed identity.
+                        identity_mismatch = true;
+                        continue;
                     }
                 }
                 return Ok(link);
@@ -301,6 +311,9 @@ fn dial_blocking(
             Ok(Err(e)) => last = Some(e),
             Err(_) => break,
         }
+    }
+    if identity_mismatch {
+        return Err(anyhow!("nearLink peer identity mismatch"));
     }
     Err(last.unwrap_or_else(|| anyhow!("no nearLink path to {candidates:?} within {budget:?}")))
 }
@@ -331,7 +344,9 @@ pub fn accept_blocking(
     // The controlled end is half of the punch, so the strategy layer's cadence has to reach this
     // side too — otherwise the same network is probed at one rate when this machine dials and
     // another when it is dialled (task 23 ②). Read per attempt, like the dialling side.
-    let punch_interval = base::nearlink_policy::punch_interval();
+    let policy = dial_policy(budget, &base::nearlink_policy::local_environment(crate::common::verified_ipv6()));
+    let budget = policy.connect_budget().min(Duration::from_millis(policy.direct_timeout_ms));
+    let punch_interval = policy.punch_interval();
     log::info!("nearLink: listening with the strategy layer's punch cadence {punch_interval:?}");
     let mut started = 0;
     for family in families {
@@ -413,6 +428,13 @@ pub fn budget_for(legacy_timeout_ms: u64) -> Duration {
 /// halves are trying different things.
 pub const ACCEPT_BUDGET: Duration = MIN_BUDGET;
 
+pub async fn open_stream(link: Link) -> ResultType<hbb_common::nearlink_stream::NearlinkStream> {
+    let policy = crate::common::network_policy(base::nearlink_policy::StrategyParams {
+        service_slice_ms: 25, ..Default::default()
+    }).await;
+    hbb_common::nearlink_stream::NearlinkStream::open_with_service_slice(link, policy.service_slice())
+}
+
 /// The controlled end of a session: accept the caller's nearlink link and hand it to the server as
 /// the session's transport.
 ///
@@ -443,7 +465,7 @@ pub async fn accept_for_session(
         link.local_addr(),
         link.metrics()
     );
-    let stream = hbb_common::nearlink_stream::NearlinkStream::open(link)?;
+    let stream = open_stream(link).await?;
     // `secure` is true, and not only because the link is already AEAD: the session layer's own
     // handshake is what binds the RustDesk id to this connection, and skipping it here would make
     // the transport switch a way around authentication rather than a way to carry it.
@@ -568,6 +590,27 @@ mod tests {
         assert_eq!(budget_for(9000), Duration::from_millis(9000));
     }
 
+    #[test]
+    fn stale_lan_response_cannot_win_or_cancel_the_verified_path() {
+        let budget = Duration::from_secs(3);
+        let remote = Identity::generate();
+        let expected = remote.public_key().to_owned();
+        let mut peers = Vec::new();
+        let mut candidates = Vec::new();
+        for (delay, identity) in [(0, Identity::generate()), (120, remote)] {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            candidates.push(socket.local_addr().unwrap());
+            peers.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                Link::accept(socket, &identity, budget).unwrap()
+            }));
+        }
+        let result = dial_blocking(&candidates, &Identity::generate(), Some(&expected), budget,
+            Arc::new(AtomicBool::new(false)), Duration::from_millis(30)).unwrap();
+        assert_eq!(result.peer_identity()[..], expected[..]);
+        for peer in peers { drop(peer.join().unwrap()); }
+    }
+
     /// The two-armed punch itself, on loopback: two sockets, each probing toward the other, end up
     /// with a link they can talk over in both directions.
     ///
@@ -679,8 +722,10 @@ mod tests {
                 }
             });
             let identity = Identity::generate();
+            let environment = base::nearlink_policy::local_environment(crate::common::verified_ipv6());
             assert!(
-                dial_blocking(&[peer], &identity, None, budget, Arc::new(AtomicBool::new(false))).is_err(),
+                dial_blocking(&[peer], &identity, None, budget, Arc::new(AtomicBool::new(false)),
+                    base::nearlink_policy::params(&environment).punch_interval()).is_err(),
                 "a peer that never answers cannot produce a link"
             );
             stop.store(true, Ordering::SeqCst);

@@ -299,6 +299,18 @@ private:
       MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
     }
     sts = mfxDEC_->Init(&mfxVideoParams_);
+    if (sts >= MFX_ERR_NONE) {
+      mfxExtVideoSignalInfo signal = {};
+      signal.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO;
+      signal.Header.BufferSz = sizeof(signal);
+      mfxExtBuffer *ext = &signal.Header;
+      mfxVideoParam params = {};
+      params.ExtParam = &ext;
+      params.NumExtParam = 1;
+      const bool available = mfxDEC_->GetVideoParam(&params) >= MFX_ERR_NONE;
+      bt709_ = available && signal.ColourDescriptionPresent && signal.MatrixCoefficients == 1;
+      full_range_ = available && signal.VideoFullRange;
+    }
     MSDK_IGNORE_MFX_STS(sts, MFX_WRN_PARTIAL_ACCELERATION);
     MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
     return MFX_ERR_NONE;
@@ -334,7 +346,8 @@ private:
     native_->BeginQuery();
     if (!native_->Nv12ToBgra(pmfxOutSurface->Info.CropW,
                              pmfxOutSurface->Info.CropH, texture,
-                             native_->GetCurrentTexture(), 0)) {
+                             native_->GetCurrentTexture(), 0,
+                             bt709_ ? 1 : 6, full_range_)) {
       LOG_ERROR(std::string("Failed to Nv12ToBgra"));
       native_->EndQuery();
       return false;

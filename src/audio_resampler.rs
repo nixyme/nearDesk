@@ -122,7 +122,7 @@ impl AudioResampler {
     }
 
     // Append samples so capture can retain an incomplete output packet in the same buffer.
-    fn process_into(
+    pub(crate) fn process_into(
         &mut self,
         input: &[f32],
         output: &mut Vec<f32>,

@@ -80,6 +80,15 @@ pub fn core_main() -> Option<Vec<String>> {
     }
     #[cfg(windows)]
     crate::platform::windows::lifecycle::pin_identity();
+    #[cfg(all(windows, feature = "flutter"))]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--sync-worker") {
+        if std::env::args_os().nth(2).is_some() { std::process::exit(2); }
+        match crate::platform::windows::enter_user_worker() {
+            Ok(None) => (),
+            Ok(Some(code)) => std::process::exit(code),
+            Err(e) => { eprintln!("Could not start unprivileged folder sync worker: {e}"); std::process::exit(1); }
+        }
+    }
     // Agent must resolve the UI's identity before loading keys, but preserve stdio
     // and dispatch before installed-client redirection, GUI bootstrap or elevation.
     if let Some(code) = crate::agent_bridge::cli() { std::process::exit(code); }
@@ -225,6 +234,15 @@ pub fn core_main() -> Option<Vec<String>> {
         }
     }
     hbb_common::init_log(false, &log_name);
+
+    #[cfg(all(windows, feature = "flutter"))]
+    if args.first().is_some_and(|arg| arg == "--sync-worker") {
+        return match crate::sync::scheduler::wait_for_work() {
+            Ok(true) => Some(Vec::new()),
+            Ok(false) => None,
+            Err(e) => { log::error!("Could not start user folder scheduler: {e}"); std::process::exit(1) }
+        };
+    }
 
     if (args.is_empty() || args.first().map(String::as_str) == Some("--tray"))
         && !_is_run_as_system && !_is_elevate

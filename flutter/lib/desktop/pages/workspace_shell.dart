@@ -1,4 +1,5 @@
 import '../../models/contact_workspace_owner.dart';
+import '../../models/agent_workspace.dart';
 import '../../models/contact_ssh.dart';
 import '../../models/contact_model.dart';
 import '../../utils/multi_window_manager.dart' show openConversationWindow, rustDeskWinManager;
@@ -27,6 +28,7 @@ import 'remote_folders_page.dart';
 import 'sync_folders_page.dart';
 import 'conversation_page.dart';
 import 'contact_pair_dialog.dart';
+import '../widgets/automatic_updates.dart';
 import '../widgets/copyable_contact_name.dart';
 import '../../models/received_files.dart';
 import 'workspace_local_access.dart';
@@ -51,8 +53,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   static const _listener = 'neardesk-workspace';
   static const _onlineError = '暂时无法更新在线状态，请稍后刷新。';
   final _online = WorkspacePresence();
+  final _restoredOutboxes = <String>{};
   final _peerListeners = <Peers, VoidCallback>{};
   late final FolderSyncModel _folderSync;
+  late final AgentWorkspace _agentWorkspace;
   late final _releaseChecks = ContactReleaseScheduler(
       enabled: contactReleaseEnabled,
       recent: (peer) => _folderSync.hasSessionWith(peer) || contactReleaseChecks.recent(peer),
@@ -91,7 +95,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         },
         refreshHosts: _refresh);
     _contacts.addListener(_contactChanged);
-    _folderSync.load();
+    _agentWorkspace = AgentWorkspace(_folderSync);
+    unawaited(_folderSync.load().then((_) => _agentWorkspace.start()));
     for (final model in _models) {
       void onChange() {
         if (model.event == UpdateEvent.load) _rebuildHosts();
@@ -107,7 +112,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         if (ids is String) {
           for (final id in ids.split(',').where((id) => id.isNotEmpty)) {
             final online = field == 'onlines';
-            if (online && _online.status(id) != true) _folderSync.peerCameOnline(id);
+            if (online && _online.status(id) != true) {
+              _folderSync.peerCameOnline(id);
+              unawaited(QuickTransferManager.instance.outbox.wake(id));
+            }
             _online.record(id, online);
           }
         }
@@ -219,6 +227,14 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     if (!mounted || generation != _hostGeneration) return;
     _online.retain(merged.keys.toSet());
+    _restoredOutboxes.retainAll(merged.keys.toSet());
+    final unverified = {for (final host in _hosts) if (host.requiresVerification) host.id};
+    for (final id in merged.keys) {
+      final becameVerified = verified[id] == true && unverified.contains(id);
+      if (_restoredOutboxes.add(id) || becameVerified) {
+        unawaited(QuickTransferManager.instance.outbox.wake(id, verified: becameVerified));
+      }
+    }
     setState(() {
       _hosts = merged.values
           .map((p) => WorkspaceHost(
@@ -391,7 +407,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   void _connect(String target) {
     final id = target.trim();
-    if (id.isEmpty) return;
+    if (id.isEmpty) {
+      _addContact('');
+      return;
+    }
     final matches = _hosts
         .where((h) => h.id == id || h.name == id || h.hostname == id)
         .toList();
@@ -522,7 +541,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     final favorites = (await bind.mainGetFav()).toList()..remove(host.id);
     await bind.mainStoreFav(favs: favorites);
     await _groups.edit((groups) => groups.assign(host.id, ''));
-    bind.mainConversationClear(peer: host.id);
+    if (!await bind.mainConversationClear(peer: host.id)) {
+      throw StateError('未能清除这台电脑的会话记录');
+    }
     await bind.mainRemovePeer(id: host.id);
     bind.mainLoadRecentPeers();
     await _rebuildHosts();
@@ -602,7 +623,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                 if (mounted) setState(() => _error = '发送失败：$e');
               }
             },
-            statusFooter: const OnlineStatusWidget(),
+            statusFooter: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (isWindows) const AutomaticUpdates.restartButton(),
+              const OnlineStatusWidget(),
+            ]),
           )));
 
   @override
@@ -612,6 +636,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _groups.dispose();
     _contacts.removeListener(_contactChanged);
     _contacts.dispose();
+    _agentWorkspace.dispose();
     _folderSync.dispose();
     _releaseChecks.dispose();
     _timer?.cancel();

@@ -55,7 +55,9 @@ pub(crate) fn start() {
         return;
     }
     START.call_once(|| {
-        super::peer_host::start();
+        if super::SHARE_HOST_RELEASE {
+            super::peer_host::start();
+        }
         if let Err(error) = std::thread::Builder::new()
             .name("neardesk-peer-plugins".into())
             .spawn(run)

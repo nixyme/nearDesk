@@ -139,7 +139,7 @@ fn object_server(
 fn object_download_resumes_at_exact_offset_and_bounds_each_http_request() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/object", listener.local_addr().unwrap());
-    let payload: Vec<u8> = (0..400000).map(|n| (n % 251) as u8).collect();
+    let payload: Vec<u8> = (0..5_000_000).map(|n| (n % 251) as u8).collect();
     let served = payload.clone();
     let (tx, rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
@@ -161,13 +161,13 @@ fn object_download_resumes_at_exact_offset_and_bounds_each_http_request() {
         }
     });
     let client = Client::builder().no_proxy().build().unwrap();
-    let mut download = ObjectDownload::new(client, url, payload.len() as u64, 1234, || true, || u64::MAX);
+    let mut download = ObjectDownload::new(client, url, payload.len() as u64, 1234, || true, || false);
     let mut received = Vec::new(); download.read_to_end(&mut received).unwrap(); server.join().unwrap();
     assert_eq!(received, payload[1234..]);
     let ranges: Vec<_> = rx.into_iter().collect();
     assert_eq!(ranges[0], (1234, 1234 + 65536 - 1));
     assert!(ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0));
-    assert!(ranges.iter().all(|(a, b)| b + 1 - a <= 262144));
+    assert!(ranges.iter().all(|(a, b)| b + 1 - a <= OBJECT_CHUNK as usize));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn object_download_rejects_wrong_ranges_ignored_ranges_and_truncated_bodies() {
             total,
             0,
             || true,
-            || 1_000_000_000,
+            || false,
         );
         assert!(download.read_to_end(&mut Vec::new()).is_err());
         assert_eq!(worker.join().unwrap().len(), 1);
@@ -199,7 +199,7 @@ fn user_action_interrupts_before_the_next_object_request() {
     };
     let (url, worker) = object_server(vec![(
         206,
-        "bytes 0-65535/262145".into(),
+        format!("bytes 0-{}/{}", INITIAL_OBJECT_CHUNK - 1, OBJECT_CHUNK + 1),
         vec![7; INITIAL_OBJECT_CHUNK as usize],
     )]);
     let proceed = Arc::new(AtomicBool::new(true));
@@ -210,7 +210,7 @@ fn user_action_interrupts_before_the_next_object_request() {
         OBJECT_CHUNK + 1,
         0,
         move || flag.load(Ordering::Acquire),
-        || 1_000_000_000,
+        || false,
     );
     assert_eq!(download.read(&mut [0; 16]).unwrap(), 16);
     proceed.store(false, Ordering::Release);
@@ -222,5 +222,20 @@ fn user_action_interrupts_before_the_next_object_request() {
 fn download_adapts_to_slow_links_without_reducing_fast_link_limit() {
     assert_eq!(next_chunk_size(65536, Duration::from_secs(8)), 16384);
     assert_eq!(next_chunk_size(65536, Duration::from_secs(2)), 65536);
-    assert_eq!(next_chunk_size(65536, Duration::from_millis(100)), 262144);
+    assert_eq!(next_chunk_size(65536, Duration::from_millis(10)), OBJECT_CHUNK);
+}
+
+#[test]
+fn activity_limits_the_next_range_even_after_a_fast_idle_download() {
+    let (url, worker) = object_server(vec![(
+        206,
+        format!("bytes 0-{}/{}", ACTIVE_OBJECT_CHUNK - 1, OBJECT_CHUNK),
+        vec![7; ACTIVE_OBJECT_CHUNK as usize],
+    )]);
+    let mut download = ObjectDownload::new(
+        Client::builder().no_proxy().build().unwrap(), url, OBJECT_CHUNK, 0, || true, || true,
+    );
+    download.request_bytes = OBJECT_CHUNK;
+    assert_eq!(download.read(&mut [0; 65536]).unwrap(), 16384);
+    assert!(worker.join().unwrap()[0].contains("range: bytes=0-262143"));
 }

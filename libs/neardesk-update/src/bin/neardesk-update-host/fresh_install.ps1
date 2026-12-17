@@ -74,12 +74,8 @@ $helperHash = (Get-FileHash -LiteralPath $sourceHelper -Algorithm SHA256).Hash
 if ((Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ine $helperHash) {
     throw 'Independent recovery helper copy differs'
 }
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$action = New-ScheduledTaskAction -Execute $helper -Argument ('--run "{0}"' -f $root)
-$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)))
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
-Write-Json (Join-Path $state 'recovery-task.json') @{task_name=$taskName; executable=$helper; arguments=$action.Arguments; helper_sha256=$helperHash}
+$taskArguments = Register-EnrolledRecovery $root $helper -Replace
+Write-Json (Join-Path $state 'recovery-task.json') @{task_name=$taskName; executable=$helper; arguments=$taskArguments; helper_sha256=$helperHash}
 $enrolled = Native $helper @('--enroll', $root, $manifest, $name)
 if ($enrolled.digest -ne $baseline.digest) { throw 'Enrolled release differs from the verified bundle' }
 

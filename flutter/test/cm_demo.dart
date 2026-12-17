@@ -35,7 +35,8 @@ void main() async {
         GlobalCupertinoLocalizations.delegate,
       ],
       supportedLocales: supportedLocales,
-      home: const Scaffold(body: WorkspaceSessions())));
+      home: Scaffold(
+          body: WorkspaceSessions(clients: gFFI.serverModel.clients, hosts: const []))));
   const options = WindowOptions(
     size: Size(760, 720),
     title: 'NearDesk · 会话演示',

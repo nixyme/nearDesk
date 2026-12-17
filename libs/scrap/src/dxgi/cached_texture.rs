@@ -76,6 +76,32 @@ impl CachedTexture {
         Ok(())
     }
 
+    /// Read the final unrotated BGRA capture once for a lossless desktop repair.
+    /// The mapped rows are borrowed only while the staging resource is live.
+    pub fn with_bgra<T>(&self, size: (usize, usize), read: impl FnOnce(&[u8], usize) -> T) -> io::Result<T> {
+        use winapi::{shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM, um::d3d11::*};
+        if self.texture.is_null() || self.rotation != 0
+            || (self.size.0 as usize, self.size.1 as usize) != size {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        unsafe {
+            let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            (*self.texture.0).GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.MiscFlags = 0;
+            let mut staging = ptr::null_mut();
+            super::wrap_hresult((*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut staging))?;
+            let staging = ComPtr(staging);
+            (*self.context.0).CopyResource(staging.0 as _, self.texture.0 as _);
+            read_staged_bgra(&self.context, &staging, size, read)
+        }
+    }
+
     pub fn input(&self) -> Option<EncodeInput<'_>> {
         if self.texture.is_null() {
             None
@@ -85,6 +111,47 @@ impl CachedTexture {
                 self.rotation,
             )))
         }
+    }
+}
+
+// Shared by CPU capture (re-map the retained staging texture) and GPU
+// capture (one readback from the owned texture). Never retain the mapped rows.
+pub(super) fn read_staged_bgra<T>(
+    context: &ComPtr<ID3D11DeviceContext>,
+    staging: &ComPtr<ID3D11Texture2D>,
+    size: (usize, usize),
+    read: impl FnOnce(&[u8], usize) -> T,
+) -> io::Result<T> {
+    use winapi::{shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM, um::d3d11::*};
+    struct Mapping<'a> {
+        context: &'a ComPtr<ID3D11DeviceContext>,
+        staging: &'a ComPtr<ID3D11Texture2D>,
+    }
+    impl Drop for Mapping<'_> {
+        fn drop(&mut self) {
+            unsafe { (*self.context.0).Unmap(self.staging.0 as _, 0) }
+        }
+    }
+    if context.is_null() || staging.is_null() {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    unsafe {
+        let mut desc = std::mem::zeroed();
+        (*staging.0).GetDesc(&mut desc);
+        if (desc.Width as usize, desc.Height as usize) != size
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut mapped = std::mem::zeroed();
+        super::wrap_hresult((*context.0).Map(staging.0 as _, 0, D3D11_MAP_READ, 0, &mut mapped))?;
+        let _mapping = Mapping { context, staging };
+        let pitch = mapped.RowPitch as usize;
+        let len = pitch.checked_mul(size.1).filter(|&n| n <= isize::MAX as usize)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if mapped.pData.is_null() || pitch < size.0 * 4 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(read(std::slice::from_raw_parts(mapped.pData.cast(), len), pitch))
     }
 }
 
@@ -117,7 +184,7 @@ mod tests {
             );
             let device = ComPtr(device);
             let context = ComPtr(context);
-            let mut desc = D3D11_TEXTURE2D_DESC {
+            let desc = D3D11_TEXTURE2D_DESC {
                 Width: 2,
                 Height: 2,
                 MipLevels: 1,
@@ -143,6 +210,14 @@ mod tests {
             let mut source = ptr::null_mut();
             assert!((*device.0).CreateTexture2D(&desc, &initial, &mut source) >= 0);
             let source = ComPtr(source);
+            let mut readback = ptr::null_mut();
+            let mut cpu = desc;
+            cpu.Usage = D3D11_USAGE_STAGING;
+            cpu.BindFlags = 0;
+            cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            assert!((*device.0).CreateTexture2D(&cpu, ptr::null(), &mut readback) >= 0);
+            let readback = ComPtr(readback);
+            (*context.0).CopyResource(readback.0.cast(), source.0.cast());
             let mut cache = CachedTexture::default();
             cache.update(source.0 as _, 0).unwrap();
             let replacement = [255u8; 16];
@@ -156,27 +231,17 @@ mod tests {
             );
             drop(source);
 
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            let mut staging = ptr::null_mut();
-            assert!((*device.0).CreateTexture2D(&desc, ptr::null(), &mut staging) >= 0);
-            let staging = ComPtr(staging);
-            let Some(EncodeInput::Texture((texture, rotation))) = cache.input() else {
-                panic!("missing cached texture");
+            assert!(cache.with_bgra((1, 2), |_, _| ()).is_err());
+            assert!(read_staged_bgra(&context, &readback, (1, 2), |_, _| ()).is_err());
+            let check = |bytes: &[u8], pitch: usize| {
+                for row in 0..2 {
+                    assert_eq!(&bytes[row*pitch..row*pitch+8], &original[row*8..row*8+8]);
+                }
             };
-            assert_eq!(rotation, 0);
-            (*context.0).CopyResource(staging.0 as _, texture as _);
-            let mut mapped: D3D11_MAPPED_SUBRESOURCE = std::mem::zeroed();
-            assert!((*context.0).Map(staging.0 as _, 0, D3D11_MAP_READ, 0, &mut mapped) >= 0);
-            for row in 0..2 {
-                let bytes = std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
-                    8,
-                );
-                assert_eq!(bytes, &original[row * 8..row * 8 + 8]);
+            for _ in 0..2 {
+                cache.with_bgra((2, 2), check).unwrap();
+                read_staged_bgra(&context, &readback, (2, 2), check).unwrap();
             }
-            (*context.0).Unmap(staging.0 as _, 0);
         }
     }
 }

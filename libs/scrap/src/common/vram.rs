@@ -175,8 +175,11 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn request_keyframe(&mut self) -> bool {
-        self.force_idr = self.ctx.f.driver == Driver::NV;
-        self.force_idr
+        if self.ctx.f.driver == Driver::FFMPEG && self.ctx.f.vendor == Driver::AMF {
+            return false;
+        }
+        self.force_idr = true;
+        true
     }
 
     fn yuvfmt(&self) -> EncodeYuvFormat {
@@ -389,27 +392,12 @@ pub struct VRamDecoder {
 
 impl VRamDecoder {
     pub fn try_get(format: CodecFormat, luid: Option<i64>) -> Option<DecodeContext> {
-        let contexts = Self::available(format, luid);
-        if contexts.is_empty() {
-            return None;
-        }
-        let prefer_ram_for_chroma = format == CodecFormat::H265
-            && hbb_common::config::LocalConfig::get_option(base::config::keys::OPTION_ALLOW_D3D_RENDER)
-                .is_empty()
-            && crate::hwcodec::HwRamDecoder::try_get(format).is_some();
-        Self::select_context(contexts, prefer_ram_for_chroma)
+        Self::select_context(Self::available(format, luid))
     }
 
-    fn select_context(
-        contexts: Vec<DecodeContext>,
-        prefer_ram_for_chroma: bool,
-    ) -> Option<DecodeContext> {
+    fn select_context(contexts: Vec<DecodeContext>) -> Option<DecodeContext> {
         if let Some(ctx) = contexts.iter().find(|ctx| ctx.hevc_i444) {
             return Some(ctx.clone());
-        }
-        // Keep full-chroma RAM output in automatic mode if only 4:2:0 textures were verified.
-        if prefer_ram_for_chroma {
-            return None;
         }
         contexts.iter()
             .find(|ctx| ctx.driver == Driver::FFMPEG)
@@ -532,15 +520,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_texture_selection_preserves_full_chroma_on_older_adapters() {
+    fn texture_selection_uses_proven_chroma_or_keeps_subsampled_playback_on_gpu() {
         let cached: DecodeContext = hbb_common::serde_json::from_str(
             r#"{"driver":"FFMPEG","vendor":"NV","data_format":"H265","luid":17}"#,
         ).unwrap();
         assert!(!cached.hevc_i444);
-        assert!(VRamDecoder::select_context(vec![cached.clone()], true).is_none());
-        assert_eq!(VRamDecoder::select_context(vec![cached.clone()], false), Some(cached.clone()));
+        assert_eq!(VRamDecoder::select_context(vec![cached.clone()]), Some(cached.clone()));
         let proven = DecodeContext { driver: Driver::NV, hevc_i444: true, ..cached.clone() };
-        assert_eq!(VRamDecoder::select_context(vec![cached, proven.clone()], true), Some(proven));
-        assert!(VRamDecoder::select_context(vec![], false).is_none());
+        assert_eq!(VRamDecoder::select_context(vec![cached, proven.clone()]), Some(proven));
+        assert!(VRamDecoder::select_context(vec![]).is_none());
     }
 }

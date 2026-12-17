@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/models/folder_sync_model.dart';
+import 'package:flutter_hbb/models/agent_workspace.dart';
+import 'package:flutter_hbb/models/sync_watch_filter.dart';
 
 class Run extends FolderSyncRun {
   final done = Completer<Map<String, dynamic>>();
@@ -60,6 +62,80 @@ FolderSyncModel model(
         debounce: debounce);
 
 void main() {
+  test('agent observes the actual scheduler and cannot start a paused or changed folder', () async {
+    final paused = folder(paused: true);
+    final instance = model(read: () async => jsonEncode([paused.toJson()]));
+    addTearDown(instance.dispose);
+    await instance.load(schedule: false);
+    final snapshot = agentSyncResult(instance, {'action':'sync_status', 'folder_id':'team'});
+    expect(snapshot['paused'], true);
+    expect(snapshot['scheduled'], false);
+    expect(snapshot['last_completed_ms'], isNull);
+    expect(() => agentSyncResult(instance, {'action':'sync_now', 'folder_id':'team', 'revision':1}),
+        throwsStateError);
+    expect(() => agentSyncResult(instance, {'action':'sync_now', 'folder_id':'other', 'revision':1}),
+        throwsStateError);
+  });
+  test('worker drains its current round before the foreground can take over', () async {
+    final record = jsonEncode([folder().toJson()]);
+    var owner = false, released = false;
+    final runs = <Run>[];
+    final model = FolderSyncModel(
+      read: () async => record, write: (_, __, ___) async {}, localId: () => 'me',
+      claimScheduler: (_) => owner, releaseScheduler: () => released = true,
+      execute: (_) { final run = Run(); runs.add(run); return run; },
+    );
+    await model.load(schedule: false);
+    model.syncNow('team');
+    expect(runs, isEmpty);
+    owner = true;
+    model.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(runs, hasLength(1));
+    owner = false;
+    model.syncNow('team');
+    model.dispose();
+    expect(released, isFalse);
+    runs.single.done.complete({});
+    await Future<void>.delayed(Duration.zero);
+    expect(released, isTrue);
+    expect(runs, hasLength(1));
+  });
+
+  test('only the reported staging rename is absorbed by its own sync round', () {
+    final receipts = SyncWatchLandings();
+    final root = Directory.systemTemp.path;
+    const temp = '.sync-partial-a0123456789abcdef0123456789abcde';
+    final published = FileSystemMoveEvent('$root/$temp', false, '$root/doc.txt');
+    expect(receipts.defer(published), isTrue);
+    expect(receipts.needsFollowUp, isTrue);
+    receipts.confirm(root, temp, 'other.txt');
+    expect(receipts.needsFollowUp, isTrue);
+    receipts.confirm(root, temp, 'doc.txt');
+    expect(receipts.needsFollowUp, isFalse);
+    expect(receipts.defer(FileSystemModifyEvent('$root/doc.txt', false, true)), isFalse);
+  });
+  test('watch filtering preserves moves into scope and ignore-file edits', () async {
+    final dir = await Directory.systemTemp.createTemp('sync-watch-');
+    addTearDown(() => dir.delete(recursive: true));
+    final rules = File('${dir.path}/.sync-ignore');
+    await rules.writeAsString('*.tmp\nbuild\n');
+    final filter = SyncWatchFilter(dir.path);
+    await filter.reload();
+    FileSystemCreateEvent created(String name) =>
+        FileSystemCreateEvent('${dir.path}/$name', false);
+    expect(filter.ignoreEvent(created('build/doc.txt')), isTrue);
+    expect(filter.ignoreEvent(created('docs/a.tmp')), isTrue);
+    expect(filter.ignoreEvent(created('.neardesk-history/archive/a')), isTrue);
+    expect(filter.ignoreEvent(created('a.sync-partial-123')), isTrue);
+    expect(filter.ignoreEvent(created('docs/a.txt')), isFalse);
+    expect(filter.rulesChanged(created('.sync-ignore')), isTrue);
+    expect(filter.ignoreEvent(FileSystemMoveEvent('${dir.path}/a.tmp', false,
+        '${dir.path}/kept.txt')), isFalse);
+    await rules.writeAsString('');
+    await filter.reload();
+    expect(filter.ignoreEvent(created('docs/a.tmp')), isFalse);
+  });
   test('queued host update retires data and definition sessions and resumes without editing the folder', () async {
     var pending = false;
     final shared = folder(owner: 'me');
@@ -95,6 +171,9 @@ void main() {
     m.tick();
     expect(requests, hasLength(2));
     expect(m.pendingDefinitions(shared.id), 2);
+    final request = <String, dynamic>{'action': 'sync_status', 'folder_id': shared.id};
+    expect(agentSyncResult(m, request)['waiting_for_update'], isTrue);
+    expect(agentSyncResult(m, request)['pending_definitions'], 2);
     expect(m.folderStatus(shared.id).failed, isFalse);
     expect(m.folderStatus(shared.id).message, contains('更新'));
     expect(m.folders.single.revision, shared.revision);
@@ -102,7 +181,31 @@ void main() {
     pending = false;
     m.tick();
     m.tick();
+    expect(agentSyncResult(m, request)['waiting_for_update'], isFalse);
     expect(requests.skip(2).map((p) => p.request['operation']), [null, 'define']);
+  });
+
+  test('an unacknowledged folder shows the delivery error until the peer confirms it', () async {
+    var clock = DateTime(2026);
+    var received = false;
+    final record = folder(owner: 'me', paused: true);
+    final m = model(
+        read: () async => jsonEncode([record.toJson()]),
+        now: () => clock,
+        execute: (pair) => Run()..done.complete(pair.peer == 'other' && !received
+            ? {'error': 'remote parent missing'}
+            : {'defined': true}));
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    final target = m.targetStatus(record.id, 'other');
+    expect(target.definitionError, 'remote parent missing');
+    received = true;
+    clock = clock.add(const Duration(minutes: 1));
+    m.tick();
+    await Future<void>.delayed(Duration.zero);
+    expect(target.definitionError, isNull);
   });
 
   test('queue arriving between two participants defers the next one before another timer tick', () async {
@@ -320,10 +423,13 @@ void main() {
       expect(requests, hasLength(1));
       expect(m.folderStatus('team').completed, isNull);
       expect(m.targetStatus('team', 'other').message, contains('后台会自动复查'));
+      final request = {'action': 'sync_status', 'folder_id': 'team'};
+      expect(agentSyncResult(m, request)['held'], 15);
       await tester.pump(const Duration(seconds: 5));
       expect(requests, hasLength(2));
       expect(requests.map((r) => r['operation']), everyElement(isNull));
       expect(m.folderStatus('team').deleted, 15);
+      expect(agentSyncResult(m, request)['held'], 0);
       expect(m.targetStatus('team', 'other').completed, isNotNull);
     } finally {
       m.dispose();

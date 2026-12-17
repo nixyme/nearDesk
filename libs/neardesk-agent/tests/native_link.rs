@@ -22,6 +22,10 @@ struct Host {
 }
 impl Host {
     fn start(controller: &Identity, name: &str) -> Self {
+        Self::with_contact(controller, name, None)
+    }
+
+    fn with_contact(controller: &Identity, name: &str, contact: Option<([u8; 32], Arc<AtomicBool>)>) -> Self {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -40,19 +44,23 @@ impl Host {
         std::fs::write(
             &path,
             json!({"transport":"native","listen_port":address.port(),
+            "contact_system_info":contact.is_some(),
             "controllers":{hex::encode(controller.public_key()):{"sys":{},"fs":{"roots":[root]}}}})
             .to_string(),
         )
         .unwrap();
         std::fs::write(root.join("identity.txt"), name).unwrap();
+        std::fs::write(root.join("fleet-policy.json"), r#"{"sys":{}}"#).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let maintenance = Arc::new(AtomicBool::new(false));
         let thread = {
             let (identity, stop, root) = (identity.clone(), stop.clone(), root.clone());
             let pending = maintenance.clone();
             std::thread::spawn(move || {
-                native::run_host_with_maintenance(&path, identity, &root, &root.join("updates"),
-                    None, &stop, || pending.load(Ordering::Acquire))
+                let access = contact.map(|(key, enabled)| native::contact_info::ContactInfoAccess::new(
+                    root.join("fleet-policy.json"), move |caller| caller == key && enabled.load(Ordering::Acquire)));
+                native::run_host_with_contacts(&path, identity, &root, &root.join("updates"),
+                    None, &stop, || pending.load(Ordering::Acquire), access)
             })
         };
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -86,6 +94,33 @@ fn call(agent: &nearlink_fleet::agent::Agent, tool: &str, args: Value) -> (bool,
         response["result"]["isError"].as_bool().unwrap(),
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
     )
+}
+
+#[test]
+fn ui_contact_reads_only_system_facts_and_revocation_applies_on_the_next_request() {
+    let controller = Identity::generate();
+    let contact = Identity::generate();
+    let enabled = Arc::new(AtomicBool::new(true));
+    let host = Host::with_contact(&controller, "contact", Some((contact.public_key(), enabled.clone())));
+    let address = host.address;
+    let dial: native::Connector = Arc::new(move |_, timeout|
+        TcpStream::connect_timeout(&address, timeout).map_err(|e| e.to_string()));
+    let peer = native::Peer {id:"host".into(), public_key:hex::encode(host.identity.public_key()), agent_port:address.port()};
+    let query = |id: &Identity| native::contact_info::query(peer.clone(), id.clone(), dial.clone());
+    assert_eq!(query(&contact).unwrap()["os"], std::env::consts::OS);
+    assert!(query(&Identity::generate()).is_err());
+    let path = host.root.join("controller.json");
+    std::fs::write(&path, json!({"transport":"native","download_root":host.root,"peers":{"host":{
+        "id":"host","public_key":peer.public_key,"agent_port":address.port()
+    }}}).to_string()).unwrap();
+    let app = Controller::from_file(&path).unwrap();
+    assert!(app.host_update_peer("host",&contact,dial.clone()).unwrap().state().is_err());
+    std::fs::write(host.root.join("fleet-policy.json"), "{}").unwrap();
+    assert!(query(&contact).is_err());
+    std::fs::write(host.root.join("fleet-policy.json"), r#"{"sys":{}}"#).unwrap();
+    enabled.store(false, Ordering::Release);
+    assert!(query(&contact).is_err());
+    assert_eq!(query(&controller).unwrap()["os"], std::env::consts::OS);
 }
 
 #[test]

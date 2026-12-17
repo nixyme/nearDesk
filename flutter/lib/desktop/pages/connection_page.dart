@@ -14,6 +14,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
+import '../../common/desk_tokens.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
@@ -39,8 +40,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   bool _starting = true;
   bool get _automatic => isWindows && appName == 'NearDesk';
 
-  double get em => 14.0;
-  double? get height => bind.isIncomingOnly() ? null : em * 3;
+  double get em => 12.0;
+  double? get height => bind.isIncomingOnly() ? null : 34.0;
 
   @override
   void initState() {
@@ -58,6 +59,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
   @override
   Widget build(BuildContext context) {
+    final p = DeskPalette.of(context);
     final isIncomingOnly = bind.isIncomingOnly();
     startServiceWidget() => Offstage(
           offstage: _automatic || !_svcStopped.value,
@@ -67,29 +69,31 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   },
                   child: Text(translate("Start service"),
                       style: TextStyle(
-                          decoration: TextDecoration.underline, fontSize: em)))
-              .marginOnly(left: em),
+                          color: p.text,
+                          decoration: TextDecoration.underline,
+                          fontSize: em)))
+              .marginOnly(left: 10),
         );
 
     basicWidget() => Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Container(
-              height: 8,
-              width: 8,
+              height: 6,
+              width: 6,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(4),
+                shape: BoxShape.circle,
                 color: (!_automatic && _svcStopped.value) ||
                         stateGlobal.svcStatus.value == SvcStatus.connecting
-                    ? kColorWarn
+                    ? p.amber
                     : (stateGlobal.svcStatus.value == SvcStatus.ready
-                        ? Color.fromARGB(255, 50, 190, 166)
-                        : Color.fromARGB(255, 224, 79, 95)),
+                        ? p.success
+                        : p.danger),
               ),
-            ).marginSymmetric(horizontal: em),
+            ).marginOnly(left: 6, right: 8),
             Container(
               width: isIncomingOnly ? 226 : null,
-              child: _buildConnStatusMsg(),
+              child: _buildConnStatusMsg(p),
             ),
             // stop
             if (!isIncomingOnly) startServiceWidget(),
@@ -112,7 +116,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     ).paddingOnly(right: isIncomingOnly ? 8 : 0);
   }
 
-  _buildConnStatusMsg() {
+  _buildConnStatusMsg(DeskPalette p) {
     widget.onSvcStatusChanged?.call();
     return Text(
       _automatic
@@ -130,7 +134,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   : stateGlobal.svcStatus.value == SvcStatus.notReady
                       ? translate("not_ready_status")
                       : translate('Ready'),
-      style: TextStyle(fontSize: em),
+      style: TextStyle(fontSize: 11.5, color: p.muted),
     );
   }
 

@@ -9,6 +9,7 @@ import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/received_files.dart';
 import 'package:flutter_hbb/models/quick_transfer_model.dart';
 import 'package:flutter_hbb/models/contact_model.dart';
+import 'package:flutter_hbb/models/conversation_outbox.dart';
 
 TransferJobSerdeData snapshot({int bytes = 0, int total = 5000000000,
     bool done = false, String error = ''}) => TransferJobSerdeData(
@@ -27,34 +28,34 @@ class _Receiver extends Fake implements FFI {
 }
 
 void main() {
-  test('queued chat sends in order and records each send once', () async {
+  test('concurrent wakes and a lost receipt replay durable ids in order', () async {
     final release = Completer<void>();
-    final sent = <String>[];
-    final results = <(String, String)>[];
-    final queue = QuickTransferChatQueue(
-      send: (text) async {
-        sent.add(text);
-        if (text == 'first') await release.future;
-        if (text == 'second') throw StateError('disconnected');
+    final ids = ['first', 'second'];
+    final attempts = <String>[];
+    var loseReceipt = true;
+    final queue = ConversationOutbox(
+      pending: (_) async => List.of(ids),
+      onError: (_) {},
+      deliver: (_, id) async {
+        attempts.add(id);
+        if (id == 'first' && loseReceipt) {
+          await release.future;
+          loseReceipt = false;
+          throw StateError('receipt lost');
+        }
+        ids.remove(id);
       },
-      record: (id, status) => results.add((id, status)),
     );
-    queue.add('first', '1');
-    final sending = queue.flush();
-    queue.add('second', '2');
-    queue.add('third', '3');
-    await queue.flush();
-    expect(sent, ['first']);
-    expect(queue.busy, isTrue);
+    addTearDown(queue.dispose);
+    final sending = queue.wake('peer');
+    await Future<void>.delayed(Duration.zero);
+    await queue.wake('peer');
+    expect(attempts, ['first']);
     release.complete();
     await sending;
-    expect(results, [('1', 'sent'), ('2', 'failed'), ('3', 'sent')]);
-    expect(queue.busy, isFalse);
-    queue.add('after disconnect', '4');
-    queue.failPending();
-    await queue.flush();
-    expect(results.last, ('4', 'failed'));
-    expect(sent, ['first', 'second', 'third']);
+    await queue.wake('peer');
+    expect(attempts, ['first', 'first', 'second']);
+    expect(ids, isEmpty);
   });
 
   test('a failed outgoing file shows its reported cause, including a delayed history write', () {

@@ -97,10 +97,15 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   void _initStates(String id) {}
 
+  KeyEventResult _handleRecoveryKey(KeyEvent event) => _rawKeyFocusNode.hasFocus
+      ? widget.toolbarState.handleRecoveryKey(event, sessionId)
+      : KeyEventResult.ignored;
+
   @override
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    FocusManager.instance.addEarlyKeyEventHandler(_handleRecoveryKey);
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       showKBLayoutTypeChooserIfNeeded(
@@ -230,6 +235,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _ffi.dialogManager.hideMobileActionsOverlay();
     _ffi.imageModel.disposeImage();
     _ffi.cursorModel.disposeImages();
+    FocusManager.instance.removeEarlyKeyEventHandler(_handleRecoveryKey);
     _rawKeyFocusNode.dispose();
     await _ffi.close(closeSession: closeSession);
     _timer?.cancel();

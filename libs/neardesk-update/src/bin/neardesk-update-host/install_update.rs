@@ -168,6 +168,15 @@ pub(super) fn install(root: &Path, source: &Path) -> Result<()> {
     // The atomic request identifies the exact signed installation already in progress.
     if lease.is_ok() || lease.as_ref().is_err_and(|e| e.is::<neardesk_update::InstallUpdateBusy>()) {
         if matches!(read_request(&request_path)?, Some(HostRequest::Apply { digest }) if digest == release.digest()) {
+            if let Ok(owner) = lease {
+                if config.service == "NearDesk" && matches!(host.phase()?, Some(HostPhase::Committed | HostPhase::RolledBack))
+                    && installation::recovery_missing(root, true)? {
+                    let installed = host.installed_release()?.ok_or("no verified installation baseline")?;
+                    installation::refresh_recovery_helper(root, source, &installed, &release)?;
+                    host.launch_request(owner, &HostRequest::Apply { digest: release.digest().into() },
+                        neardesk_update::start_recovery_task)?;
+                }
+            }
             return Err(StillPending.into());
         }
     }
@@ -205,10 +214,10 @@ pub(super) fn install(root: &Path, source: &Path) -> Result<()> {
         let _ = fs::remove_file(plan_path);
     }
     drop(store);
-    drop(owner);
     // Health checks inspect the SYSTEM service's loaded library. An elevated user
     // cannot do that reliably; reuse the protected SYSTEM recovery task.
-    neardesk_update::start_recovery_task()?;
+    host.launch_request(owner, &HostRequest::Apply { digest: release.digest().into() },
+        neardesk_update::start_recovery_task)?;
     let completion = wait_for_completion(state, release.digest(), Duration::from_secs(120))?;
     if matches!(completion, Completion::Pending) {
         println!("{}", serde_json::json!({"state":"pending","version":release.manifest().version,"digest":release.digest()}));

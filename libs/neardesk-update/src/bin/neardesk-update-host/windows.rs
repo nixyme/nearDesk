@@ -418,12 +418,19 @@ pub fn stop_processes(service: &Service, executable: &Path) -> Result<BTreeSet<u
     Ok(sessions)
 }
 
-pub fn start_tray(executable: &Path, session: u32) -> Result<()> {
+fn session_token(session: u32) -> Result<Option<Handle>> {
     let mut raw_token = null_mut();
     if unsafe { WTSQueryUserToken(session, &mut raw_token) } == 0 {
-        return Err(error());
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(1008 | 7022) => Ok(None), // No logon token or session no longer present.
+            _ => Err(error.into()),
+        };
     }
-    let token = Handle::new(raw_token)?;
+    Handle::new(raw_token).map(Some)
+}
+
+fn launch_tray(executable: &Path, session: u32, token: &Handle) -> Result<Process> {
     let mut environment = null_mut();
     if unsafe { CreateEnvironmentBlock(&mut environment, token.0, 0) } == 0 {
         return Err(error());
@@ -453,9 +460,9 @@ pub fn start_tray(executable: &Path, session: u32) -> Result<()> {
     let result = if success == 0 {
         Err(error())
     } else {
-        let _process = Handle::new(process.hProcess)?;
+        let handle = Handle::new(process.hProcess)?;
         let _thread = Handle::new(process.hThread)?;
-        Ok(())
+        Ok(Process { handle, pid: process.dwProcessId, session })
     };
     unsafe {
         DestroyEnvironmentBlock(environment);
@@ -463,9 +470,92 @@ pub fn start_tray(executable: &Path, session: u32) -> Result<()> {
     result
 }
 
+// The service can win the race to create the per-session tray. In that case the
+// duplicate we launched exits, and the original must also match the --tray role.
+fn is_tray(process: &Process) -> bool {
+    use windows_sys::{Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
+        Win32::Foundation::UNICODE_STRING};
+    let mut length = 0;
+    unsafe { NtQueryInformationProcess(process.handle.0, ProcessCommandLineInformation, null_mut(), 0, &mut length) };
+    if (length as usize) < size_of::<UNICODE_STRING>() || length > 65536 + size_of::<UNICODE_STRING>() as u32 {
+        return false;
+    }
+    let mut words = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+    let start = words.as_mut_ptr() as usize;
+    let status = unsafe { NtQueryInformationProcess(process.handle.0, ProcessCommandLineInformation,
+        words.as_mut_ptr().cast(), length, &mut length) };
+    if status < 0 { return false; }
+    let command = unsafe { &*words.as_ptr().cast::<UNICODE_STRING>() };
+    let address = command.Buffer as usize;
+    let bytes = usize::from(command.Length);
+    if bytes % 2 != 0 || address % 2 != 0 || address < start + size_of::<UNICODE_STRING>()
+        || address.saturating_add(bytes) > start + words.len() * size_of::<usize>() {
+        return false;
+    }
+    let value = unsafe { std::slice::from_raw_parts(command.Buffer, bytes / 2) };
+    let line = String::from_utf16_lossy(value);
+    let line = line.trim_start();
+    let arguments = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"'),
+        None => line.split_once(char::is_whitespace),
+    };
+    arguments.is_some_and(|(_, rest)| matches!(rest.trim(), "--tray" | "\"--tray\""))
+}
+
+pub fn start_tray(executable: &Path, library: &Path, session: u32) -> Result<()> {
+    let Some(token) = session_token(session)? else { return Ok(()) };
+    let launched = launch_tray(executable, session, &token)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = None;
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        let candidate = if launched.alive() {
+            health_process(launched.pid, executable, library)
+        } else {
+            if session_token(session)?.is_none() { return Ok(()); }
+            processes(executable).and_then(|items| {
+                for item in items.iter().filter(|p| p.session == session && is_tray(p)) {
+                    if let Some(id) = health_process(item.pid, executable, library)? {
+                        return Ok(Some(id));
+                    }
+                }
+                Ok(None)
+            })
+        };
+        match candidate {
+            Ok(Some(id)) => match seen {
+                Some((previous, since)) if previous == id => {
+                    if Instant::now().duration_since(since) >= Duration::from_secs(2) { return Ok(()); }
+                }
+                _ => seen = Some((id, Instant::now())),
+            },
+            Ok(None) => seen = None,
+            Err(error) => { seen = None; last_error = Some(error); }
+        }
+        sleep(Duration::from_millis(250));
+    }
+    Err(last_error.unwrap_or_else(|| format!("tray did not keep the installed DLL loaded in session {session}").into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_process_with_the_tray_argument_can_be_the_existing_tray() {
+        use std::process::{Command, Stdio};
+        let executable = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32").join("findstr.exe");
+        for (argument, expected) in [("--tray", true), ("--server", false)] {
+            let mut child = Command::new(&executable).arg(argument).stdin(Stdio::piped())
+                .stdout(Stdio::null()).spawn().unwrap();
+            let process = open_executable(child.id(), &executable).unwrap().unwrap();
+            let tray = is_tray(&process);
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            assert_eq!(tray, expected);
+        }
+    }
 
     #[test]
     fn process_identity_requires_the_full_executable_path() {

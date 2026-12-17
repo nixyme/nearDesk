@@ -35,7 +35,7 @@ const _groups = <_AccessGroup>[
   _AccessGroup('tools', '终端与外接设备', '命令、SSH、AI 工具、USB 与串口', Icons.usb_outlined, [
     _AccessPermission('terminal', '执行终端命令', '运行本机脚本和工具，包括串口调试与开发板工具。'),
     _AccessPermission(
-        'tunnel', '使用网络与 AI 通道', '连接 SSH、网络隧道和 AI 工具；可操作工具已获授权的 USB、串口与开发板。'),
+        'tunnel', '使用网络与 AI 通道', '允许已验证的联系人查看本机系统信息、连接 SSH 和网络隧道。AI 工具沿用已授予的设备权限。'),
   ]),
   _AccessGroup('media', '声音与摄像头', '听取本机声音、查看摄像头', Icons.videocam_outlined, [
     _AccessPermission('audio', '听取本机声音'),
@@ -53,32 +53,48 @@ Future<void> showContactAccessDialog(
     showDialog<void>(
         context: context,
         builder: (context) => WorkspacePreferencesTheme(
-            child: Dialog(
-                child: ConstrainedBox(
-                    constraints:
-                        const BoxConstraints(maxWidth: 640, maxHeight: 760),
-                    child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child:
-                            Column(mainAxisSize: MainAxisSize.min, children: [
-                          Row(children: [
-                            const Icon(Icons.shield_outlined),
-                            const SizedBox(width: 10),
-                            const Expanded(
+            child: Builder(builder: (context) {
+              final p = DeskPalette.of(context);
+              return Dialog(
+                  insetPadding: const EdgeInsets.all(24),
+                  clipBehavior: Clip.antiAlias,
+                  child: ConstrainedBox(
+                      constraints:
+                          const BoxConstraints(maxWidth: 640, maxHeight: 760),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Container(
+                          padding: const EdgeInsets.fromLTRB(22, 16, 12, 16),
+                          decoration: BoxDecoration(
+                              color: p.surface,
+                              border:
+                                  Border(bottom: BorderSide(color: p.border))),
+                          child: Row(children: [
+                            Expanded(
                                 child: Text('对本机的访问权限',
                                     style: TextStyle(
-                                        fontSize: 20,
-                                        fontWeight: FontWeight.w600))),
+                                        color: p.text,
+                                        fontSize: 16.5,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -.2))),
                             IconButton(
                                 tooltip: '关闭',
+                                style: IconButton.styleFrom(
+                                  fixedSize: const Size(32, 32),
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8)),
+                                ),
                                 onPressed: () => Navigator.pop(context),
-                                icon: const Icon(Icons.close))
+                                icon: Icon(Icons.close,
+                                    size: 18, color: p.muted))
                           ]),
-                          const SizedBox(height: 12),
-                          Flexible(
-                              child: SingleChildScrollView(
-                                  child: LocalConfigGuard(child: ContactAccessPanel(host: host)))),
-                        ]))))));
+                        ),
+                        Flexible(
+                            child: SingleChildScrollView(
+                                padding: const EdgeInsets.all(24),
+                                child: LocalConfigGuard(
+                                    child: ContactAccessPanel(host: host)))),
+                      ])));
+            })));
 
 class ContactAccessPanel extends StatefulWidget {
   final WorkspaceHost host;
@@ -190,7 +206,8 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
         decoration: BoxDecoration(
             color: p.surface,
             border: Border.all(color: p.border),
-            borderRadius: BorderRadius.circular(10)),
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: p.subtleShadow),
         clipBehavior: Clip.antiAlias,
         child: ExpansionTile(
             key: ValueKey('contact-access-group-${group.key}'),
@@ -213,7 +230,7 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
                             selected != total)
                         : null)),
             title: Row(children: [
-              Icon(group.icon, color: p.muted, size: 18),
+              Icon(group.icon, color: p.muted, size: 17.5),
               const SizedBox(width: 8),
               Expanded(
                   child: Text(group.title,
@@ -222,8 +239,17 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
                           fontSize: 14,
                           fontWeight: FontWeight.w600))),
               const SizedBox(width: 8),
-              Text('$selected/$total',
-                  style: TextStyle(color: p.muted, fontSize: 12)),
+              Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                      color: selected == total ? p.accentSoft : p.inset,
+                      borderRadius: BorderRadius.circular(999)),
+                  child: Text('$selected/$total',
+                      style: DeskTokens.mono.copyWith(
+                          color: selected == total ? p.accent : p.muted,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600))),
             ]),
             subtitle: Padding(
                 padding: const EdgeInsets.only(top: 4),
@@ -265,26 +291,40 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
           subtitle: '按用途整组选取，需要时展开调整。保存后会记住本次设置。'),
       const SizedBox(height: 12),
       if (_key.isEmpty)
-        Padding(
-            padding: const EdgeInsets.symmetric(vertical: 14),
+        Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+                color: p.warningSurface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.amber.withOpacity(.32))),
             child: Text('尚未验证此设备身份。请先连接一次，再点击重新加载权限。',
-                style: TextStyle(color: p.amber, height: 1.6))),
-      SwitchListTile(
-          key: const ValueKey('contact-access-allowed'),
-          contentPadding: EdgeInsets.zero,
-          title: const Text('允许访问本机'),
-          subtitle: Text(
-              _allowed
-                  ? '已选择 ${_permissions.values.where((v) => v).length}/${_permissions.length} 项权限'
-                  : '已暂停访问，保留下面的权限选择',
-              style: TextStyle(color: p.muted, fontSize: 12)),
-          value: _allowed,
-          onChanged: _busy || _key.isEmpty
-              ? null
-              : (v) => setState(() {
-                    _allowed = v;
-                    _notice = null;
-                  })),
+                style: TextStyle(color: p.amber, fontSize: 12.5, height: 1.55))),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        decoration: BoxDecoration(
+            color: p.surfaceAlt,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: p.border)),
+        child: SwitchListTile(
+            key: const ValueKey('contact-access-allowed'),
+            contentPadding: EdgeInsets.zero,
+            title: Text('允许访问本机',
+                style: TextStyle(
+                    color: p.text, fontSize: 14, fontWeight: FontWeight.w600)),
+            subtitle: Text(
+                _allowed
+                    ? '已选择 ${_permissions.values.where((v) => v).length}/${_permissions.length} 项权限'
+                    : '已暂停访问，保留下面的权限选择',
+                style: TextStyle(color: p.muted, fontSize: 12)),
+            value: _allowed,
+            onChanged: _busy || _key.isEmpty
+                ? null
+                : (v) => setState(() {
+                      _allowed = v;
+                      _notice = null;
+                    })),
+      ),
       Align(
           alignment: Alignment.centerRight,
           child: TextButton.icon(

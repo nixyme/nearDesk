@@ -1,7 +1,7 @@
 //! Reuse verified bytes already present under the receiving sync root. File agreement,
 //! publication and conflict handling still use the fixed-block manifest.
 use super::{
-    apply, blocks, chunks, limits, mutation,
+    blocks, chunks, limits, mutation, rooted,
     scan::{FileIndexEntry, FolderIndex},
     workspace::{Mutation, WorkspacePeer},
     BLOCK_SIZE,
@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs,
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 const COPY_BATCH: usize = 128;
@@ -194,12 +195,12 @@ pub(super) fn decode_copies<'de, D: serde::Deserializer<'de>>(
 }
 
 pub(super) fn signatures(root: &str, path: &str, size: u64) -> ResultType<Vec<u8>> {
-    let path = mutation::target(root, path)?;
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || super::paths::is_link(&meta) || meta.len() != size {
+    let base = mutation::allowed_root_for(root, path)?;
+    let file = rooted::read(base, path)?;
+    if file.metadata()?.len() != size {
         bail!("sync chunk source changed");
     }
-    chunks::signatures(fs::File::open(path)?, size)
+    chunks::signatures(file, size)
 }
 
 fn donor_unavailable(kind: ErrorKind) -> bool {
@@ -230,7 +231,7 @@ fn open_donor(root: &str, source: &str) -> ResultType<Option<fs::File>> {
         Err(e) if donor_unavailable(e.kind()) => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    match fs::File::open(path) {
+    match rooted::read(Path::new(root), source) {
         Ok(file) => Ok(Some(file)),
         Err(e) if donor_unavailable(e.kind()) => Ok(None),
         Err(e) => Err(e.into()),
@@ -281,7 +282,7 @@ pub(super) fn copy_blocks(
         if blocks::block_hash(bytes) == item.digest {
             let file = match &mut output {
                 Some(file) => file,
-                None => output.insert(apply::open_partial(&partial, size)?),
+                None => output.insert(rooted::Entry::staging(Path::new(root), &partial, true)?.sized_partial(size)?),
             };
             file.seek(SeekFrom::Start(item.block as u64 * BLOCK_SIZE as u64))?;
             file.write_all(bytes)?;
@@ -338,6 +339,7 @@ pub(super) fn stage_reused(
     push: bool,
     tag: &str,
     stage: Option<&str>,
+    mut lease: Option<&mut super::lease::Pair>,
 ) -> ResultType<Vec<bool>> {
     let mut bases: Vec<_> = incoming
         .blocks
@@ -411,6 +413,9 @@ pub(super) fn stage_reused(
         }
         if !peer.connected() {
             bail!("file connection closed during sync reuse");
+        }
+        if let Some(pair) = lease.as_deref_mut() {
+            pair.renew(peer)?;
         }
         let ids: Vec<_> = copies.iter().map(|item| item.block).collect();
         let command = Mutation::CopyBlocks {

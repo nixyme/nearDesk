@@ -7,6 +7,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' hide TabBarTheme;
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/desk_tokens.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
@@ -23,8 +24,8 @@ import '../../utils/multi_window_manager.dart';
 
 const double _kTabBarHeight = kDesktopRemoteTabBarHeight;
 const double _kIconSize = 18;
-const double _kDividerIndent = 10;
-const double _kActionIconSize = 12;
+const double _kDividerIndent = 9;
+const double _kActionIconSize = 13;
 
 class TabInfo {
   final String key; // Notice: cm use client_id.toString() as key
@@ -626,14 +627,18 @@ class _DesktopTabState extends State<DesktopTab>
                       child: Row(children: [
                         Offstage(
                           offstage: !showLogo,
-                          child: loadIcon(16),
+                          child: const NearDeskBrandMark(size: 16),
                         ),
                         Offstage(
                             offstage: !showTitle,
-                            child: const Text(
-                              "RustDesk",
-                              style: TextStyle(fontSize: 13),
-                            ).marginOnly(left: 2))
+                            child: Text(
+                              getWindowName(),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: DeskPalette.of(context).muted,
+                              ),
+                            ).marginOnly(left: 6))
                       ]).marginOnly(
                         left: 5,
                         right: 10,
@@ -1069,7 +1074,7 @@ class _TabState extends State<_Tab> with RestorationMixin {
           color: isSelected
               ? MyTheme.tabbar(context).selectedTabIconColor
               : MyTheme.tabbar(context).unSelectedTabIconColor,
-        ).paddingOnly(right: 5));
+        ).paddingOnly(right: 7));
     final labelWidget = Obx(() {
       return ConstrainedBox(
           constraints: BoxConstraints(maxWidth: widget.maxLabelWidth ?? 200),
@@ -1082,6 +1087,8 @@ class _TabState extends State<_Tab> with RestorationMixin {
                   : widget.label.value,
               textAlign: TextAlign.center,
               style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
                   color: isSelected
                       ? MyTheme.tabbar(context).selectedTextColor
                       : MyTheme.tabbar(context).unSelectedTextColor),
@@ -1135,6 +1142,10 @@ class _TabState extends State<_Tab> with RestorationMixin {
     bool showDivider =
         widget.index != widget.selected - 1 && widget.index != widget.selected;
     RxBool hover = restoreHover.value.obs;
+    final tabHeight = _showTabBarBottomDivider(widget.tabType)
+        ? _kTabBarHeight - 1
+        : _kTabBarHeight;
+    final minTabWidth = widget.tabType == DesktopTabType.main ? 124.0 : 112.0;
     return Ink(
       child: InkWell(
         onHover: (value) {
@@ -1153,39 +1164,46 @@ class _TabState extends State<_Tab> with RestorationMixin {
                     ),
                   )
                 : null,
-            child: Container(
-              color: isSelected
-                  ? widget.selectedTabBackgroundColor
-                  : widget.unSelectedTabBackgroundColor,
-              child: Row(
-                children: [
-                  SizedBox(
-                      // _kTabBarHeight also displays normally
-                      height: _showTabBarBottomDivider(widget.tabType)
-                          ? _kTabBarHeight - 1
-                          : _kTabBarHeight,
-                      child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            _buildTabContent(),
-                            Obx((() => _CloseButton(
-                                  visible: hover.value && widget.closable,
-                                  tabSelected: isSelected,
-                                  onClose: () => widget.onClose(),
-                                )))
-                          ])).paddingOnly(left: 10, right: 5),
-                  Offstage(
-                    offstage: !showDivider,
-                    child: VerticalDivider(
-                      width: 1,
-                      indent: _kDividerIndent,
-                      endIndent: _kDividerIndent,
-                      color: MyTheme.tabbar(context).dividerColor,
-                    ),
-                  )
-                ],
-              ),
-            )),
+            child: Obx(() => Container(
+                  color: isSelected
+                      ? widget.selectedTabBackgroundColor
+                      : hover.value
+                          ? MyTheme.tabbar(context).hoverColor
+                          : widget.unSelectedTabBackgroundColor,
+                  child: Row(
+                    children: [
+                      ConstrainedBox(
+                          constraints: BoxConstraints(
+                              minWidth: minTabWidth,
+                              minHeight: tabHeight,
+                              maxHeight: tabHeight),
+                          child: Padding(
+                              padding: EdgeInsets.symmetric(
+                                  horizontal: widget.closable ? 12 : 16),
+                              child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    _buildTabContent(),
+                                    if (widget.closable)
+                                      _CloseButton(
+                                        visible: hover.value,
+                                        tabSelected: isSelected,
+                                        onClose: () => widget.onClose(),
+                                      ),
+                                  ]))),
+                      Offstage(
+                        offstage: !showDivider,
+                        child: VerticalDivider(
+                          width: 1,
+                          indent: _kDividerIndent,
+                          endIndent: _kDividerIndent,
+                          color: MyTheme.tabbar(context).dividerColor,
+                        ),
+                      )
+                    ],
+                  ),
+                ))),
       ),
     );
   }
@@ -1214,26 +1232,23 @@ class _CloseButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-            width: _kIconSize,
-            child: () {
-              if (visible) {
-                return InkWell(
-                  hoverColor: MyTheme.tabbar(context).closeHoverColor,
-                  customBorder: const CircleBorder(),
-                  onTap: () => onClose(),
-                  child: Icon(
-                    Icons.close,
-                    size: _kIconSize,
-                    color: tabSelected
-                        ? MyTheme.tabbar(context).selectedIconColor
-                        : MyTheme.tabbar(context).unSelectedIconColor,
-                  ),
-                );
-              } else {
-                return Offstage();
-              }
-            }())
-        .paddingOnly(left: 10);
+            width: 22,
+            height: 22,
+            child: visible
+                ? InkWell(
+                    hoverColor: MyTheme.tabbar(context).closeHoverColor,
+                    customBorder: const CircleBorder(),
+                    onTap: () => onClose(),
+                    child: Icon(
+                      Icons.close,
+                      size: 15,
+                      color: tabSelected
+                          ? MyTheme.tabbar(context).selectedIconColor
+                          : MyTheme.tabbar(context).unSelectedIconColor,
+                    ),
+                  )
+                : const Offstage())
+        .paddingOnly(left: 8);
   }
 }
 
@@ -1282,7 +1297,7 @@ class _ActionIconState extends State<ActionIcon> {
           child: widget.onTap == null
               ? Icon(
                   widget.icon,
-                  color: Colors.grey,
+                  color: DeskPalette.of(context).muted.withOpacity(.45),
                   size: widget.iconSize,
                 )
               : Obx(
@@ -1445,28 +1460,28 @@ class TabbarTheme extends ThemeExtension<TabbarTheme> {
       required this.selectedTabBackgroundColor});
 
   static const light = TabbarTheme(
-      selectedTabIconColor: MyTheme.accent,
-      unSelectedTabIconColor: Color.fromARGB(255, 162, 203, 241),
-      selectedTextColor: Colors.black,
-      unSelectedTextColor: Color.fromARGB(255, 112, 112, 112),
-      selectedIconColor: Color.fromARGB(255, 26, 26, 26),
-      unSelectedIconColor: Color.fromARGB(255, 96, 96, 96),
-      dividerColor: Color.fromARGB(255, 238, 238, 238),
-      hoverColor: Colors.white54,
-      closeHoverColor: Colors.white,
-      selectedTabBackgroundColor: Colors.white54);
+      selectedTabIconColor: Color(0xFF141417),
+      unSelectedTabIconColor: Color(0xFF666670),
+      selectedTextColor: Color(0xFF141417),
+      unSelectedTextColor: Color(0xFF666670),
+      selectedIconColor: Color(0xFF141417),
+      unSelectedIconColor: Color(0xFF666670),
+      dividerColor: Color(0xFFE5E5EA),
+      hoverColor: Color(0xFFECECF1),
+      closeHoverColor: Color(0xFFECECF1),
+      selectedTabBackgroundColor: Colors.white);
 
   static const dark = TabbarTheme(
-      selectedTabIconColor: MyTheme.accent,
-      unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),
-      selectedTextColor: Colors.white,
-      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
-      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
-      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
-      dividerColor: Color.fromARGB(255, 64, 64, 64),
-      hoverColor: Colors.black26,
-      closeHoverColor: Colors.black,
-      selectedTabBackgroundColor: Colors.black26);
+      selectedTabIconColor: Color(0xFFF4F4F6),
+      unSelectedTabIconColor: Color(0xFF9494A0),
+      selectedTextColor: Color(0xFFF4F4F6),
+      unSelectedTextColor: Color(0xFF9494A0),
+      selectedIconColor: Color(0xFFF4F4F6),
+      unSelectedIconColor: Color(0xFF9494A0),
+      dividerColor: Color(0xFF27272F),
+      hoverColor: Color(0xFF202027),
+      closeHoverColor: Color(0xFF202027),
+      selectedTabBackgroundColor: Color(0xFF1A1A1F));
 
   @override
   ThemeExtension<TabbarTheme> copyWith({

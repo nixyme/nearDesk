@@ -6,11 +6,13 @@ import 'package:flutter_hbb/common/desk_tokens.dart';
 class WorkspaceFileDrop extends StatefulWidget {
   final Widget child;
   final String name;
+  final bool verificationRequired;
   final ValueChanged<List<String>> onPaths;
   const WorkspaceFileDrop(
       {required this.child,
       required this.name,
       required this.onPaths,
+      this.verificationRequired = false,
       super.key});
   @override
   State<WorkspaceFileDrop> createState() => _WorkspaceFileDropState();
@@ -21,8 +23,9 @@ class _WorkspaceFileDropState extends State<WorkspaceFileDrop> {
   @override
   Widget build(BuildContext context) {
     final p = DeskPalette.of(context);
+    final label = widget.verificationRequired ? '验证后即可发送' : '松开发送到 ${widget.name}';
     return DropTarget(
-      enable: ModalRoute.of(context)?.isCurrent ?? true,
+      enable: TickerMode.of(context) && (ModalRoute.of(context)?.isCurrent ?? true),
       onDragEntered: (_) => setState(() => _hover = true),
       onDragExited: (_) => setState(() => _hover = false),
       onDragDone: (details) {
@@ -49,17 +52,17 @@ class _WorkspaceFileDropState extends State<WorkspaceFileDrop> {
                           return Row(children:[
                             Icon(Icons.file_upload_outlined,color:p.accent,size:20),
                             const SizedBox(width:8),
-                            Expanded(child:Text('松开发送到 ${widget.name}',maxLines:2,overflow:TextOverflow.ellipsis,
+                            Expanded(child:Text(label,maxLines:2,overflow:TextOverflow.ellipsis,
                               style:TextStyle(color:p.accent,fontSize:12,fontWeight:FontWeight.w600))),
                           ]);
                         }
                         return Column(mainAxisAlignment:MainAxisAlignment.center,children:[
                           Icon(Icons.file_upload_outlined,color:p.accent,size:30),
                           const SizedBox(height:8),
-                          Text('松开发送到 ${widget.name}',textAlign:TextAlign.center,
+                          Text(label,textAlign:TextAlign.center,
                             style:TextStyle(color:p.accent,fontWeight:FontWeight.w600)),
                           const SizedBox(height:5),
-                          Text('文件或文件夹 · 保存到对方接收目录',textAlign:TextAlign.center,
+                          Text(widget.verificationRequired ? '松开以验证这台电脑' : '文件或文件夹 · 保存到对方接收目录',textAlign:TextAlign.center,
                             style:TextStyle(color:p.muted,fontSize:11)),
                         ]);
                       })))),

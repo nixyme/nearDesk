@@ -10,7 +10,6 @@ impl AudioHandler {
         if let Some(mut pending) = self.playback_recovery.pending_output.take() {
             pending.audio_stream = None;
             pending.playback_recovery.report_pending();
-            pending.playback_status.report_errors();
         }
         failed
     }
@@ -25,6 +24,8 @@ impl AudioHandler {
             return;
         };
         previous.audio_decoder = self.audio_decoder.take();
+        previous.last_audio_sequence = self.last_audio_sequence;
+        previous.last_audio_samples = self.last_audio_samples;
         let candidate = std::mem::replace(self, previous);
         self.playback_recovery.pending_output = Some(Box::new(candidate));
         log::info!("Audio playback replacement pending; continuing on the compatible output");
@@ -42,7 +43,6 @@ impl AudioHandler {
                 candidate.playback_recovery.restart_not_before;
             candidate.audio_stream = None;
             candidate.playback_recovery.report_pending();
-            candidate.playback_status.report_errors();
             if !previous_failed {
                 log::error!("Audio playback replacement failed before startup confirmation; keeping the existing compatible stream");
             }
@@ -50,9 +50,10 @@ impl AudioHandler {
         }
         if candidate.playback_status.ready.load(Ordering::Acquire) || previous_failed {
             candidate.audio_decoder = self.audio_decoder.take();
+            candidate.last_audio_sequence = self.last_audio_sequence;
+            candidate.last_audio_samples = self.last_audio_samples;
             self.audio_stream = None;
             self.playback_recovery.report_pending();
-            self.playback_status.report_errors();
             *self = *candidate;
             return Some(false);
         }

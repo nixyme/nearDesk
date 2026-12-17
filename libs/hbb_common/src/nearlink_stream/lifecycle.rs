@@ -57,6 +57,8 @@ impl FrameReservation {
     pub(super) fn frame(self, data: Bytes) -> OutboundFrame {
         OutboundFrame {
             data,
+            replaceable_display: None,
+            expires: None,
             _reservation: self,
             first_sent: None,
         }
@@ -65,6 +67,8 @@ impl FrameReservation {
 
 pub(super) struct OutboundFrame {
     pub(super) data: Bytes,
+    pub(super) replaceable_display: Option<i32>,
+    pub(super) expires: Option<std::time::Instant>,
     pub(super) first_sent: Option<tokio::sync::oneshot::Sender<()>>,
     _reservation: FrameReservation,
 }
@@ -83,6 +87,14 @@ impl Drop for CancelOnDrop {
 /// runtime: this parks the worker until there is capacity or shutdown, without polling or making
 /// a full channel prevent the stream from closing.
 pub(super) fn deliver<T>(tx: &mpsc::Sender<T>, value: T, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let value = match tx.try_send(value) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(value)) => value,
+    };
     futures::executor::block_on(async {
         tokio::select! {
             biased;

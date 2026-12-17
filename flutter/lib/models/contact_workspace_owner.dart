@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../desktop/pages/workspace_data.dart';
 import '../utils/multi_window_manager.dart' show openConversationWindow, openSshWindow, conversationWindowFor, rustDeskWinManager;
-import '../generated_bridge.dart' show ConversationEntry;
+import '../generated_bridge.dart' if (dart.library.html) '../web/bridge.dart' show ConversationEntry;
 import 'contact_model.dart';
 import 'contact_workspace_bridge.dart';
 import 'platform_model.dart';
@@ -19,9 +20,14 @@ class ContactWorkspaceOwner extends ChangeNotifier {
   final Future<void> Function(WorkspaceHost, ContactConnectionAction)
       openConnection;
   Map<String, ContactSummary> _summaries = const {};
+  Map<String, String> _agentQueued = {};
   Map<String, ContactSummary> get summaries => _summaries;
   String? _lastInbox;
   Timer? _timer;
+  StreamSubscription<FileSystemEvent>? _history;
+  String? _watchRoot;
+  Timer? _coalesce;
+  bool _refreshAgain = false;
   bool _polling = false, _disposed = false;
   String? _recordError, _pollError;
   String? _requestedSshPeer;
@@ -34,7 +40,7 @@ class ContactWorkspaceOwner extends ChangeNotifier {
       required this.refreshHosts,
       this.readInbox = _readInbox}) {
     ContactWorkspaceBridge.handler = handle;
-    QuickTransferManager.instance.onTransferEnded = _notifyPeer;
+    QuickTransferManager.instance.onTransferChanged = _notifyPeer;
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => refresh());
     refresh();
   }
@@ -45,19 +51,47 @@ class ContactWorkspaceOwner extends ChangeNotifier {
   static Future<String> _readInbox(List<String> ids) =>
       bind.mainGetCommon(key: 'contact-inbox:${jsonEncode(ids)}');
 
+  void _watch(String? root) {
+    if (kIsWeb || root == null || root == _watchRoot) return;
+    _history?.cancel();
+    _watchRoot = root;
+    void lost() {
+      if (_disposed || _watchRoot != root) return;
+      _watchRoot = null;
+      _timer ??= Timer.periodic(const Duration(seconds: 2), (_) => refresh());
+    }
+    try {
+      _history = Directory(root).watch().listen((event) {
+        bool relevant(String name) => name.endsWith('.events.jsonl') ||
+            name.endsWith('.conversation.jsonl') || name.endsWith('.toml');
+        if (relevant(event.path) || event is FileSystemMoveEvent &&
+            event.destination != null && relevant(event.destination!)) {
+          _coalesce ??= Timer(const Duration(milliseconds: 60), () { _coalesce = null; refresh(); });
+        }
+      }, onError: (Object _) => lost(), onDone: lost, cancelOnError: true);
+      _timer?.cancel();
+      _timer = null;
+      _refreshAgain = true;
+    } on FileSystemException { lost(); }
+  }
+
   Future<void> refresh() async {
-    if (_disposed || _polling) return;
+    if (_disposed) return;
+    if (_polling) { _refreshAgain = true; return; }
     _polling = true;
     try {
       final ids = hosts().map((h) => h.id).take(500).toList();
       final raw = await readInbox(ids);
       if (_disposed) return;
-      if (raw == _lastInbox) return;
+      if (raw == _lastInbox && _watchRoot != null) return;
       final response = jsonDecode(raw) as Map;
+      _watch(response['watch_root'] as String?);
+      if (raw == _lastInbox) return;
       if (response['error'] != null) {
         throw ContactRequestException(response['error'].toString());
       }
       final next = <String, ContactSummary>{};
+      final agentQueued = <String, String>{};
       final unreadable = <String>[];
       for (final row in response['contacts'] as List) {
         final value = Map<String, dynamic>.from(row);
@@ -68,12 +102,20 @@ class ContactWorkspaceOwner extends ChangeNotifier {
           if (previous != null) next[peer] = previous;
         } else {
           next[peer] = ContactSummary.fromJson(value);
+          final queued = value['agent_queued'];
+          if (queued is String) {
+            agentQueued[peer] = queued;
+            if (_agentQueued[peer] != queued) {
+              unawaited(QuickTransferManager.instance.outbox.wake(peer));
+            }
+          }
         }
       }
       final error = unreadable.isEmpty
           ? null
           : '无法读取联系人动态：${unreadable.join('、')}';
       _summaries = next;
+      _agentQueued = agentQueued;
       _lastInbox = raw;
       _pollError = error;
       notifyListeners();
@@ -86,6 +128,10 @@ class ContactWorkspaceOwner extends ChangeNotifier {
       }
     } finally {
       _polling = false;
+      if (_refreshAgain && !_disposed) {
+        _refreshAgain = false;
+        unawaited(refresh());
+      }
     }
   }
 
@@ -176,7 +222,8 @@ class ContactWorkspaceOwner extends ChangeNotifier {
         if (text.isEmpty || text.length > 32768) {
           throw const ContactRequestException('消息不能为空，且不超过 32768 个字符');
         }
-        await QuickTransferManager.instance.sendText(peer, text);
+        await QuickTransferManager.instance.sendText(peer, text,
+            markdown: request['markdown'] == true);
         await refresh();
         return <String, dynamic>{};
       case 'send-files':
@@ -184,7 +231,7 @@ class ContactWorkspaceOwner extends ChangeNotifier {
         if (paths.isEmpty || paths.length > 1000) {
           throw const ContactRequestException('请选择 1 至 1000 个文件或目录');
         }
-        await QuickTransferManager.instance.sendPaths(peer, paths);
+        await QuickTransferManager.instance.sendPaths(peer, paths, imageDraft: request['image_draft'] == true);
         await refresh();
         return <String, dynamic>{};
       case 'pause-transfer':
@@ -268,8 +315,8 @@ class ContactWorkspaceOwner extends ChangeNotifier {
         failed ? 'failed' : 'requested');
   }
 
-  void _record(String peer, String kind, String text, String status) {
-    final record = bind.mainConversationAppend(
+  Future<void> _record(String peer, String kind, String text, String status) async {
+    final record = await bind.mainConversationAppend(
         peer: peer,
         entry: ConversationEntry(
             id: '',
@@ -280,6 +327,7 @@ class ContactWorkspaceOwner extends ChangeNotifier {
             items: const [],
             size: 0,
             status: status));
+    if (_disposed) return;
     if (record.id.isEmpty) {
       _recordError = '操作记录未能保存，请检查本机配置目录。';
       notifyListeners();
@@ -295,8 +343,10 @@ class ContactWorkspaceOwner extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    if (QuickTransferManager.instance.onTransferEnded == _notifyPeer) {
-      QuickTransferManager.instance.onTransferEnded = null;
+    _history?.cancel();
+    _coalesce?.cancel();
+    if (QuickTransferManager.instance.onTransferChanged == _notifyPeer) {
+      QuickTransferManager.instance.onTransferChanged = null;
     }
     if (ContactWorkspaceBridge.handler == handle) {
       ContactWorkspaceBridge.handler = null;

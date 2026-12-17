@@ -16,6 +16,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 
 import '../../common.dart';
+import '../desk_tokens.dart';
 import '../../models/model.dart';
 import '../../models/peer_auth_identity.dart';
 import '../../models/platform_model.dart';
@@ -159,17 +160,17 @@ void changeIdDialog() {
                     spacing: 4,
                     children: rules.map((e) {
                       var checked = e.validate(rxId.value);
-                      return Chip(
-                          label: Text(
-                            e.name,
-                            style: TextStyle(
-                                color: checked
-                                    ? const Color(0xFF0A9471)
-                                    : Color.fromARGB(255, 198, 86, 157)),
-                          ),
-                          backgroundColor: checked
-                              ? const Color(0xFFD0F7ED)
-                              : Color.fromARGB(255, 247, 205, 232));
+                      return Builder(builder: (context) {
+                        final p = DeskPalette.of(context);
+                        return Chip(
+                            label: Text(
+                              e.name,
+                              style: TextStyle(
+                                  color: checked ? p.success : p.danger),
+                            ),
+                            backgroundColor:
+                                checked ? p.successSoft : p.dangerSoft);
+                      });
                     }).toList(),
                   )).marginOnly(bottom: 8)
               : SizedBox.shrink(),

@@ -74,7 +74,7 @@ Flutter。不要把统一端点路由的局部完成写成全产品单一状态�
 | 现场运行时 | Agent `development.rs`、`embedded/session.rs` | 持久工作流、命令/串口/设备会话、请求去重、输出游标、资源互斥 |
 | 硬件适配 | Agent `embedded/inventory.rs`、`board.rs` | 枚举、已授权串口与有限的 AIFPV/Betaflight 只读协议；其他调试/刷写通过配置的本机工具执行 |
 | 人与 Agent 协作 | Agent `embedded/issues.rs`、`workers.rs` | 报障箱、可选已有 AI worker；现场不必安装 AI，问题文本不授予执行权 |
-| 发布与升级 | `libs/neardesk-update`、`src/auto_update`、Agent `plugin_sync.rs` | 联系人可分发签名主程序更新。完整下载后立即准备回退文件、结束 NearDesk 会话并安装，通过启动健康检查后提交版本。升级页可再次触发已排队的安装。 |
+| 发布与升级 | `libs/neardesk-update`、`src/auto_update`、Agent `plugin_sync.rs` | 从静态源或联系人接收签名发布。编码器策略验证后热切换。主程序更新就绪时，工作区左下角可一键安装，也可等桌面空闲后自动安装。换装前由独立助手确认会话和文件任务已结束，启动健康检查通过后提交版本。 |
 | GUI | `flutter/lib/desktop/pages/workspace_*` | 搜索、收藏、连接与入口；硬件/任务实时状态未接 API，不能显示虚构成功 |
 | 安装与恢复 | `distribution/`、`libs/portable`、更新 helper | Windows 纳管安装/恢复；开发包启动检查与正式安装职责不同 |
 

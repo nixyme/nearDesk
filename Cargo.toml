@@ -21,12 +21,13 @@ name = "service"
 path = "src/service.rs"
 
 [features]
-inline = []
+legacy-sciter = ["dep:sciter-rs"]
+inline = ["legacy-sciter"]
 use_samplerate = ["samplerate", "libsamplerate-sys"]
 use_rubato = ["rubato"]
 use_dasp = ["dasp"]
 flutter = ["flutter_rust_bridge"]
-default = ["use_dasp"]
+default = ["use_dasp", "flutter"]
 hwcodec = ["scrap/hwcodec"]
 vram = ["scrap/vram"]
 mediacodec = ["scrap/mediacodec"]
@@ -50,6 +51,7 @@ screencapturekit = ["cpal/screencapturekit"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+zstd = "0.13"
 async-trait = "0.1"
 scrap = { path = "libs/scrap", features = ["wayland"] }
 hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
@@ -60,8 +62,10 @@ nearlink-context = { path = "../nearLink/crates/nearlink-context" }
 serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"
+toml_edit = "0.20.2"
 semver = "1"
 tempfile = "3"
+fs2 = "0.4"
 serde_repr = "0.1"
 cfg-if = "1.0"
 lazy_static = "1.4"
@@ -73,7 +77,7 @@ dasp = { version = "0.11", features = ["signal", "interpolate-linear", "interpol
 rubato = { version = "0.12", optional = true }
 samplerate = { version = "0.2", optional = true }
 libsamplerate-sys = { version = "0.1.12", optional = true }
-uuid = { version = "1.3", features = ["v4"] }
+uuid = { version = "1.3", features = ["v4", "serde"] }
 num_cpus = "1.15"
 bytes = { version = "1.4", features = ["serde"] }
 default-net = "0.14"
@@ -91,7 +95,7 @@ shutdown_hooks = "0.1"
 totp-rs = { version = "5.4", default-features = false, features = ["gen_secret", "otpauth"] }
 stunclient = "0.4"
 kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }
-reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-tls", "rustls-tls", "rustls-tls-native-roots", "gzip", "zstd"], default-features=false }
+reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-tls", "rustls-tls", "rustls-tls-native-roots", "gzip", "zstd", "system-proxy"], default-features=false }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # https://github.com/rustdesk/rustdesk/discussions/10197, not use cpal on linux
@@ -100,7 +104,7 @@ ringbuf = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 mac_address = "1.1"
-sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", branch = "dyn" }
+sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", branch = "dyn", optional = true }
 sys-locale = "0.3"
 enigo = { path = "libs/enigo", features = [ "with_serde" ] }
 clipboard = { path = "libs/clipboard" }
@@ -119,6 +123,8 @@ shlex = "1.3"
 neardesk-update = { path = "libs/neardesk-update" }
 winapi = { version = "0.3", features = [
     "winuser",
+    "dwmapi",
+    "profileapi",
     "wincrypt",
     "shellscalingapi",
     "pdh",
@@ -126,6 +132,7 @@ winapi = { version = "0.3", features = [
     "memoryapi",
     "shellapi",
     "devguid",
+    "netioapi",
     "setupapi",
     "cguid",
     "cfgmgr32",
@@ -145,15 +152,19 @@ windows = { version = "0.61", features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.11"
 windows-service = "0.6"
+ntapi = "0.4.1"
 virtual_display = { path = "libs/virtual_display" }
 remote_printer = { path = "libs/remote_printer" }
 impersonate_system = { git = "https://github.com/rustdesk-org/impersonate-system" }
@@ -272,9 +283,20 @@ hbb_common = { path = "libs/hbb_common" }
 os-version = "0.2"
 
 [dev-dependencies]
+hbb_common = { path = "libs/hbb_common", features = ["test-config-dir"] }
 hound = "3.5"
 docopt = "1.1"
 tokio = { version = "1.44", features = ["test-util"] }
+
+[[test]]
+name = "agent_workspace_stdio"
+harness = false
+required-features = ["flutter"]
+
+[[test]]
+name = "windows_install_receipt"
+harness = false
+required-features = ["flutter"]
 
 [package.metadata.bundle]
 name = "RustDesk"

@@ -72,10 +72,11 @@ class _WorkspaceViewState extends State<WorkspaceView> {
   String? _selected;
   bool _showCompactDetail = false;
   int _filter = 0;
-  // 0 = the computer list, 1 = the sync page. The rail owns the switch so the
-  // page itself stays stateless.
+  // 0 = the computer list, 1 = the sync page, 2 = incoming sessions.
   int _section = 0;
+  final _visited = {0};
   final _collapsedGroups = <String>{};
+
   ContactSummary summary(String id) =>
       widget.summaries[id] ?? const ContactSummary();
 
@@ -91,7 +92,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
   void _selectInitialHost() {
     if (_selected == widget.localId) _selected = null;
     if (_selected == null && widget.hosts.isNotEmpty) {
-      _selected = widget.hosts.reduce((a, b) => _compareHosts(a, b) <= 0 ? a : b).id;
+      _selected =
+          widget.hosts.reduce((a, b) => _compareHosts(a, b) <= 0 ? a : b).id;
     }
   }
 
@@ -129,40 +131,56 @@ class _WorkspaceViewState extends State<WorkspaceView> {
             child: Focus(
                 autofocus: true,
                 child: Material(
-                    color: p.background,
-                    child: Row(
+                    color: p.surface,
+                    child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          _rail(context),
+                          if (widget.error != null)
+                            Container(
+                                decoration: BoxDecoration(
+                                    color: p.warningSurface,
+                                    border: Border(
+                                        bottom: BorderSide(
+                                            color: p.amber.withOpacity(.28)))),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 7),
+                                child: Row(children: [
+                                  Icon(Icons.info_outline_rounded,
+                                      size: 15, color: p.amber),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                      child: Text(widget.error!,
+                                          style: TextStyle(
+                                              color: p.amber,
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500))),
+                                ])),
                           Expanded(
-                              child: Column(
+                              child: Row(
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
-                                _header(context),
-                                if (_section == 0 && widget.error != null)
-                                  Container(
-                                      color: p.accentSoft,
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 20, vertical: 9),
-                                      child: Text(widget.error!,
-                                          style: TextStyle(
-                                              color: p.amber, fontSize: 12))),
+                                _rail(context),
                                 Expanded(
-                                    child: _section == 1
-                                        ? widget.syncPage
-                                        : _section == 2
-                                            ? widget.sessionsPage
-                                            : _contacts(context)),
-                                Container(
-                                    decoration: BoxDecoration(
-                                        color: p.surface,
-                                        border: Border(
-                                            top: BorderSide(color: p.border))),
-                                    child: SingleChildScrollView(
-                                        scrollDirection: Axis.horizontal,
-                                        child: widget.statusFooter)),
+                                    child: IndexedStack(
+                                        index: _section,
+                                        children: [
+                                      for (int i = 0; i < 3; i++)
+                                        TickerMode(
+                                            enabled: _section == i,
+                                            child: ExcludeFocus(
+                                                excluding: _section != i,
+                                                child: !_visited.contains(i)
+                                                    ? const SizedBox.shrink()
+                                                    : i == 0
+                                                        ? _contacts(context)
+                                                        : i == 1
+                                                            ? widget.syncPage
+                                                            : widget
+                                                                .sessionsPage)),
+                                    ])),
                               ])),
+                          _footer(context),
                         ]))));
       }));
 
@@ -176,155 +194,254 @@ class _WorkspaceViewState extends State<WorkspaceView> {
     });
   }
 
+  /// Minimal translucent-tone navigation rail aligned to the sidebar tone.
   Widget _rail(BuildContext context) {
+    final p = DeskPalette.of(context);
     final unread = widget.summaries.values.fold(0, (n, s) => n + s.badge);
     return Container(
-        width: 70,
-        color: DeskTokens.rail,
+        width: 66,
+        decoration: BoxDecoration(
+            color: p.railBg,
+            border: Border(right: BorderSide(color: p.railDivider))),
         child: Column(children: [
-          const SizedBox(height: 23),
-          Container(
-              width: 38,
-              height: 38,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                  color: DeskTokens.mint,
-                  borderRadius: BorderRadius.circular(13)),
-              child: const Text('N',
-                  style: TextStyle(
-                      fontSize: 26,
-                      color: DeskTokens.rail,
-                      fontWeight: FontWeight.w600))),
-          const SizedBox(height: 32),
+          const SizedBox(
+            height: 56,
+            child: Center(
+              child: Tooltip(
+                message: nearDeskDisplayName,
+                child: NearDeskBrandMark(size: 22),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
           _railButton(
+              context,
               key: const ValueKey('nav-hosts'),
               tooltip: '电脑',
               icon: Icons.people_alt_outlined,
               active: _section == 0,
-              onTap: _focusSearch,
+              onTap: () => setState(() {
+                _section = 0;
+                _showCompactDetail = false;
+              }),
               badge: unread > 0
                   ? Container(
                       width: 7,
                       height: 7,
-                      decoration: const BoxDecoration(
-                          color: Color(0xFFF18375), shape: BoxShape.circle))
+                      decoration: BoxDecoration(
+                          color: p.danger,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: p.railBg, width: 1.5)))
                   : null),
           const SizedBox(height: 8),
           _railButton(
+              context,
               key: const ValueKey('nav-sync'),
               tooltip: '同步盘',
               icon: Icons.sync_alt,
               active: _section == 1,
-              onTap: () => setState(() => _section = 1)),
+              onTap: () => setState(() => _visited.add(_section = 1))),
           const SizedBox(height: 8),
           _railButton(
+              context,
               key: const ValueKey('nav-sessions'),
               tooltip: '访问本机的会话',
               icon: Icons.sensors_outlined,
               active: _section == 2,
-              onTap: () => setState(() => _section = 2),
+              onTap: () => setState(() => _visited.add(_section = 2)),
               badge: widget.sessionCount > 0
                   ? Container(
-                      constraints: const BoxConstraints(minWidth: 14),
-                      height: 14,
-                      padding: const EdgeInsets.symmetric(horizontal: 3),
+                      constraints: const BoxConstraints(minWidth: 15),
+                      height: 15,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
-                          color: const Color(0xFFF18375),
-                          borderRadius: BorderRadius.circular(7)),
+                          color: p.danger,
+                          borderRadius: BorderRadius.circular(999)),
                       child: Text('${widget.sessionCount}',
                           style: const TextStyle(
                               color: Colors.white,
                               fontSize: 9,
-                              fontWeight: FontWeight.w600)))
+                              fontWeight: FontWeight.w700)))
                   : null),
           const Spacer(),
-          IconButton(
+          Container(
+              width: 28,
+              height: 1,
+              margin: const EdgeInsets.only(bottom: 12),
+              color: p.railDivider),
+          _railUtilityButton(
+              context,
               key: const ValueKey('workspace-received'),
               tooltip: '打开接收目录',
               onPressed: widget.onOpenReceived,
-              icon: const Icon(Icons.folder_special_outlined,
-                  color: DeskTokens.railMuted)),
-          const SizedBox(height: 7),
-          IconButton(
+              icon: Icons.folder_special_outlined),
+          const SizedBox(height: 4),
+          _railUtilityButton(
+              context,
               tooltip: '本机访问',
               onPressed: widget.onLocalAccess,
-              icon: Icon(Icons.laptop_outlined,
-                  color: widget.localReady
-                      ? DeskTokens.mint
-                      : DeskTokens.railMuted)),
-          const SizedBox(height: 7),
-          IconButton(
+              icon: Icons.laptop_outlined,
+              liveDot: widget.localReady),
+          const SizedBox(height: 4),
+          _railUtilityButton(
+              context,
               tooltip: '设置',
               onPressed: widget.onSettings,
-              icon: const Icon(Icons.settings_outlined,
-                  color: DeskTokens.railMuted)),
-          const SizedBox(height: 18),
+              icon: Icons.settings_outlined),
+          const SizedBox(height: 14),
         ]));
   }
 
-  Widget _railButton(
-          {required Key key,
-          required String tooltip,
-          required IconData icon,
-          required bool active,
-          required VoidCallback onTap,
-          Widget? badge}) =>
-      Tooltip(
-          message: tooltip,
-          child: Material(
-              color: active ? const Color(0xFF304B44) : Colors.transparent,
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                  key: key,
-                  onTap: onTap,
-                  borderRadius: BorderRadius.circular(12),
-                  child: SizedBox(
-                      width: 48,
-                      height: 48,
-                      child:
-                          Stack(alignment: Alignment.center, children: [
-                        Icon(icon,
-                            color: active
-                                ? DeskTokens.mint
-                                : DeskTokens.railMuted,
-                            size: 23),
-                        if (badge != null)
-                          Positioned(right: 8, top: 7, child: badge),
-                      ])))));
+  Widget _railUtilityButton(
+    BuildContext context, {
+    Key? key,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onPressed,
+    bool liveDot = false,
+  }) {
+    final p = DeskPalette.of(context);
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(9),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: key,
+          onTap: onPressed,
+          hoverColor: p.railHover,
+          borderRadius: BorderRadius.circular(9),
+          child: SizedBox(
+            width: 36,
+            height: 36,
+            child: Stack(alignment: Alignment.center, children: [
+              Icon(icon, size: 19, color: p.railMuted),
+              if (liveDot)
+                Positioned(
+                  right: 7,
+                  bottom: 7,
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: p.success,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: p.railBg, width: 1),
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 
-  Widget _header(BuildContext context) {
+  Widget _railButton(
+    BuildContext context, {
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required bool active,
+    required VoidCallback onTap,
+    Widget? badge,
+  }) {
+    final p = DeskPalette.of(context);
+    return Tooltip(
+      message: tooltip,
+      child: AnimatedContainer(
+        duration: DeskTokens.fast,
+        decoration: BoxDecoration(
+          color: active ? p.railActive : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: key,
+            onTap: onTap,
+            hoverColor: p.railHover,
+            borderRadius: BorderRadius.circular(10),
+            child: SizedBox(
+              width: 38,
+              height: 38,
+              child: Stack(alignment: Alignment.center, children: [
+                Icon(icon,
+                    color: active ? p.railIconActive : p.railMuted, size: 20),
+                if (badge != null) Positioned(right: 6, top: 6, child: badge),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Thin macOS/Linear-style bottom status bar pairing service readiness with
+  /// one-click local connection code copy.
+  Widget _footer(BuildContext context) {
     final p = DeskPalette.of(context);
     return Container(
-        height: 72,
-        padding: const EdgeInsets.symmetric(horizontal: 24),
+        constraints: const BoxConstraints(minHeight: 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-            color: p.surface,
-            border: Border(bottom: BorderSide(color: p.border))),
-        child: Row(children: [
-          Expanded(child: Text(nearDeskDisplayName,
-              maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                  color: p.text,
-                  fontSize: 23,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -.5))),
-          Tooltip(
-              message: widget.localReady ? '本机连接服务就绪' : '本机连接服务尚未就绪',
-              child: Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: widget.localReady
-                          ? const Color(0xFF3BA981)
-                          : p.amber))),
-          const SizedBox(width: 9),
-          Text('本机', style: TextStyle(color: p.muted, fontSize: 12)),
-          IconButton(
-              tooltip: '刷新联系人',
-              onPressed: widget.refreshing ? null : widget.onRefresh,
-              icon: const Icon(Icons.refresh_rounded, size: 19)),
+            color: p.railBg,
+            border: Border(top: BorderSide(color: p.border))),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+          Expanded(
+              child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: DefaultTextStyle.merge(
+                      style: TextStyle(color: p.muted, fontSize: 11.5),
+                      child: widget.statusFooter))),
+          if (widget.localId.isNotEmpty) ...[
+            const SizedBox(width: 12),
+            Tooltip(
+                message: widget.localReady
+                    ? '本机连接服务就绪 · 点击复制连接码'
+                    : '本机连接服务尚未就绪 · 点击复制连接码',
+                child: InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: widget.localId));
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                          const SnackBar(
+                              content: Text('已复制本机连接码'),
+                              duration: Duration(seconds: 1)));
+                    },
+                    child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: widget.localReady
+                                      ? p.success
+                                      : p.amber)),
+                          const SizedBox(width: 6),
+                          Text('本机',
+                              style: TextStyle(
+                                  color: p.muted,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500)),
+                          const SizedBox(width: 5),
+                          Text(widget.localId,
+                              style: DeskTokens.mono.copyWith(
+                                  color: p.text.withOpacity(.78),
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500)),
+                          const SizedBox(width: 5),
+                          Icon(Icons.content_copy_rounded,
+                              size: 11.5, color: p.muted),
+                        ])))),
+          ],
         ]));
   }
 
@@ -342,55 +459,115 @@ class _WorkspaceViewState extends State<WorkspaceView> {
           ..sort(_compareHosts);
         // Reading a conversation can remove it from the unread filter. Only
         // an explicit selection should open (and mark read) another contact.
-        final activeHost = widget.hosts.where((h) => h.id == _selected).firstOrNull;
+        final activeHost =
+            widget.hosts.where((h) => h.id == _selected).firstOrNull;
         final query = code ?? _search.text.trim();
-        final canAdd = code != null && widget.localId.isNotEmpty && code != widget.localId &&
-            !widget.hosts.any((h) => h.id == query || h.name == query || h.hostname == query);
-        void submit() {
-          final exact = hosts.where((h) => h.id == query || h.name == _search.text.trim() || h.hostname == _search.text.trim()).toList();
-          if (exact.length == 1) { _selectHost(exact.single); }
-          else if (hosts.length == 1) { _selectHost(hosts.single); }
-          else if (canAdd && hosts.isEmpty) { widget.onConnect(query); }
+        final canAdd = code != null &&
+            widget.localId.isNotEmpty &&
+            code != widget.localId &&
+            !widget.hosts.any(
+                (h) => h.id == query || h.name == query || h.hostname == query);
+        void submit(String text) {
+          final target = contactConnectionCode(text);
+          final query = target ?? text.trim();
+          final matches = widget.hosts
+              .where((h) => h.matches(text) || h.id == query)
+              .toList();
+          final exact = matches
+              .where((h) =>
+                  h.id == query || h.name == query || h.hostname == query)
+              .toList();
+          if (exact.length == 1) {
+            _selectHost(exact.single);
+          } else if (matches.length == 1) {
+            _selectHost(matches.single);
+          } else if (matches.isEmpty &&
+              target != null &&
+              widget.localId.isNotEmpty &&
+              target != widget.localId) {
+            widget.onConnect(target);
+          }
         }
+
         if (!wide && _showCompactDetail && activeHost != null) {
-          return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            TextButton.icon(onPressed: () => setState(() => _showCompactDetail = false),
-                icon: const Icon(Icons.arrow_back), label: const Text('电脑列表')),
-            Expanded(child: _preview(context, activeHost)),
-          ]);
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                        color: p.surface,
+                        border: Border(bottom: BorderSide(color: p.border))),
+                    child: TextButton.icon(
+                        onPressed: () =>
+                            setState(() => _showCompactDetail = false),
+                        icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                        label: const Text('电脑列表'))),
+                Expanded(child: _preview(context, activeHost)),
+              ]);
         }
         return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           SizedBox(
-              width: wide ? 308 : bounds.maxWidth,
+              width: wide ? 288 : bounds.maxWidth,
               child: Container(
                   decoration: BoxDecoration(
-                      color: p.surface,
+                      color: p.background,
                       border: Border(right: BorderSide(color: p.border))),
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 22, 16, 14),
+                        Container(
+                            height: 56,
+                            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+                            decoration: BoxDecoration(
+                                border: Border(
+                                    bottom: BorderSide(color: p.border))),
                             child: Row(children: [
                               Text('电脑',
                                   style: TextStyle(
                                       color: p.text,
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w600)),
-                              const SizedBox(width: 8),
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: -.2)),
+                              const SizedBox(width: 7),
                               Text('${widget.hosts.length}',
-                                  style:
-                                      TextStyle(color: p.muted, fontSize: 12)),
+                                  style: DeskTokens.mono.copyWith(
+                                      color: p.muted, fontSize: 12)),
                               const Spacer(),
+                              IconButton(
+                                  tooltip: '刷新联系人',
+                                  onPressed:
+                                      widget.refreshing ? null : widget.onRefresh,
+                                  style: IconButton.styleFrom(
+                                    fixedSize: const Size(30, 30),
+                                    padding: EdgeInsets.zero,
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(7)),
+                                  ),
+                                  icon: Icon(Icons.refresh_rounded,
+                                      size: 16.5, color: p.text)),
+                              IconButton(
+                                  tooltip: '添加电脑',
+                                  style: IconButton.styleFrom(
+                                    fixedSize: const Size(30, 30),
+                                    padding: EdgeInsets.zero,
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(7)),
+                                  ),
+                                  icon: Icon(Icons.person_add_alt_1_outlined,
+                                      size: 17, color: p.text),
+                                  onPressed: () => widget.onConnect('')),
                               PopupMenuButton<String>(
                                   key: const ValueKey('contact-list-options'),
                                   tooltip: '列表显示与分组',
+                                  padding: EdgeInsets.zero,
                                   icon: Icon(
                                       widget.groups.grouped
                                           ? Icons.folder_copy_outlined
                                           : Icons.view_list_outlined,
-                                      size: 18,
-                                      color: p.muted),
+                                      size: 17,
+                                      color: p.text),
                                   onSelected: (choice) {
                                     if (choice == 'manage') {
                                       widget.onManageGroups?.call();
@@ -415,24 +592,48 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                       ]),
                             ])),
                         Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
                             child: TextField(
                                 key: const ValueKey('host-search'),
                                 controller: _search,
-                                onSubmitted: (_) => submit(),
+                                onSubmitted: submit,
                                 focusNode: _searchFocus,
                                 onChanged: (_) => setState(() {}),
-                                style: const TextStyle(fontSize: 12),
+                                style: TextStyle(
+                                    color: p.text, fontSize: 12.5, height: 1.3),
                                 decoration: InputDecoration(
                                     hintText: '搜索名称、IP 或连接码',
-                                    prefixIcon:
-                                        const Icon(Icons.search, size: 18),
+                                    hintStyle: TextStyle(
+                                        color: p.muted, fontSize: 12.5),
+                                    prefixIcon: Icon(Icons.search_rounded,
+                                        size: 16, color: p.muted),
+                                    prefixIconConstraints:
+                                        const BoxConstraints(
+                                            minWidth: 34, minHeight: 34),
+                                    suffixIcon: _search.text.isEmpty
+                                        ? null
+                                        : IconButton(
+                                            tooltip: '清空搜索',
+                                            icon: Icon(Icons.close_rounded,
+                                                size: 14, color: p.muted),
+                                            onPressed: () {
+                                              _search.clear();
+                                              setState(() {});
+                                            }),
                                     filled: true,
-                                    fillColor: p.inset,
+                                    fillColor: p.surface,
+                                    enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(9),
+                                        borderSide:
+                                            BorderSide(color: p.border)),
+                                    focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(9),
+                                        borderSide: BorderSide(
+                                            color: p.accent, width: 1.4)),
                                     contentPadding: const EdgeInsets.symmetric(
-                                        horizontal: 12, vertical: 13)))),
+                                        horizontal: 10, vertical: 9)))),
                         Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 14, 12, 10),
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                             child: Row(children: [
                               for (final item in [
                                 (0, '全部'),
@@ -443,25 +644,38 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                 Expanded(
                                     child: Padding(
                                         padding: const EdgeInsets.symmetric(
-                                            horizontal: 2),
+                                            horizontal: 1.5),
                                         child: InkWell(
                                             key: ValueKey('filter-${item.$1}'),
                                             onTap: () => setState(
                                                 () => _filter = item.$1),
                                             borderRadius:
                                                 BorderRadius.circular(7),
-                                            child: Container(
+                                            child: AnimatedContainer(
+                                                duration: DeskTokens.fast,
                                                 padding:
                                                     const EdgeInsets.symmetric(
-                                                        vertical: 8),
+                                                        vertical: 5),
                                                 alignment: Alignment.center,
                                                 decoration: BoxDecoration(
                                                     color: _filter == item.$1
-                                                        ? p.accentSoft
+                                                        ? p.selected
                                                         : Colors.transparent,
                                                     borderRadius:
-                                                        BorderRadius.circular(7)),
-                                                child: Text(item.$2, style: TextStyle(fontSize: 12, color: _filter == item.$1 ? p.accent : p.muted, fontWeight: _filter == item.$1 ? FontWeight.w600 : FontWeight.w400)))))),
+                                                        BorderRadius.circular(
+                                                            7)),
+                                                child: Text(item.$2,
+                                                    style: TextStyle(
+                                                        fontSize: 12,
+                                                        color: _filter ==
+                                                                item.$1
+                                                            ? p.text
+                                                            : p.muted,
+                                                        fontWeight: _filter ==
+                                                                item.$1
+                                                            ? FontWeight.w600
+                                                            : FontWeight
+                                                                .w400)))))),
                             ])),
                         Expanded(
                             child: hosts.isEmpty
@@ -475,34 +689,48 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                             textAlign: TextAlign.center,
                                             style: TextStyle(
                                                 color: p.muted,
-                                                height: 1.8,
-                                                fontSize: 13))))
+                                                height: 1.7,
+                                                fontSize: 12.5))))
                                 : widget.groups.grouped
-                                    ? _groupedContacts(context, hosts, activeHost?.id)
+                                    ? _groupedContacts(
+                                        context, hosts, activeHost?.id)
                                     : ListView.builder(
+                                        padding: const EdgeInsets.only(
+                                            top: 2, bottom: 10),
                                         itemCount: hosts.length,
-                                        itemBuilder: (_, i) =>
-                                            _contact(context, hosts[i], activeHost?.id))),
-                        if (canAdd) Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: OutlinedButton.icon(key: const ValueKey('quick-connect-submit'),
-                                onPressed: () => widget.onConnect(query), icon: const Icon(Icons.add),
-                                label: const Text('添加这台电脑'))),
+                                        itemBuilder: (_, i) => _contact(context,
+                                            hosts[i], activeHost?.id))),
+                        if (canAdd)
+                          Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: OutlinedButton.icon(
+                                  key: const ValueKey('quick-connect-submit'),
+                                  onPressed: () => widget.onConnect(query),
+                                  icon: const Icon(Icons.add, size: 16),
+                                  label: const Text('添加这台电脑'))),
                       ]))),
           if (wide) Expanded(child: _preview(context, activeHost)),
         ]);
       });
-  void _selectHost(WorkspaceHost host) => setState(() {
-    _selected = host.id;
-    _showCompactDetail = true;
-  });
 
-  Widget _drop(WorkspaceHost host, Widget child) => widget.onDropFiles == null || !host.canExchange
+  void _selectHost(WorkspaceHost host) => setState(() {
+        _selected = host.id;
+        _showCompactDetail = true;
+      });
+
+  Widget _drop(WorkspaceHost host, Widget child) => widget.onDropFiles == null
       ? child
       : WorkspaceFileDrop(
           key: ValueKey('drop-${host.id}'),
           name: host.name,
-          onPaths: (paths) => widget.onDropFiles!(host, paths),
+          verificationRequired: !host.canExchange,
+          onPaths: (paths) {
+            if (host.canExchange) {
+              widget.onDropFiles!(host, paths);
+            } else {
+              widget.onContactAction?.call(host, ContactListAction.verify);
+            }
+          },
           child: child);
 
   Future<void> _menu(
@@ -521,7 +749,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
     });
   }
 
-  Widget _groupedContacts(BuildContext context, List<WorkspaceHost> hosts, String? activeId) {
+  Widget _groupedContacts(
+      BuildContext context, List<WorkspaceHost> hosts, String? activeId) {
     final p = DeskPalette.of(context);
     final members = <String, List<WorkspaceHost>>{};
     for (final host in hosts) {
@@ -530,17 +759,22 @@ class _WorkspaceViewState extends State<WorkspaceView> {
     final rows = <Object>[];
     for (final group in [...widget.groups.names, '']) {
       final contacts = members[group] ?? const <WorkspaceHost>[];
-      if (contacts.isEmpty && (_search.text.isNotEmpty || _filter != 0)) continue;
+      if (contacts.isEmpty && (_search.text.isNotEmpty || _filter != 0)) {
+        continue;
+      }
       rows.add(group);
       if (!_collapsedGroups.contains(group) || _search.text.isNotEmpty) {
         rows.addAll(contacts);
       }
     }
-    return ListView.builder(itemCount: rows.length, itemBuilder: (context, index) {
-      final row = rows[index];
-      if (row is WorkspaceHost) return _contact(context, row, activeId);
-      final group = row as String;
-      return InkWell(
+    return ListView.builder(
+        padding: const EdgeInsets.only(top: 2, bottom: 10),
+        itemCount: rows.length,
+        itemBuilder: (context, index) {
+          final row = rows[index];
+          if (row is WorkspaceHost) return _contact(context, row, activeId);
+          final group = row as String;
+          return InkWell(
               key: ValueKey('contact-group-$group'),
               onTap: () => setState(() {
                     if (!_collapsedGroups.add(group)) {
@@ -548,27 +782,26 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                     }
                   }),
               child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 5),
                   child: Row(children: [
                     Icon(
                         _collapsedGroups.contains(group) && _search.text.isEmpty
-                            ? Icons.chevron_right
-                            : Icons.expand_more,
-                        size: 18,
+                            ? Icons.chevron_right_rounded
+                            : Icons.expand_more_rounded,
+                        size: 15,
                         color: p.muted),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
                     Expanded(
                         child: Text(group.isEmpty ? '未分组' : group,
                             style: TextStyle(
-                                color: p.text,
-                                fontSize: 12,
+                                color: p.muted,
+                                fontSize: 11.5,
                                 fontWeight: FontWeight.w600))),
-                    Text(
-                        '${members[group]?.length ?? 0}',
-                        style: TextStyle(color: p.muted, fontSize: 11)),
+                    Text('${members[group]?.length ?? 0}',
+                        style: DeskTokens.mono
+                            .copyWith(color: p.muted, fontSize: 11)),
                   ])));
-    });
+        });
   }
 
   Widget _contact(BuildContext context, WorkspaceHost host, String? activeId) {
@@ -576,6 +809,10 @@ class _WorkspaceViewState extends State<WorkspaceView> {
         note = summary(host.id),
         selected = activeId == host.id;
     final authReason = widget.syncAccessReason?.call(host.id);
+    final previewText = note.latest?.preview ??
+        (host.requiresVerification
+            ? '可直接聊天 · 高级功能需验证'
+            : (host.standbyTransport.isEmpty ? host.address : '双击打开会话'));
     return _drop(
         host,
         Listener(
@@ -585,127 +822,179 @@ class _WorkspaceViewState extends State<WorkspaceView> {
               setState(() => _selected = host.id);
             }
           },
-          child: Material(
-            color: selected ? p.accentSoft : p.surface,
-            child: InkWell(
-                key: ValueKey('host-${host.id}'),
-                onTap: () => _selectHost(host),
-                onSecondaryTapDown: (details) =>
-                    _menu(context, host, details.globalPosition),
-                onLongPress: () {
-                  final box = context.findRenderObject()! as RenderBox;
-                  _menu(
-                      context,
-                      host,
-                      box.localToGlobal(
-                          Offset(box.size.width / 2, box.size.height / 2)));
-                },
-                onDoubleTap: () => widget.onConversation(host),
-                child: Container(
-                    padding: const EdgeInsets.fromLTRB(16, 15, 14, 15),
-                    decoration: BoxDecoration(
-                        border: Border(
-                            left: BorderSide(
-                                color: selected ? p.accent : Colors.transparent,
-                                width: 3))),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+            child: AnimatedContainer(
+              duration: DeskTokens.fast,
+              decoration: BoxDecoration(
+                color: selected ? p.selected : Colors.transparent,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Material(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(10),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  key: ValueKey('host-${host.id}'),
+                  onTap: () => _selectHost(host),
+                  // InkHighlight keeps its initial alpha until the pointer leaves.
+                  hoverColor: selected ? p.selected : p.hover,
+                  onSecondaryTapDown: (details) =>
+                      _menu(context, host, details.globalPosition),
+                  onLongPress: () {
+                    final box = context.findRenderObject()! as RenderBox;
+                    _menu(
+                        context,
+                        host,
+                        box.localToGlobal(
+                            Offset(box.size.width / 2, box.size.height / 2)));
+                  },
+                  onDoubleTap: () => widget.onConversation(host),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(0, 10, 10, 10),
                     child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          ContactAvatar(
-                              key: ValueKey('avatar-${host.id}'),
-                              host: host,
-                              unread: note.badge,
-                              attention: note.attention),
-                          if (host.platform.isEmpty || host.platform.toLowerCase() == 'windows')
-                            TextButton(
-                                key: ValueKey('ssh-${host.id}'),
-                                style: TextButton.styleFrom(
-                                    minimumSize: const Size(40, 36),
-                                    padding: const EdgeInsets.symmetric(horizontal: 4)),
-                                onPressed: widget.onContactAction == null ? null :
-                                    () => widget.onContactAction!(host, ContactListAction.ssh),
-                                child: const Text('SSH')),
-                          const SizedBox(width: 8),
-                          Expanded(
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                Row(children: [
-                                  Expanded(
-                                      child: CopyableContactName(
-                                          name: authReason == null ? host.name :
-                                              (host.hostname.isEmpty ? '主机名未知（${host.id}）' : host.hostname),
-                                          style: TextStyle(
-                                              color: p.text,
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600))),
-                                  if (authReason != null)
-                                    IconButton(
-                                        key: ValueKey('verify-sync-${host.id}'),
-                                        tooltip: '$authReason · 验证文件访问',
-                                        icon: Icon(Icons.key_outlined,
-                                            size: 16, color: p.amber),
-                                        padding: EdgeInsets.zero,
-                                        constraints: const BoxConstraints(
-                                            minWidth: 32, minHeight: 28),
-                                        onPressed: widget.onVerifySyncAccess == null
-                                            ? null
-                                            : () => widget.onVerifySyncAccess!(host.id)),
-                                  if (host.favorite)
-                                    Padding(
-                                        padding: const EdgeInsets.only(left: 5),
-                                        child: Icon(Icons.star_rounded,
-                                            color: p.amber, size: 13)),
-                                  if (note.latest != null)
-                                    Padding(
-                                        padding: const EdgeInsets.only(left: 5),
-                                        child: Text(
-                                            contactTime(note.latest!.time),
-                                            style: TextStyle(
-                                                color: p.muted, fontSize: 10))),
-                                ]),
-                                const SizedBox(height: 4),
-                                Text(host.standbyTransport.isEmpty ? host.address :
-                                        '连接就绪 · ${host.standbyTransport}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: DeskTokens.mono.copyWith(
-                                        fontSize: 10, color: p.muted)),
-                                const SizedBox(height: 5),
-                                Text(note.latest?.preview ?? (host.requiresVerification
-                                        ? '可直接聊天 · 高级功能需验证'
-                                        : '双击打开会话'),
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        if (selected)
+                          Container(
+                            width: 4,
+                            height: 28,
+                            margin: const EdgeInsets.symmetric(horizontal: 3),
+                            decoration: BoxDecoration(
+                              color: p.accent,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          )
+                        else
+                          const SizedBox(width: 10),
+                        ContactAvatar(
+                          key: ValueKey('avatar-${host.id}'),
+                          host: host,
+                          size: 36,
+                          unread: note.badge,
+                          attention: note.attention,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(children: [
+                                Expanded(
+                                  child: CopyableContactName(
+                                    name: authReason == null
+                                        ? host.name
+                                        : (host.hostname.isEmpty
+                                            ? '主机名未知（${host.id}）'
+                                            : host.hostname),
+                                    style: TextStyle(
+                                      color: p.text,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                if (authReason != null)
+                                  IconButton(
+                                    key: ValueKey('verify-sync-${host.id}'),
+                                    tooltip: '$authReason · 验证文件访问',
+                                    icon: Icon(Icons.key_outlined,
+                                        size: 15, color: p.amber),
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                        minWidth: 24, minHeight: 24),
+                                    onPressed: widget.onVerifySyncAccess == null
+                                        ? null
+                                        : () => widget
+                                            .onVerifySyncAccess!(host.id),
+                                  ),
+                                if (host.favorite)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 3),
+                                    child: Icon(Icons.star_rounded,
+                                        color: p.amber, size: 12.5),
+                                  ),
+                                if (note.latest != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 5),
+                                    child: Text(
+                                      contactTime(note.latest!.time),
+                                      style: TextStyle(
+                                        color: p.muted,
+                                        fontSize: 10.5,
+                                      ),
+                                    ),
+                                  ),
+                              ]),
+                              if (host.standbyTransport.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  '连接就绪 · ${host.standbyTransport}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: DeskTokens.mono.copyWith(
+                                      fontSize: 11, color: p.accent),
+                                ),
+                              ],
+                              const SizedBox(height: 2),
+                              Row(children: [
+                                Expanded(
+                                  child: Text(
+                                    previewText,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                        fontSize: 11,
-                                        color: note.attention && !note.muted
-                                            ? p.amber
-                                            : p.muted)),
-                              ])),
-                          if (note.muted)
-                            Padding(
-                                padding:
-                                    const EdgeInsets.only(left: 5, top: 33),
-                                child: Icon(Icons.notifications_off_outlined,
-                                    size: 13, color: p.muted)),
-                        ]))))));
+                                      fontSize: 12,
+                                      color: note.attention && !note.muted
+                                          ? p.amber
+                                          : p.muted,
+                                      fontWeight: note.attention && !note.muted
+                                          ? FontWeight.w500
+                                          : FontWeight.w400,
+                                    ),
+                                  ),
+                                ),
+                                if (note.muted)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 6),
+                                    child: Icon(
+                                        Icons.notifications_off_outlined,
+                                        size: 12.5,
+                                        color: p.muted),
+                                  ),
+                              ]),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ));
   }
 
   Widget _preview(BuildContext context, WorkspaceHost? host) {
     final p = DeskPalette.of(context);
     if (host == null && widget.hosts.isNotEmpty) {
-      return Center(child: Text('选择一台电脑查看会话', style: TextStyle(color: p.muted)));
+      return Center(
+          child: Text('选择一台电脑查看会话',
+              style: TextStyle(color: p.muted, fontSize: 13)));
     }
     if (host == null) {
       return Center(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(Icons.forum_outlined, size: 54, color: p.accent),
-        const SizedBox(height: 22),
+        const NearDeskBrandMark(size: 38),
+        const SizedBox(height: 18),
         Text('每一台电脑，都在邻桌。',
             style: TextStyle(
-                color: p.text, fontSize: 26, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 12),
+                color: p.text,
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -.3)),
+        const SizedBox(height: 6),
         Text('一个 AI，操作多台电脑及其连接的硬件。',
             style: TextStyle(color: p.muted, fontSize: 13)),
       ]));

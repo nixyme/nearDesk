@@ -48,7 +48,8 @@ public:
                   int width, int height, DXGI_COLOR_SPACE_TYPE colorSpace_in,
                   DXGI_COLOR_SPACE_TYPE colorSpace_outt);
   bool Nv12ToBgra(int width, int height, ID3D11Texture2D *nv12Texture,
-                  ID3D11Texture2D *bgraTexture, int nv12ArrayIndex);
+                  ID3D11Texture2D *bgraTexture, int nv12ArrayIndex,
+                  unsigned matrix = 6, bool full_range = false);
   AdapterVendor GetVendor();
   bool support_decode(DataFormat format);
 
@@ -69,6 +70,7 @@ private:
   bool nv12_to_bgra_set_view_port(int width, int height);
   bool nv12_to_bgra_set_sample();
   bool nv12_to_bgra_set_shader();
+  bool set_yuv_conversion(unsigned matrix, bool full_range);
   bool nv12_to_bgra_set_vertex_buffer();
   bool nv12_to_bgra_draw();
 
@@ -87,7 +89,6 @@ public:
   ComPtr<ID3D11VideoProcessor> video_processor_ = nullptr;
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC last_content_desc_ = {};
 
-  ComPtr<ID3D11RenderTargetView> RTV_ = NULL;
   ComPtr<ID3D11ShaderResourceView> SRV_[2] = {NULL, NULL};
   ComPtr<ID3D11VertexShader> vertexShader_ = NULL;
   ComPtr<ID3D11PixelShader> pixelShader_ = NULL;
@@ -102,6 +103,10 @@ public:
 
 private:
   std::vector<ComPtr<ID3D11Texture2D>> texture_;
+  std::vector<ComPtr<ID3D11RenderTargetView>> render_targets_;
+  ComPtr<ID3D11Buffer> yuv_constants_;
+  unsigned yuv_matrix_ = 0;
+  bool yuv_full_range_ = false;
   ComPtr<IDXGIDevice2> texture_device_;
   Microsoft::WRL::Wrappers::Event texture_complete_;
   bool texture_wait_failed_ = false;

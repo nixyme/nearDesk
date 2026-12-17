@@ -21,6 +21,7 @@ import '../../common/shared_state.dart';
 import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
+import '../widgets/session_diagnostics.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
 
@@ -147,10 +148,39 @@ class _RemotePageState extends State<RemotePage>
     _remoteCursorMoved = RemoteCursorMovedState.find(id);
   }
 
+  final _diagnosticsShortcut = DiagnosticsShortcut();
+  bool _showDiagnostics = false;
+
+  void _toggleDiagnostics() => setState(() => _showDiagnostics = !_showDiagnostics);
+
+  void _onSessionShortcut(String action) {
+    if (!mounted || !_isKeyboardContextActive) return;
+    switch (action) {
+      case 'diagnostics':
+        _toggleDiagnostics();
+        break;
+      case 'toolbar':
+        widget.toolbarState.switchHide(sessionId);
+        break;
+      case 'fullscreen':
+        if (stateGlobal.fullscreen.value) stateGlobal.setFullscreen(false);
+        break;
+    }
+  }
+
+  KeyEventResult _handleRecoveryKey(KeyEvent event) {
+    if (!_isKeyboardContextActive) return KeyEventResult.ignored;
+    final diagnostics = _diagnosticsShortcut.handle(event, _toggleDiagnostics);
+    if (diagnostics == KeyEventResult.handled) return diagnostics;
+    return widget.toolbarState.handleRecoveryKey(event, sessionId);
+  }
+
   @override
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    _ffi.ffiModel.onSessionShortcut = _onSessionShortcut;
+    FocusManager.instance.addEarlyKeyEventHandler(_handleRecoveryKey);
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -285,7 +315,7 @@ class _RemotePageState extends State<RemotePage>
   bool get _windowsCanFocusRemoteInput =>
       _isSelectedTab && _blockableOverlayState.middleBlocked.isFalse;
 
-  bool get _isMacOSKeyboardContextActive {
+  bool get _isKeyboardContextActive {
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
@@ -340,7 +370,7 @@ class _RemotePageState extends State<RemotePage>
     if (_rawKeyFocusNode.hasPrimaryFocus) {
       final explicitRequest = _macOSExplicitFocusRequestPending;
       _macOSExplicitFocusRequestPending = false;
-      if (explicitRequest && _isMacOSKeyboardContextActive) {
+      if (explicitRequest && _isKeyboardContextActive) {
         _macOSLocalFocusLost = false;
       }
       _syncMacOSKeyboardGrab(allowInactiveLifecycle: explicitRequest);
@@ -349,7 +379,7 @@ class _RemotePageState extends State<RemotePage>
         _ffi.inputModel.enterOrLeave(false);
         _macOSInputActive = false;
       }
-      if (_isMacOSKeyboardContextActive) {
+      if (_isKeyboardContextActive) {
         _macOSLocalFocusLost = true;
       }
     }
@@ -373,7 +403,7 @@ class _RemotePageState extends State<RemotePage>
     // Input stays pointer-gated except for focused fullscreen recovery, which
     // compensates when macOS omits PointerEnter during a Space switch.
     final shouldFocus = lifecycleAllowsInput &&
-        _isMacOSKeyboardContextActive &&
+        _isKeyboardContextActive &&
         !_macOSInputSuppressed &&
         _blockableOverlayState.middleBlocked.isFalse &&
         _cursorOverImage.value &&
@@ -686,6 +716,7 @@ class _RemotePageState extends State<RemotePage>
     _waylandKeyboardModeWorker?.dispose();
     // Clear callback reference to prevent memory leaks and stale references
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
+    _ffi.ffiModel.onSessionShortcut = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
     _ffi.textureModel.onRemotePageDispose(closeSession);
     if (closeSession && !isMacOS) {
@@ -697,6 +728,7 @@ class _RemotePageState extends State<RemotePage>
     _ffi.dialogManager.hideMobileActionsOverlay();
     _ffi.imageModel.disposeImage();
     _ffi.cursorModel.disposeImages();
+    FocusManager.instance.removeEarlyKeyEventHandler(_handleRecoveryKey);
     _rawKeyFocusNode.dispose();
     if (closeSession) {
       clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
@@ -1010,19 +1042,22 @@ class _RemotePageState extends State<RemotePage>
       paints
           .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
               ? Offstage()
-              : CursorPaint(
+              : RepaintBoundary(child: CursorPaint(
                   id: widget.id,
                   zoomCursor: _zoomCursor,
-                )));
+                ))));
     }
     paints.add(
       Positioned(
         top: 10,
         right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
+        child: _showDiagnostics
+            ? SessionDiagnostics(model: _ffi.qualityMonitorModel)
+            : AbsorbPointer(child: QualityMonitor(_ffi.qualityMonitorModel)),
       ),
     );
+    paints.add(Positioned(bottom: 6, right: 8,
+      child: SessionStatusLine(model: _ffi.qualityMonitorModel)));
     return Stack(
       children: paints,
     );
@@ -1132,15 +1167,13 @@ class _ImagePaintState extends State<ImagePaint> {
     bool isViewAdaptive() => c.viewStyle.style == kRemoteViewStyleAdaptive;
     bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
 
-    mouseRegion({child}) => Obx(() {
+    mouseRegion({required Widget child}) => Consumer<CursorModel>(
+      child: child, builder: (context, cursorModel, content) => Obx(() {
           double getCursorScale() {
-            var c = Provider.of<CanvasModel>(context);
             var cursorScale = 1.0;
             if (isWindows) {
-              // debug win10
-              if (zoomCursor.value && isViewAdaptive()) {
-                cursorScale = s * c.devicePixelRatio;
-              }
+              cursorScale = c.devicePixelRatio *
+                  (zoomCursor.value && isViewAdaptive() ? s : 1.0);
             } else {
               if (zoomCursor.value || isViewOriginal()) {
                 cursorScale = s;
@@ -1167,14 +1200,14 @@ class _ImagePaintState extends State<ImagePaint> {
                                       _firstEnterImage.value = true;
                                     }
                                     return _buildCustomCursor(
-                                        context, getCursorScale());
+                                        cursorModel, getCursorScale());
                                   }
                                 }())
-                              : _buildDisabledCursor(context, getCursorScale())
+                              : _buildDisabledCursor(cursorModel, getCursorScale())
                   : MouseCursor.defer,
               onHover: (evt) {},
-              child: child);
-        });
+              child: content);
+        }));
     if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
@@ -1269,11 +1302,11 @@ class _ImagePaintState extends State<ImagePaint> {
           top: (displays[i].y - rect.top) * s + offset.dy,
           width: displays[i].width * sizeScale,
           height: displays[i].height * sizeScale,
-          child: Obx(() => Texture(
+          child: RepaintBoundary(child: Obx(() => Texture(
                 textureId: textureId.value,
                 filterQuality:
-                    isViewOriginal ? FilterQuality.none : FilterQuality.low,
-              )),
+                    isViewOriginal ? FilterQuality.none : FilterQuality.medium,
+              ))),
         ));
       }
     }
@@ -1284,14 +1317,12 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  MouseCursor _buildCustomCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
+  MouseCursor _buildCustomCursor(CursorModel cursor, double scale) {
     final cache = cursor.cache ?? preDefaultCursor.cache;
     return buildCursorOfCache(cursor, scale, cache);
   }
 
-  MouseCursor _buildDisabledCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
+  MouseCursor _buildDisabledCursor(CursorModel cursor, double scale) {
     final cache = preForbiddenCursor.cache;
     return buildCursorOfCache(cursor, scale, cache);
   }

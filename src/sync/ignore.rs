@@ -17,7 +17,7 @@ impl IgnoreRules {
     }
 
     pub(super) fn validate(&self) -> std::io::Result<()> {
-        use super::limits::{MAX_FILES, MAX_PATH_BYTES, MAX_PATH_LEN};
+        use super::limits::{LEGACY_FILES as MAX_FILES, LEGACY_PATH_BYTES as MAX_PATH_BYTES, MAX_PATH_LEN};
         use std::io::{Error, ErrorKind::InvalidData};
         if self.patterns.len() > MAX_FILES {
             return Err(Error::new(InvalidData, format!("同步忽略规则超过 {MAX_FILES} 条的上限")));

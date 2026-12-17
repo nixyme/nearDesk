@@ -110,6 +110,7 @@ class CachedPeerData {
 }
 
 class FfiModel with ChangeNotifier {
+  ValueChanged<String>? onSessionShortcut;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
@@ -491,6 +492,9 @@ class FfiModel with ChangeNotifier {
         _handlePrinterRequest(evt, sessionId, peerId);
       } else if (name == 'screenshot') {
         _handleScreenshot(evt, sessionId, peerId);
+      } else if (name == 'session_shortcut') {
+        final action = evt['action'];
+        if (action is String) onSessionShortcut?.call(action);
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
@@ -569,12 +573,13 @@ class FfiModel with ChangeNotifier {
   }
 
   _handlePrinterRequest(
-      Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+      Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     final id = evt['id'];
     final path = evt['path'];
     final dialogManager = parent.target!.dialogManager;
+    final printerOptions = await PrinterOptions.load();
+    if (parent.target?.sessionId != sessionId) return;
     dialogManager.show((setState, close, context) {
-      PrinterOptions printerOptions = PrinterOptions.load();
       final saveSettings = mainGetLocalBoolOptionSync(kKeyPrinterSave).obs;
       final dontShowAgain = false.obs;
       final Rx<String> selectedPrinterName = printerOptions.printerName.obs;
@@ -979,7 +984,8 @@ class FfiModel with ChangeNotifier {
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
-      showMsgBox(sessionId, 'error', title, text, link, true, dialogManager);
+      showMsgBox(sessionId, 'error', title, directErrorMessage(evt['failure_kind']) ??
+          '两台电脑暂时无法直连，请确认对方在线后重试。', '', true, dialogManager);
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
@@ -992,7 +998,8 @@ class FfiModel with ChangeNotifier {
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      final message = directErrorMessage(evt['failure_kind']);
+      showMsgBox(sessionId, type, title, message ?? text, message == null ? link : '', hasRetry, dialogManager);
     }
   }
 
@@ -1888,6 +1895,8 @@ class VirtualMouseMode with ChangeNotifier {
 
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
+  ui.Image? _pendingImage;
+  int? _frameCallback;
 
   ui.Image? get image => _image;
 
@@ -1909,7 +1918,7 @@ class ImageModel with ChangeNotifier {
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
-  clearImage() => _image = null;
+  void clearImage() => disposeImage();
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
@@ -1979,7 +1988,19 @@ class ImageModel with ChangeNotifier {
       }
     }
     if (_disposeIfStale(image, isCurrentSession)) return;
-    _image?.dispose();
+    if (isWindows && image != null && _image != null) {
+      _pendingImage?.dispose();
+      _pendingImage = image;
+      _frameCallback ??= SchedulerBinding.instance.scheduleFrameCallback((_) {
+        _frameCallback = null;
+        _image?.dispose();
+        _image = _pendingImage;
+        _pendingImage = null;
+        notifyListeners();
+      });
+      return;
+    }
+    disposeImage();
     _image = image;
     if (image != null) notifyListeners();
   }
@@ -2023,6 +2044,11 @@ class ImageModel with ChangeNotifier {
   }
 
   void disposeImage() {
+    final callback = _frameCallback;
+    if (callback != null) SchedulerBinding.instance.cancelFrameCallbackWithId(callback);
+    _frameCallback = null;
+    _pendingImage?.dispose();
+    _pendingImage = null;
     _image?.dispose();
     _image = null;
   }
@@ -2251,6 +2277,13 @@ class CanvasModel with ChangeNotifier {
 
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
+
+  @override
+  void dispose() {
+    _horizontal.dispose();
+    _vertical.dispose();
+    super.dispose();
+  }
 
   final _imageOverflow = false.obs;
 
@@ -2853,12 +2886,12 @@ class CursorData {
 
   int _doubleToInt(double v) => (v * 10e6).round().toInt();
 
-  double _checkUpdateScale(double scale) {
-    double oldScale = this.scale;
+  double _targetScale(double scale) {
+    if (!scale.isFinite || scale <= 0) return 1.0;
     if (scale != 1.0) {
       // Update data if scale changed.
       final tgtWidth = (width * scale).toInt();
-      final tgtHeight = (width * scale).toInt();
+      final tgtHeight = (height * scale).toInt();
       if (tgtWidth < kMinCursorSize || tgtHeight < kMinCursorSize) {
         double sw = kMinCursorSize.toDouble() / width;
         double sh = kMinCursorSize.toDouble() / height;
@@ -2866,7 +2899,42 @@ class CursorData {
       }
     }
 
-    if (_doubleToInt(oldScale) != _doubleToInt(scale)) {
+    return scale;
+  }
+
+  Future<void> prepareScale(double requested, ui.Image original) async {
+    final next = _targetScale(requested);
+    if (_doubleToInt(next) == _doubleToInt(scale)) return;
+    final w = (width * next).toInt(), h = (height * next).toInt();
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return;
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder).drawImageRect(original,
+        Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+        Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint()..filterQuality = FilterQuality.medium);
+    final picture = recorder.endRecording();
+    try {
+      final resized = await picture.toImage(w, h);
+      try {
+        final payload = await resized.toByteData(
+            format: isWindows ? ui.ImageByteFormat.rawStraightRgba : ui.ImageByteFormat.png);
+        if (payload == null) return;
+        final bytes = payload.buffer.asUint8List(payload.offsetInBytes, payload.lengthInBytes);
+        if (isWindows) {
+          for (var i = 0; i < bytes.length; i += 4) {
+            final red = bytes[i]; bytes[i] = bytes[i + 2]; bytes[i + 2] = red;
+          }
+        }
+        data = bytes;
+        scale = next;
+        hotx = hotxOrigin * next;
+        hoty = hotyOrigin * next;
+      } finally { resized.dispose(); }
+    } finally { picture.dispose(); }
+  }
+
+  double _checkUpdateScale(double scale) {
+    scale = _targetScale(scale);
+    if (_doubleToInt(this.scale) != _doubleToInt(scale)) {
       if (isWindows) {
         data = img2
             .copyResize(
@@ -2982,6 +3050,8 @@ class PredefinedCursor {
 }
 
 class CursorModel with ChangeNotifier {
+  double requestedScale = 1;
+  final _decoding = <String, Object>{};
   ui.Image? _image;
   final _images = <String, Tuple3<ui.Image, double, double>>{};
   CursorData? _cache;
@@ -3321,17 +3391,16 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  bool _isInCurrentWindow(double x, double y) {
-    final w = _windowRect!.width / devicePixelRatio;
-    final h = _windowRect!.width / devicePixelRatio;
-    return x >= 0 && y >= 0 && x <= w && y <= h;
+  static bool containsWindowPoint(Rect window, double dpr, Offset point) {
+    return point.dx >= 0 && point.dy >= 0 &&
+        point.dx <= window.width / dpr && point.dy <= window.height / dpr;
   }
 
   _handleTouchMode(Offset delta, Offset localPosition) async {
     bool isMoved = false;
     if (_remoteWindowCoords.isNotEmpty &&
         _windowRect != null &&
-        !_isInCurrentWindow(localPosition.dx, localPosition.dy)) {
+        !containsWindowPoint(_windowRect!, devicePixelRatio, localPosition)) {
       final coords = InputModel.findRemoteCoords(localPosition.dx,
           localPosition.dy, _remoteWindowCoords, devicePixelRatio);
       if (coords != null) {
@@ -3402,24 +3471,30 @@ class CursorModel with ChangeNotifier {
     final hoty = double.parse(evt['hoty']);
     final width = int.parse(evt['width']);
     final height = int.parse(evt['height']);
-    List<dynamic> colors = json.decode(evt['colors']);
-    final rgba = Uint8List.fromList(colors.map((s) => s as int).toList());
+    final encoded = evt['rgba'];
+    final rgba = encoded is String ? base64Decode(encoded)
+        : Uint8List.fromList((json.decode(evt['colors']) as List).cast<int>());
+    if (width <= 0 || height <= 0 || rgba.length != width * height * 4) return;
+    final ticket = Object();
+    _decoding[id] = ticket;
     final image = await img.decodeImageFromPixels(
         rgba, width, height, ui.PixelFormat.rgba8888);
     if (image == null) {
       return;
     }
-    if (await _updateCache(rgba, image, id, hotx, hoty, width, height)) {
-      _images[id]?.item1.dispose();
-      _images[id] = Tuple3(image, hotx, hoty);
-    }
+    final cache = await _updateCache(rgba, image, id, hotx, hoty, width, height);
+    if (cache == null || _decoding[id] != ticket) { image.dispose(); return; }
+    _decoding.remove(id);
+    _cacheMap[id] = cache;
+    _images[id]?.item1.dispose();
+    _images[id] = Tuple3(image, hotx, hoty);
 
     // Update last cursor data.
     // Do not use the previous `image` and `id`, because `_id` may be changed.
     _updateCurData();
   }
 
-  Future<bool> _updateCache(
+  Future<CursorData?> _updateCache(
     Uint8List rgba,
     ui.Image image,
     String id,
@@ -3437,7 +3512,7 @@ class CursorModel with ChangeNotifier {
       ByteData? imgBytes =
           await image.toByteData(format: ui.ImageByteFormat.png);
       if (imgBytes == null) {
-        return false;
+        return null;
       }
       data = imgBytes.buffer.asUint8List();
     }
@@ -3452,8 +3527,8 @@ class CursorModel with ChangeNotifier {
       width: w,
       height: h,
     );
-    _cacheMap[id] = cache;
-    return true;
+    await cache.prepareScale(requestedScale, image);
+    return cache;
   }
 
   bool _updateCurData() {
@@ -3523,7 +3598,7 @@ class CursorModel with ChangeNotifier {
 
   clear() {
     _x = -10000;
-    _x = -10000;
+    _y = -10000;
     _image = null;
     _firstUpdateMouseTime = null;
     gotMouseControl = true;
@@ -3532,10 +3607,12 @@ class CursorModel with ChangeNotifier {
     _clearCache();
     _cache = null;
     _cacheMap.clear();
+    _decoding.clear();
   }
 
   _clearCache() {
     final keys = {...cachedKeys};
+    _cacheKeys.clear();
     for (var k in keys) {
       debugPrint("deleting cursor with key $k");
       deleteCustomCursor(k);
@@ -3557,6 +3634,7 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  String? receiveLoss;
   String? speed;
   String? fps;
   Map<String, int> capacityFps = {};
@@ -3582,6 +3660,9 @@ class QualityMonitorModel with ChangeNotifier {
   void resetConnectionMetrics() {
     _firstDelayProbe = true;
     _data.delay = null;
+    _data.receiveLoss = null;
+    _data.codecFormat = null;
+    _data.chroma = null;
     clearCapacity();
   }
 
@@ -3661,6 +3742,9 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      if (evt['receive_loss'] is String && evt['receive_loss'].isNotEmpty) {
+        _data.receiveLoss = evt['receive_loss'];
+      }
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
@@ -3788,10 +3872,12 @@ class FFI {
   late final FfiModel ffiModel; // session
   late final CursorModel cursorModel; // session
   late final CanvasModel canvasModel; // session
-  late final ServerModel serverModel; // global
+  late final ServerModel _serverModel;
+  ServerModel get serverModel => _isGlobal ? _serverModel : gFFI.serverModel;
   late final ChatModel chatModel; // session
   late final FileModel fileModel; // session
-  late final AbModel abModel; // global
+  late final AbModel _abModel;
+  AbModel get abModel => _isGlobal ? _abModel : gFFI.abModel;
   late final GroupModel groupModel; // global
   late final UserModel userModel; // global
   late final PeerTabModel peerTabModel; // global
@@ -3811,18 +3897,21 @@ class FFI {
   // Getter for terminal models
   Map<int, TerminalModel> get terminalModels => _terminalModels;
 
-  FFI(SessionID? sId) {
+  final bool _isGlobal;
+  Future<void>? _localTeardown;
+
+  FFI(SessionID? sId, {bool isGlobal = false}) : _isGlobal = isGlobal {
     sessionId = sId ?? (isDesktop ? Uuid().v4obj() : _constSessionId);
     imageModel = ImageModel(WeakReference(this));
     ffiModel = FfiModel(WeakReference(this));
     cursorModel = CursorModel(WeakReference(this));
     canvasModel = CanvasModel(WeakReference(this));
-    serverModel = ServerModel(WeakReference(this));
+    if (_isGlobal) _serverModel = ServerModel(WeakReference(this));
     chatModel = ChatModel(WeakReference(this));
     fileModel = FileModel(WeakReference(this));
     userModel = UserModel(WeakReference(this));
     peerTabModel = PeerTabModel(WeakReference(this));
-    abModel = AbModel(WeakReference(this));
+    if (_isGlobal) _abModel = AbModel(WeakReference(this));
     groupModel = GroupModel(WeakReference(this));
     qualityMonitorModel = QualityMonitorModel(WeakReference(this));
     recordingModel = RecordingModel(WeakReference(this));
@@ -4121,7 +4210,19 @@ class FFI {
 
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
+    if (_isGlobal) {
+      await _clearSessionModels();
+    } else {
+      await (_localTeardown ??= _clearSessionModels());
+    }
+    if (closeSession) {
+      await bind.sessionClose(sessionId: sessionId);
+    }
+  }
+
+  Future<void> _clearSessionModels() async {
     closed = true;
+    inputModel.waitLastFlingDone();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
@@ -4151,8 +4252,10 @@ class FFI {
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();
     inputModel.disposeSideButtonTracking();
-    if (closeSession) {
-      await bind.sessionClose(sessionId: sessionId);
+    if (!_isGlobal) {
+      chatModel.dispose();
+      canvasModel.dispose();
+      qualityMonitorModel.dispose();
     }
     debugPrint('model $id closed');
     id = '';

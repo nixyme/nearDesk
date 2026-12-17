@@ -18,15 +18,8 @@ class SplitButtonAction<T> {
   });
 }
 
-/// QQ-style split button: the main action on the left and a small arrow on the
-/// right that opens a menu of related actions.
-///
-/// Both halves are painted as one control — rounded outside corners, a square
-/// seam and a hairline divider — so they read as a single button while keeping
-/// two independent click targets. The arrow stays narrow because it only
-/// reveals alternatives; the main action remains the large, obvious target.
-/// Set [label] to null for an icon-only control such as the composer toolbar,
-/// where the arrow sits directly next to the icon like QQ's folder button.
+/// Split action button: main action on the left and a compact dropdown arrow
+/// on the right that reveals closely related operations.
 class SplitButton<T> extends StatelessWidget {
   final IconData? icon;
   final String? label;
@@ -61,35 +54,44 @@ class SplitButton<T> extends StatelessWidget {
     final enabled = onPressed != null;
     final menuOn = menuEnabled ?? enabled;
     final (background, foreground, border) = switch ((variant, enabled)) {
-      (SplitButtonVariant.filled, true) => (p.accent, p.onAccent, null),
-      (SplitButtonVariant.filled, false) => (p.inset, p.muted, null),
-      (SplitButtonVariant.outlined, true) =>
-        (Colors.transparent, p.accent, p.outline),
+      (SplitButtonVariant.filled, true) => (p.ctaBg, p.ctaFg, null),
+      (SplitButtonVariant.filled, false) => (p.inset, p.muted, p.border),
+      (SplitButtonVariant.outlined, true) => (p.surface, p.text, p.outline),
       (SplitButtonVariant.outlined, false) =>
         (Colors.transparent, p.muted, p.border),
       (SplitButtonVariant.plain, true) =>
         (Colors.transparent, p.text, null),
       (SplitButtonVariant.plain, false) =>
-        (Colors.transparent, p.border, null),
+        (Colors.transparent, p.muted.withOpacity(.45), null),
     };
-    final height = label == null ? 36.0 : 40.0;
+    final isPlainIcon = variant == SplitButtonVariant.plain && label == null;
+    final height = label == null ? 32.0 : 34.0;
+    final arrowForeground =
+        variant == SplitButtonVariant.filled && !enabled && menuOn
+            ? p.text.withOpacity(.75)
+            : foreground;
     final mainBody = InkWell(
       onTap: onPressed,
       hoverColor: variant == SplitButtonVariant.filled && enabled
-          ? foreground.withOpacity(.08)
-          : null,
+          ? foreground.withOpacity(.10)
+          : p.hover,
       child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: label == null ? 10 : 14),
+        padding: isPlainIcon
+            ? EdgeInsets.only(left: 7, right: actions.isNotEmpty ? 3 : 7)
+            : EdgeInsets.symmetric(horizontal: label == null ? 10 : 13),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           if (icon != null)
-            Icon(icon, size: label == null ? 19 : 17, color: foreground),
-          if (icon != null && label != null) const SizedBox(width: 7),
+            Icon(icon, size: label == null ? 17.5 : 16, color: foreground),
+          if (icon != null && label != null) const SizedBox(width: 6),
           if (label != null)
-            Text(label!,
-                style: Theme.of(context)
-                    .textTheme
-                    .labelLarge
-                    ?.copyWith(color: foreground)),
+            Text(
+              label!,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: foreground,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
         ]),
       ),
     );
@@ -102,12 +104,14 @@ class SplitButton<T> extends StatelessWidget {
             tooltip: menuTooltip,
             enabled: menuOn,
             onSelected: onSelected,
+            offset: const Offset(0, 36),
             itemBuilder: (context) => [
               for (final action in actions)
                 PopupMenuItem<T>(
                   value: action.value,
+                  height: 36,
                   child: Row(children: [
-                    Icon(action.icon, size: 17, color: p.muted),
+                    Icon(action.icon, size: 16, color: p.muted),
                     const SizedBox(width: 10),
                     Text(action.label,
                         style: TextStyle(color: p.text, fontSize: 13)),
@@ -115,9 +119,13 @@ class SplitButton<T> extends StatelessWidget {
                 ),
             ],
             child: SizedBox(
-              width: 32,
+              width: isPlainIcon ? 18 : 26,
               height: height,
-              child: Icon(Icons.expand_more, size: 17, color: foreground),
+              child: Icon(
+                Icons.expand_more,
+                size: isPlainIcon ? 14.5 : 16,
+                color: isPlainIcon ? p.muted : arrowForeground,
+              ),
             ),
           );
     return Material(
@@ -135,9 +143,9 @@ class SplitButton<T> extends StatelessWidget {
             if (variant != SplitButtonVariant.plain)
               Container(
                 width: 1,
-                height: 18,
+                height: 16,
                 color: variant == SplitButtonVariant.filled && enabled
-                    ? foreground.withOpacity(.28)
+                    ? foreground.withOpacity(.20)
                     : border ?? p.border,
               ),
             menu,

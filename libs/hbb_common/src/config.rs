@@ -457,6 +457,9 @@ pub fn get_online_state() -> i64 {
     *ONLINE.lock().unwrap().values().max().unwrap_or(&0)
 }
 
+#[cfg(feature = "test-config-dir")]
+static TEST_CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn patch(path: PathBuf) -> PathBuf {
     if let Some(_tmp) = path.to_str() {
@@ -778,7 +781,25 @@ impl Config {
         }
     }
 
+    #[cfg(feature = "test-config-dir")]
+    pub fn set_test_config_dir(root: PathBuf) {
+        assert!(root.is_absolute());
+        TEST_CONFIG_DIR.set(root).expect("one profile per test process");
+    }
+
     pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
+        #[cfg(feature = "test-config-dir")]
+        {
+            if let Some(root) = TEST_CONFIG_DIR.get() {
+                return root.join(p);
+            }
+            // The Windows Flutter runner loads a separate DLL. Only a test build
+            // can share its subprocess fixture through this environment variable.
+            if let Some(root) = std::env::var_os("NEARDESK_TEST_CONFIG_DIR").map(PathBuf::from) {
+                assert!(root.is_absolute(), "test profile must be absolute");
+                return TEST_CONFIG_DIR.get_or_init(|| root).join(p);
+            }
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let mut path: PathBuf = APP_DIR.read().unwrap().clone().into();
@@ -2850,7 +2871,7 @@ pub fn is_disable_installation() -> bool {
 // flutter: flutter/lib/common.dart -> option2bool()
 // sciter: Does not have the function, but it should be kept the same.
 pub fn option2bool(option: &str, value: &str) -> bool {
-    if option == "allow-d3d-render" {
+    if matches!(option, "allow-d3d-render" | "allow-kcp-congestion-control" | "allow-webrtc-congestion-control") {
         value.is_empty() || value == "Y"
     } else if option.starts_with("enable-") {
         value != "N"

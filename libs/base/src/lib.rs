@@ -4,6 +4,7 @@ pub mod dial_record;
 pub mod fs;
 pub mod keyboard;
 pub mod nearlink_policy;
+pub mod privacy;
 pub mod platform;
 pub mod protos;
 

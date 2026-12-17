@@ -36,6 +36,8 @@ Future<void> showContactMenu(
         const PopupMenuItem(value: ContactListAction.conversation, child: Text('打开会话')),
         const PopupMenuItem(value: ContactListAction.devices,
             child: Row(children: [Icon(Icons.usb_outlined, size: 18), SizedBox(width: 12), Text('设备与日志')])),
+        if (host.platform.isEmpty || host.platform.toLowerCase() == 'windows')
+          const PopupMenuItem(value: ContactListAction.ssh, child: Text('SSH 终端')),
         if (host.requiresVerification)
           const PopupMenuItem(
               value: ContactListAction.verify,
@@ -81,9 +83,10 @@ Future<void> showContactMenu(
         ],
         if (host.canExchange) ...[
           const PopupMenuDivider(),
-          const PopupMenuItem(
+          PopupMenuItem(
               value: ContactListAction.remove,
-              child: Text('删除联系人', style: TextStyle(color: Colors.red))),
+              child: Text('删除联系人',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error))),
         ]
       ]);
   if (selected is ContactListAction) onAction(selected);

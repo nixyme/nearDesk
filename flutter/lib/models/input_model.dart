@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'dart:ui' as ui;
@@ -206,63 +205,32 @@ class ToReleaseRawKeys {
     lastSuperKeyEvent = null;
   }
 
-  updateKeyDown(LogicalKeyboardKey logicKey, RawKeyDownEvent e) {
-    if (e.isAltPressed) {
-      if (logicKey == LogicalKeyboardKey.altLeft) {
-        lastLAltKeyEvent = e;
-      } else if (logicKey == LogicalKeyboardKey.altRight) {
-        lastRAltKeyEvent = e;
-      }
-    } else if (e.isControlPressed) {
-      if (logicKey == LogicalKeyboardKey.controlLeft) {
-        lastLCtrlKeyEvent = e;
-      } else if (logicKey == LogicalKeyboardKey.controlRight) {
-        lastRCtrlKeyEvent = e;
-      }
-    } else if (e.isShiftPressed) {
-      if (logicKey == LogicalKeyboardKey.shiftLeft) {
-        lastLShiftKeyEvent = e;
-      } else if (logicKey == LogicalKeyboardKey.shiftRight) {
-        lastRShiftKeyEvent = e;
-      }
-    } else if (e.isMetaPressed) {
-      if (logicKey == LogicalKeyboardKey.metaLeft) {
-        lastLCommandKeyEvent = e;
-      } else if (logicKey == LogicalKeyboardKey.metaRight) {
-        lastRCommandKeyEvent = e;
-      } else if (logicKey == LogicalKeyboardKey.superKey) {
-        lastSuperKeyEvent = e;
-      }
-    }
-  }
+  void updateKeyDown(LogicalKeyboardKey key, RawKeyDownEvent event) =>
+      _track(key, event);
 
-  updateKeyUp(LogicalKeyboardKey logicKey, RawKeyUpEvent e) {
-    if (e.isAltPressed) {
-      if (logicKey == LogicalKeyboardKey.altLeft) {
-        lastLAltKeyEvent = null;
-      } else if (logicKey == LogicalKeyboardKey.altRight) {
-        lastRAltKeyEvent = null;
-      }
-    } else if (e.isControlPressed) {
-      if (logicKey == LogicalKeyboardKey.controlLeft) {
-        lastLCtrlKeyEvent = null;
-      } else if (logicKey == LogicalKeyboardKey.controlRight) {
-        lastRCtrlKeyEvent = null;
-      }
-    } else if (e.isShiftPressed) {
-      if (logicKey == LogicalKeyboardKey.shiftLeft) {
-        lastLShiftKeyEvent = null;
-      } else if (logicKey == LogicalKeyboardKey.shiftRight) {
-        lastRShiftKeyEvent = null;
-      }
-    } else if (e.isMetaPressed) {
-      if (logicKey == LogicalKeyboardKey.metaLeft) {
-        lastLCommandKeyEvent = null;
-      } else if (logicKey == LogicalKeyboardKey.metaRight) {
-        lastRCommandKeyEvent = null;
-      } else if (logicKey == LogicalKeyboardKey.superKey) {
-        lastSuperKeyEvent = null;
-      }
+  void updateKeyUp(LogicalKeyboardKey key, RawKeyUpEvent event) =>
+      _track(key, null);
+
+  void _track(LogicalKeyboardKey key, RawKeyEvent? event) {
+    switch (key) {
+      case LogicalKeyboardKey.altLeft:
+        lastLAltKeyEvent = event;
+      case LogicalKeyboardKey.altRight:
+        lastRAltKeyEvent = event;
+      case LogicalKeyboardKey.controlLeft:
+        lastLCtrlKeyEvent = event;
+      case LogicalKeyboardKey.controlRight:
+        lastRCtrlKeyEvent = event;
+      case LogicalKeyboardKey.shiftLeft:
+        lastLShiftKeyEvent = event;
+      case LogicalKeyboardKey.shiftRight:
+        lastRShiftKeyEvent = event;
+      case LogicalKeyboardKey.metaLeft:
+        lastLCommandKeyEvent = event;
+      case LogicalKeyboardKey.metaRight:
+        lastRCommandKeyEvent = event;
+      case LogicalKeyboardKey.superKey:
+        lastSuperKeyEvent = event;
     }
   }
 
@@ -420,7 +388,6 @@ class InputModel {
   // trackpad
   var _trackpadLastDelta = Offset.zero;
   var _stopFling = true;
-  var _fling = false;
   Timer? _flingTimer;
   final _flingBaseDelay = 30;
   final _trackpadAdjustPeerLinux = 0.06;
@@ -450,6 +417,7 @@ class InputModel {
   int _lastButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  Offset _wheelRemainder = Offset.zero;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -503,7 +471,7 @@ class InputModel {
       isViewCamera: () => isViewCamera,
       peerVersion: () => peerVersion,
       peerPlatform: () => peerPlatform,
-      modify: (msg) => modify(msg),
+      sendMouseEvent: _sendMouseEvent,
       getPointerInsideImage: () => _pointerInsideImage,
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
@@ -633,7 +601,7 @@ class InputModel {
       if (!alt) {
         alt = true;
       }
-      toReleaseKeys.lastLAltKeyEvent = upEvent(e);
+      toReleaseKeys.lastRAltKeyEvent = upEvent(e);
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       if (!ctrl) {
         ctrl = true;
@@ -674,32 +642,36 @@ class InputModel {
 
   void handleKeyUpEventModifiers(KeyEvent e) {
     if (e.logicalKey == LogicalKeyboardKey.altLeft) {
-      alt = false;
       toReleaseKeys.lastLAltKeyEvent = null;
+      alt = toReleaseKeys.lastRAltKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.altRight) {
-      alt = false;
       toReleaseKeys.lastRAltKeyEvent = null;
+      alt = toReleaseKeys.lastLAltKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
-      ctrl = false;
       toReleaseKeys.lastLCtrlKeyEvent = null;
+      ctrl = toReleaseKeys.lastRCtrlKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.controlRight) {
-      ctrl = false;
       toReleaseKeys.lastRCtrlKeyEvent = null;
+      ctrl = toReleaseKeys.lastLCtrlKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.shiftLeft) {
-      shift = false;
       toReleaseKeys.lastLShiftKeyEvent = null;
+      shift = toReleaseKeys.lastRShiftKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.shiftRight) {
-      shift = false;
       toReleaseKeys.lastRShiftKeyEvent = null;
-    } else if (e.logicalKey == LogicalKeyboardKey.metaLeft) {
-      command = false;
-      toReleaseKeys.lastLCommandKeyEvent = null;
-    } else if (e.logicalKey == LogicalKeyboardKey.metaRight) {
-      command = false;
-      toReleaseKeys.lastRCommandKeyEvent = null;
-    } else if (e.logicalKey == LogicalKeyboardKey.superKey) {
-      command = false;
-      toReleaseKeys.lastSuperKeyEvent = null;
+      shift = toReleaseKeys.lastLShiftKeyEvent != null;
+    } else if (e.logicalKey == LogicalKeyboardKey.metaLeft ||
+        e.logicalKey == LogicalKeyboardKey.metaRight ||
+        e.logicalKey == LogicalKeyboardKey.superKey) {
+      if (e.logicalKey == LogicalKeyboardKey.metaLeft) {
+        toReleaseKeys.lastLCommandKeyEvent = null;
+      } else if (e.logicalKey == LogicalKeyboardKey.metaRight) {
+        toReleaseKeys.lastRCommandKeyEvent = null;
+      } else {
+        toReleaseKeys.lastSuperKeyEvent = null;
+      }
+      command = toReleaseKeys.lastLCommandKeyEvent != null ||
+          toReleaseKeys.lastRCommandKeyEvent != null ||
+          toReleaseKeys.lastSuperKeyEvent != null;
     }
   }
 
@@ -771,22 +743,22 @@ class InputModel {
       toReleaseRawKeys.updateKeyDown(key, e);
     }
     if (e is RawKeyUpEvent) {
+      toReleaseRawKeys.updateKeyUp(key, e);
       if (key == LogicalKeyboardKey.altLeft ||
           key == LogicalKeyboardKey.altRight) {
-        alt = false;
+        alt = toReleaseRawKeys.lastLAltKeyEvent != null || toReleaseRawKeys.lastRAltKeyEvent != null;
       } else if (key == LogicalKeyboardKey.controlLeft ||
           key == LogicalKeyboardKey.controlRight) {
-        ctrl = false;
+        ctrl = toReleaseRawKeys.lastLCtrlKeyEvent != null || toReleaseRawKeys.lastRCtrlKeyEvent != null;
       } else if (key == LogicalKeyboardKey.shiftRight ||
           key == LogicalKeyboardKey.shiftLeft) {
-        shift = false;
+        shift = toReleaseRawKeys.lastLShiftKeyEvent != null || toReleaseRawKeys.lastRShiftKeyEvent != null;
       } else if (key == LogicalKeyboardKey.metaLeft ||
           key == LogicalKeyboardKey.metaRight ||
           key == LogicalKeyboardKey.superKey) {
-        command = false;
+        command = toReleaseRawKeys.lastLCommandKeyEvent != null ||
+            toReleaseRawKeys.lastRCommandKeyEvent != null || toReleaseRawKeys.lastSuperKeyEvent != null;
       }
-
-      toReleaseRawKeys.updateKeyUp(key, e);
     }
 
     // On some mobile soft-keyboard paths, Flutter may leave cached Shift state
@@ -821,6 +793,13 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if ((isWindows || isLinux) &&
+        (e.physicalKey == PhysicalKeyboardKey.metaLeft ||
+            e.physicalKey == PhysicalKeyboardKey.metaRight) &&
+        (!isInputSourceFlutter || !_pointerInsideImage || !keyboardPerm ||
+            isViewOnly || isViewCamera)) {
+      return KeyEventResult.ignored;
+    }
     if (isViewOnly) return KeyEventResult.handled;
     if (isViewCamera) return KeyEventResult.handled;
     if (!isInputSourceFlutter) {
@@ -830,14 +809,6 @@ class InputModel {
         return KeyEventResult.ignored;
       }
     }
-    if (isWindows || isLinux) {
-      // Ignore meta keys. Because flutter window will loose focus if meta key is pressed.
-      if (e.physicalKey == PhysicalKeyboardKey.metaLeft ||
-          e.physicalKey == PhysicalKeyboardKey.metaRight) {
-        return KeyEventResult.handled;
-      }
-    }
-
     if (_relativeMouse.handleKeyEvent(
       e,
       ctrlPressed: ctrl,
@@ -1099,10 +1070,13 @@ class InputModel {
   /// Send scroll event with scroll distance [y].
   Future<void> scroll(int y) async {
     if (isViewCamera) return;
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json
-            .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
+    if (isWeb) {
+      await bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg: json.encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
+      return;
+    }
+    await _sendMouseEvent(kPeerMouseWheel, 0, y);
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
@@ -1123,9 +1097,7 @@ class InputModel {
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
   Future<void> _sendMouseUnchecked(String type, MouseButtons button) async {
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'type': type, 'buttons': button.value})));
+    await _sendMouseEvent(peerMouseMask(type, button.value), 0, 0);
   }
 
   /// Send mouse press event.
@@ -1141,6 +1113,7 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _wheelRemainder = Offset.zero;
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -1154,7 +1127,7 @@ class InputModel {
       resetModifiers();
     }
     _relativeMouse.onEnterOrLeaveImage(enter);
-    _flingTimer?.cancel();
+    waitLastFlingDone();
     if (!isInputSourceFlutter) {
       bind.sessionEnterOrLeave(sessionId: sessionId, enter: enter);
     }
@@ -1169,9 +1142,7 @@ class InputModel {
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
+    await _sendMouseEvent(0, x2, y2);
   }
 
   /// Send relative mouse movement for mobile clients (virtual joystick).
@@ -1192,13 +1163,7 @@ class InputModel {
     _mobileDeltaRemainderX -= x;
     _mobileDeltaRemainderY -= y;
     if (x == 0 && y == 0) return;
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({
-          'type': 'move_relative',
-          'x': '$x',
-          'y': '$y',
-        })));
+    await _sendMouseEvent(kPeerMouseMoveRelative, x, y);
   }
 
   /// Update the pointer lock center position based on current window frame.
@@ -1372,9 +1337,7 @@ class InputModel {
             Offset(x.toDouble(), y.toDouble()));
       } else {
         if (isViewCamera) return;
-        bind.sessionSendMouse(
-            sessionId: sessionId,
-            msg: '{"type": "trackpad", "x": "$x", "y": "$y"}');
+        _sendMouseEvent(kPeerMouseTrackpad, x, y, withModifiers: false);
       }
     }
   }
@@ -1400,13 +1363,11 @@ class InputModel {
   void _scheduleFling(double x, double y, int delay) {
     if (isViewCamera) return;
     if ((x == 0 && y == 0) || _stopFling) {
-      _fling = false;
       return;
     }
 
     _flingTimer = Timer(Duration(milliseconds: delay), () {
       if (_stopFling) {
-        _fling = false;
         return;
       }
 
@@ -1425,28 +1386,18 @@ class InputModel {
       var delay = _flingBaseDelay;
 
       if (dx == 0 && dy == 0) {
-        _fling = false;
         return;
       }
 
-      bind.sessionSendMouse(
-          sessionId: sessionId,
-          msg: '{"type": "trackpad", "x": "$dx", "y": "$dy"}');
+      _sendMouseEvent(kPeerMouseTrackpad, dx, dy, withModifiers: false);
       _scheduleFling(x, y, delay);
     });
   }
 
   void waitLastFlingDone() {
-    if (_fling) {
-      _stopFling = true;
-    }
-    for (var i = 0; i < 5; i++) {
-      if (!_fling) {
-        break;
-      }
-      sleep(Duration(milliseconds: 10));
-    }
+    _stopFling = true;
     _flingTimer?.cancel();
+    _flingTimer = null;
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
@@ -1471,7 +1422,6 @@ class InputModel {
     }
     if (_trackpadLastDelta.dx.abs() > minFlingValue ||
         _trackpadLastDelta.dy.abs() > minFlingValue) {
-      _fling = true;
       _scheduleFling(
           _trackpadLastDelta.dx, _trackpadLastDelta.dy, _flingBaseDelay);
     }
@@ -1680,26 +1630,18 @@ class InputModel {
           }
         }
       }
-      var dx = rawDx.toInt();
-      var dy = rawDy.toInt();
-      if (rawDx.abs() > rawDy.abs()) {
-        dy = 0;
-      } else {
-        dx = 0;
-      }
-      if (dx > 0) {
-        dx = -accel;
-      } else if (dx < 0) {
-        dx = accel;
-      }
-      if (dy > 0) {
-        dy = -accel;
-      } else if (dy < 0) {
-        dy = accel;
-      }
-      bind.sessionSendMouse(
-          sessionId: sessionId,
-          msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
+      final horizontal = rawDx.abs() > rawDy.abs();
+      final delta = horizontal ? rawDx : rawDy;
+      final total = delta + (horizontal ? _wheelRemainder.dx : _wheelRemainder.dy);
+      final steps = isSmooth ? total.truncate() : delta.sign.toInt();
+      final rest = isSmooth ? total - steps : 0.0;
+      _wheelRemainder = horizontal
+          ? Offset(rest, _wheelRemainder.dy)
+          : Offset(_wheelRemainder.dx, rest);
+      if (steps == 0) return;
+      final dx = horizontal ? -steps * accel : 0;
+      final dy = horizontal ? 0 : -steps * accel;
+      _sendMouseEvent(kPeerMouseWheel, dx, dy, withModifiers: false);
     }
   }
 
@@ -1888,6 +1830,12 @@ class InputModel {
     return evt;
   }
 
+  Future<void> _sendMouseEvent(int mask, int x, int y, {bool withModifiers = true}) =>
+      bind.sessionSendMouseEvent(
+          sessionId: sessionId, mask: mask, x: x, y: y,
+          alt: withModifiers && alt, ctrl: withModifiers && ctrl,
+          shift: withModifiers && shift, command: withModifiers && command);
+
   Map<String, dynamic>? handleMouse(
     Map<String, dynamic> evt,
     Offset offset, {
@@ -1898,8 +1846,8 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
-      bind.sessionSendMouse(
-          sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
+      _sendMouseEvent(peerMouseMask(evtToPeer['type'], evtToPeer['buttons']),
+          int.parse(evtToPeer['x']), int.parse(evtToPeer['y']));
     }
     return evtToPeer;
   }

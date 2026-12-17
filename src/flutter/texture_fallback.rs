@@ -200,8 +200,9 @@ mod tests {
         renderer.register_gpu_output(0, 1);
         assert!(!renderer.on_texture(0, std::ptr::null_mut()));
         assert_eq!(
-            renderer.map_display_sessions.read().unwrap()[&0].notify_render_type,
-            None
+            renderer.map_display_sessions.read().unwrap()[&0].notify_render_type
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
         );
     }
 }

@@ -3,9 +3,13 @@
 
 use std::io::{self, Write};
 
-pub(super) const MAX_FILES: usize = 100_000;
+// Entry and path budgets apply to each decoded index. Compressed frames and
+// persisted snapshots still fit the original 64 MiB envelope.
+pub(super) const LEGACY_FILES: usize = 100_000;
+pub(super) const LEGACY_PATH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FILES: usize = 500_000;
 pub(super) const MAX_BLOCKS: usize = 1_048_576;
-pub(super) const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_PATH_LEN: usize = 4096;
 pub(super) const MAX_DEPTH: usize = 64;
@@ -73,10 +77,11 @@ pub(super) struct SnapshotWriter<W> {
 
 impl<W> SnapshotWriter<W> {
     pub(super) fn new(inner: W) -> Self {
-        Self {
-            inner,
-            remaining: MAX_SNAPSHOT_BYTES,
-        }
+        Self::bounded(inner, MAX_SNAPSHOT_BYTES)
+    }
+
+    pub(super) fn bounded(inner: W, remaining: u64) -> Self {
+        Self { inner, remaining }
     }
 }
 
@@ -115,14 +120,14 @@ mod tests {
             .admit("c", 0)
             .unwrap_err()
             .to_string()
-            .contains("100000 个条目"));
+            .contains("500000 个条目"));
         budget.files = 0;
         budget.path_bytes = MAX_PATH_BYTES;
         assert!(budget
             .admit("d", 0)
             .unwrap_err()
             .to_string()
-            .contains("8388608 字节"));
+            .contains("67108864 字节"));
     }
 
     #[test]

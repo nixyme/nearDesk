@@ -124,7 +124,7 @@ public:
   }
 
   int encode(ID3D11Texture2D *tex, EncodeCallback callback, void *obj,
-             int64_t ms) {
+             int64_t ms, bool force_idr = false) {
     mfxStatus sts = MFX_ERR_NONE;
 
     int nEncSurfIdx =
@@ -177,7 +177,7 @@ public:
 #else
     encSurf->Data.MemId = tex;
 #endif
-    return encodeOneFrame(encSurf, callback, obj, ms);
+    return encodeOneFrame(encSurf, callback, obj, ms, force_idr);
   }
 
   void destroy() {
@@ -452,7 +452,7 @@ private:
 #endif
 
   int encodeOneFrame(mfxFrameSurface1 *in, EncodeCallback callback, void *obj,
-                     int64_t ms) {
+                     int64_t ms, bool force_idr) {
     mfxStatus sts = MFX_ERR_NONE;
     mfxSyncPoint syncp;
     bool encoded = false;
@@ -469,7 +469,17 @@ private:
       mfxBS_.DecodeTimeStamp = mfxBS_.TimeStamp;
       mfxEncodeCtrl intra = {};
       intra.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
-      sts = mfxENC_->EncodeFrameAsync(gop_ == 1 && in ? &intra : nullptr, in, &mfxBS_, &syncp);
+      mfxExtInsertHeaders headers = {};
+      mfxExtBuffer *extension = &headers.Header;
+      if (force_idr) {
+        headers.Header.BufferId = MFX_EXTBUFF_INSERT_HEADERS;
+        headers.Header.BufferSz = sizeof(headers);
+        headers.SPS = MFX_CODINGOPTION_ON;
+        headers.PPS = MFX_CODINGOPTION_ON;
+        intra.ExtParam = &extension;
+        intra.NumExtParam = 1;
+      }
+      sts = mfxENC_->EncodeFrameAsync((force_idr || gop_ == 1) && in ? &intra : nullptr, in, &mfxBS_, &syncp);
       if (MFX_ERR_NONE == sts) {
         if (!syncp) {
           LOG_ERROR(std::string("should not happen, error is none while syncp is null"));
@@ -646,6 +656,14 @@ int mfx_encode(void *encoder, ID3D11Texture2D *tex, EncodeCallback callback,
     LOG_ERROR(std::string("Unknown exception"));
   }
   return -1;
+}
+
+int mfx_encode_idr(void *encoder, ID3D11Texture2D *tex, EncodeCallback callback, void *obj, int64_t ms) {
+  try {
+    return static_cast<VplEncoder *>(encoder)->encode(tex, callback, obj, ms, true);
+  } catch (...) {
+    return -1;
+  }
 }
 
 int mfx_test_encode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum, int32_t *outDescNum,

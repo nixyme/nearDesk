@@ -72,7 +72,7 @@ fn candidate_port(base: u16, index: usize) -> Option<u16> {
 #[derive(Debug)]
 pub(crate) enum Transport {
     Kcp(Option<BytesMut>),
-    Nearlink,
+    Nearlink(SocketAddr),
 }
 
 /// The controller searches first while the listener keeps its destination fixed, so both NAT
@@ -90,9 +90,15 @@ pub(crate) async fn punch(
     // IPv6 already has a signaled socket at both ends. Allow the normal connected
     // UDP handshake budget and send only to that endpoint.
     let budget = if advertised.is_ipv6() { Duration::from_secs(3) } else { BUDGET };
-    punch_with_budget(socket, advertised, listen, mode, budget).await
+    let defaults = base::nearlink_policy::StrategyParams {
+        punch_interval_ms: 100, probe_interval_ms: TICK.as_millis() as u64, ..Default::default()
+    };
+    let policy = super::network_policy(defaults).await;
+    search(socket, advertised, listen, mode, budget, if listen { LISTEN_RADIUS } else { RADIUS },
+        policy.punch_interval(), Duration::from_millis(policy.probe_interval_ms)).await
 }
 
+#[cfg(test)]
 async fn punch_with_budget(
     socket: Arc<UdpSocket>,
     advertised: SocketAddr,
@@ -100,13 +106,63 @@ async fn punch_with_budget(
     mode: Mode,
     budget: Duration,
 ) -> ResultType<Transport> {
+    search(socket, advertised, listen, mode, budget, if listen { LISTEN_RADIUS } else { RADIUS },
+        Duration::from_millis(100), TICK).await
+}
+
+/// Additional local mappings for a pair of symmetric NATs. Each extra socket contacts only
+/// the signalled endpoint; the existing socket retains its normal bounded port search.
+pub(crate) async fn punch_symmetric(
+    socket: Arc<UdpSocket>, peer: SocketAddr, mode: Mode,
+) -> ResultType<(Arc<UdpSocket>, Transport)> {
+    use hbb_common::futures::{future::select_ok, FutureExt};
+    use std::{collections::HashMap, net::IpAddr, sync::{Mutex, OnceLock}};
+    // Stop adding mappings after repeated unsuccessful races on this peer's network.
+    // The primary dial still runs and recovery on it clears the cooldown immediately.
+    const QUIET: Duration = Duration::from_secs(60);
+    static FAILURES: OnceLock<Mutex<HashMap<IpAddr, (u32, Instant)>>> = OnceLock::new();
+    let failures = FAILURES.get_or_init(Default::default);
+    let limit = super::network_policy(Default::default()).await.failures_before_disable;
+    let extra_allowed = {
+        let mut history = failures.lock().unwrap();
+        history.retain(|_, (_, last)| last.elapsed() < QUIET);
+        history.get(&peer.ip()).is_none_or(|(count, _)| *count < limit)
+    };
+    let mut attempts = Vec::new();
+    attempts.push(async move {
+        let transport = punch(socket.clone(), peer, false, mode).await?;
+        Ok::<_, hbb_common::anyhow::Error>((socket, transport))
+    }.boxed());
+    for _ in 0..if extra_allowed { 3 } else { 0 } {
+        attempts.push(async move {
+            let extra = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+            let selected = search(extra.clone(), peer, false, mode, Duration::from_millis(900), 0,
+                Duration::from_millis(200), Duration::from_millis(200)).await?;
+            Ok((extra, selected))
+        }.boxed());
+    }
+    let result = select_ok(attempts).await.map(|(winner, _)| winner);
+    let mut history = failures.lock().unwrap();
+    if result.is_ok() {
+        history.remove(&peer.ip());
+    } else if extra_allowed && (history.len() < 128 || history.contains_key(&peer.ip())) {
+        let entry = history.entry(peer.ip()).or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+    }
+    result
+}
+
+async fn search(
+    socket: Arc<UdpSocket>, advertised: SocketAddr, listen: bool, mode: Mode,
+    budget: Duration, radius: usize, punch_interval: Duration, tick_interval: Duration,
+) -> ResultType<Transport> {
     let tid = rand::random::<u64>();
     let probe = punch_packet(&PUNCH_PROBE, tid);
     let start = Instant::now();
     let deadline = start + budget;
     // A listener's sweep starts after the dial window and only covers the small offsets a
     // late retry can still need; the controller sweeps wider because it opens the path.
-    let radius = if listen { LISTEN_RADIUS } else { RADIUS };
     let search_start = start
         + SEARCH_DELAY
         + if listen {
@@ -122,7 +178,7 @@ async fn punch_with_budget(
     };
     let mut retried = false;
     // Keep a fixed cadence: adding TICK to each wake-up accumulates Windows timer rounding.
-    let mut tick = tokio::time::interval_at(start, TICK);
+    let mut tick = tokio::time::interval_at(start, tick_interval.min(punch_interval));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_probe = start;
     let mut index = 0;
@@ -146,7 +202,7 @@ async fn punch_with_budget(
                         Ok(_) => sent += 1,
                         Err(_) => errors += 1,
                     }
-                    next_probe = now + Duration::from_millis(100);
+                    next_probe = now + punch_interval;
                 }
                 // A port opened by our first sweep may be closed again before the listener's
                 // reverse sweep. Revisit once while it searches; keep the first fixed phase.
@@ -203,9 +259,12 @@ async fn punch_with_budget(
                 if native || ack == Some(tid) {
                     candidate = Some(from);
                     if !listen && (native || mode != Mode::Only) {
-                        socket.connect(from).await?;
                         log::info!("UDP candidate confirmed: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
-                        return Ok(if native { Transport::Nearlink } else { Transport::Kcp(None) });
+                        if native {
+                            return Ok(Transport::Nearlink(from));
+                        }
+                        socket.connect(from).await?;
+                        return Ok(Transport::Kcp(None));
                     }
                 } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                     // A hairpin/loopback reflection of our probe cannot establish a peer path.
@@ -232,17 +291,17 @@ async fn punch_with_budget(
                     && n >= std::mem::size_of::<kcp_sys::packet_def::KcpPacketHeader>()
                     && punch_tid(&data[..n], &PUNCH_ACK).is_none()
                 {
-                    socket.connect(from).await?;
                     log::info!("UDP candidate accepted: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
                     if mode != Mode::Off && candidate == Some(from) {
                         if let Some(ack) = mapped_udp::initial_ack(&data[..n]) {
-                            socket.send(&ack).await?;
-                            return Ok(Transport::Nearlink);
+                            socket.send_to(&ack, from).await?;
+                            return Ok(Transport::Nearlink(from));
                         }
                     }
                     if mode == Mode::Only {
                         bail!("NearLink-only peer did not select NearLink on the confirmed UDP path");
                     }
+                    socket.connect(from).await?;
                     return Ok(Transport::Kcp(Some(BytesMut::from(&data[..n]))));
                 }
             }
@@ -314,13 +373,20 @@ mod tests {
     #[tokio::test]
     async fn searches_remapped_ports_and_retries_a_lost_ack() {
         for offset in [3, 1500] {
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.4:0").await.unwrap());
+            let peer = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+            let controller = socket.local_addr().unwrap();
             let actual = peer.local_addr().unwrap();
             let advertised = SocketAddr::new(actual.ip(), actual.port() - offset);
             let responder = async move {
                 let mut data = [0u8; 32];
-                let (_, from) = peer.recv_from(&mut data).await.unwrap(); // first ACK is lost
+                // A distant remapping is outside the capped sweep. The listener also knows
+                // the controller's address from rendezvous and sends its own probe.
+                let from = if offset as usize <= RADIUS {
+                    peer.recv_from(&mut data).await.unwrap().1
+                } else {
+                    controller
+                };
                 peer.send_to(&punch_packet(&PUNCH_PROBE, 900), from)
                     .await
                     .unwrap();
@@ -372,8 +438,8 @@ mod tests {
 
     #[tokio::test]
     async fn revisits_a_candidate_when_the_peer_opens_its_filter_later() {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.5:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.5:0").await.unwrap();
         let actual = peer.local_addr().unwrap();
         let advertised = SocketAddr::new(actual.ip(), actual.port() - 3);
         let opens_at = Instant::now() + SEARCH_WINDOW;

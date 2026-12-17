@@ -53,6 +53,37 @@ fn fill_source(encoder: &Encoder, width: usize, height: usize, frame: usize) -> 
     source
 }
 
+#[test]
+fn software_refresh_emits_an_independently_decodable_picture() {
+    for av1 in [false, true] {
+        let mut encoder = make_encoder(av1, BR_BEST, 160, 90);
+        let pixels = fill_source(&encoder, 160, 90, 0);
+        for frame in 0..4 {
+            if frame == 2 {
+                assert!(encoder.request_keyframe());
+            }
+            let ms = frame * 17;
+            let vf = encoder.encode_to_message(EncodeInput::YUV(&pixels), ms).unwrap();
+            let packets = match vf.union.unwrap() {
+                video_frame::Union::Av1s(p) | video_frame::Union::Vp9s(p) => p.frames,
+                _ => panic!("unexpected software codec"),
+            };
+            let packet = &packets[0];
+            assert_eq!(packet.key, frame == 0 || frame == 2);
+            assert_eq!(packet.pts, ms);
+            if frame == 2 {
+                let count = if av1 {
+                    AomDecoder::new().unwrap().decode(&packet.data).unwrap().count()
+                } else {
+                    VpxDecoder::new(VpxDecoderConfig { codec: VpxVideoCodecId::VP9 })
+                        .unwrap().decode(&packet.data).unwrap().count()
+                };
+                assert_eq!(count, 1);
+            }
+        }
+    }
+}
+
 fn error(
     image: &impl GoogleImage,
     source: &[u8],

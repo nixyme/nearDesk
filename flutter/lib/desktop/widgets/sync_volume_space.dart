@@ -12,11 +12,13 @@ class SyncVolumeSpace extends StatefulWidget {
   const SyncVolumeSpace({
     required this.root,
     this.readVolume = _readVolume,
+    this.inline = false,
     super.key,
   });
 
   final String root;
   final Future<String> Function(String root) readVolume;
+  final bool inline;
 
   @override
   State<SyncVolumeSpace> createState() => _SyncVolumeSpaceState();
@@ -73,6 +75,14 @@ class _SyncVolumeSpaceState extends State<SyncVolumeSpace> {
   Widget build(BuildContext context) {
     final label = _label;
     if (label == null) return const SizedBox.shrink();
+    final style = Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11.5);
+    if (widget.inline) {
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        Text('·', style: style),
+        const SizedBox(width: 6),
+        Flexible(child: Text(label, style: style)),
+      ]);
+    }
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: Text(label, style: Theme.of(context).textTheme.bodySmall),

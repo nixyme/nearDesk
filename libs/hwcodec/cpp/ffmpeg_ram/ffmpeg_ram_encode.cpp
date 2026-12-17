@@ -267,7 +267,8 @@ public:
     return true;
   }
 
-  int encode(const uint8_t *data, int length, const void *obj, uint64_t ms) {
+  int encode(const uint8_t *data, int length, const void *obj, uint64_t ms,
+             bool force_idr = false) {
     int ret;
 
     if ((ret = av_frame_make_writable(frame_)) != 0) {
@@ -287,6 +288,7 @@ public:
       tmp_frame = frame_;
     }
 
+    tmp_frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     return do_encode(tmp_frame, obj, ms);
   }
 
@@ -442,6 +444,15 @@ extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
     LOG_ERROR(std::string("ffmpeg_ram_encode failed, ") + std::string(e.what()));
   }
   return -1;
+}
+
+extern "C" int ffmpeg_ram_encode_idr(FFmpegRamEncoder *encoder, const uint8_t *data,
+                                     int length, const void *obj, uint64_t ms) {
+  try {
+    return encoder->encode(data, length, obj, ms, true);
+  } catch (...) {
+    return -1;
+  }
 }
 
 extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {

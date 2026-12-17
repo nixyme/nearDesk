@@ -56,16 +56,32 @@ pub struct HostHealthReceipt {
     pub host_version: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HostRequest {
     Apply { digest: String },
     Rollback { digest: String },
 }
 
+impl HostRequest {
+    pub fn digest(&self) -> &str {
+        match self { Self::Apply { digest } | Self::Rollback { digest } => digest }
+    }
+}
+
 /// Ask the enrolled Windows task to apply the queued request in its SYSTEM session.
 #[cfg(windows)]
 pub fn start_recovery_task() -> Result<()> {
+    recovery_task("/Run")
+}
+
+#[cfg(windows)]
+pub fn check_recovery_task() -> Result<()> {
+    recovery_task("/Query")
+}
+
+#[cfg(windows)]
+fn recovery_task(action: &str) -> Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     let mut system = vec![0u16; 32768];
     let length = unsafe {
@@ -78,10 +94,10 @@ pub fn start_recovery_task() -> Result<()> {
     let executable = std::path::PathBuf::from(String::from_utf16(&system[..length])?)
         .join("schtasks.exe");
     let output = Command::new(executable)
-        .args(["/Run", "/TN", "NearDesk-update-recovery"])
+        .args([action, "/TN", "NearDesk-update-recovery"])
         .creation_flags(0x08000000).output()?;
     if !output.status.success() {
-        return Err(format!("could not start installation recovery task: {}",
+        return Err(format!("installation recovery task {action} failed: {}",
             String::from_utf8_lossy(&output.stderr)).into());
     }
     Ok(())

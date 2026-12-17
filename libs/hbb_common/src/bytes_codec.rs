@@ -39,6 +39,16 @@ impl BytesCodec {
         self.raw = true;
     }
 
+    /// The raw tunnel already owns a complete payload. Hand it straight to the queue.
+    pub(crate) fn frame(&mut self, data: Bytes) -> io::Result<Bytes> {
+        if self.raw {
+            return Ok(data);
+        }
+        let mut out = BytesMut::with_capacity(data.len() + 4);
+        self.encode(data, &mut out)?;
+        Ok(out.freeze())
+    }
+
     pub fn set_max_packet_length(&mut self, n: usize) {
         self.max_packet_length = n;
     }
@@ -146,6 +156,15 @@ impl Encoder<Bytes> for BytesCodec {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_frame_reuses_the_payload() {
+        let mut codec = super::BytesCodec::new();
+        codec.set_raw();
+        let data = bytes::Bytes::from(vec![7; 65536]);
+        let ptr = data.as_ptr();
+        assert_eq!(codec.frame(data).unwrap().as_ptr(), ptr);
+    }
+
     use super::*;
     #[test]
     fn test_codec1() {

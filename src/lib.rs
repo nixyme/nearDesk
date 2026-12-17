@@ -2,6 +2,8 @@
 mod agent_bridge;
 #[cfg(any(test, not(target_os = "linux")))]
 mod audio_resampler;
+#[cfg(any(test, not(target_os = "linux")))]
+mod audio_pcm_queue;
 mod keyboard;
 /// cbindgen:ignore
 pub mod platform;
@@ -24,6 +26,7 @@ mod rendezvous_mediator;
 pub use self::rendezvous_mediator::*;
 /// cbindgen:ignore
 pub mod common;
+mod composition_reload;
 #[cfg(not(any(target_os = "ios")))]
 pub mod ipc;
 #[cfg(not(any(

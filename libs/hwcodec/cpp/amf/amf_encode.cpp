@@ -100,7 +100,8 @@ public:
 
   ~AMFEncoder() {}
 
-  AMF_RESULT encode(void *tex, EncodeCallback callback, void *obj, int64_t ms) {
+  AMF_RESULT encode(void *tex, EncodeCallback callback, void *obj, int64_t ms,
+                    bool force_idr = false) {
     amf::AMFSurfacePtr surface = NULL;
     amf::AMFComputeSyncPointPtr pSyncPoint = NULL;
     AMF_RESULT res;
@@ -115,7 +116,8 @@ public:
       AMF_CHECK_RETURN(res, "CreateSurfaceFromDX11Native failed");
       {
         amf::AMFDataPtr data1;
-        surface->Duplicate(surface->GetMemoryType(), &data1);
+        res = surface->Duplicate(surface->GetMemoryType(), &data1);
+        AMF_CHECK_RETURN(res, "Duplicate input surface failed");
         surface = amf::AMFSurfacePtr(data1);
       }
       break;
@@ -125,6 +127,20 @@ public:
       break;
     }
     surface->SetPts(ms * AMF_MILLISECOND);
+    if (force_idr) {
+      if (dataFormat_ == DataFormat::H264) {
+        res = surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
+        AMF_CHECK_RETURN(res, "Failed to insert SPS");
+        res = surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
+        AMF_CHECK_RETURN(res, "Failed to insert PPS");
+        res = surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
+      } else {
+        res = surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
+        AMF_CHECK_RETURN(res, "Failed to insert HEVC headers");
+        res = surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
+      }
+      AMF_CHECK_RETURN(res, "Failed to request IDR");
+    }
     res = AMFEncoder_->SubmitInput(surface);
     AMF_CHECK_RETURN(res, "SubmitInput failed");
 
@@ -143,7 +159,7 @@ public:
         packet.data = packetDataBuffer_.data();
         std::memcpy(packet.data, pBuffer->GetNative(), packet.size);
         if (callback)
-          callback(packet.data, packet.size, packet.keyframe, obj, ms);
+          callback(packet.data, packet.size, packet.keyframe, obj, data->GetPts() / AMF_MILLISECOND);
         encoded = true;
       }
       pBuffer = NULL;
@@ -182,7 +198,11 @@ public:
     int32_t key_obj = 0;
     auto start = util::now();
     res = encode(native, util_encode::vram_encode_test_callback, &key_obj, 0);
+    if (res != AMF_OK || key_obj != 1)
+      return AMF_FAIL;
     int64_t elapsed = util::elapsed_ms(start);
+    key_obj = 0;
+    res = encode(native, util_encode::vram_encode_test_callback, &key_obj, 17, true);
     if (res == AMF_OK && key_obj == 1 && elapsed < TEST_TIMEOUT_MS) {
       return AMF_OK;
     }
@@ -237,7 +257,7 @@ private:
       // ------------- Encoder params usage---------------
       res = AMFEncoder_->SetProperty(
           AMF_VIDEO_ENCODER_USAGE,
-          AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY);
+          AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
       AMF_CHECK_RETURN(res, "SetProperty AMF_VIDEO_ENCODER_USAGE failed");
 
       // ------------- Encoder params static---------------
@@ -252,7 +272,7 @@ private:
       AMF_CHECK_RETURN(res,
                        "SetProperty AMF_VIDEO_ENCODER_LOWLATENCY_MODE failed");
       res = AMFEncoder_->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET,
-                                     AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY);
+                                     AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
       AMF_CHECK_RETURN(res,
                        "SetProperty AMF_VIDEO_ENCODER_QUALITY_PRESET failed");
       res =
@@ -322,7 +342,7 @@ private:
       // ------------- Encoder params usage---------------
       res = AMFEncoder_->SetProperty(
           AMF_VIDEO_ENCODER_HEVC_USAGE,
-          AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY);
+          AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY);
       AMF_CHECK_RETURN(res, "SetProperty AMF_VIDEO_ENCODER_HEVC_USAGE failed");
 
       // ------------- Encoder params static---------------
@@ -339,7 +359,7 @@ private:
 
       res = AMFEncoder_->SetProperty(
           AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
-          AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY);
+          AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
       AMF_CHECK_RETURN(
           res, "SetProperty AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET failed");
 
@@ -422,12 +442,12 @@ private:
 
   void PacketKeyframe(amf::AMFDataPtr &pData, struct encoder_packet *packet) {
     if (AMFVideoEncoderVCE_AVC == codec_) {
-      uint64_t pktType;
+      uint64_t pktType = AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P;
       pData->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &pktType);
       packet->keyframe = AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR == pktType ||
                          AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_I == pktType;
     } else if (AMFVideoEncoder_HEVC == codec_) {
-      uint64_t pktType;
+      uint64_t pktType = AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_P;
       pData->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &pktType);
       packet->keyframe =
           AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR == pktType ||
@@ -509,6 +529,14 @@ int amf_encode(void *encoder, void *tex, EncodeCallback callback, void *obj,
           LOG_ERROR(std::string("encode failed: ") + e.what());
   }
   return -1;
+}
+
+int amf_encode_idr(void *encoder, void *tex, EncodeCallback callback, void *obj, int64_t ms) {
+  try {
+    return -static_cast<AMFEncoder *>(encoder)->encode(tex, callback, obj, ms, true);
+  } catch (...) {
+    return -1;
+  }
 }
 
 int amf_driver_support() {

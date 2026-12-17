@@ -36,6 +36,8 @@
 
 pub(crate) mod access;
 pub mod apply;
+mod rooted;
+pub(crate) use rooted::open_agent_file;
 mod blocks;
 mod chunks;
 mod delta;
@@ -43,6 +45,7 @@ pub mod diff;
 pub mod ignore;
 mod paths;
 mod limits;
+mod snapshot;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) mod volume;
 pub mod scan;
@@ -69,11 +72,14 @@ pub const PARTIAL_SUFFIX_PREFIX: &str = ".sync-partial-";
 pub const CONFLICT_MARKER: &str = ".sync-conflict-";
 
 pub mod workspace;
+#[cfg(all(windows, feature = "flutter"))]
+pub(crate) mod scheduler;
 pub(crate) mod local;
 mod definition;
 mod pair_agreement;
 mod lineage;
 mod mutation;
+pub(crate) mod staging;
 mod lease;
 mod names;
 mod journal;

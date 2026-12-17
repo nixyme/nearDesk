@@ -63,10 +63,18 @@ impl Encoder {
     }
 
     pub fn encode_idr(&mut self, tex: *mut c_void, ms: i64) -> Result<&mut Vec<EncodeFrame>, i32> {
-        if self.ctx.f.driver != NV {
-            return Err(-1);
+        let call: EncodeCall = match self.ctx.f.driver {
+            NV => nv::nv_encode_idr,
+            AMF => amf::amf_encode_idr,
+            MFX => mfx::mfx_encode_idr,
+            FFMPEG => ffmpeg::ffmpeg_vram_encode_idr,
+        };
+        let frames = self.encode_with(call, tex, ms)?;
+        if frames.first().is_some_and(|f| f.key != 0 && f.pts == ms) {
+            Ok(frames)
+        } else {
+            Err(-1)
         }
-        self.encode_with(nv::nv_encode_idr, tex, ms)
     }
 
     fn encode_with(
@@ -149,6 +157,14 @@ pub fn available(d: DynamicContext) -> Vec<FeatureContext> {
     use log::debug;
 
     let mut natives: Vec<_> = vec![];
+    // The bundled FFmpeg AMF wrapper ignores per-picture IDR requests. Probe
+    // native AMF first; FFmpeg still covers hardware where that probe fails.
+    natives.append(
+        &mut amf::possible_support_encoders()
+            .drain(..)
+            .map(|n| (AMF, n))
+            .collect(),
+    );
     natives.append(
         &mut ffmpeg::possible_support_encoders()
             .drain(..)
@@ -159,12 +175,6 @@ pub fn available(d: DynamicContext) -> Vec<FeatureContext> {
         &mut nv::possible_support_encoders()
             .drain(..)
             .map(|n| (NV, n))
-            .collect(),
-    );
-    natives.append(
-        &mut amf::possible_support_encoders()
-            .drain(..)
-            .map(|n| (AMF, n))
             .collect(),
     );
     natives.append(

@@ -1,5 +1,7 @@
-//! Read-only MCP projections. Cursors belong to callers, never to the human unread state.
+//! The local client's MCP tools. Cursors belong to callers, never to the human unread state.
 mod realtime;
+pub(in crate::conversation) mod messages;
+pub(crate) mod workspace;
 
 use neardesk_agent::ClientTools;
 use serde::{Deserialize, Serialize};
@@ -8,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -150,18 +152,23 @@ impl Tools {
 
     fn contact_page(&self, args: &Value, ssh: &BTreeMap<String, Vec<String>>) -> Result<Value, String> {
         let mut peers: BTreeSet<String> = self.aliases.values().cloned().collect();
+        let mut paired = BTreeSet::new();
         peers.extend(ssh.keys().cloned());
         match fs::read_dir(&self.root) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.map_err(|e| fail("source_unavailable", e))?;
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    let profile = name.strip_suffix(".toml");
                     let Some(stem) = SOURCES
                         .iter()
                         .find_map(|s| name.strip_suffix(&format!(".{}", s.1)))
+                        .or(profile)
                     else {
                         continue;
                     };
+                    if profile.is_some() && (!entry.file_type().map_err(|e| fail("source_unavailable", e))?.is_file()
+                        || !super::contacts::profile_is_paired(&entry.path())) { continue; }
                     let peer = if let Some(encoded) = stem.strip_prefix("base64_") {
                         use hbb_common::base64::Engine;
                         String::from_utf8(
@@ -173,6 +180,7 @@ impl Tools {
                     } else {
                         stem.to_owned()
                     };
+                    if profile.is_some() { paired.insert(peer.clone()); }
                     peers.insert(peer);
                 }
             }
@@ -185,7 +193,7 @@ impl Tools {
         let limit = bounded(args, "limit", 50, 200)?.max(1);
         let available: Vec<_> = peers.into_iter().filter(|p| p.as_str() > after).collect();
         let rows: Vec<_> = available.iter().take(limit).map(|peer| json!({"peer":peer,
-            "inbox_uri":neardesk_agent::inbox_uri(peer),
+            "inbox_uri":neardesk_agent::inbox_uri(peer), "paired":paired.contains(peer),
             "aliases":self.aliases.iter().filter(|(_, id)| *id == peer).map(|(a, _)| a).collect::<Vec<_>>(),
             "fleet":{"configuration":if self.aliases.values().any(|id| id == peer) {"configured"} else {"not_configured"},
                 "authorization":"not_probed","status_tool":{"name":"neardesk_host_status","arguments":{"peer_id":peer}},
@@ -240,9 +248,9 @@ impl Tools {
         let limit = bounded(args, "limit", 20, 100)?.max(1);
         let mut records = Vec::new();
         let mut states = Vec::new();
-        for (source, _) in SOURCES {
+        for &(source, _) in SOURCES {
             let bytes = read_source(&self.source(&peer, source)?)?;
-            let position = cursor.sources.entry((*source).into()).or_default();
+            let position = cursor.sources.entry(source.into()).or_default();
             if position.offset > bytes.len()
                 || (position.offset > 0 && hash(&bytes[..position.offset]) != position.sha256)
             {
@@ -273,14 +281,23 @@ impl Tools {
                         )
                     })?;
                 let id = required(&record, "id").map_err(|e| fail("invalid_source", e))?;
+                if source == "conversation" && id.starts_with("lan:") && record["dir"] == super::DIR_IN {
+                    position.offset = end;
+                    continue;
+                }
                 let text = record["text"]
                     .as_str()
                     .or_else(|| record["message"].as_str())
                     .unwrap_or_default();
+                let agent_event = (source == "conversation").then(|| messages::decode(id, text)).flatten();
+                let text = agent_event.as_ref().map_or(text, |(_, body)| *body);
                 let preview: String = text.chars().take(text_limit).collect();
                 records.push(json!({"peer":peer,"source":source,"id":id,"ts":record["ts"],
-                    "direction":record["dir"],"role":record["role"],"kind":record["kind"],"status":record["status"],
-                    "task_id":record["task_id"],"preview":preview,"preview_truncated":preview.len()<text.len(),
+                    "direction":record["dir"],"role":if agent_event.is_some() {json!("agent")} else {record["role"].clone()},
+                    "kind":agent_event.as_ref().map(|(m,_)| m.kind.as_str()).or_else(|| record["kind"].as_str()),"status":record["status"],
+                    "task_id":agent_event.as_ref().and_then(|(m,_)| m.task_id.as_deref()).or_else(|| record["task_id"].as_str()),
+                    "step":agent_event.as_ref().and_then(|(m,_)| m.step.as_deref()).or_else(|| record["step"].as_str()),
+                    "preview":preview,"preview_truncated":preview.len()<text.len(),
                     "items":record["items"].as_array().map(|v| v.iter().take(20).map(|n| n.as_str().unwrap_or_default().chars().take(256).collect::<String>()).collect::<Vec<_>>()),
                     "content_ref":{"peer":peer,"source":source,"id":id},"revision":hash(&serde_json::to_vec(&record).map_err(|e| fail("invalid_source",e))?)}));
                 position.offset = end;
@@ -298,7 +315,7 @@ impl Tools {
         )
     }
 
-    fn find_record(&self, peer: &str, source: &str, id: &str) -> Result<Value, String> {
+    pub(super) fn find_record(&self, peer: &str, source: &str, id: &str) -> Result<Value, String> {
         let bytes = read_source(&self.source(peer, source)?)?;
         if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
             return Err(fail(
@@ -310,7 +327,7 @@ impl Tools {
         for line in bytes.split(|b| *b == b'\n').filter(|b| !b.is_empty()) {
             let record: Value =
                 serde_json::from_slice(line).map_err(|e| fail("invalid_source", e))?;
-            if record["id"] == id {
+            if record["id"] == id && !(source == "conversation" && id.starts_with("lan:") && record["dir"] == super::DIR_IN) {
                 found = Some(record);
             }
         }
@@ -413,12 +430,22 @@ impl ClientTools for Tools {
         let peer = json!({"type":"string","description":"NearDesk contact ID or configured fleet alias; reads this client's copy of that conversation."});
         let mut tools = Vec::new();
         for (name, description, properties, required) in [
+            ("neardesk_send_file", "Queue one file from a directory the user has listed in allowed_roots in the profile's agent-file-access.json. Sending is disabled by default. Read neardesk_workspace_operation for dispatch and delivery receipts.", json!({"peer":peer,"source":{"type":"string","description":"Absolute path of the selected local file"},"request_id":{"type":"string","format":"uuid"}}), json!(["peer","source"])),
+            ("neardesk_sync_now", "Schedule the existing shared folder with its configured participants, mode and deletion policy. Use neardesk_workspace_operation for the scheduler receipt.", json!({"folder_id":{"type":"string"},"request_id":{"type":"string","format":"uuid"}}), json!(["folder_id"])),
+            ("neardesk_sync_status", "List this user's configured folder IDs and states. Supply a folder_id to request live counters from the scheduler and read them using the returned operation ID.", json!({"folder_id":{"type":"string"},"request_id":{"type":"string","format":"uuid"}}), json!([])),
+            ("neardesk_workspace_operation", "Read the state of a quick send or folder scheduler request, including the underlying file transfer status when available.", json!({"operation_id":{"type":"string","format":"uuid"}}), json!(["operation_id"])),
+            ("neardesk_send_message", "Queue an AI-labelled message to a verified contact in the NearDesk conversation. Reuse a v4 request_id for retries. Use content_ref to check for the peer receipt.", json!({"peer":peer,"text":{"type":"string","maxLength":32768},"request_id":{"type":"string","format":"uuid"}}), json!(["peer","text"])),
+            ("neardesk_post_progress", "Queue a structured AI progress event for a verified contact. The peer reads the kind, task_id and step in its inbox after delivery.", json!({"peer":peer,"text":{"type":"string","maxLength":32768},"kind":{"enum":["progress","note","done","blocked","need_approval","agent_instruction"]},"task_id":{"type":"string","maxLength":256},"step":{"type":"string","maxLength":256},"request_id":{"type":"string","format":"uuid"}}), json!(["peer","text","kind"])),
+            ("neardesk_network_diagnosis", "Read the local client's network diagnosis and current strategy. Unverified probes are reported as unknown.", json!({}), json!([])),
+            ("neardesk_network_strategy", "Apply a local direct-connection rule or roll one back by ID. Requires the user's existing write_strategy grant. Use the parameter names from network diagnosis.", json!({
+                "rule":{"type":"object","required":["id","why","params"],"properties":{"id":{"type":"string","maxLength":128},"params":{"type":"object"},"why":{"type":"string"},"when":{"type":"object"},"expires_at":{"type":"string"},"note":{"type":"string"}},"additionalProperties":false},
+                "rollback_id":{"type":"string","minLength":1,"maxLength":128}}), json!([])),
             ("neardesk_ssh", "Discover a trusted contact’s passwordless SSH command. client is the local shell running the agent, target is the remote shell. Both default to Windows on a Windows host. Use local OpenSSH on Windows or default WSL for paired login. Execute program with args, then command_prefix, then your remote command. Discovery does not connect or issue credentials.", json!({"peer":peer,"client":{"enum":["windows","wsl"],"description":"Local environment where you will run the returned command"},"target":{"enum":["windows","wsl","wsl-sshd"],"description":"Remote shell or published direct WSL SSH service"},"route":{"enum":["auto","neardesk","tailscale"]}}), json!(["peer"])),
-            ("neardesk_contacts", "List contacts with retained local client history and configured fleet aliases. Does not probe connectivity or read private message text.", json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}}), json!([])),
+            ("neardesk_contacts", "List paired UI contacts, retained local history and configured fleet aliases. Paired reports a saved device key. Fleet grants and connectivity are checked separately.", json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}}), json!([])),
             ("neardesk_inbox", "Read existing and new chat, incoming-file receipts and events. Omit cursor for retained history, then save next_cursor per consumer and keep neardesk_wait pending during remote work; alternatively subscribe to inbox_uri. limit applies per source. tail=true starts at the latest page and cannot be combined with cursor. Same source/id is a revision. Does not change UI unread state. On cursor_reset_required restart retained history and report the gap. Incomplete tails are retried.", json!({"peer":peer,"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"tail":{"type":"boolean"},"max_text_chars":{"type":"integer","minimum":1,"maximum":8192}}), json!(["peer"])),
             ("neardesk_record", "Read the latest original record by content_ref. Returns bounded UTF-8 JSON chunks; continue with next_offset and revision. File receipts contain actual recorded destinations; old name-only records may have no receipt.", json!({"peer":peer,"source":{"type":"string","enum":["conversation","events","attachments"]},"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"revision":{"type":"string"},"max_bytes":{"type":"integer","minimum":4,"maximum":32768}}), json!(["peer","source","id"])),
             ("neardesk_attachment", "Read a received file using its attachment receipt id and file index. Binary data_hex is authoritative, text is UTF-8 convenience. Continue with next_offset and revision. Missing/deleted/changed files fail explicitly; this never executes an attachment.", json!({"peer":peer,"id":{"type":"string"},"index":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"revision":{"type":"string"},"max_bytes":{"type":"integer","minimum":1,"maximum":32768}}), json!(["peer","id"])),
-            ("neardesk_host_status", "Read one contact's verified identity, this MCP controller's exact target registration, Agent reachability and caller grants in one bounded preflight. Does not alter configuration or permissions. Pass peer_id for an exact contact ID, or peer for a configured alias or unambiguous ID.", json!({"peer":peer,"peer_id":{"type":"string","minLength":1}}), json!([])),
+            ("neardesk_host_status", "Read one contact's verified identity, Fleet registration and caller grants. Pass peer_id or peer. Set read_system_info to request live OS and hardware facts through the contact's authorized channel.", json!({"peer":peer,"peer_id":{"type":"string","minLength":1},"read_system_info":{"type":"boolean"}}), json!([])),
             ("neardesk_operations", "Read GUI receipts for the selected peer. Look up the operation_id printed by a Windows connect, file-transfer or terminal launch for its window_created, window_reused or launch_failed receipt. Session receipts report authenticated connections, disconnect reasons and separate UI errors. Query after reconnecting; this tool never opens or replays a session.", json!({"peer":peer,"operation_id":{"type":"string"}}), json!(["peer"])),
             ("neardesk_context", "Read local client version, history scope and cursor semantics. Remote versions and grants are returned by fleet_capabilities and fleet_update_state.", json!({}), json!([])),
         ] {
@@ -426,15 +453,33 @@ impl ClientTools for Tools {
             if name == "neardesk_host_status" {
                 schema["oneOf"] = json!([{"required":["peer"]},{"required":["peer_id"]}]);
             }
+            if name == "neardesk_network_strategy" {
+                schema["oneOf"] = json!([{"required":["rule"]},{"required":["rollback_id"]}]);
+            }
             tools.push(json!({"name":name,"description":description,"inputSchema":schema}));
         }
         tools
     }
     fn call(&self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         Some(match name {
+            "neardesk_sync_status" if args.as_object().is_some_and(|a| a.is_empty()) => workspace::folder_list(),
+            "neardesk_send_file" | "neardesk_sync_now" | "neardesk_sync_status" => self.request_work(name, args),
+            "neardesk_workspace_operation" => self.operation(args),
+            "neardesk_send_message" => self.send_message(args, false),
+            "neardesk_post_progress" => self.send_message(args, true),
+            "neardesk_network_diagnosis" if args.as_object().is_some_and(|a| a.is_empty()) => base::agent_face::network_diagnosis(),
+            "neardesk_network_diagnosis" => Err(fail("bad_args", "expected an empty object")),
+            "neardesk_network_strategy" => base::agent_face::tune_network(args),
             "neardesk_host_status" => crate::agent_bridge::diagnostics::Target::from_args(args).and_then(|target| {
                 let runtime = self.controller.as_ref().ok_or("controller configuration is unavailable in this client context")?;
-                runtime.report(Some(target))
+                if args.get("read_system_info").is_some_and(|v| !v.is_boolean()) {
+                    return Err(fail("bad_args", "read_system_info must be a boolean"));
+                }
+                if args["read_system_info"] == true {
+                    let name = args["peer_id"].as_str().or_else(|| args["peer"].as_str()).ok_or("missing peer")?;
+                    let resolved = if args["peer_id"].is_string() { name.to_owned() } else { self.peer(args)? };
+                    runtime.read_contact_system_info(name, &resolved)
+                } else { runtime.report(Some(target)) }
             }),
             "neardesk_operations" => self.peer(args).and_then(|peer| crate::agent_bridge::operations::query(&peer, args)),
             "neardesk_ssh" => (|| {
@@ -496,14 +541,10 @@ pub(super) fn save_attachments(
         return Ok(());
     }
     let path = super::peers_dir().join(format!("{}.attachments.jsonl", super::peer_base(peer)));
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| fail("source_unavailable", e))?;
+    let _lock = super::journal::lock(&path).map_err(|e| fail("source_unavailable", e))?;
     let record =
         json!({"id":id,"ts":now(),"kind":"received_files","status":"received","files":files});
-    writeln!(file, "{record}").map_err(|e| fail("source_unavailable", e))
+    super::journal::append_row(&path, &record).map_err(|e| fail("source_unavailable", e))
 }
 
 #[cfg(test)]
@@ -526,6 +567,20 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn upgraded_inbox_skips_legacy_unsigned_incoming_chat() {
+        let _store = StoreDir::new("legacy-lan");
+        let tools = Tools::new(BTreeMap::new());
+        message("lan:old", 1, "old LAN message");
+        message("lan2:current", 2, "current LAN message");
+        let inbox = tools.inbox(&json!({"peer":"peer"})).unwrap();
+        let rows = inbox["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "lan2:current");
+        assert!(tools.find_record("peer", "conversation", "lan:old").is_err());
+        assert_eq!(super::super::load("peer").len(), 2);
+    }
+
     #[test]
     fn independent_cursors_read_older_timestamps_and_status_updates_without_ui_reconciliation() {
         let _store = StoreDir::new("agent-cursors");

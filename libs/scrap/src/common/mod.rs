@@ -139,6 +139,13 @@ pub enum DesktopDamage {
     LargeRedraw,
 }
 
+/// Physical pixel coordinates [left, top, right, bottom), relative to this display.
+/// An absent rectangle list requires a full comparison against the published canvas.
+pub struct CaptureRegions {
+    pub sequence: u64,
+    pub rects: Option<Vec<[usize; 4]>>,
+}
+
 pub trait TraitCapturer {
     // We doesn't support
     #[cfg(not(any(target_os = "ios")))]
@@ -147,6 +154,18 @@ pub trait TraitCapturer {
     #[cfg(not(target_os = "ios"))]
     fn frame_with_damage(&mut self, timeout: std::time::Duration) -> std::io::Result<(Frame<'_>, DesktopDamage)> {
         self.frame(timeout).map(|frame| (frame, DesktopDamage::Other))
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn frame_for_blocks(&mut self, timeout: std::time::Duration) -> std::io::Result<(Frame<'_>, Option<CaptureRegions>)> {
+        self.frame(timeout).map(|frame| (frame, None))
+    }
+
+    /// Borrow the last delivered desktop without acquiring a new frame.
+    /// Backends without an owned copy must never re-use a released pointer.
+    #[cfg(all(windows, feature = "vram"))]
+    fn with_last_bgra(&mut self, _read: &mut dyn FnMut(&[u8], usize)) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(windows)]

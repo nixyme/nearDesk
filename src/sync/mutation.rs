@@ -1,13 +1,59 @@
 //! Conditional writes for the authenticated file workspace channel.
-use super::{apply, blocks, ignore::IgnoreRules, scan::FileIndexEntry};
+use super::{
+    apply, blocks,
+    ignore::IgnoreRules,
+    scan::{FileIndexEntry, FolderIndex},
+};
 use hbb_common::{anyhow::anyhow, bail, ResultType};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, UNIX_EPOCH},
 };
+
+// Older receivers accept extra attributes inside `incoming` but reject new command fields.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IncomingFile {
+    #[serde(flatten)]
+    entry: FileIndexEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_filetime: Option<NonZeroU64>,
+}
+
+impl IncomingFile {
+    pub(super) fn from_index(source: &FolderIndex, path: &str) -> Self {
+        Self {
+            entry: source.files[path].clone(),
+            created_filetime: source
+                .observation
+                .as_ref()
+                .and_then(|o| o.objects.get(path))
+                .and_then(|id| NonZeroU64::new(id.2)),
+        }
+    }
+
+    fn times(&self) -> ResultType<fs::FileTimes> {
+        let modified = UNIX_EPOCH
+            .checked_add(Duration::from_secs(self.entry.mtime))
+            .ok_or_else(|| anyhow!("invalid file timestamp"))?;
+        let times = fs::FileTimes::new().set_modified(modified);
+        #[cfg(windows)]
+        if let Some(ticks) = self.created_filetime {
+            use std::os::windows::fs::FileTimesExt;
+            // FILETIME counts 100 ns intervals from 1601, including dates before 1970.
+            let epoch = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+            let ticks = ticks.get();
+            let elapsed = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+            let created = epoch
+                .checked_add(elapsed)
+                .ok_or_else(|| anyhow!("invalid file creation time"))?;
+            return Ok(times.set_created(created));
+        }
+        Ok(times)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -75,7 +121,7 @@ pub enum Mutation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
         expected: Option<FileIndexEntry>,
-        incoming: FileIndexEntry,
+        incoming: IncomingFile,
         conflict: bool,
     },
     Delete {
@@ -101,9 +147,14 @@ pub enum Mutation {
     },
 }
 
-static MUTATIONS: Mutex<()> = Mutex::new(());
+#[path = "mutation_guard.rs"]
+mod mutation_guard;
 
 pub fn receive(command: &str, data: &[u8], sender: Option<&super::workspace::WorkspaceSender>) -> ResultType<Vec<u8>> {
+    receive_staged(command, data, sender, &Default::default())
+}
+
+pub(crate) fn receive_staged(command: &str, data: &[u8], sender: Option<&super::workspace::WorkspaceSender>, staging: &super::staging::Staging) -> ResultType<Vec<u8>> {
     if command.len() > super::limits::MAX_SNAPSHOT_BYTES as usize || data.len() > super::BLOCK_SIZE
     {
         bail!("workspace request exceeds limits");
@@ -133,7 +184,7 @@ pub fn receive(command: &str, data: &[u8], sender: Option<&super::workspace::Wor
     if let (Some(sender), Mutation::SyncPairLease { holder, .. }) = (sender, &command) {
         if sender.peer != *holder { bail!("同步锁身份与当前连接不匹配"); }
     }
-    apply_reply(&command, data)
+    apply_staged(&command, data, staging)
 }
 
 pub(super) fn apply(command: &Mutation, data: &[u8]) -> ResultType<()> {
@@ -141,6 +192,10 @@ pub(super) fn apply(command: &Mutation, data: &[u8]) -> ResultType<()> {
 }
 
 pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>> {
+    apply_staged(command, data, &Default::default())
+}
+
+pub(super) fn apply_staged(command: &Mutation, data: &[u8], staging: &super::staging::Staging) -> ResultType<Vec<u8>> {
     #[cfg(windows)]
     let _activity = crate::auto_update::activity::enter_operation()?;
     if !matches!(command, Mutation::Write { .. }) && !data.is_empty() {
@@ -148,7 +203,10 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
     }
     // Read-only scans must not hold the mutation lock across a large file.
     // External local writers still require the final compare-before-replace below.
-    let _guard = (!matches!(command, Mutation::ChunkSignatures { .. })).then(|| MUTATIONS.lock().unwrap());
+    let _guard = mutation_guard::Guard::for_command(command)?;
+    if matches!(command, Mutation::CopyBlocks { .. } | Mutation::ClearVaultStage { .. }) {
+        staging.release();
+    }
     let mut reply = Vec::new();
     match command {
         Mutation::RenameCase {root, from, to, root_id, expected} => super::names::rename_case(root,from,to,*root_id,*expected),
@@ -175,13 +233,13 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
                 bail!("同步目录根身份或目录批次无效");
             }
             for (relative, expected) in entries {
-                let path = target(root, relative)?;
+                let base = allowed_root_for(root, relative)?;
+                let entry = super::rooted::Entry::new(base, relative, expected.is_none())?;
+                let dir = entry.directory(expected.is_none())?;
                 if let Some(id) = expected {
-                    if !path.is_dir() || super::journal::object(&path)? != *id {
+                    if super::journal::handle_object(&dir)? != *id {
                         bail!("同步期间源目录已改变：{relative}");
                     }
-                } else {
-                    fs::create_dir_all(&path)?;
                 }
             }
             Ok(())
@@ -194,12 +252,11 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
         Mutation::ProbeVault => Ok(()),
         Mutation::ClearVaultStage { root, stage } => clear_stage(root, stage),
         Mutation::VaultDirectory { root, path, remove } => {
-            let dir = target(root, path)?;
             if *remove {
                 bail!("删除密文目录需要带版本的删除凭据");
-            } else {
-                fs::create_dir_all(dir)?;
             }
+            let base = allowed_root_for(root, path)?;
+            super::rooted::Entry::new(base, path, true)?.directory(true)?;
             Ok(())
         }
         Mutation::ConfirmAbsent { root, path, replacement_directory } => confirm_absent(root,path,*replacement_directory),
@@ -216,7 +273,7 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
             }
             let target = target(root, path)?;
             let partial = checked_partial(root, &target, tag, stage.as_deref())?;
-            apply::write_partial_block(&partial, *block, data, *size)?;
+            staging.write(Path::new(root), &partial, *block, data, *size)?;
             Ok(())
         }
         Mutation::Commit {
@@ -228,23 +285,16 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
             incoming,
             conflict,
         } => {
-            blocks::validate(incoming.size, &incoming.blocks)?;
+            let entry = &incoming.entry;
+            blocks::validate(entry.size, &entry.blocks)?;
             let target = target(root, path)?;
             let partial = checked_partial(root, &target, tag, stage.as_deref())?;
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&partial)?;
-            if !blocks::matches(&mut file, incoming.size, &incoming.blocks)? {
-                bail!("incomplete or changed sync file: {path}");
-            }
-            let modified = UNIX_EPOCH
-                .checked_add(Duration::from_secs(incoming.mtime))
-                .ok_or_else(|| anyhow!("invalid file timestamp"))?;
-            file.set_times(fs::FileTimes::new().set_modified(modified))?;
+            let root_dir = Path::new(root);
+            let source = super::rooted::Entry::staging(root_dir, &partial, false)?;
+            let destination = super::rooted::Entry::new(root_dir, path, true)?;
+            let file = staging.verified(root_dir, &partial, entry.size, &entry.blocks)?;
+            file.set_times(incoming.times()?)?;
             file.sync_all()?;
-            drop(file);
-            verify_expected(&target, expected.as_ref())?;
             if let Some(previous) = expected {
                 if let Some(stage) = stage {
                     let mut dir = path.rsplit_once('/').map_or("",|p|p.0);
@@ -254,15 +304,15 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
                         dir = dir.rsplit_once('/').map_or("",|p|p.0);
                     }
                 } else { super::history::file(Path::new(root), path, previous)?; }
-                verify_expected(&target, Some(previous))?;
             }
             if *conflict {
+                verify_expected(&target, expected.as_ref())?;
                 if let Some(saved) = apply::keep_conflict_copy(&target, "workspace")? {
                     verify_expected(&saved, expected.as_ref())?;
                 }
-                verify_expected(&target, expected.as_ref())?;
             }
-            fs::rename(&partial, &target)?;
+            verify_expected(&target, expected.as_ref())?;
+            source.replace(file, &destination)?;
             Ok(())
         }
         Mutation::VaultDelete { .. } | Mutation::Delete { .. } => bail!("请升级对端，以便验证同步删除记录"),
@@ -289,7 +339,7 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
             Ok(())
         }
         Mutation::InboxDirectories { top, directories } => {
-            if top.contains(['/', '\\']) || directories.len() > super::limits::MAX_FILES {
+            if top.contains(['/', '\\']) || directories.len() > super::limits::LEGACY_FILES {
                 bail!("invalid quick inbox folders");
             }
             super::paths::validate(top)?;
@@ -302,14 +352,13 @@ pub(super) fn apply_reply(command: &Mutation, data: &[u8]) -> ResultType<Vec<u8>
                 }
                 let inbox = super::workspace::inbox_directory();
                 fs::create_dir_all(&inbox)?;
-                let root = apply::safe_join(&inbox, top)?;
                 // Validate every supplied name before creating anything.
                 for directory in directories {
                     super::paths::validate(directory)?;
                 }
-                fs::create_dir_all(&root)?;
+                let root = super::rooted::Entry::new(&inbox, top, false)?.directory(true)?;
                 for directory in directories {
-                    fs::create_dir_all(apply::safe_join(&root, directory)?)?;
+                    super::rooted::Entry::beneath(&root, directory, true)?.directory(true)?;
                 }
                 Ok(())
             }
@@ -330,11 +379,15 @@ pub(super) fn confirm_absent(root: &str, relative: &str, directory: Option<super
 }
 
 pub(super) fn target(root: &str, relative: &str) -> ResultType<PathBuf> {
+    Ok(apply::safe_join(allowed_root_for(root, relative)?, relative)?)
+}
+
+pub(super) fn allowed_root_for<'a>(root: &'a str, relative: &str) -> ResultType<&'a Path> {
     let root = checked_root(root)?;
     if IgnoreRules::from_folder(root)?.excludes_path(relative) {
         bail!("path excluded by .sync-ignore: {relative}");
     }
-    Ok(apply::safe_join(root, relative)?)
+    Ok(root)
 }
 
 fn checked_root(root: &str) -> ResultType<&Path> {

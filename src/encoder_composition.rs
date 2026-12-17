@@ -254,10 +254,11 @@ struct EncoderComposition {
 
 /// The composition in force, read once and cached (the video path calls this per session, not per
 /// frame; the cache exists so a file read never lands on frame time).
-fn composition() -> &'static EncoderComposition {
+fn composition() -> std::sync::Arc<EncoderComposition> {
+    use crate::composition_reload::Live;
     use std::sync::OnceLock;
-    static COMPOSITION: OnceLock<EncoderComposition> = OnceLock::new();
-    COMPOSITION.get_or_init(load_composition)
+    static COMPOSITION: OnceLock<Live<EncoderComposition>> = OnceLock::new();
+    Live::get(&COMPOSITION, load_composition)
 }
 
 fn load_composition() -> EncoderComposition {

@@ -150,10 +150,10 @@ fn tree<'a>(index: &'a FolderIndex, root: &str) -> ResultType<Tree<'a>> {
     }
     let mut tree = Tree::new();
     let start = prefix(root);
-    if let Some(path) = index.unreadable.get(root).or_else(|| {
-        index.unreadable.range(start.clone()..).next().filter(|p| p.starts_with(&start))
-    }) {
-        bail!("加密库文件暂时无法读取，解锁后再同步：{path}");
+    if index.unreadable_at(root)
+        || index.unreadable.range(start.clone()..).next().is_some_and(|p| p.starts_with(&start))
+    {
+        bail!("加密库内有内容暂时无法读取，恢复访问后再同步：{root}");
     }
     for (p, e) in index
         .files

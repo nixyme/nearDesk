@@ -57,6 +57,7 @@ pub struct HwRamEncoderConfig {
 
 pub struct HwRamEncoder {
     encoder: Encoder,
+    force_idr: bool,
     pub format: DataFormat,
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
@@ -102,6 +103,7 @@ impl EncoderApi for HwRamEncoder {
                 match Encoder::new(ctx.clone()) {
                     Ok(encoder) => Ok(HwRamEncoder {
                         encoder,
+                        force_idr: false,
                         format,
                         pixfmt: ctx.pixfmt,
                         bitrate,
@@ -117,10 +119,7 @@ impl EncoderApi for HwRamEncoder {
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        for frame in self
-            .encode(input.yuv()?, ms)
-            .with_context(|| "Failed to encode")?
-        {
+        for frame in self.encode(input.yuv()?, ms)? {
             frames.push(EncodedVideoFrame {
                 data: Bytes::from(frame.data),
                 pts: frame.pts,
@@ -142,6 +141,14 @@ impl EncoderApi for HwRamEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) -> bool {
+        if self.config.name.ends_with("_amf") {
+            return false;
+        }
+        self.force_idr = true;
+        true
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -238,12 +245,14 @@ impl HwRamEncoder {
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
-        match self.encoder.encode(yuv, ms) {
+        let force_idr = std::mem::take(&mut self.force_idr);
+        match self.encoder.encode_frame(yuv, ms, force_idr) {
             Ok(v) => {
                 let mut data = Vec::<EncodeFrame>::new();
                 data.append(v);
                 Ok(data)
             }
+            Err(_) if force_idr => bail!(crate::codec::ENCODE_REFRESH_FAILED),
             Err(_) => Ok(Vec::<EncodeFrame>::new()),
         }
     }

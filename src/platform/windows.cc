@@ -200,6 +200,85 @@ static DWORD GetFallbackUserPid(DWORD dwSessionId)
 // START the app as system
 extern "C"
 {
+    // Session zero requests a restricted copy of the calling user's own process.
+    // The service requests the interactive user's token explicitly by session.
+    DWORD StartFolderSyncWorkerWin(DWORD session, LPCWSTR exe, HANDLE *job, HANDLE *child)
+    {
+        HANDLE token = nullptr;
+        if (session ? !WTSQueryUserToken(session, &token)
+                    : !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &token))
+            return GetLastError();
+        TOKEN_ELEVATION elevation{};
+        DWORD bytes = 0;
+        if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes)) {
+            DWORD error = GetLastError();
+            CloseHandle(token);
+            return error;
+        }
+        if (elevation.TokenIsElevated) {
+            TOKEN_LINKED_TOKEN linked{};
+            HANDLE limited = nullptr;
+            BOOL ok = GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &bytes);
+            if (ok) {
+                ok = DuplicateTokenEx(linked.LinkedToken, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                                      nullptr, SecurityImpersonation, TokenPrimary, &limited);
+            } else if (GetLastError() == ERROR_NO_SUCH_LOGON_SESSION) {
+                // An unfiltered administrator has no linked token. Keep the same
+                // user SID and discard administrator groups and privileges.
+                ok = CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                                           0, nullptr, 0, nullptr, 0, nullptr, &limited);
+            }
+            DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            if (linked.LinkedToken) CloseHandle(linked.LinkedToken);
+            CloseHandle(token);
+            if (!ok) return error;
+            token = limited;
+            if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes)
+                || elevation.TokenIsElevated) {
+                CloseHandle(token);
+                return ERROR_ACCESS_DENIED;
+            }
+        }
+        LPVOID environment = nullptr;
+        if (session && !CreateEnvironmentBlock(&environment, token, FALSE)) {
+            DWORD error = GetLastError();
+            CloseHandle(token);
+            return error;
+        }
+        HANDLE lifetime = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        PROCESS_INFORMATION process{};
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        DWORD error = ERROR_SUCCESS;
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --sync-worker";
+        std::wstring directory(exe);
+        directory = directory.substr(0, directory.find_last_of(L"\\/"));
+        if (!lifetime || !SetInformationJobObject(lifetime, JobObjectExtendedLimitInformation,
+                                                  &limits, sizeof(limits)) ||
+            !CreateProcessAsUserW(token, exe, &cmd[0], nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                                  environment, directory.c_str(), &startup, &process)) {
+            error = GetLastError();
+        } else if (!AssignProcessToJobObject(lifetime, process.hProcess) ||
+                   ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+            error = GetLastError();
+            TerminateProcess(process.hProcess, error);
+        }
+        if (environment) DestroyEnvironmentBlock(environment);
+        CloseHandle(token);
+        if (process.hThread) CloseHandle(process.hThread);
+        if (error != ERROR_SUCCESS) {
+            if (lifetime) CloseHandle(lifetime);
+            if (process.hProcess) CloseHandle(process.hProcess);
+            return error;
+        }
+        *job = lifetime;
+        *child = process.hProcess;
+        return ERROR_SUCCESS;
+    }
+
     // if should try WTSQueryUserToken?
     // https://stackoverflow.com/questions/7285666/example-code-a-service-calls-createprocessasuser-i-want-the-process-to-run-in
     BOOL GetSessionUserTokenWin(OUT LPHANDLE lphUserToken, DWORD dwSessionId, BOOL as_user, DWORD *pDwTokenPid)

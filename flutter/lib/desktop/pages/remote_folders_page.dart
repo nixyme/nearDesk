@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'remote_directory_picker.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/desk_tokens.dart';
@@ -139,13 +140,40 @@ class _RemoteFoldersPageState extends State<RemoteFoldersPage> {
         ),
         const SizedBox(height: 16),
         if (loadError != null)
-          ListTile(
-            title: Text(loadError!),
-            trailing: TextButton(
-                onPressed: () => setState(load), child: const Text('重试')),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              color: p.warningSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.amber.withOpacity(.35)),
+            ),
+            child: Row(children: [
+              Icon(Icons.error_outline_rounded, color: p.amber, size: 18),
+              const SizedBox(width: 10),
+              Expanded(
+                  child: Text(loadError!,
+                      style: TextStyle(color: p.amber, fontSize: 12.5))),
+              TextButton(
+                  onPressed: () => setState(load), child: const Text('重试')),
+            ]),
           )
         else if (folders.isEmpty)
-          const Text('可以添加工作站上的资料目录，从这台电脑按需取文件。')
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: p.border),
+              boxShadow: p.subtleShadow,
+            ),
+            child: Column(children: [
+              const DeskIconTile(Icons.bookmarks_outlined, size: 44),
+              const SizedBox(height: 12),
+              Text('可以添加工作站上的资料目录，从这台电脑按需取文件。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: p.muted, fontSize: 13)),
+            ]),
+          )
         else
           for (final folder in folders) _row(folder, p),
       ],
@@ -156,29 +184,63 @@ class _RemoteFoldersPageState extends State<RemoteFoldersPage> {
     final host = widget.hosts.where((h) => h.id == folder.peer).firstOrNull;
     final canOpen =
         host != null && host.canExchange && !opening.contains(folder);
-    return Card(
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.border),
+        boxShadow: p.subtleShadow,
+      ),
       child: ListTile(
-        leading: Icon(Icons.folder_outlined, color: p.accent),
-        title: Text(host?.name ?? folder.peer),
-        subtitle: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SelectableText(folder.root, style: DeskTokens.mono),
-            Text(host?.status ?? '这台电脑已从列表移除'),
-          ],
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        leading: const DeskIconTile(Icons.folder_outlined, size: 38),
+        title: Text(host?.name ?? folder.peer,
+            style: TextStyle(
+                color: p.text, fontSize: 14, fontWeight: FontWeight.w600)),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectableText(folder.root,
+                  style: DeskTokens.mono.copyWith(color: p.text, fontSize: 12)),
+              const SizedBox(height: 2),
+              Text(host?.status ?? '这台电脑已从列表移除',
+                  style: TextStyle(color: p.muted, fontSize: 11.5)),
+            ],
+          ),
         ),
         trailing: Wrap(
+          spacing: 4,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             IconButton(
               tooltip: '浏览远程目录',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+              splashRadius: 18,
+              style: IconButton.styleFrom(
+                fixedSize: const Size(34, 34),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8)),
+              ),
               onPressed: canOpen ? () => browse(folder) : null,
-              icon: const Icon(Icons.folder_open),
+              icon: const Icon(Icons.folder_open, size: 18.5),
             ),
             IconButton(
               tooltip: '移除收藏',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+              splashRadius: 18,
+              style: IconButton.styleFrom(
+                fixedSize: const Size(34, 34),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8)),
+              ),
               onPressed: saving ? null : () => change(folder, add: false),
-              icon: const Icon(Icons.bookmark_remove_outlined),
+              icon: Icon(Icons.bookmark_remove_outlined,
+                  size: 18.5, color: p.muted),
             ),
           ],
         ),
@@ -224,7 +286,7 @@ class _ChooseRemoteFolderState extends State<_ChooseRemoteFolder> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: const Text('添加远程目录'),
+        title: const DeskSectionHeading(Icons.bookmark_add_outlined, '添加远程目录'),
         content: SizedBox(
           width: 400,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -237,7 +299,7 @@ class _ChooseRemoteFolderState extends State<_ChooseRemoteFolder> {
                   DropdownMenuItem(value: h.id, child: Text(h.name)),
               ],
               onChanged: (value) {
-                if (value != null) setState(() => peer = value);
+                if (value != null && value != peer) setState(() { peer = value; root.clear(); error = null; });
               },
             ),
             const SizedBox(height: 12),
@@ -245,6 +307,11 @@ class _ChooseRemoteFolderState extends State<_ChooseRemoteFolder> {
               controller: root,
               decoration: InputDecoration(
                 labelText: '远程目录',
+                suffixIcon: IconButton(tooltip: '浏览对方目录', icon: const Icon(Icons.folder_open),
+                    onPressed: () async {
+                      final selected = await pickRemoteDirectory(context, peer, root.text);
+                      if (mounted && selected != null) setState(() { root.text = selected; error = null; });
+                    }),
                 hintText: r'例如 D:\Projects 或 /home/me/projects',
                 errorText: error,
               ),

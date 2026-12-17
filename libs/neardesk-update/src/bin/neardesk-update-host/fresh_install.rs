@@ -24,7 +24,7 @@ pub fn complete(root: &Path, name: &str) -> Result<()> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            include_str!("fresh_install.ps1"),
+            concat!(include_str!("recovery_task.ps1"), "\n", include_str!("fresh_install.ps1")),
         ])
         .env(
             "NEARDESK_BOOTSTRAP_ROOT",

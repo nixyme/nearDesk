@@ -13,6 +13,7 @@ resetSystemCursor() {}
 
 MouseCursor buildCursorOfCache(
     CursorModel cursor, double scale, CursorData? cache) {
+  cursor.requestedScale = scale;
   if (cache == null) {
     return MouseCursor.defer;
   } else {

@@ -7,13 +7,81 @@
 
 use base::message_proto::{SyncIndex as WireIndex, SyncIndexEntry as WireEntry};
 use hbb_common::{bail, ResultType};
+use std::borrow::Cow;
 
 use super::ignore::IgnoreRules;
 use super::scan::{self, FileIndexEntry, FolderIndex};
 
-/// Scans `path` for the responder role, honoring `.sync-ignore`. The previous snapshot
-/// cannot prove content is unchanged, so every exchange hashes the current content.
+// Direct NearLink sessions admit at most 8 MiB per message. Leave room for
+// framing and interleave ordinary connection traffic while an index is in flight.
+pub(super) const INDEX_PART: usize = 1024 * 1024;
+pub(super) const INDEX_LIMIT: usize = super::limits::MAX_SNAPSHOT_BYTES as usize;
+
+pub(super) fn index_frames(id: i32, index: &FolderIndex, parts: bool, streamed: bool) -> ResultType<Vec<WireIndex>> {
+    use hbb_common::protobuf::Message as _;
+    let packed = if index.needs_large_index() {
+        if !parts || !streamed {
+            bail!("文件夹超过旧版索引容量，请更新发起同步的电脑后重试");
+        }
+        let mut data = Vec::new();
+        data.extend_from_slice(super::snapshot::MAGIC);
+        data.extend_from_slice(&id.to_le_bytes());
+        super::snapshot::write(index, &mut data)?;
+        data
+    } else {
+        let wire = to_wire(id, index);
+        let size = if parts { wire.compute_size() } else { 0 };
+        if size <= INDEX_PART as u64 {
+            return Ok(vec![wire]);
+        }
+        if size > INDEX_LIMIT as u64 {
+            bail!("sync index exceeds the snapshot limit");
+        }
+        hbb_common::compress::compress(&wire.write_to_bytes()?)
+    };
+    if packed.is_empty() || packed.len() > INDEX_LIMIT {
+        bail!("cannot compress sync index within the snapshot limit");
+    }
+    let packed = bytes::Bytes::from(packed);
+    Ok((0..packed.len()).step_by(INDEX_PART).map(|start| {
+        let mut part = WireIndex::new();
+        part.id = id;
+        part.part_offset = start as u32;
+        part.zstd_size = packed.len() as u32;
+        part.zstd_part = packed.slice(start..(start + INDEX_PART).min(packed.len()));
+        part
+    }).collect())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn unpack_index(id: i32, packed: &[u8]) -> ResultType<FolderIndex> {
+    use hbb_common::protobuf::Message as _;
+    if let Some(snapshot) = packed.strip_prefix(super::snapshot::MAGIC) {
+        let Some(payload) = snapshot.strip_prefix(&id.to_le_bytes()) else {
+            bail!("mismatched sync index response");
+        };
+        let index = super::snapshot::read(payload)?;
+        if index.peer_observation.is_some() || !index.pair_id.is_empty() || !index.pending_missing.is_empty() {
+            bail!("agreement data inside a scan response");
+        }
+        return validate_scan(index);
+    }
+    let bytes = hbb_common::compress::decompress_with_limit(packed, INDEX_LIMIT)?;
+    let wire = WireIndex::parse_from_bytes(&bytes)?;
+    drop(bytes);
+    if wire.id != id {
+        bail!("mismatched sync index response");
+    }
+    decode_index(Cow::Owned(wire))
+}
+
+/// Scans `path` for the responder role, honoring `.sync-ignore` and the same
+/// journal-checked digest cache as the coordinator.
 pub fn scan_wire_index(path: &str) -> ResultType<FolderIndex> {
+    scan_wire_index_while(path, &|| true)
+}
+
+pub(super) fn scan_wire_index_while(path: &str, connected: &dyn Fn() -> bool) -> ResultType<FolderIndex> {
     let root = std::path::Path::new(path);
     let meta = std::fs::metadata(root)
         .map_err(|e| hbb_common::anyhow::anyhow!("sync scan: cannot access {path}: {e}"))?;
@@ -21,7 +89,7 @@ pub fn scan_wire_index(path: &str) -> ResultType<FolderIndex> {
         bail!("sync scan: not a folder: {path}");
     }
     let rules = IgnoreRules::from_folder(root)?;
-    Ok(scan::scan(root, &rules)?)
+    Ok(scan::scan_while(root, &rules, connected)?)
 }
 
 pub fn to_wire(id: i32, index: &FolderIndex) -> WireIndex {
@@ -48,6 +116,13 @@ pub fn to_wire(id: i32, index: &FolderIndex) -> WireIndex {
 }
 
 pub fn from_wire(wire: &WireIndex) -> ResultType<FolderIndex> {
+    decode_index(Cow::Borrowed(wire))
+}
+
+pub(super) fn decode_index(wire: Cow<'_, WireIndex>) -> ResultType<FolderIndex> {
+    if !wire.zstd_part.is_empty() || wire.part_offset != 0 || wire.zstd_size != 0 {
+        bail!("incomplete or nested sync index");
+    }
     if !wire.error.is_empty() {
         bail!("peer sync scan failed: {}", wire.error);
     }
@@ -72,6 +147,9 @@ pub fn from_wire(wire: &WireIndex) -> ResultType<FolderIndex> {
         }
         index.observation = Some(serde_json::from_slice(&wire.protection_v1)?);
     }
+    // The live connection owns the decoded message. Move its paths and digests
+    // directly into the index instead of cloning hundreds of thousands of strings.
+    let wire = wire.into_owned();
     for dir in &wire.vault_directories {
         if !index.vault_dirs.insert(dir.clone()) {
             bail!("duplicate ciphertext directory: {dir}");
@@ -82,19 +160,23 @@ pub fn from_wire(wire: &WireIndex) -> ResultType<FolderIndex> {
             bail!("duplicate unreadable sync path: {path}");
         }
     }
-    for e in &wire.entries {
+    for e in wire.entries {
         if index.files.contains_key(&e.path) {
             bail!("duplicate sync path: {}", e.path);
         }
         index.files.insert(
-            e.path.clone(),
+            e.path,
             FileIndexEntry {
                 size: e.size,
                 mtime: e.mtime,
-                blocks: e.blocks.clone(),
+                blocks: e.blocks,
             },
         );
     }
+    validate_scan(index)
+}
+
+fn validate_scan(index: FolderIndex) -> ResultType<FolderIndex> {
     index.validate()?;
     if let Some(observed) = index.observation.as_ref().filter(|o| o.sync_directories) {
         if observed.modified.len() != index.files.len() || index.files.keys().any(|p| !observed.modified.contains_key(p))
@@ -110,17 +192,11 @@ pub fn from_wire(wire: &WireIndex) -> ResultType<FolderIndex> {
 /// rather than trusted: a file that shrank since the scan answers with an error instead of
 /// a short or clamped block, and the next round re-scans anyway.
 pub fn read_wire_block(root: &str, path: &str, block_id: usize) -> ResultType<Vec<u8>> {
-    super::paths::validate(path)?;
-    let file_path = std::path::Path::new(root).join(path);
-    let meta = std::fs::symlink_metadata(&file_path)
-        .map_err(|e| hbb_common::anyhow::anyhow!("sync block: cannot access {path}: {e}"))?;
-    if super::paths::is_link(&meta) || !meta.is_file() {
-        bail!("sync block: not a regular file: {path}");
-    }
+    let mut file = super::rooted::read(std::path::Path::new(root), path)?;
+    let meta = file.metadata()?;
     let want = super::blocks::length(meta.len(), block_id).ok_or_else(|| {
         hbb_common::anyhow::anyhow!("sync block: block {block_id} is past the end of {path}")
     })?;
-    let mut file = std::fs::File::open(&file_path)?;
     let offset = (block_id as u64)
         .checked_mul(super::BLOCK_SIZE as u64)
         .ok_or_else(|| hbb_common::anyhow::anyhow!("sync block: block id overflow"))?;

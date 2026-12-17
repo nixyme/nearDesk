@@ -141,6 +141,7 @@ pub(super) async fn accept<T>(
     socket: std::net::TcpStream,
     identity: &nearlink_sdk::Identity,
     grants: &BTreeMap<[u8; 32], T>,
+    contact_access: Option<&crate::native::contact_info::ContactInfoAccess>,
 ) -> Result<(Stream, [u8; 32]), String> {
     let identity = Identity::from_pkcs8(&identity.to_pkcs8()).map_err(|e| e.to_string())?;
     let mut wire = wire(socket)?;
@@ -150,7 +151,7 @@ pub(super) async fn accept<T>(
             ephemeral: remote,
             identity: peer,
             signature,
-        } if grants.contains_key(&peer)
+        } if (grants.contains_key(&peer) || contact_access.is_some())
             && Identity::verify_handshake(
                 &peer,
                 HandshakeRole::Initiator,
@@ -159,6 +160,10 @@ pub(super) async fn accept<T>(
                 &signature,
             ) =>
         {
+            if !grants.contains_key(&peer) {
+                let access = contact_access.ok_or("unpaired controller")?;
+                if !access.permits(peer).await { return Err("contact information is not authorized".into()); }
+            }
             let local = EphemeralKey::generate();
             let ephemeral = local.public_key();
             send_hello(
@@ -250,7 +255,7 @@ mod tests {
         let (client, server) = pair();
         let grants = BTreeMap::from([(a.public_key(), ())]);
         let key = b.public_key();
-        let (client, server) = tokio::join!(connect(client, &a, &key), accept(server, &b, &grants));
+        let (client, server) = tokio::join!(connect(client, &a, &key), accept(server, &b, &grants, None));
         let Stream::Native(mut client) = client.unwrap() else {
             panic!()
         };
@@ -299,14 +304,14 @@ mod tests {
         let (client, server) = pair();
         let key = b.public_key();
         let grants = BTreeMap::<[u8; 32], ()>::new();
-        let (client, server) = tokio::join!(connect(client, &a, &key), accept(server, &b, &grants));
+        let (client, server) = tokio::join!(connect(client, &a, &key), accept(server, &b, &grants, None));
         assert!(client.is_err());
         assert!(server.is_err());
 
         let (client, server) = pair();
         let grants = BTreeMap::from([(a.public_key(), ())]);
         let wrong = nearlink_sdk::Identity::generate().public_key();
-        let (client, _) = tokio::join!(connect(client, &a, &wrong), accept(server, &b, &grants));
+        let (client, _) = tokio::join!(connect(client, &a, &wrong), accept(server, &b, &grants, None));
         assert!(client.is_err());
 
         let (client, server) = pair();
@@ -315,7 +320,7 @@ mod tests {
             .send(Bytes::from_static(b"{\"type\":\"call\"}"))
             .await
             .unwrap();
-        assert!(accept(server, &b, &grants).await.is_err());
+        assert!(accept(server, &b, &grants, None).await.is_err());
     }
 
     #[tokio::test]

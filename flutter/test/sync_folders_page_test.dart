@@ -314,8 +314,44 @@ void main() {
     expect(find.textContaining('仅接收'), findsOneWidget);
     expect(find.text('与创建者电脑同步'), findsOneWidget);
     expect(find.byTooltip('同步设置'), findsNothing);
+    expect(find.byTooltip('重命名'), findsNothing);
     expect(find.byTooltip('移除同步文件夹（保留文件）'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the owner can rename a sync folder from the card header and settings dialog',
+      (tester) async {
+    String? saved = jsonEncode([folder().toJson()]);
+    final m = FolderSyncModel(
+        read: () async => saved ?? '',
+        write: (records, _, __) async => saved = records,
+        execute: (_) => Run(),
+        localId: () => 'me');
+    addTearDown(m.dispose);
+    await m.load(schedule: false);
+    await tester.pumpWidget(page(m));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('rename-sync-folder-team')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const ValueKey('rename-sync-folder-input')), '固件主目录');
+    await tester.tap(find.byKey(const ValueKey('confirm-rename-sync-folder')));
+    await tester.pumpAndSettle();
+    expect(find.text('固件主目录'), findsOneWidget);
+    expect((jsonDecode(saved!) as List).single['name'], '固件主目录');
+
+    await tester.tap(find.byTooltip('同步设置'));
+    await tester.pumpAndSettle();
+    final nameField = find.byKey(const ValueKey('sync-folder-name'));
+    expect(nameField, findsOneWidget);
+    await tester.enterText(nameField, 'Firmware');
+    final saveButton =
+        tester.widget<FilledButton>(find.byKey(const ValueKey('save-sync-folder')));
+    await tester.runAsync(saveButton.onPressed! as Future<void> Function());
+    await tester.pumpAndSettle();
+    expect(find.text('Firmware'), findsOneWidget);
+    expect((jsonDecode(saved!) as List).single['name'], 'Firmware');
   });
 
   testWidgets('the local drive stays primary and bookmarks open separately',

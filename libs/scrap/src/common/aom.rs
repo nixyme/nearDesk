@@ -53,6 +53,7 @@ pub struct AomEncoder {
     width: usize,
     height: usize,
     i444: bool,
+    force_keyframe: bool,
     yuvfmt: EncodeYuvFormat,
 }
 
@@ -259,6 +260,7 @@ impl EncoderApi for AomEncoder {
                     width: config.width as _,
                     height: config.height as _,
                     i444,
+                    force_keyframe: false,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                 })
             }
@@ -279,6 +281,11 @@ impl EncoderApi for AomEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_keyframe = true;
+        true
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -360,8 +367,9 @@ impl AomEncoder {
             &image,
             pts as _,
             duration as _, // Duration
-            0,             // Flags
+            if self.force_keyframe { AOM_EFLAG_FORCE_KF as _ } else { 0 },
         ));
+        self.force_keyframe = false;
 
         Ok(EncodeFrames {
             ctx: &mut self.ctx,

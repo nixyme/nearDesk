@@ -150,25 +150,27 @@ pub(super) fn prepare(
                 record[INITIALIZE_ON_RESUME] = Value::Bool(true);
                 return Ok(());
             }
-            let parent = root
-                .parent()
-                .ok_or_else(|| anyhow!("同步目录的父目录不存在"))?;
-            super::history::allowed_root(parent)?;
-            if root.file_name().is_none_or(|n| {
-                n.to_string_lossy()
-                    .eq_ignore_ascii_case(super::history::DIRECTORY)
-            }) {
-                bail!("恢复目录受保护");
+            // The owner can select a path whose parents have never existed on this
+            // computer. Only the initial assignment may create a missing replica.
+            let mut base = root;
+            let mut missing = Vec::new();
+            while !base.try_exists()? {
+                missing.push(base.file_name().and_then(|n| n.to_str())
+                    .ok_or_else(|| anyhow!("同步目录所在磁盘不可用"))?);
+                base = base.parent().ok_or_else(|| anyhow!("同步目录的父目录不存在"))?;
             }
-            if let Err(error) = fs::create_dir(root) {
-                if error.kind() != ErrorKind::AlreadyExists {
-                    return Err(error.into());
+            for dir in base.ancestors() {
+                let meta = fs::symlink_metadata(dir)?;
+                if !meta.is_dir() || super::paths::is_link(&meta) {
+                    bail!("同步目录包含链接或非目录路径");
                 }
             }
-            let meta = fs::symlink_metadata(root)?;
-            if !meta.is_dir() || super::paths::is_link(&meta) {
-                bail!("请选择普通文件夹作为本机同步目录");
+            super::history::allowed_root(base)?;
+            if !missing.is_empty() {
+                missing.reverse();
+                super::rooted::Entry::new(base, &missing.join("/"), true)?.directory(true)?;
             }
+            super::history::allowed_root(root)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -181,9 +183,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn new_replica_rejects_protected_parents_before_creating_anything() {
+        let base = tempfile::tempdir().unwrap();
+        let sender = WorkspaceSender { peer: "owner".into(), recipient: "member".into(), verified_key: None };
+        let root = base.path().join("missing/.neardesk-history/nested");
+        let mut record = json!({"participants":[{"peer":"member","root":root}]});
+        assert!(prepare(None, &mut record, &sender).is_err());
+        assert!(!base.path().join("missing").exists());
+    }
+
+    #[test]
     fn configured_owner_recipient_and_revisions_survive_replay() {
         let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("work");
+        let root = base.path().join("work/projects/team");
         let owner = WorkspaceSender {
             peer: "owner".into(),
             recipient: "member".into(),
@@ -213,7 +225,7 @@ mod tests {
         )
         .is_err());
         prepare(None, &mut v, &owner).unwrap();
-        assert!(!root.exists());
+        assert!(!base.path().join("work").exists());
         assert_eq!(v[INITIALIZE_ON_RESUME], true);
         let mut active = public_record(&v);
         active["revision"] = 2.into();

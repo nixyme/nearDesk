@@ -107,7 +107,7 @@ public:
     rc.vbvBufferSize = static_cast<uint32_t>(
         (bits + params.frameRateNum - 1) / params.frameRateNum);
     rc.vbvInitialDelay = rc.vbvBufferSize;
-    rc.lowDelayKeyFrameScale = 1;
+    rc.lowDelayKeyFrameScale = 2;
   }
 
   bool reconfigure(NV_ENC_RECONFIGURE_PARAMS &params) {

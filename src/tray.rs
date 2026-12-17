@@ -334,7 +334,7 @@ fn make_tray(hide_tray: bool) -> hbb_common::ResultType<()> {
     #[cfg(windows)]
     let mut last_watchdog = std::time::Instant::now();
     #[cfg(windows)]
-    let mut last_launch = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+    let mut last_launch = last_watchdog;
     #[cfg(windows)]
     let mut launcher = None;
     #[cfg(windows)]

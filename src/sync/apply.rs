@@ -42,17 +42,26 @@ pub(super) fn write_partial_block(
     data: &[u8],
     total_size: u64,
 ) -> std::io::Result<()> {
+    validate_write(block_id, data.len(), total_size)?;
+    let mut f = open_partial(p, total_size)?;
+    write_at(&mut f, block_id, data)
+}
+
+pub(super) fn validate_write(block_id: usize, len: usize, total_size: u64) -> std::io::Result<()> {
     // An empty file uses a single empty initialization call; nonempty files require the exact
     // advertised block length. Reject before opening or resizing anything.
-    if !(total_size == 0 && block_id == 0 && data.is_empty())
-        && super::blocks::length(total_size, block_id) != Some(data.len())
+    if !(total_size == 0 && block_id == 0 && len == 0)
+        && super::blocks::length(total_size, block_id) != Some(len)
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid sync block offset or length",
         ));
     }
-    let mut f = open_partial(p, total_size)?;
+    Ok(())
+}
+
+pub(super) fn write_at(f: &mut std::fs::File, block_id: usize, data: &[u8]) -> std::io::Result<()> {
     let offset = (block_id as u64) * (super::BLOCK_SIZE as u64);
     use std::io::Seek;
     f.seek(std::io::SeekFrom::Start(offset))?;

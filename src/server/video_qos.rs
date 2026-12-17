@@ -397,8 +397,9 @@ struct QosComposition {
 /// than a hope.
 pub fn qos_policy() -> QosPolicy {
     use std::sync::OnceLock;
-    static POLICY: OnceLock<QosPolicy> = OnceLock::new();
-    *POLICY.get_or_init(load_qos_policy)
+    use crate::composition_reload::Live;
+    static POLICY: OnceLock<Live<QosPolicy>> = OnceLock::new();
+    *Live::get(&POLICY, load_qos_policy)
 }
 
 /// The loader, exposed for tests that need to exercise the file path without the process-wide cache.
@@ -463,6 +464,7 @@ pub(crate) fn policy_from(path: std::path::PathBuf) -> QosPolicy {
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
+    capture_hz: u32,
     support_changing_quality: bool,
     resource_budget: resources::Budget,
 }
@@ -590,8 +592,20 @@ impl VideoQoS {
         Duration::from_secs_f32(1. / (self.fps() as f32))
     }
 
-    // Get current FPS within valid range
+    pub(super) fn report_capture_rate(&mut self, name: &str, hz: u32) {
+        if let Some(display) = self.displays.get_mut(name) {
+            display.capture_hz = hz;
+        }
+    }
+
+    // Uncapped capture has no timer. Size the shared receipt window for the
+    // fastest active display, without feeding a stalled send rate back into it.
     pub fn fps(&self) -> u32 {
+        if self.quality_first {
+            if let Some(hz) = self.displays.values().map(|d| d.capture_hz).max().filter(|hz| *hz > 0) {
+                return hz.min(self.policy.max_fps);
+            }
+        }
         let fps = self.fps;
         if fps >= self.policy.min_fps && fps <= self.policy.max_fps {
             fps
@@ -786,6 +800,12 @@ impl VideoQoS {
             return;
         }
         self.last_idle_ticks = idle_ticks;
+        let now = self.now();
+        for user in self.users.values_mut() {
+            if let Some(delivery) = user.desktop_delivery.as_mut() {
+                delivery.cadence(now, sends, idle_ticks);
+            }
+        }
         if sends > 0 && sends < self.policy.floor_fps && idle_ticks == 0 {
             self.cadence_short = self.cadence_short.saturating_add(1);
             if self.cadence_short >= CADENCE_CONFIRM {
@@ -811,7 +831,7 @@ impl VideoQoS {
         user.resource_feedback.observe(
             now, excess, user.delay.rtt_calculator.get_rtt().unwrap_or(delay),
         );
-        user.guard_severe_delay(now, delay, excess);
+        user.guard_severe_delay(now, delay, excess, self.last_ratio);
         if excess >= VALVE_BAD_EXCESS_MS {
             user.delay.consecutive_bad_samples =
                 (user.delay.consecutive_bad_samples + 1).min(VALVE_BAD_CONFIRM);
@@ -831,8 +851,10 @@ impl VideoQoS {
             return;
         }
         user.delay.consecutive_bad_samples = 0;
-        if excess < DELAY_THRESHOLD_150MS {
+        if delay < 1000 && excess < DELAY_THRESHOLD_150MS {
             user.delay.good_samples = (user.delay.good_samples + 1).min(VALVE_GOOD_RECOVERY);
+        } else {
+            user.delay.good_samples = 0;
         }
         drop(user);
         if self.valve_steps > 0
@@ -864,6 +886,8 @@ impl VideoQoS {
             .explicit_quality()
             .is_none_or(|quality| quality == Quality::Best);
         if self.valve_steps == 0
+            && self.qf_latency_cap().is_none()
+            && delay < 1000
             && self.bitrate_store > 0
             && probe_allowed
             && self.last_idle_ticks == 0
@@ -1100,6 +1124,11 @@ impl VideoQoS {
     }
 
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
+        let policy = qos_policy();
+        if self.policy != policy {
+            self.policy = policy;
+            self.fps = self.fps.clamp(policy.min_fps, policy.max_fps);
+        }
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
         }

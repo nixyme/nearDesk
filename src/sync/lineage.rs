@@ -112,7 +112,7 @@ pub(super) fn remember(state: &Path, old: &FolderIndex, next: &FolderIndex) -> R
         !a.objects.contains_key(*p)
             && !b.objects.contains_key(*p)
             && !next.files.contains_key(*p)
-            && !next.unreadable.contains(*p)
+            && !next.unreadable_at(p)
     }) {
         let Some(evidence) = evidence(old, path)? else {
             continue;
@@ -319,8 +319,8 @@ pub(super) fn seed(
     for (path, others) in remote {
         if agreed.files.contains_key(path)
             || agreed_directory(agreed, path)
-            || mine.unreadable.contains(path)
-            || theirs.unreadable.contains(path)
+            || mine.unreadable_at(path)
+            || theirs.unreadable_at(path)
         {
             continue;
         }
@@ -524,7 +524,7 @@ pub(super) fn reconcile(
         for (path, entry) in &source.files {
             if !agreed.files.contains_key(path)
                 && !destination.files.contains_key(path)
-                && !destination.unreadable.contains(path)
+                && !destination.unreadable_at(path)
                 && !protected(path)
             {
                 paths.push((
@@ -539,7 +539,7 @@ pub(super) fn reconcile(
                     a.is_directory(p)
                         && !b.objects.contains_key(*p)
                         && !agreed_directory(agreed, p)
-                        && !destination.unreadable.contains(*p)
+                        && !destination.unreadable_at(p)
                         && !protected(p)
                 }) {
                     paths.push((path.clone(), directory.clone()));

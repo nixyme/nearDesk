@@ -115,6 +115,8 @@ pub(super) fn read(peers: &[String]) -> String {
             });
             Ok(serde_json::json!({
                 "peer": peer, "unread": unread, "attention": attention,
+                "agent_queued": entries.iter().rev().find(|row| row.recipient_key.is_some() &&
+                    row.status == super::super::outbox::QUEUED).map(|row| &row.id),
                 "muted": muted, "latest": entries.pop().map(preview),
             })
             .to_string())
@@ -129,7 +131,9 @@ pub(super) fn read(peers: &[String]) -> String {
             ),
         }
     }
-    response.push_str("]}");
+    response.push_str("],\"watch_root\":");
+    response.push_str(&serde_json::json!(super::super::peers_dir()).to_string());
+    response.push('}');
     response
 }
 

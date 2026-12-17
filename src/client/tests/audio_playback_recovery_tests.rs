@@ -18,6 +18,9 @@ type PendingOutput = (
 fn install_output(handler: &mut AudioHandler, dropped: Arc<AtomicBool>) {
     handler.sample_rate = (INPUT_RATE, OUTPUT_RATE);
     handler.device_channel = CHANNELS;
+    handler.audio_buffer = Some(AudioBuffer::new(AudioPlaybackConfig {
+        sample_rate: OUTPUT_RATE, channels: CHANNELS as usize,
+    }).unwrap());
     handler.audio_stream = Some(Box::new(TrackedAudioStream(dropped)));
     handler.playback_status.ready.store(true, Ordering::Release);
 }
@@ -86,7 +89,7 @@ fn unconfirmed_start_retries_without_callback_or_error() {
 fn already_terminal_candidate_cannot_replace_compatible_output() {
     let (mut handler, dropped) = recovery_handler();
     let candidate_dropped = Arc::new(AtomicBool::new(false));
-    let old_buffer = handler.audio_buffer.0.clone();
+    let old_buffer = handler.audio_buffer.clone().unwrap();
     handler.handle_format_with_start(format(INPUT_RATE, CHANNELS), |candidate, _| {
         install_output(candidate, candidate_dropped.clone());
         candidate
@@ -97,7 +100,7 @@ fn already_terminal_candidate_cannot_replace_compatible_output() {
     });
     assert!(!dropped.load(Ordering::SeqCst));
     assert!(candidate_dropped.load(Ordering::SeqCst));
-    assert!(Arc::ptr_eq(&old_buffer, &handler.audio_buffer.0));
+    assert!(Arc::ptr_eq(&old_buffer, handler.audio_buffer.as_ref().unwrap()));
     handler.recover_playback_with(Instant::now() + AFTER_COOLDOWN, |_, _| {
         panic!("Compatible active output must not be reopened")
     });
@@ -106,7 +109,7 @@ fn already_terminal_candidate_cannot_replace_compatible_output() {
 #[test]
 fn pending_output_keeps_playing_and_transfers_decoder_history_on_commit() {
     let (mut handler, old_dropped) = recovery_handler();
-    let old_buffer = handler.audio_buffer.0.clone();
+    let old_buffer = handler.audio_buffer.clone().unwrap();
     let (_, status, _) = begin_pending(&mut handler);
     let frame = audio_frame();
     let (mut reference, mut expected) = decoder(INPUT_RATE);
@@ -114,7 +117,7 @@ fn pending_output_keeps_playing_and_transfers_decoder_history_on_commit() {
         .decode_float(&frame.data, &mut expected, false)
         .unwrap();
     handler.handle_frame(frame.clone());
-    assert!(Arc::ptr_eq(&old_buffer, &handler.audio_buffer.0));
+    assert!(Arc::ptr_eq(&old_buffer, handler.audio_buffer.as_ref().unwrap()));
     assert!(!drain_audio(&handler).is_empty());
     status.ready.store(true, Ordering::Release);
     handler.recover_playback_with(Instant::now(), |_, _| panic!("Candidate already exists"));

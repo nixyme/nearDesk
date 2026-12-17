@@ -32,7 +32,9 @@ const MAX_JOB_ID: usize = 128;
 const JOB_TTL: Duration = Duration::from_secs(60 * 60);
 
 struct LocalPeer {
+    staging: super::staging::Staging,
     cancel: Arc<AtomicBool>,
+    progress: Arc<super::progress::TransferProgress>,
 }
 
 impl LocalPeer {
@@ -47,7 +49,7 @@ impl LocalPeer {
 impl SyncPeer for LocalPeer {
     fn folder_index(&mut self, remote_root: &str) -> ResultType<FolderIndex> {
         self.alive()?;
-        wire::scan_wire_index(remote_root)
+        wire::scan_wire_index_while(remote_root, &|| self.connected())
     }
 
     fn read_block(
@@ -57,18 +59,28 @@ impl SyncPeer for LocalPeer {
         block_id: usize,
     ) -> ResultType<Vec<u8>> {
         self.alive()?;
-        wire::read_wire_block(remote_root, path, block_id)
+        let block = wire::read_wire_block(remote_root, path, block_id)?;
+        self.progress.download(block.len());
+        Ok(block)
     }
 }
 
 impl WorkspacePeer for LocalPeer {
+    fn transfer_progress(&self) -> Option<&super::progress::TransferProgress> {
+        Some(&self.progress)
+    }
+
     fn connected(&self) -> bool {
-        true
+        !self.cancel.load(Ordering::Acquire)
     }
 
     fn mutate(&mut self, command: &Mutation, data: &[u8]) -> ResultType<()> {
         self.alive()?;
-        mutation::receive(&serde_json::to_string(command)?, data, None).map(drop)
+        mutation::apply_staged(command, data, &self.staging)?;
+        if matches!(command, Mutation::Write { .. }) {
+            self.progress.upload(data.len());
+        }
+        Ok(())
     }
 
     fn witnesses(
@@ -89,23 +101,20 @@ impl WorkspacePeer for LocalPeer {
 
     fn delta_reply(&mut self, command: &Mutation) -> ResultType<Vec<u8>> {
         self.alive()?;
-        mutation::receive(&serde_json::to_string(command)?, &[], None)
+        mutation::receive_staged(&serde_json::to_string(command)?, &[], None, &self.staging)
     }
 
     /// Fail before the coordinator hashes the primary folder when the mirror is
     /// missing or not a directory. Without this, an unplugged mirror root makes
     /// every retry walk the whole primary first.
-    fn begin_folder_index<'a>(
-        &'a mut self,
-        root: &'a str,
-    ) -> ResultType<Box<dyn FnOnce() -> ResultType<FolderIndex> + 'a>> {
+    fn begin_folder_index(&mut self, root: &str) -> ResultType<Option<workspace::PendingIndex>> {
         self.alive()?;
         let meta = std::fs::metadata(root)
             .map_err(|e| anyhow!("sync mirror unavailable ({root}): {e}"))?;
         if !meta.is_dir() {
             bail!("sync mirror is not a folder: {root}");
         }
-        Ok(Box::new(move || wire::scan_wire_index(root)))
+        Ok(None)
     }
 }
 
@@ -116,6 +125,7 @@ enum JobState {
 
 struct Job {
     state: Arc<Mutex<JobState>>,
+    progress: Arc<super::progress::TransferProgress>,
     cancel: Arc<AtomicBool>,
     started: Instant,
 }
@@ -156,11 +166,13 @@ pub(crate) fn start(job: &str, request: &str) -> ResultType<()> {
         bail!("local sync job already exists");
     }
     let state = Arc::new(Mutex::new(JobState::Running));
+    let progress = Arc::new(super::progress::TransferProgress::default());
     let cancel = Arc::new(AtomicBool::new(false));
     map.insert(
         job.to_owned(),
         Job {
             state: state.clone(),
+            progress: progress.clone(),
             cancel: cancel.clone(),
             started: Instant::now(),
         },
@@ -170,7 +182,7 @@ pub(crate) fn start(job: &str, request: &str) -> ResultType<()> {
     let spawned = std::thread::Builder::new()
         .name("nearDesk-local-sync".into())
         .spawn(move || {
-            let mut peer = LocalPeer { cancel };
+            let mut peer = LocalPeer { cancel, progress, staging: Default::default() };
             let report = catch_unwind(AssertUnwindSafe(|| {
                 workspace::execute(&request, &Config::get_id(), &mut peer)
             }))
@@ -204,7 +216,14 @@ pub(crate) fn poll(job: &str) -> String {
             return serde_json::json!({ "state": "missing" }).to_string();
         };
         match &*state {
-            JobState::Running => None,
+            JobState::Running => {
+                let (uploaded, downloaded) = entry.progress.totals();
+                let (staged, total) = entry.progress.file_bytes();
+                return serde_json::json!({
+                    "state": "running", "uploaded_bytes": uploaded, "downloaded_bytes": downloaded,
+                    "staged_bytes": staged, "total_bytes": total,
+                }).to_string();
+            }
             JobState::Done(report) => Some(report.clone()),
         }
     };
@@ -261,6 +280,8 @@ mod tests {
         fs::write(left.join("from-left.txt"), b"left").unwrap();
         fs::write(right.join("from-right.txt"), b"right").unwrap();
         let mut peer = LocalPeer {
+            staging: Default::default(),
+            progress: Default::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let first = pull(&left, &right, &mut peer);

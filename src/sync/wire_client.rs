@@ -8,13 +8,47 @@ use hbb_common::{anyhow::anyhow, bail, ResultType};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
 use super::progress::TransferProgress;
-use super::{scan::FolderIndex, session::SyncPeer, workspace::{Mutation, WorkspacePeer, STAGE_WINDOW}};
+use super::{scan::FolderIndex, session::SyncPeer, workspace::{Mutation, PendingIndex, WorkspacePeer, STAGE_WINDOW}};
 
 const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-enum Reply { Index(WireIndex), Block(WireBlock), Mutation(base::message_proto::SyncMutationReply) }
+enum Reply {
+    Index(WireIndex),
+    PackedIndex(Vec<u8>),
+    Block(WireBlock),
+    Mutation(base::message_proto::SyncMutationReply),
+}
+
+struct IndexParts {
+    total: usize,
+    data: Vec<u8>,
+}
+
+impl IndexParts {
+    fn accept(slot: &mut Option<Box<Self>>, part: WireIndex) -> Option<Reply> {
+        use super::wire::{INDEX_LIMIT, INDEX_PART};
+        let total = part.zstd_size as usize;
+        let offset = part.part_offset as usize;
+        if slot.is_none() && total == 0 && offset == 0 && part.zstd_part.is_empty() {
+            return Some(Reply::Index(part));
+        }
+        if total > INDEX_LIMIT || offset >= total || part.zstd_part.len() != INDEX_PART.min(total - offset)
+            || slot.as_ref().map_or(offset != 0, |p| p.total != total || p.data.len() != offset)
+            || !part.entries.is_empty() || !part.error.is_empty() || !part.protection_v1.is_empty()
+            || !part.unreadable_paths.is_empty() || !part.vault_directories.is_empty()
+        {
+            let mut error = WireIndex::new();
+            error.id = part.id;
+            error.error = "invalid sync index part".into();
+            return Some(Reply::Index(error));
+        }
+        let parts = slot.get_or_insert_with(|| Box::new(Self { total, data: Vec::new() }));
+        parts.data.extend_from_slice(&part.zstd_part);
+        (parts.data.len() == total).then(|| Reply::PackedIndex(std::mem::take(&mut parts.data)))
+    }
+}
 
 /// Owned by one live connection round. Dropping it immediately cancels every waiter.
 /// A WireSyncPeer holds only a weak request handle and cannot extend the connection's life.
@@ -22,13 +56,13 @@ pub struct SessionReplies { replies: Replies<Reply> }
 impl SessionReplies {
     pub fn new() -> Self { Self { replies: Replies::new() } }
     pub fn peer(&self, progress: Arc<TransferProgress>, sink: Box<dyn Fn(Message) + Send + Sync>) -> WireSyncPeer {
-        WireSyncPeer { pair_agreement: false, progress, sink, requests: self.replies.requests(), index_timeout: INDEX_TIMEOUT, block_timeout: BLOCK_TIMEOUT }
+        WireSyncPeer { large_index: false, pair_agreement: false, source_changed: false, progress, sink, requests: self.replies.requests(), index_timeout: INDEX_TIMEOUT, block_timeout: BLOCK_TIMEOUT }
     }
     pub fn route_mutation(&self, reply: base::message_proto::SyncMutationReply) -> bool {
         self.replies.deliver(reply.id, Kind::Mutation, Reply::Mutation(reply))
     }
     pub fn route_index(&self, index: WireIndex) -> bool {
-        self.replies.deliver(index.id, Kind::Index, Reply::Index(index))
+        self.replies.deliver_with(index.id, Kind::Index, |slot| IndexParts::accept(slot, index))
     }
     pub fn route_block(&self, block: WireBlock) -> bool {
         self.replies.deliver(block.id, Kind::Block, Reply::Block(block))
@@ -39,6 +73,8 @@ pub fn is_sync_id(id: i32) -> bool { replies::is_sync_id(id) }
 
 pub struct WireSyncPeer {
     pair_agreement: bool,
+    large_index: bool,
+    source_changed: bool,
     progress: Arc<TransferProgress>,
     sink: Box<dyn Fn(Message) + Send + Sync>,
     requests: Requests<Reply>,
@@ -111,22 +147,52 @@ impl WireSyncPeer {
         }
     }
 
-    fn block_reply(&self, pending: Pending<Reply>, timeout: Duration) -> ResultType<Vec<u8>> {
+    fn block_reply(&mut self, pending: Pending<Reply>, timeout: Duration) -> ResultType<Vec<u8>> {
         match pending.wait(timeout).map_err(|e| anyhow!(e))? {
             Reply::Block(block) if !block.error.is_empty() => bail!("peer sync block read failed: {}", block.error),
             Reply::Block(block) if block.data.len() > super::BLOCK_SIZE => bail!("sync block exceeds the block size"),
             Reply::Block(block) => {
+                self.source_changed |= block.source_changed;
                 self.progress.download(block.data.len());
                 Ok(block.data.to_vec())
             }
             _ => bail!("unexpected sync block reply"),
         }
     }
+
+    fn request_index(&mut self, root: &str) -> ResultType<PendingIndex> {
+        let deadline = Instant::now() + self.index_timeout;
+        self.source_changed = false;
+        let pending = self.request(Kind::Index, |id| {
+            let mut req = base::message_proto::SyncIndexRequest::new();
+            req.id = id;
+            req.path = root.to_owned();
+            req.accepts_unreadable_paths = true;
+            req.accepts_index_parts = true;
+            req.accepts_unreadable_subtrees = true;
+            req.accepts_streamed_index = true;
+            let mut action = FileAction::new();
+            action.set_sync_index_request(req);
+            action
+        })?;
+        Ok(Box::new(move || {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            let id = pending.id();
+            match pending.wait(timeout).map_err(|e| anyhow!(e))? {
+                Reply::Index(index) => super::wire::decode_index(std::borrow::Cow::Owned(index)),
+                Reply::PackedIndex(data) => super::wire::unpack_index(id, &data),
+                _ => bail!("unexpected sync index reply"),
+            }
+        }))
+    }
 }
+
 impl WorkspacePeer for WireSyncPeer {
     fn transfer_progress(&self) -> Option<&TransferProgress> { Some(&self.progress) }
     fn connected(&self) -> bool { self.requests.is_open() }
+    fn source_changed(&self) -> bool { self.source_changed }
     fn supports_pair_agreement(&self) -> bool { self.pair_agreement }
+    fn supports_large_index(&self) -> bool { self.large_index }
     fn has_pair_agreement(&mut self, query: &Mutation) -> ResultType<bool> {
         let response = Self::mutation_reply(self.request_mutation(query, &[])?, self.index_timeout)?;
         match response.data.as_ref() {
@@ -136,27 +202,8 @@ impl WorkspacePeer for WireSyncPeer {
         }
     }
 
-    fn begin_folder_index<'a>(
-        &'a mut self,
-        root: &'a str,
-    ) -> ResultType<Box<dyn FnOnce() -> ResultType<FolderIndex> + 'a>> {
-        let deadline = Instant::now() + self.index_timeout;
-        let pending = self.request(Kind::Index, |id| {
-            let mut req = base::message_proto::SyncIndexRequest::new();
-            req.id = id;
-            req.path = root.to_owned();
-            req.accepts_unreadable_paths = true;
-            let mut action = FileAction::new();
-            action.set_sync_index_request(req);
-            action
-        })?;
-        Ok(Box::new(move || {
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            match pending.wait(timeout).map_err(|e| anyhow!(e))? {
-                Reply::Index(index) => super::wire::from_wire(&index),
-                _ => bail!("unexpected sync index reply"),
-            }
-        }))
+    fn begin_folder_index(&mut self, root: &str) -> ResultType<Option<PendingIndex>> {
+        self.request_index(root).map(Some)
     }
 
     fn mutate(&mut self, command: &Mutation, data: &[u8]) -> ResultType<()> {
@@ -196,6 +243,7 @@ impl WorkspacePeer for WireSyncPeer {
 
     fn probe_block_reuse(&mut self) -> ResultType<bool> {
         let reply = Self::mutation_reply(self.request_mutation(&Mutation::Probe, &[])?, MUTATION_TIMEOUT)?;
+        self.large_index = reply.streamed_index;
         self.pair_agreement = reply.data.as_ref() == super::pair_agreement::CAPABILITY;
         Ok(reply.block_reuse_v1)
     }
@@ -246,7 +294,7 @@ impl WorkspacePeer for WireSyncPeer {
 }
 impl SyncPeer for WireSyncPeer {
     fn folder_index(&mut self, remote_root: &str) -> ResultType<FolderIndex> {
-        let receive = self.begin_folder_index(remote_root)?;
+        let receive = self.request_index(remote_root)?;
         receive()
     }
     fn read_block(&mut self, remote_root: &str, path: &str, block_id: usize) -> ResultType<Vec<u8>> {
@@ -260,6 +308,77 @@ mod tests {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     #[test]
+    fn large_folder_index_round_trips_in_bounded_frames() {
+        use crate::sync::{wire, FileIndexEntry, BLOCK_SIZE};
+        use hbb_common::protobuf::Message as _;
+        let mut folder = FolderIndex::default();
+        // The digest list alone exceeds direct NearLink's 8 MiB frame ceiling.
+        folder.files.insert("archive".into(), FileIndexEntry {
+            size: 300_000 * BLOCK_SIZE as u64,
+            mtime: 1,
+            blocks: (0..300_000u32).map(|n| crate::sync::block_hash(&n.to_le_bytes())).collect(),
+        });
+        let folder = Arc::new(folder);
+        let source = folder.clone();
+        let session = Arc::new(SessionReplies::new());
+        let router = session.clone();
+        let mut peer = session.peer(Default::default(), Box::new(move |message| {
+            let Some(base::message_proto::message::Union::FileAction(action)) = message.union else { panic!() };
+            let Some(base::message_proto::file_action::Union::SyncIndexRequest(req)) = action.union else { panic!() };
+            let old = wire::index_frames(req.id, &source, false, false).unwrap();
+            assert_eq!(old.len(), 1);
+            assert!(old[0].compute_size() > 8 << 20);
+            drop(old);
+            let frames = wire::index_frames(req.id, &source, req.accepts_index_parts, req.accepts_streamed_index).unwrap();
+            assert!(frames.len() > 1);
+            for frame in frames {
+                let bytes = frame.write_to_bytes().unwrap();
+                assert!(bytes.len() <= wire::INDEX_PART + 64);
+                assert!(router.route_index(WireIndex::parse_from_bytes(&bytes).unwrap()));
+            }
+        }));
+        assert_eq!(peer.folder_index("/test").unwrap(), *folder);
+    }
+
+    #[test]
+    fn reordered_incomplete_and_unrequested_index_parts_cannot_complete_a_scan() {
+        use crate::sync::wire::{INDEX_LIMIT, INDEX_PART};
+        let session = SessionReplies::new();
+        let requests = session.replies.requests();
+        let first = |id| {
+            let mut part = WireIndex::new();
+            part.id = id;
+            part.zstd_size = (INDEX_PART + 1) as u32;
+            part.zstd_part = vec![1; INDEX_PART].into();
+            part
+        };
+        for case in 0..5 {
+            let pending = requests.register(Kind::Index).unwrap();
+            let id = pending.id();
+            let mut part = first(id);
+            match case {
+                0 => part.zstd_size = INDEX_LIMIT as u32 + 1,
+                1 => { part.part_offset = INDEX_PART as u32; part.zstd_part = vec![1].into(); }
+                2 => { assert!(session.route_index(first(id))); } // duplicate
+                3 => {
+                    assert!(session.route_index(first(id)));
+                    part = WireIndex::new();
+                    part.id = id;
+                }
+                _ => {
+                    assert!(session.route_index(first(id)));
+                    assert!(pending.wait(Duration::ZERO).is_err());
+                    assert!(!session.route_index(part));
+                    continue;
+                }
+            }
+            assert!(session.route_index(part));
+            let Ok(Reply::Index(error)) = pending.wait(Duration::ZERO) else { panic!() };
+            assert!(!error.error.is_empty());
+        }
+    }
+
+    #[test]
     fn index_request_overlaps_local_work_and_a_dropped_scan_rejects_late_replies() {
         let session = SessionReplies::new();
         let (sent, requests) = std::sync::mpsc::channel();
@@ -269,12 +388,12 @@ mod tests {
             sent.send(req.id).unwrap();
         }));
         peer.index_timeout = Duration::ZERO;
-        let abandoned = peer.begin_folder_index("/remote").unwrap();
+        let abandoned = peer.request_index("/remote").unwrap();
         let mut late = WireIndex::new();
         late.id = requests.try_recv().unwrap();
         drop(abandoned);
 
-        let receive = peer.begin_folder_index("/remote").unwrap();
+        let receive = peer.request_index("/remote").unwrap();
         let mut ready = WireIndex::new();
         ready.id = requests.try_recv().unwrap();
         assert_ne!(late.id, ready.id);
@@ -297,6 +416,7 @@ mod tests {
                 for (id, block_id) in waiting.drain(..).rev() {
                     let mut reply = WireBlock::new();
                     reply.id = id;
+                    reply.source_changed = block_id == 1;
                     reply.data = vec![block_id as u8].into();
                     assert!(target.route_block(reply));
                 }
@@ -305,6 +425,7 @@ mod tests {
         peer.block_timeout = Duration::from_millis(150);
         assert_eq!(peer.read_stage_blocks("/test", "data", &[4, 1, 7]).unwrap(), vec![vec![4], vec![1], vec![7]]);
         assert_eq!(peer.progress.totals(), (0, 3));
+        assert!(peer.source_changed());
         assert!(peer.read_stage_blocks("/test", "data", &[0; STAGE_WINDOW + 1]).is_err());
     }
 

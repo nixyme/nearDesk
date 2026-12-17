@@ -6,11 +6,14 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 const contactWorkspaceMethod = 'neardesk-contact-workspace';
 const contactChangedMethod = 'neardesk-contact-changed';
 
-Stream<FileSystemEvent> contactHistoryChanges(String file) =>
-    File(file).parent.watch().where((event) =>
-        path.equals(event.path, file) ||
-        (event is FileSystemMoveEvent && event.destination != null &&
-            path.equals(event.destination!, file)));
+Stream<FileSystemEvent> contactHistoryChanges(String file) {
+  final prefix = file.endsWith('.conversation.jsonl')
+      ? file.substring(0, file.length - '.conversation.jsonl'.length) : null;
+  bool matches(String candidate) => path.equals(candidate, file) || (prefix != null &&
+      (path.equals(candidate, '$prefix.events.jsonl') || path.equals(candidate, '$prefix.toml')));
+  return File(file).parent.watch().where((event) => matches(event.path) ||
+      (event is FileSystemMoveEvent && event.destination != null && matches(event.destination!)));
+}
 
 /// One owner in the main window keeps file transfers alive when a conversation
 /// closes. Other windows only request actions and read snapshots.

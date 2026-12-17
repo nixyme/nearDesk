@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
+import 'sync_watch_filter.dart';
 
 /// FFI key backed by `workspace-sync/folders.json` in the Rust side. The connection
 /// manager and the client UI both write/read this file, so a record pushed to a peer
@@ -287,7 +288,7 @@ class FolderSyncStatus {
   int uploadBps = 0, downloadBps = 0;
   int? averageBps, totalBytes;
   int stagedBytes = 0;
-  String? history;
+  String? history, definitionError;
   bool busy = false;
   FolderPairOutcome outcome = FolderPairOutcome.pending;
   bool get failed =>
@@ -310,7 +311,7 @@ class SyncFolderStatus {
   bool busy = false, failed = false;
   DateTime? completed, next;
   String message = '等待同步';
-  int sent = 0, received = 0, deleted = 0, conflicts = 0;
+  int sent = 0, received = 0, deleted = 0, conflicts = 0, held = 0;
 }
 
 /// Owns folder persistence, record refresh, watchers and the per-host scheduler.
@@ -326,6 +327,8 @@ class FolderSyncModel extends ChangeNotifier {
   final FolderSyncRun Function(FolderPair)? localExecute;
   final String Function() localId;
   final bool Function()? updatePending;
+  final bool Function(bool busy)? claimScheduler;
+  final void Function()? releaseScheduler;
   final String Function(String peer)? participantHostname;
   final Stream<FileSystemEvent> Function(String root)? watch;
   final Duration debounce;
@@ -341,6 +344,7 @@ class FolderSyncModel extends ChangeNotifier {
   final _generation = <String, int>{};
   final _watchers = <String, StreamSubscription<FileSystemEvent>>{};
   final _watchTimers = <String, Timer>{};
+  final _watchLandings = <String, SyncWatchLandings>{};
   final _followUps = <String, Timer>{};
   final _dirty = <String>{};
   // Consecutive transient round failures per folder, for the retry backoff.
@@ -356,6 +360,7 @@ class FolderSyncModel extends ChangeNotifier {
   bool _refreshing = false;
   bool _disposed = false;
   bool _waitingForUpdate = false;
+  bool _ownsScheduler = false;
   bool loaded = false;
   bool saving = false;
   String? error;
@@ -367,6 +372,8 @@ class FolderSyncModel extends ChangeNotifier {
       this.localExecute,
       required this.localId,
       this.updatePending,
+      this.claimScheduler,
+      this.releaseScheduler,
       this.participantHostname,
       DateTime Function()? now,
       this.watch,
@@ -407,6 +414,8 @@ class FolderSyncModel extends ChangeNotifier {
 
   SyncFolderStatus folderStatus(String id) =>
       _folderStates.putIfAbsent(id, SyncFolderStatus.new);
+
+  bool get waitingForUpdate => _waitingForUpdate;
 
   int pendingDefinitions(String folderId) =>
       _pendingDefine[folderId]?.length ?? 0;
@@ -820,7 +829,7 @@ class FolderSyncModel extends ChangeNotifier {
       // Native mutations keep their own activity lease through the safe boundary.
       if (pending) _cancelFolder(folder.id);
       if (folder.deleted || folder.paused) continue;
-      final message = pending ? '等待 NearDesk 更新，完成后自动同步' : '等待同步';
+      final message = pending ? '本机 NearDesk 更新就绪，同步将自动恢复' : '等待同步';
       folderStatus(folder.id)
         ..next = null
         ..failed = false
@@ -852,6 +861,14 @@ class FolderSyncModel extends ChangeNotifier {
 
   void tick() {
     if (_disposed || saving) return;
+    if (claimScheduler != null) {
+      _ownsScheduler = claimScheduler!(_active.isNotEmpty || _defineRuns.isNotEmpty ||
+          _removalWrite != null || _folderStates.values.any((state) => state.busy));
+      if (!_ownsScheduler) {
+        if (loaded) unawaited(_refreshExternal());
+        return;
+      }
+    }
     if (!loaded) {
       unawaited(load(schedule: false));
       return;
@@ -891,6 +908,19 @@ class FolderSyncModel extends ChangeNotifier {
     }
   }
 
+  bool syncNow(String id) {
+    if (_disposed || saving || !loaded || _deferForUpdate()) return false;
+    final folder = _findActive(id);
+    if (folder == null || folder.paused || _selfTarget(folder) == null) return false;
+    if (_busy(id)) {
+      _dirty.add(id);
+      return true;
+    }
+    folderStatus(id).next = null;
+    tick();
+    return claimScheduler == null || _ownsScheduler;
+  }
+
   void peerCameOnline(String peer) {
     if (_disposed || !loaded) return;
     for (final folder in folders) {
@@ -919,7 +949,7 @@ class FolderSyncModel extends ChangeNotifier {
       _folders.any((folder) => folder.id == id);
 
   Future<void> _runRound(SyncFolder folder) async {
-    if (_waitingForUpdate) return;
+    if (_waitingForUpdate || (claimScheduler != null && !_ownsScheduler)) return;
     final self = _selfTarget(folder);
     if (self == null) return;
     final generation = _generation[folder.id] ?? 0;
@@ -931,10 +961,13 @@ class FolderSyncModel extends ChangeNotifier {
       ..received = 0
       ..deleted = 0
       ..conflicts = 0
+      ..held = 0
       ..message = '正在连接并扫描目录…';
     notifyListeners();
-    var failed = false, ran = 0, skipped = 0, held = 0;
+    var failed = false, ran = 0, skipped = 0;
     var recheck = false, relayChanges = false;
+    final landings = SyncWatchLandings();
+    _watchLandings[folder.id] = landings;
     // Keep scans of a shared root serial. An unavailable laptop from the last
     // round should not delay the other online replicas on every edit.
     final peers = folder.participants.where((t) => folder.syncsWith(self.peer, t.peer));
@@ -962,6 +995,14 @@ class FolderSyncModel extends ChangeNotifier {
         try {
           final result = await _runPair(folder, target, pair, generation);
           if (!_isCurrent(folder.id, generation)) return;
+          for (final entry in result['landed_partials'] as List? ?? const []) {
+            if (entry is! List || entry.length != 3 || entry[0] is! bool ||
+                entry[1] is! String || entry[2] is! String) continue;
+            final push = entry[0] as bool;
+            if (!push || pair.local) {
+              landings.confirm(push ? pair.remoteRoot : pair.localRoot, entry[1], entry[2]);
+            }
+          }
           if (result['skipped'] == true) {
             skipped++;
             final status = targetStatus(folder.id, target.peer);
@@ -978,7 +1019,6 @@ class FolderSyncModel extends ChangeNotifier {
             relayChanges = true;
           }
           ran++;
-          held += result['held'] as int? ?? 0;
           recheck |= result['recheck'] == true;
           _merge(state, result);
           if (result['error'] != null) {
@@ -990,6 +1030,9 @@ class FolderSyncModel extends ChangeNotifier {
         }
       }
     } finally {
+      if (identical(_watchLandings[folder.id], landings)) {
+        _watchLandings.remove(folder.id);
+      }
       if (_isCurrent(folder.id, generation)) {
         final transient = failed || skipped > 0 || recheck || relayChanges;
         if (!transient) _roundAttempts.remove(folder.id);
@@ -1017,8 +1060,8 @@ class FolderSyncModel extends ChangeNotifier {
           ].join(' · ');
         } else if (ran == 0 && skipped > 0) {
           state.message = '另一台电脑正在同步，本轮跳过';
-        } else if (held > 0) {
-          state.message = '有 $held 项待核对，后台会自动复查';
+        } else if (state.held > 0) {
+          state.message = '有 ${state.held} 项待核对，后台会自动复查';
         } else if (recheck) {
           state.message = '正在自动核对目录改动';
         } else if (skipped > 0) {
@@ -1029,6 +1072,7 @@ class FolderSyncModel extends ChangeNotifier {
           state.completed = now();
           state.message = '同步已完成 · 已与 $ran 台电脑核对';
         }
+        if (landings.needsFollowUp) _dirty.add(folder.id);
         _afterRound(folder.id);
         notifyListeners();
       } else if (!_disposed) {
@@ -1187,14 +1231,19 @@ class FolderSyncModel extends ChangeNotifier {
         }
         if (!currentRevision()) return;
       }
+      _statuses[(folder.id, target.peer)]?.definitionError = null;
       _pendingDefine[folder.id]?.remove(target.peer);
       if (_pendingDefine[folder.id]?.isEmpty == true) {
         _pendingDefine.remove(folder.id);
       }
       _defineNext.remove(defineKey);
       _defineAttempts.remove(defineKey);
-    } catch (_) {
+    } catch (error) {
       if (currentRevision()) {
+        if (!removed && !folder.deleted) {
+          targetStatus(folder.id, target.peer).definitionError =
+              error is StateError ? error.message : error.toString();
+        }
         _defineNext[defineKey] = now().add(_defineRetryDelay(defineKey));
       }
     } finally {
@@ -1251,6 +1300,7 @@ class FolderSyncModel extends ChangeNotifier {
     state.received += result['received'] as int? ?? 0;
     state.deleted += result['deleted'] as int? ?? 0;
     state.conflicts += result['conflicts'] as int? ?? 0;
+    state.held += result['held'] as int? ?? 0;
   }
 
   // ===...=== file-event watchers ========================================
@@ -1273,6 +1323,7 @@ class FolderSyncModel extends ChangeNotifier {
   /// unsupported root). [tick] re-creates a missing subscription, so a change is
   /// never left to the idle scan merely because the watcher died silently.
   void _watchFolder(SyncFolder folder) {
+    if (claimScheduler != null && !_ownsScheduler) return;
     final stream = watch;
     final self = _selfTarget(folder);
     if (stream == null || _disposed || self == null || folder.paused) return;
@@ -1285,9 +1336,18 @@ class FolderSyncModel extends ChangeNotifier {
     for (final entry in roots.entries) {
       _watchers.remove(entry.key)?.cancel();
       StreamSubscription<FileSystemEvent>? subscription;
+      final filter = SyncWatchFilter(entry.value);
       try {
         subscription = stream(entry.value).listen(
-          (_) => _onFileEvent(folder.id),
+          (event) {
+            if (filter.rulesChanged(event)) {
+              unawaited(filter.reload());
+            } else if (filter.ignoreEvent(event) ||
+                (_watchLandings[folder.id]?.defer(event) ?? false)) {
+              return;
+            }
+            _onFileEvent(folder.id);
+          },
           onError: (Object _) {
             if (identical(_watchers[entry.key], subscription)) {
               _watchers.remove(entry.key);
@@ -1305,6 +1365,7 @@ class FolderSyncModel extends ChangeNotifier {
         continue;
       }
       _watchers[entry.key] = subscription;
+      unawaited(filter.reload());
     }
   }
 
@@ -1371,6 +1432,9 @@ class FolderSyncModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final draining = releaseScheduler == null ? <Future<void>>[] :
+        {..._runs.values, ..._defineRuns.values, ..._active.keys}
+            .map((run) => run.result.then<void>((_) {}, onError: (Object _) {})).toList();
     _timer?.cancel();
     for (final subscription in _watchers.values) {
       subscription.cancel();
@@ -1390,6 +1454,13 @@ class FolderSyncModel extends ChangeNotifier {
     _runs.clear();
     _defineRuns.clear();
     _active.clear();
+    if (releaseScheduler != null) {
+      if (draining.isEmpty) {
+        releaseScheduler!();
+      } else {
+        unawaited(Future.wait(draining).then((_) => releaseScheduler!()));
+      }
+    }
     super.dispose();
   }
 }

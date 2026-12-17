@@ -5,18 +5,21 @@ use base::message_proto::{
 };
 use hbb_common::{anyhow::anyhow, bail, compress, ResultType};
 use std::{
-    borrow::Cow,
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 pub const EDGE: usize = 128;
+const MAX_SIDE: usize = 8192;
 pub const MAX_PIXELS: usize = 3840 * 2160;
+// ceil(w / edge) * ceil(h / edge) <= (w / edge + 1) * (h / edge + 1).
+const MAX_TILES: usize = MAX_PIXELS.div_ceil(EDGE * EDGE) + 2 * MAX_SIDE.div_ceil(EDGE) + 1;
 pub const MAX_DISPLAYS: usize = 8;
 // Avoid converting continuous, high-entropy motion into a large lossless stream.
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHANGED_BYTES: usize = 64 * 1024;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(crate) mod regions;
 
 pub fn is_frame(vf: &VideoFrame) -> bool {
     matches!(vf.union, Some(video_frame::Union::DesktopBlocks(_)))
@@ -36,7 +39,7 @@ pub fn covers_surface(update: &DesktopBlocks) -> bool {
         .is_ok_and(|(cols, rows)| update.blocks.len() == cols * rows)
 }
 fn geometry(w: usize, h: usize) -> ResultType<(usize, usize)> {
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
         bail!("desktop block surface exceeds bounds");
     }
     Ok((w.div_ceil(EDGE), h.div_ceil(EDGE)))
@@ -52,26 +55,39 @@ fn rect(index: usize, w: usize, h: usize) -> ResultType<(usize, usize, usize, us
 }
 
 pub fn validate(update: &DesktopBlocks) -> ResultType<()> {
+    if !update.copies.is_empty() { return regions::validate_copies(update); }
+    if update.region_stream {
+        if update.transaction == 0 {
+            bail!("missing desktop region transaction");
+        }
+        return validate_batch(update, regions::MAX_CREDIT);
+    }
+    validate_batch(update, MAX_BATCH_BYTES)
+}
+
+fn validate_batch(update: &DesktopBlocks, byte_limit: usize) -> ResultType<()> {
     let (w, h) = (update.width as usize, update.height as usize);
     let (cols, rows) = geometry(w, h)?;
     if update.generation == 0 || update.blocks.is_empty() || update.blocks.len() > cols * rows {
         bail!("invalid desktop block batch");
     }
-    let mut seen = vec![false; cols * rows];
+    let mut seen = [0u64; MAX_TILES.div_ceil(64)];
     let mut total = 0usize;
     for block in &update.blocks {
         let index = block.index as usize;
         let (_, _, tw, th) = rect(index, w, h)?;
-        if seen[index]
+        let row = &mut seen[index / 64];
+        let bit = 1u64 << (index % 64);
+        if *row & bit != 0
             || block.version == 0
             || block.data.is_empty()
             || block.data.len() > tw * th * 4
         {
             bail!("invalid desktop block metadata");
         }
-        seen[index] = true;
+        *row |= bit;
         total += block.data.len();
-        if total > MAX_BATCH_BYTES {
+        if total > byte_limit {
             bail!("desktop block batch byte limit");
         }
     }
@@ -80,6 +96,7 @@ pub fn validate(update: &DesktopBlocks) -> ResultType<()> {
 
 pub fn repair_request(vf: &VideoFrame, initialized: bool) -> Option<Message> {
     let update = blocks(vf)?;
+    if update.region_stream { return None; }
     let mut misc = Misc::new();
     misc.set_desktop_block_request(DesktopBlockRequest {
         display: vf.display,
@@ -102,7 +119,14 @@ pub struct Encoder {
     width: usize,
     height: usize,
     previous: Vec<u8>,
+    previous_bgra: bool,
+    last_capture: Option<u64>,
+    candidates: Vec<bool>,
     encoded_sizes: Vec<usize>,
+    surface_bytes: usize,
+    raw: Vec<u8>,
+    compressed: Vec<u8>,
+    pub region_stream: bool,
 }
 impl Encoder {
     pub fn new(width: usize, height: usize) -> Option<Self> {
@@ -113,76 +137,165 @@ impl Encoder {
             width,
             height,
             previous: Vec::new(),
+            previous_bgra: false,
+            last_capture: None,
+            candidates: vec![true; width.div_ceil(EDGE) * height.div_ceil(EDGE)],
             encoded_sizes: vec![0; width.div_ceil(EDGE) * height.div_ceil(EDGE)],
+            surface_bytes: 0,
+            raw: Vec::new(),
+            compressed: Vec::new(),
+            region_stream: false,
         })
     }
     // None means use the existing encoder instead; no partial update has escaped.
     pub fn encode(&mut self, rgba: Vec<u8>, pts: i64) -> ResultType<Option<DesktopBlocks>> {
-        if rgba.len() != self.width * self.height * 4 {
+        self.encode_pixels(&rgba, self.width * 4, false, None, pts)
+    }
+
+    pub fn encode_pixels(&mut self, data: &[u8], pitch: usize, bgra: bool,
+        regions: Option<&scrap::CaptureRegions>, pts: i64) -> ResultType<Option<DesktopBlocks>> {
+        self.encode_tiles(data, pitch, bgra, regions, pts, true)
+    }
+
+    /// Emit a self-contained idle repair without allocating a comparison image.
+    #[cfg(all(windows, feature = "vram"))]
+    pub fn snapshot_bgra(mut self, data: &[u8], pitch: usize, pts: i64) -> ResultType<Option<DesktopBlocks>> {
+        self.encode_tiles(data, pitch, true, None, pts, false)
+    }
+
+    fn encode_tiles(&mut self, data: &[u8], pitch: usize, bgra: bool,
+        regions: Option<&scrap::CaptureRegions>, pts: i64, retain: bool) -> ResultType<Option<DesktopBlocks>> {
+        if pitch < self.width * 4 || pitch > i32::MAX as usize || pitch.checked_mul(self.height).is_none_or(|size| size > data.len()) {
             bail!("invalid desktop pixel buffer");
+        }
+        let fresh = self.previous.is_empty() || bgra != self.previous_bgra;
+        let cols = self.width.div_ceil(EDGE);
+        let rects = regions.filter(|r| !fresh && self.last_capture == Some(r.sequence.wrapping_sub(1)))
+            .and_then(|r| r.rects.as_deref());
+        self.candidates.fill(rects.is_none());
+        if let Some(rects) = rects {
+            for &[left, top, right, bottom] in rects {
+                if left >= right || top >= bottom || right > self.width || bottom > self.height {
+                    self.candidates.fill(true);
+                    break;
+                }
+                for row in top / EDGE..bottom.div_ceil(EDGE) {
+                    self.candidates[row * cols + left / EDGE..row * cols + right.div_ceil(EDGE)].fill(true);
+                }
+            }
         }
         self.version = self
             .version
             .checked_add(1)
             .ok_or_else(|| anyhow!("desktop version exhausted"))?;
-        let (cols, rows) = geometry(self.width, self.height)?;
         let mut update = DesktopBlocks {
             generation: self.generation,
+            region_stream: self.region_stream,
             width: self.width as _,
             height: self.height as _,
             pts,
             ..Default::default()
         };
         let mut total = 0;
-        for index in 0..cols * rows {
+        let surface_limit = if self.region_stream { regions::MAX_SURFACE_BYTES } else { MAX_BATCH_BYTES };
+        let change_limit = if self.region_stream { regions::MAX_CREDIT * 2 } else { MAX_CHANGED_BYTES };
+        let mut surface_bytes = self.surface_bytes;
+        for (index, &candidate) in self.candidates.iter().enumerate() {
+            if !candidate { continue; }
             let (x, y, w, h) = rect(index, self.width, self.height)?;
-            let changed = self.previous.is_empty()
+            let changed = fresh
                 || (y..y + h).any(|row| {
                     let start = (row * self.width + x) * 4;
-                    rgba[start..start + w * 4] != self.previous[start..start + w * 4]
+                    let src = row * pitch + x * 4;
+                    data[src..src + w * 4] != self.previous[start..start + w * 4]
                 });
             if !changed {
                 continue;
             }
-            let mut raw = Vec::with_capacity(w * h * 4);
-            for row in y..y + h {
-                let start = (row * self.width + x) * 4;
-                raw.extend_from_slice(&rgba[start..start + w * 4]);
+            let stride = w * 4;
+            let src = &data[y * pitch + x * 4..];
+            if bgra {
+                // Crop and swap R/B in one libyuv pass using the platform SIMD path.
+                self.raw.resize(stride * h, 0);
+                // SAFETY: pitch and surface length were checked above, rect bounds each
+                // source row, and the disjoint destination has exactly h rows of stride bytes.
+                let result = unsafe {
+                    scrap::ABGRToARGB(src.as_ptr(), pitch as _, self.raw.as_mut_ptr(),
+                        stride as _, w as _, h as _)
+                };
+                if result != 0 {
+                    bail!("desktop block conversion failed");
+                }
+            } else {
+                self.raw.clear();
+                self.raw.reserve_exact(stride * h);
+                for row in src.chunks(pitch).take(h) {
+                    self.raw.extend_from_slice(&row[..stride]);
+                }
             }
-            let compressed = compress::compress(&raw);
-            let use_compressed = !compressed.is_empty() && compressed.len() < raw.len();
-            let data = if use_compressed { compressed } else { raw };
-            self.encoded_sizes[index] = data.len();
-            total += data.len();
-            if total > MAX_BATCH_BYTES || (!self.previous.is_empty() && total > MAX_CHANGED_BYTES) {
+            compress::compress_into(&self.raw, &mut self.compressed);
+            let use_compressed = !self.compressed.is_empty() && self.compressed.len() < self.raw.len();
+            let len = if use_compressed { self.compressed.len() } else { self.raw.len() };
+            surface_bytes = surface_bytes - self.encoded_sizes[index] + len;
+            total += len;
+            if total > surface_limit || (!fresh && total > change_limit) {
                 return Ok(None);
             }
             update.blocks.push(DesktopBlock {
                 index: index as _,
                 version: self.version,
-                data: data.into(),
+                // A repair cache can keep hundreds of blocks alive. Do not pin a
+                // 64 KiB compression buffer for a few hundred bytes of text.
+                data: if !use_compressed {
+                    std::mem::take(&mut self.raw).into()
+                } else if len >= self.compressed.capacity() / 2 {
+                    std::mem::take(&mut self.compressed).into()
+                } else {
+                    hbb_common::bytes::Bytes::copy_from_slice(&self.compressed)
+                },
                 compressed: use_compressed,
                 ..Default::default()
             });
         }
-        if self.encoded_sizes.iter().sum::<usize>() > MAX_BATCH_BYTES {
+        if surface_bytes > surface_limit {
             return Ok(None);
         }
-        self.previous = rgba;
+        if !retain { return Ok(Some(update)); }
+        self.previous.resize(self.width * self.height * 4, 0);
+        for tile in &update.blocks {
+            let index = tile.index as usize;
+            self.encoded_sizes[index] = tile.data.len();
+            let (x, y, w, h) = rect(index, self.width, self.height)?;
+            for row in y..y+h {
+                let dest = (row * self.width + x) * 4;
+                let src = row * pitch + x * 4;
+                self.previous[dest..dest + w*4].copy_from_slice(&data[src..src + w*4]);
+            }
+        }
+        self.surface_bytes = surface_bytes;
+        self.last_capture = regions.map(|r| r.sequence);
+        self.previous_bgra = bgra;
         Ok(Some(update))
     }
 }
 
 // Merge only before a message is handed to the ordered transport. Keeping every
 // unchanged pending block is essential: dropping a whole old batch loses pixels.
-pub fn merge(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<()> {
+pub fn merge(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<usize> {
     validate(newer)?;
+    merge_validated(older, newer)
+}
+
+fn merge_validated(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<usize> {
+    if older.region_stream || newer.region_stream {
+        bail!("acknowledged region transactions must retain their boundaries");
+    }
     if newer.generation < older.generation {
-        return Ok(());
+        return Ok(bytes(older));
     }
     if newer.generation != older.generation {
         *older = newer.clone();
-        return Ok(());
+        return Ok(bytes(older));
     }
     if (older.width, older.height) != (newer.width, newer.height) {
         bail!("desktop geometry changed within generation");
@@ -190,17 +303,19 @@ pub fn merge(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<()>
     // The encoder emits tiles in raster order. A typical cursor or text update
     // changes one tile in the full repair cache; keep the other tiles in place.
     let (cols, rows) = geometry(older.width as usize, older.height as usize)?;
-    let mut positions = vec![None; cols * rows];
+    let mut slots = [u16::MAX; MAX_TILES];
+    let positions = &mut slots[..cols * rows];
     let mut total = 0;
     for (i, tile) in older.blocks.iter().enumerate() {
         let slot = positions
             .get_mut(tile.index as usize)
             .ok_or_else(|| anyhow!("desktop block index out of bounds"))?;
-        *slot = Some(i);
+        *slot = i as u16;
         total += tile.data.len();
     }
     for tile in &newer.blocks {
-        if let Some(i) = positions[tile.index as usize] {
+        let i = usize::from(positions[tile.index as usize]);
+        if i < older.blocks.len() {
             let old = &older.blocks[i];
             if old.version >= tile.version {
                 continue;
@@ -213,7 +328,8 @@ pub fn merge(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<()>
         bail!("merged desktop block byte limit");
     }
     for tile in &newer.blocks {
-        if let Some(i) = positions[tile.index as usize] {
+        let i = usize::from(positions[tile.index as usize]);
+        if i < older.blocks.len() {
             if tile.version > older.blocks[i].version {
                 older.blocks[i] = tile.clone();
             }
@@ -225,29 +341,38 @@ pub fn merge(older: &mut DesktopBlocks, newer: &DesktopBlocks) -> ResultType<()>
         older.blocks.sort_unstable_by_key(|tile| tile.index);
     }
     older.pts = older.pts.max(newer.pts);
-    Ok(())
+    Ok(total)
 }
 
 #[derive(Default)]
 pub struct Pending {
     surfaces: HashMap<i32, DesktopBlocks>,
     latest: HashMap<i32, DesktopBlocks>,
+    pub(crate) regions: regions::Sender,
 }
 impl Pending {
+    pub(crate) fn push_region(&mut self, display: i32, update: &DesktopBlocks, credit: usize) -> ResultType<bool> {
+        let wake = self.regions.push(display, update, credit)?;
+        self.surfaces.remove(&display);
+        self.latest.remove(&display);
+        Ok(wake)
+    }
+
     // True requests one wake token. Additional changes replace data behind it.
     pub fn push(&mut self, display: i32, update: &DesktopBlocks) -> ResultType<bool> {
         if display < 0 || display as usize >= MAX_DISPLAYS {
             bail!("desktop display exceeds bounds");
         }
         validate(update)?;
+        self.regions.forget(display);
         if let Some(latest) = self.latest.get_mut(&display) {
-            merge(latest, update)?;
+            merge_validated(latest, update)?;
         } else {
             self.latest.insert(display, update.clone());
         }
         if let Some(old) = self.surfaces.get_mut(&display) {
             let new_generation = old.generation < update.generation;
-            merge(old, update)?;
+            merge_validated(old, update)?;
             Ok(new_generation)
         } else {
             self.surfaces.insert(display, update.clone());
@@ -255,6 +380,7 @@ impl Pending {
         }
     }
     pub fn forget(&mut self, display: i32) {
+        self.regions.forget(display);
         self.surfaces.remove(&display);
         self.latest.remove(&display);
     }
@@ -287,10 +413,22 @@ impl Pending {
     }
 }
 
+fn put_tile(image: &mut [u8], width: usize, (x, y, w, h): (usize, usize, usize, usize), raw: &[u8]) {
+    for (row, pixels) in raw.chunks_exact(w * 4).take(h).enumerate() {
+        let start = ((y + row) * width + x) * 4;
+        image[start..start + pixels.len()].copy_from_slice(pixels);
+    }
+}
+
 pub struct Decoder {
     generation: u64,
     versions: Vec<u64>,
     image: scrap::ImageRgb,
+    copy_pixels: Vec<u8>,
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    gpu_copies: Vec<([usize; 4], [usize; 2])>,
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    changed: Vec<[usize; 4]>,
 }
 
 impl Default for Decoder {
@@ -299,6 +437,11 @@ impl Default for Decoder {
             generation: 0,
             versions: Vec::new(),
             image: scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1),
+            copy_pixels: Vec::new(),
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            gpu_copies: Vec::new(),
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            changed: Vec::new(),
         }
     }
 }
@@ -311,20 +454,30 @@ impl Decoder {
     }
 
     pub fn clear(&mut self) {
-        *self = Self::default();
+        if self.active() {
+            *self = Self::default();
+        }
     }
 
     pub fn image(&self) -> &scrap::ImageRgb {
         &self.image
     }
 
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    pub fn canvas_update(&self) -> (u64, &[[usize; 4]]) {
+        (self.generation, &self.changed)
+    }
+
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    pub fn canvas_copies(&self) -> &[([usize; 4], [usize; 2])] {
+        &self.gpu_copies
+    }
+
     pub fn apply(&mut self, update: &DesktopBlocks) -> ResultType<bool> {
         validate(update)?;
+        if !update.copies.is_empty() { return regions::apply_copies(self, update); }
         let (w, h) = (update.width as usize, update.height as usize);
         let (cols, rows) = geometry(w, h)?;
-        if update.generation == 0 {
-            bail!("invalid desktop generation");
-        }
         if update.generation < self.generation {
             return Ok(false);
         }
@@ -332,61 +485,117 @@ impl Decoder {
         if !fresh && (w, h) != (self.image.w, self.image.h) {
             bail!("desktop geometry changed within generation");
         }
-        if update.blocks.len() > cols * rows {
-            bail!("too many desktop blocks");
+        // validate() guarantees unique in-range indices. An incomplete region
+        // transaction starts on a blank surface and cannot expose the old pixels.
+        if fresh && !update.region_stream && update.blocks.len() != cols * rows {
+            bail!("new desktop surface is incomplete");
         }
-        let mut decoded = Vec::with_capacity(update.blocks.len());
-        // Validate and decode the entire batch before touching visible pixels.
+        // A fresh surface is private until the last tile succeeds. Scatter into it
+        // immediately, reusing one tile of scratch. For deltas stage only the changed
+        // compressed pixels, so a bad last block cannot partially modify the display.
+        let mut next = fresh.then(|| vec![0; w * h * 4]);
+        let mut scratch = std::mem::take(&mut self.copy_pixels);
+        let mut used = 0;
+        let mut deltas = Vec::with_capacity(if fresh { 0 } else { update.blocks.len() });
         for tile in &update.blocks {
             let index = tile.index as usize;
-            let (x, y, tw, th) = rect(index, w, h)?;
             if !fresh && tile.version <= self.versions[index] {
                 continue;
             }
+            let area @ (_, _, tw, th) = rect(index, w, h)?;
             let expected = tw * th * 4;
-            if tile.data.len() > expected {
-                bail!("desktop block payload exceeds bounds");
-            }
             let raw = if tile.compressed {
-                Cow::Owned(compress::decompress_with_limit(&tile.data, expected)?)
+                let end = used + expected;
+                if scratch.len() < end {
+                    scratch.resize(end, 0);
+                }
+                let dst = &mut scratch[used..end];
+                if compress::decompress_into(&tile.data, dst)? != expected {
+                    bail!("invalid desktop block pixel count");
+                }
+                &dst[..]
             } else {
-                Cow::Borrowed(tile.data.as_ref())
+                if tile.data.len() != expected {
+                    bail!("invalid desktop block pixel count");
+                }
+                tile.data.as_ref()
             };
-            if raw.len() != expected {
-                bail!("invalid desktop block pixel count");
+            if let Some(image) = &mut next {
+                put_tile(image, w, area, raw);
+            } else {
+                deltas.push((tile, area, used));
+                if tile.compressed { used += expected; }
             }
-            decoded.push((index, tile.version, x, y, tw, th, raw));
         }
-        // validate() guarantees unique in-range indices, so a full tile count
-        // proves that a new generation contains every tile.
-        if fresh && update.blocks.len() != cols * rows {
-            bail!("new desktop surface is incomplete");
+        let changed = fresh || !deltas.is_empty();
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        if changed {
+            self.changed.clear();
+            self.gpu_copies.clear();
         }
-        if fresh {
+        if let Some(image) = next {
             self.generation = update.generation;
             self.image.w = w;
             self.image.h = h;
+            self.image.raw = image;
+            self.versions.clear();
             self.versions.resize(cols * rows, 0);
-            self.image.raw.resize(w * h * 4, 0);
-        }
-        if decoded.is_empty() {
-            return Ok(false);
-        }
-        for (index, version, x, y, tw, th, raw) in decoded {
-            for row in 0..th {
-                let start = ((y + row) * w + x) * 4;
-                self.image.raw[start..start + tw * 4]
-                    .copy_from_slice(&raw[row * tw * 4..(row + 1) * tw * 4]);
+            for tile in &update.blocks {
+                self.versions[tile.index as usize] = tile.version;
             }
-            self.versions[index] = version;
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            self.changed.push([0, 0, w, h]);
+        } else {
+            for (tile, area, offset) in deltas {
+                let raw = if tile.compressed {
+                    &scratch[offset..offset + area.2 * area.3 * 4]
+                } else {
+                    tile.data.as_ref()
+                };
+                put_tile(&mut self.image.raw, w, area, raw);
+                self.versions[tile.index as usize] = tile.version;
+                #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                self.changed.push([area.0, area.1, area.0 + area.2, area.1 + area.3]);
+            }
         }
-        Ok(true)
+        // Large updates are rare. Do not retain a full decoded desktop between deltas.
+        if scratch.capacity() <= MAX_BATCH_BYTES {
+            self.copy_pixels = scratch;
+        }
+        Ok(changed)
     }
 }
 
 #[cfg(test)]
+#[path = "desktop_blocks/office_traces.rs"]
+mod office_traces;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(windows, feature = "vram"))]
+    #[test]
+    fn still_bgra_snapshot_preserves_one_pixel_text_edges_and_row_padding() {
+        let (w, h) = (385, 259);
+        let pitch = w * 4 + 12;
+        let mut bgra = vec![0x77; h * pitch];
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = if (x + y / 17) % 2 == 0 { [245, 15, 25] } else { [18, 75, 235] };
+                let at = y * pitch + x * 4;
+                bgra[at..at + 4].copy_from_slice(&[b, g, r, 255]);
+                rgb.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let snapshot = Encoder::new(w, h).unwrap().snapshot_bgra(&bgra, pitch, 123).unwrap().unwrap();
+        assert!(covers_surface(&snapshot));
+        let mut decoder = Decoder::default();
+        assert!(decoder.apply(&snapshot).unwrap());
+        assert_eq!(decoder.image().raw, rgb);
+        assert!(decoder.copy_pixels.capacity() <= EDGE * EDGE * 4);
+    }
+
     #[test]
     fn lossless_edges_and_alpha_survive_initial_and_local_updates() {
         let (w, h) = (257, 131);
@@ -440,6 +649,11 @@ mod tests {
         bad.blocks[1].data = vec![0].into();
         assert!(dec.apply(&bad).is_err());
         assert_eq!(dec.image().raw, before);
+        bad.generation += 1;
+        assert!(dec.apply(&bad).is_err());
+        assert_eq!(dec.image().raw, before);
+        assert_eq!(dec.generation, initial.generation);
+        assert_eq!(dec.versions, vec![1, 1]);
         let mut duplicate = initial.clone();
         duplicate.blocks[1] = duplicate.blocks[0].clone();
         assert!(dec.apply(&duplicate).is_err());

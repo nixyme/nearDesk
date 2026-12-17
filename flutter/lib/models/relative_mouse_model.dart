@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -23,7 +22,7 @@ class RelativeMouseModel {
   final String Function() peerVersion;
   final String? Function() peerPlatform;
 
-  final Map<String, dynamic> Function(Map<String, dynamic> msg) modify;
+  final Future<void> Function(int mask, int x, int y) sendMouseEvent;
 
   final bool Function() getPointerInsideImage;
   final void Function(bool inside) setPointerInsideImage;
@@ -35,7 +34,7 @@ class RelativeMouseModel {
     required this.isViewCamera,
     required this.peerVersion,
     required this.peerPlatform,
-    required this.modify,
+    required this.sendMouseEvent,
     required this.getPointerInsideImage,
     required this.setPointerInsideImage,
   });
@@ -78,11 +77,7 @@ class RelativeMouseModel {
   void _onNativeMouseDelta(int dx, int dy) {
     if (!enabled.value) return;
     // Send directly to remote without accumulator (native already provides integer deltas)
-    _sendMouseMessageToSession({
-      'type': 'move_relative',
-      'x': '$dx',
-      'y': '$dy',
-    });
+    _sendEvent(kPeerMouseMoveRelative, dx, dy);
   }
 
   Future<bool> _enableNativeRelativeMouseMode() async {
@@ -452,13 +447,7 @@ class RelativeMouseModel {
       // Best-effort marker for Rust rdev grab loop (ESC behavior).
       // Bypass keyboardPerm check to ensure Rust state is always synced,
       // even if permission was revoked while relative mode was active.
-      _sendMouseMessageToSession(
-        {
-          'relative_mouse_mode': '0',
-        },
-        disableRelativeOnError: false,
-        bypassKeyboardPerm: true,
-      );
+      _sendModeMarker(false);
 
       // Desktop only: cursor manipulation
       if (isDesktop) {
@@ -493,18 +482,7 @@ class RelativeMouseModel {
     // This uses a no-op delta so it does not move the remote cursor.
     // Intentionally fire-and-forget: we don't block enabling on this marker message.
     // Failures are logged but do not disable relative mouse mode.
-    _sendMouseMessageToSession(
-      {
-        'relative_mouse_mode': '1',
-        'type': 'move_relative',
-        'x': '0',
-        'y': '0',
-      },
-      disableRelativeOnError: false,
-    ).catchError((e) {
-      debugPrint('[RelMouse] Failed to send enable marker: $e');
-      return false;
-    });
+    _sendModeMarker(true);
   }
 
   // Flag to skip the first mouse move event after recenter (it's the recenter itself).
@@ -596,11 +574,7 @@ class RelativeMouseModel {
     _pendingDeltaX = 0;
     _pendingDeltaY = 0;
 
-    final ok = await _sendMouseMessageToSession({
-      'type': 'move_relative',
-      'x': '$x',
-      'y': '$y',
-    });
+    final ok = await _sendEvent(kPeerMouseMoveRelative, x, y);
     if (!ok) return;
 
     // Only recenter when mouse is near the edge of the image widget.
@@ -674,10 +648,7 @@ class RelativeMouseModel {
     final buttons = mouseButtonsToPeer(rawButtons);
     if (buttons.isEmpty) return;
 
-    await _sendMouseMessageToSession({
-      'type': type,
-      'buttons': buttons,
-    });
+    await _sendEvent(peerMouseMask(type, buttons), 0, 0);
   }
 
   static String _mouseEventTypeToPeer(String type) {
@@ -691,19 +662,25 @@ class RelativeMouseModel {
     }
   }
 
-  Future<bool> _sendMouseMessageToSession(
-    Map<String, dynamic> msg, {
-    bool disableRelativeOnError = true,
-    bool bypassKeyboardPerm = false,
-  }) async {
-    if (!bypassKeyboardPerm && !keyboardPerm()) return false;
-    if (isViewCamera()) return false;
-
+  Future<void> _sendModeMarker(bool active) async {
+    if (isViewCamera() || (active && !keyboardPerm())) return;
+    // Mode markers have their own ABI. The native client rejects an enable
+    // marker carrying buttons or modifiers even when a shortcut key is held.
     try {
       await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify(msg)),
-      );
+          sessionId: sessionId,
+          msg: active
+              ? '{"relative_mouse_mode":"1","type":"move_relative","x":"0","y":"0"}'
+              : '{"relative_mouse_mode":"0"}');
+    } catch (e) {
+      debugPrint('[RelMouse] Failed to send mode marker: $e');
+    }
+  }
+
+  Future<bool> _sendEvent(int mask, int x, int y, {bool disableRelativeOnError = true}) async {
+    if (!keyboardPerm() || isViewCamera()) return false;
+    try {
+      await sendMouseEvent(mask, x, y);
       return true;
     } catch (e) {
       debugPrint('[RelMouse] Error sending mouse message: $e');
@@ -995,11 +972,7 @@ class RelativeMouseModel {
         _pendingDeltaX = 0;
         _pendingDeltaY = 0;
         // Send without awaiting; skip recenter since we're disabling.
-        _sendMouseMessageToSession({
-          'type': 'move_relative',
-          'x': '$x',
-          'y': '$y',
-        }, disableRelativeOnError: false);
+        _sendEvent(kPeerMouseMoveRelative, x, y, disableRelativeOnError: false);
       }
     }
     _accumulator.reset();
@@ -1018,13 +991,7 @@ class RelativeMouseModel {
   void _performCleanupCore() {
     // Best-effort marker for Rust rdev grab loop (ESC behavior).
     // Bypass keyboardPerm check to ensure Rust state is always synced.
-    _sendMouseMessageToSession(
-      {
-        'relative_mouse_mode': '0',
-      },
-      disableRelativeOnError: false,
-      bypassKeyboardPerm: true,
-    );
+    _sendModeMarker(false);
 
     // macOS: Disable native relative mouse mode
     // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse

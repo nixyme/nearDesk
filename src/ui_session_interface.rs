@@ -1757,6 +1757,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    fn desktop_gpu_ready(&self, _display: usize) -> bool { false }
     fn on_borrowed_rgba(
         &self,
         display: usize,

@@ -59,6 +59,9 @@ pub mod log_throttle;
 pub mod rx_probe;
 pub mod stream;
 pub mod nearlink_stream;
+pub mod traffic_lane;
+#[cfg(windows)]
+pub use nearlink_stream::windows_timer;
 // Which transports exist here, as a composition rather than a compile-time fact.
 pub mod transport_host;
 // Re-exported like the other adapted dependencies above: this crate already links the engine to
@@ -406,6 +409,9 @@ pub fn is_ipv4_str(id: &str) -> bool {
 
 #[inline]
 pub fn is_ipv6_str(id: &str) -> bool {
+    if id.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
     if let Ok(reg) = regex::Regex::new(
         r"^((([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4})|(\[([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4}\]:\d+))$",
     ) {
@@ -596,6 +602,8 @@ mod test {
 
     #[test]
     fn test_ipv6() {
+        assert!(is_ipv6_str("::1"));
+        assert_eq!(socket_client::check_port("::1", 21118), "[::1]:21118");
         assert!(is_ipv6_str("1:2:3"));
         assert!(is_ipv6_str("[ab:2:3]:12"));
         assert!(is_ipv6_str("[ABEF:2a:3]:12"));

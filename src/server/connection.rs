@@ -245,6 +245,7 @@ pub struct ConnInner {
     tx: Option<Sender>,
     tx_video: Option<VideoTx>,
     pub(super) supports_latest_desktop: bool,
+    pub(super) region_credit: usize,
     latest_pictures: Arc<std::sync::Mutex<crate::latest_desktop::Mailbox>>,
     /// Bounds what this connection's video queue may hold, and remembers to ask for a refresh when a
     /// frame had to be dropped. Lives here, on the object that is registered as the video service's
@@ -386,7 +387,7 @@ pub struct Connection {
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     #[cfg(windows)]
-    update_activity: Option<neardesk_update::ActivityGuard>,
+    update_activity: Option<crate::auto_update::activity::SessionGuard>,
     // Held while this is a billed remote-control session (需求4: free daily limit).
     usage_guard: Option<super::usage_limit::ActiveSessionGuard>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -471,7 +472,7 @@ pub struct Connection {
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
     // cancelled or unknown jobs.
     cm_read_job_ids: HashSet<i32>,
-    pending_cm_write: Option<i32>,
+    pending_cm_write: crate::ui_cm_interface::transfer_flow::Flight,
     terminal_service_id: String,
     terminal_persistent: bool,
     // Used to avoid too many repeated scope violation warnings.
@@ -491,6 +492,7 @@ impl ConnInner {
             tx,
             tx_video,
             supports_latest_desktop: false,
+            region_credit: 0,
             latest_pictures: Default::default(),
             video_backlog: Arc::new(super::video_backlog::VideoBacklog::default()),
             desktop_blocks: Default::default(),
@@ -528,11 +530,25 @@ impl Subscriber for ConnInner {
         }
         if let Some(message::Union::VideoFrame(vf)) = &msg.union {
             if let Some(update) = crate::desktop_blocks::blocks(vf) {
+                if update.region_stream {
+                    let admitted = self.desktop_blocks.lock().unwrap().push_region(vf.display, update, self.region_credit);
+                    match admitted {
+                        Ok(true) => self.queue_video(Arc::new(crate::desktop_blocks::regions::token(vf.display, update.generation))),
+                        Ok(false) => (),
+                        Err(error) => log::warn!("desktop region admission failed: {error}"),
+                    }
+                    return;
+                }
                 match self.desktop_blocks.lock().unwrap().push(vf.display, update) {
                     Ok(false) => return,
                     Ok(true) => {
-                        let mut token = vf.clone();
-                        if let Some(video_frame::Union::DesktopBlocks(blocks)) = &mut token.union { blocks.blocks.clear(); }
+                        let mut token = VideoFrame::new();
+                        token.display = vf.display;
+                        token.latest_desktop = vf.latest_desktop;
+                        token.set_desktop_blocks(base::message_proto::DesktopBlocks {
+                            generation: update.generation,
+                            ..Default::default()
+                        });
                         let mut wake = Message::new(); wake.set_video_frame(token);
                         self.queue_video(Arc::new(wake));
                     }
@@ -666,6 +682,7 @@ impl Connection {
                 tx: Some(tx),
                 tx_video: Some(tx_video),
                 supports_latest_desktop: false,
+                region_credit: 0,
                 latest_pictures: Default::default(),
                 // The one budget for this connection: the video service records a drop here through
                 // `ConnInner::send`, and the loop below reads the same object through `conn.inner`
@@ -764,7 +781,7 @@ impl Connection {
             printer_data: Vec::new(),
             tx_post_seq,
             cm_read_job_ids: HashSet::new(),
-            pending_cm_write: None,
+            pending_cm_write: Default::default(),
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
             scope_violation_messages: HashSet::new(),
@@ -856,7 +873,17 @@ impl Connection {
             let credit = conn.video_receipts.as_ref().map_or(true, |window| window.can_send());
             let read_video = credit || next_video.as_ref().is_none_or(|item| !item.needs_receipt());
             let video_ready = read_video && (next_video.is_some() || !rx_video.is_empty());
+            let region_deadline = (conn.inner.region_credit > 0)
+                .then(|| conn.inner.desktop_blocks.lock().unwrap().regions.deadline()).flatten();
             tokio::select! {
+                _ = async {
+                    if let Some(at) = region_deadline { time::sleep_until(at.into()).await; }
+                }, if region_deadline.is_some() => {
+                    let retries = conn.inner.desktop_blocks.lock().unwrap().regions.retry_due(std::time::Instant::now());
+                    for (display, generation) in retries {
+                        conn.inner.queue_video(Arc::new(crate::desktop_blocks::regions::token(display, generation)));
+                    }
+                }
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 // The video queue refused a frame: the encoded stream this connection will receive
@@ -871,6 +898,7 @@ impl Connection {
                 // decision has to be made per message, at the only point where the type is known.
                 _ = video_backlog.notified() => {
                     if video_backlog.take_recovery() {
+                        video_service::VIDEO_QOS.lock().unwrap().desktop_backlog(id);
                         // The drop is already a fact; whether the refresh is granted now or on the
                         // next window only changes when the picture heals, not whether it is wrong.
                         //
@@ -1072,6 +1100,13 @@ impl Connection {
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
                         }
+                        ipc::Data::WorkspaceReply { data } => {
+                            // A dropped index leaves the requester waiting for the full scan timeout.
+                            if let Err(error) = conn.stream.send_raw(data).await {
+                                conn.on_close(&format!("send folder sync reply: {error}"), false).await;
+                                break;
+                            }
+                        }
                         ipc::Data::RawMessage(bytes) => {
                             allow_err!(conn.stream.send_raw(bytes).await);
                         }
@@ -1151,9 +1186,7 @@ impl Connection {
                             }
                         }
                         ipc::Data::FileWriteAck { id } => {
-                            if conn.pending_cm_write == Some(id) {
-                                conn.pending_cm_write = None;
-                            }
+                            conn.pending_cm_write.acknowledge(id);
                         }
                         ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
                             if conn_id == conn.inner.id() {
@@ -1185,7 +1218,7 @@ impl Connection {
                 },
                 // Dedicated file sessions apply TCP backpressure while CM writes.
                 // Desktop/control sessions never enter this wait.
-                event = video_sender.next(&mut conn.stream), if conn.pending_cm_write.is_none() => {
+                event = video_sender.next(&mut conn.stream), if conn.pending_cm_write.has_room() => {
                     let res = match event {
                         video_sender::Event::Received(res) => res,
                         video_sender::Event::Sent(Ok(())) => continue,
@@ -1262,7 +1295,14 @@ impl Connection {
                     let (instant, mut value) = item.take();
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
                         if let Some(token) = crate::desktop_blocks::blocks(vf) {
-                            let update = conn.inner.desktop_blocks.lock().unwrap().take(vf.display, token.generation);
+                            let update = {
+                                let mut pending = conn.inner.desktop_blocks.lock().unwrap();
+                                if token.region_stream {
+                                    pending.regions.take(vf.display, token.generation, std::time::Instant::now())
+                                } else {
+                                    pending.take(vf.display, token.generation)
+                                }
+                            };
                             let Some(update) = update else { continue; };
                             let mut frame = VideoFrame::new(); frame.display = vf.display;
                             frame.latest_desktop = vf.latest_desktop;
@@ -1273,7 +1313,7 @@ impl Connection {
                     }
                     // These updates were never charged to the ordered backlog. The transport
                     // polls first transmission alongside input; the viewer owes no receipt.
-                    if matches!(&value.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop) {
+                    if matches!(&value.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop || crate::desktop_blocks::regions::is_frame(vf)) {
                         if let Err(err) = video_sender.start(&mut conn.stream, value).await {
                             conn.on_close(&err.to_string(), false).await;
                             break;
@@ -1395,6 +1435,15 @@ impl Connection {
                     }
                 }
                 _ = second_timer.tick() => {
+                    #[cfg(windows)]
+                    if conn.update_activity.as_ref().is_some_and(|session| session.should_yield()) {
+                        conn.send_close_reason_no_retry("NearDesk is updating; please reconnect shortly").await;
+                        conn.on_close("folder sync paused for update", false).await;
+                        break;
+                    }
+                    if let Some(window) = conn.video_receipts.as_mut() {
+                        window.set_target_fps(video_service::VIDEO_QOS.lock().unwrap().fps());
+                    }
                     if conn.contact_access.changed(&conn.lr, &conn.hash) {
                         conn.send_close_reason_no_retry("Contact permissions changed; reconnect to apply").await;
                         conn.on_close("contact permissions changed", true).await;
@@ -1605,6 +1654,9 @@ impl Connection {
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
+            if let Stream::Nearlink(link) = &self.stream {
+                link.watch_forwarded_peer();
+            }
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             let mut access_timer = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -2223,8 +2275,12 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
-        if cfg!(windows) && conn_type == 0 && self.video_receipts.is_some() {
-            video_service::VIDEO_QOS.lock().unwrap().enable_desktop_receipts(self.inner.id());
+        if cfg!(windows) && conn_type == 0 {
+            if self.video_receipts.is_some() {
+                video_service::VIDEO_QOS.lock().unwrap().enable_desktop_receipts(self.inner.id());
+            } else if matches!(&self.stream, Stream::Tcp(_)) {
+                video_service::VIDEO_QOS.lock().unwrap().enable_desktop_probes(self.inner.id());
+            }
         }
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2322,7 +2378,7 @@ impl Connection {
         crate::peer_history::announce(&mut platform_additions,
             self.contact_access.allows("tunnel") && Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions));
         #[cfg(windows)]
-        if crate::get_app_name() == "NearDesk" {
+        if crate::auto_update::SHARE_HOST_RELEASE && crate::get_app_name() == "NearDesk" {
             platform_additions.insert("neardesk-release-version".into(), json!(crate::auto_update::host_version()));
         }
         #[cfg(windows)]
@@ -2409,6 +2465,10 @@ impl Connection {
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            chat_receipts: cfg!(not(any(target_os = "android", target_os = "ios")))
+                && self.stream.is_secured() && self.contact_access.file_device_key.is_some(),
+            quick_resume: cfg!(not(any(target_os = "android", target_os = "ios")))
+                && self.stream.is_secured() && self.contact_access.file_device_key.is_some(),
             terminal_profiles: cfg!(windows) && terminal,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
@@ -3123,13 +3183,21 @@ impl Connection {
         }
         if !self.authorized {
             self.video_ack_required = lr.video_ack_required;
+            if cfg!(all(windows, feature = "flutter")) && matches!(&self.stream, Stream::Tcp(_) | Stream::WebSocket(_))
+                && lr.union.is_none() && lr.my_platform == "Windows" {
+                if let Some(decoding) = lr.option.as_ref().and_then(|o| o.supported_decoding.as_ref()).filter(|d| d.desktop_blocks) {
+                    self.inner.region_credit = crate::desktop_blocks::regions::negotiated_credit(decoding.desktop_region_credit);
+                    self.inner.desktop_blocks.lock().unwrap().regions.allow_copy =
+                        decoding.desktop_region_copy && Config::get_option("enable-desktop-region-copy") == "Y";
+                }
+            }
             self.inner.supports_latest_desktop = cfg!(all(windows, feature = "flutter"))
                 && matches!(&self.stream, Stream::Nearlink(_)) && lr.supports_latest_desktop
                 && lr.my_platform == "Windows" && lr.union.is_none();
-            // Native Windows KCP/WebRTC/Nearlink clients acknowledge each complete VideoFrame in wire order.
+            // Native Windows clients acknowledge ordered video in wire order.
             // Web clients keep their existing receipt semantics and stop-and-wait behavior.
             self.video_receipts = (lr.video_ack_required && lr.my_platform == "Windows")
-                .then(video_receipts::Window::default);
+                .then(|| video_receipts::Window::new(video_service::VIDEO_QOS.lock().unwrap().fps()));
         }
     }
 
@@ -3820,6 +3888,12 @@ impl Connection {
                 }
                 Some(message::Union::FileAction(fa)) => {
                     let mut handle_fa = self.file_transfer.is_some();
+                    #[cfg(windows)]
+                    if handle_fa {
+                        if let (Some(session), Some(action)) = (&mut self.update_activity, &fa.union) {
+                            session.observe_file_action(action);
+                        }
+                    }
                     if !handle_fa {
                         if let Some(file_action::Union::Send(s)) = fa.union.as_ref() {
                             if JobType::from_proto(s.file_type) == JobType::Printer {
@@ -4114,6 +4188,9 @@ impl Connection {
                                     // Quick transfers land collisions as timestamped copies
                                     // receiver-side; the headless sender has no one to ask.
                                     auto_dedup: quick_dest.is_some(),
+                                    quick_resume_owner: quick_dest.as_ref().and_then(|_| {
+                                        self.stream.is_secured().then(|| self.contact_access.file_device_key.clone()).flatten()
+                                    }),
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
                                 });
@@ -4229,11 +4306,17 @@ impl Connection {
                                         recipient: Config::get_id(),
                                         verified_key: self.contact_access.file_device_key.clone(),
                                     };
-                                    self.send_fs(ipc::FS::WorkspaceMutation { id: r.id, command: r.command, data: r.data.to_vec(), sender: Some(sender) });
+                                    self.send_fs(ipc::FS::WorkspaceMutation { id: r.id, command: r.command, data: r.data.into(), sender: Some(sender), binary: false });
                                 }
                             }
                             Some(file_action::Union::SyncIndexRequest(r)) => {
-                                self.send_fs(ipc::FS::WorkspaceIndex { id: r.id, root: r.path, accepts_unreadable_paths: r.accepts_unreadable_paths });
+                                self.send_fs(ipc::FS::WorkspaceIndex {
+                                    id: r.id, root: r.path, binary: true,
+                                    accepts_unreadable_paths: r.accepts_unreadable_paths,
+                                    accepts_index_parts: r.accepts_index_parts,
+                                    accepts_unreadable_subtrees: r.accepts_unreadable_subtrees,
+                                    accepts_streamed_index: r.accepts_streamed_index,
+                                });
                             }
                             Some(file_action::Union::SyncBlockRequest(r)) => {
                                 self.send_fs(ipc::FS::WorkspaceBlock { id: r.id, root: r.root, path: r.path, block: r.block_id });
@@ -4293,7 +4376,11 @@ impl Connection {
                 Some(message::Union::FileResponse(fr)) => match fr.union {
                     Some(file_response::Union::Block(block)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.file_transfer.is_some() { self.pending_cm_write = Some(block.id); }
+                        if self.file_transfer.is_some() && (block.data.len() > fs::FILE_BLOCK_BYTES
+                            || self.pending_cm_write.start(block.id, None).is_err()) {
+                            self.send(fs::new_error(block.id, "Invalid file transfer block", block.file_num)).await;
+                            return false;
+                        }
                         self.send_fs(ipc::FS::WriteBlock {
                             id: block.id,
                             file_num: block.file_num,
@@ -4303,7 +4390,9 @@ impl Connection {
                     }
                     Some(file_response::Union::Done(d)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.file_transfer.is_some() { self.pending_cm_write = Some(d.id); }
+                        if self.file_transfer.is_some() && self.pending_cm_write.start(d.id, None).is_err() {
+                            return false;
+                        }
                         self.send_fs(ipc::FS::WriteDone {
                             id: d.id,
                             file_num: d.file_num,
@@ -4347,6 +4436,19 @@ impl Connection {
                             self.toggle_privacy_mode(t).await;
                         }
                     }
+                    Some(misc::Union::ChatMessage(c)) if !c.delivery_id.is_empty() || c.receipt => {
+                        if !c.receipt && self.file_transfer.is_some() && self.stream.is_secured()
+                            && crate::conversation::lan_chat::valid_text(&c.delivery_id, &c.text).is_ok()
+                        {
+                            if let Some(device_key) = self.contact_access.file_device_key.clone() {
+                                self.send_to_cm(ipc::Data::ConversationText {
+                                    id: c.delivery_id, text: c.text, markdown: c.markdown, device_key,
+                                });
+                                self.chat_unanswered = true;
+                                self.update_auto_disconnect_timer();
+                            }
+                        }
+                    }
                     Some(misc::Union::ChatMessage(c)) => {
                         self.send_to_cm(ipc::Data::ChatMessage { text: c.text.clone() });
                         // Desktop history belongs to the user's CM, not the privileged server.
@@ -4379,6 +4481,12 @@ impl Connection {
                                 self.refresh_video_display(None);
                             }
                             self.update_auto_disconnect_timer();
+                        }
+                    }
+                    Some(misc::Union::DesktopRegionReceipt(ack)) => {
+                        if self.inner.region_credit > 0 && self.should_handle_render_broadcast_message()
+                            && self.inner.desktop_blocks.lock().unwrap().regions.acknowledge(&ack) {
+                            self.inner.queue_video(Arc::new(crate::desktop_blocks::regions::token(ack.display, ack.generation)));
                         }
                     }
                     Some(misc::Union::DesktopBlockRequest(request)) => {
@@ -6869,6 +6977,7 @@ pub(crate) async fn start_ipc(
     let mut stream = crate::ipc::connect(1000, "_cm")
         .await
         .map_err(|_| anyhow!("NearDesk main process is not running"))?;
+    let mut binary_sync = false;
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -6882,6 +6991,11 @@ pub(crate) async fn start_ipc(
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
                                 stream.send(&data).await?;
+                            }
+                            ipc::Data::WorkspaceReply { .. } => {
+                                let bytes = stream.next_raw().await?;
+                                binary_sync = true;
+                                tx_from_cm.send(ipc::Data::WorkspaceReply { data: bytes.into() })?;
                             }
                             // FileBlockFromCM: data is always sent separately via send_raw.
                             // The data field has #[serde(skip)], so it's empty after deserialization.
@@ -6911,15 +7025,7 @@ pub(crate) async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
-                        if let Data::FS(ipc::FS::WriteBlock{id,
-                            file_num,
-                            data,
-                            compressed}) = data {
-                                stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
-                                stream.send_raw(data).await?;
-                        } else {
-                            stream.send(&data).await?;
-                        }
+                        stream.send_to_cm(data, binary_sync).await?;
                     }
                     None => {
                         bail!("expected");
@@ -7692,6 +7798,61 @@ mod test {
         for kind in [AuthConnType::FileTransfer,AuthConnType::Terminal,AuthConnType::PortForward,AuthConnType::ViewCamera] {
             assert!(Connection::authorized_message_scope_violation(kind,&message).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_blocks_region_receipt_crosses_encrypted_tcp_after_client_queue_application() {
+        use crate::{client::{video_queue::VideoQueue, MediaData}, desktop_blocks::{self, regions}};
+        use hbb_common::{protobuf::Message as _, sodiumoxide::crypto::secretbox, tcp::FramedStream};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut host = Stream::Tcp(FramedStream::from(server, address));
+        let mut viewer = Stream::Tcp(FramedStream::from(client, address));
+        let key = secretbox::gen_key();
+        host.set_key(key.clone());
+        viewer.set_key(key);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut sub = ConnInner::new(1, None, Some(tx));
+        sub.region_credit = regions::MAX_CREDIT;
+        let mut encoder = desktop_blocks::Encoder::new(256, 128).unwrap();
+        encoder.region_stream = true;
+        let pixels = vec![83; 256 * 128 * 4];
+        let capture = encoder.encode(pixels.clone(), 11).unwrap().unwrap();
+        let mut frame = VideoFrame::new();
+        frame.set_desktop_blocks(capture);
+        let mut message = Message::new();
+        message.set_video_frame(frame);
+        sub.send(Arc::new(message));
+        let token = rx.try_recv().unwrap();
+        assert!(!token.needs_receipt());
+        let Some(message::Union::VideoFrame(mut frame)) = token.take().1.union.clone() else { panic!("missing region wake") };
+        let generation = desktop_blocks::blocks(&frame).unwrap().generation;
+        let batch = sub.desktop_blocks.lock().unwrap().regions.take(0, generation, std::time::Instant::now()).unwrap();
+        let transaction = batch.transaction;
+        frame.set_desktop_blocks(batch);
+        let mut message = Message::new();
+        message.set_video_frame(frame);
+        host.send(&message).await.unwrap();
+        let bytes = viewer.next().await.unwrap().unwrap();
+        let Some(message::Union::VideoFrame(frame)) = Message::parse_from_bytes(&bytes).unwrap().union else { panic!("missing region update") };
+        let queue = VideoQueue::new(false);
+        assert!(!queue.push_frame(frame));
+        let MediaData::VideoFrame(frame) = queue.recv().unwrap() else { panic!("missing queued region update") };
+        let mut decoder = desktop_blocks::Decoder::default();
+        decoder.apply(desktop_blocks::blocks(&frame).unwrap()).unwrap();
+        assert_eq!(decoder.image().raw, pixels);
+        viewer.send(&regions::receipt(0, generation, transaction, false, false)).await.unwrap();
+        let bytes = host.next().await.unwrap().unwrap();
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(Connection::authorized_message_scope_violation(AuthConnType::Remote, &message).is_none());
+        assert!(Connection::authorized_message_scope_violation(AuthConnType::FileTransfer, &message).is_some());
+        let Some(message::Union::Misc(misc)) = message.union else { panic!("missing receipt") };
+        let Some(misc::Union::DesktopRegionReceipt(ack)) = misc.union else { panic!("missing region ack") };
+        let mut state = sub.desktop_blocks.lock().unwrap();
+        assert!(!state.regions.acknowledge(&ack));
+        assert!(state.regions.deadline().is_none());
     }
 
     fn unauthorized_count() -> usize {

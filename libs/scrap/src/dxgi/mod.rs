@@ -1,5 +1,8 @@
 use std::{io, mem, ptr, slice};
 pub mod gdi;
+mod changed_tiles;
+#[cfg(feature = "vram")]
+pub mod desktop_canvas;
 #[cfg(feature = "vram")]
 pub mod cached_texture;
 #[cfg(all(test, feature = "vram", feature = "hwcodec"))]
@@ -127,6 +130,11 @@ pub struct Capturer {
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
+    staging: ComPtr<ID3D11Texture2D>,
+    capture_sequence: u64,
+    staged_sequence: Option<u64>,
+    changed_tiles: Option<changed_tiles::ChangedTiles>,
+    try_gpu_diff: bool,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
     height: usize,
@@ -274,6 +282,11 @@ impl Capturer {
             duplication: ComPtr(duplication),
             fastlane: desc.DesktopImageInSystemMemory == TRUE,
             surface: ComPtr(ptr::null_mut()),
+            staging: ComPtr(ptr::null_mut()),
+            capture_sequence: 0,
+            staged_sequence: None,
+            changed_tiles: None,
+            try_gpu_diff: hbb_common::config::Config::get_option("disable-desktop-gpu-diff") != "Y",
             texture: ComPtr(ptr::null_mut()),
             width: display.width() as usize,
             height: display.height() as usize,
@@ -415,13 +428,15 @@ impl Capturer {
         let video_device = ComPtr(video_device);
         let video_processor_enum = ComPtr(video_processor_enum);
         let video_processor = ComPtr(video_processor);
-        let rotated_texture = ComPtr(ptr::null_mut());
         Rotate {
             video_context,
             video_device,
             video_processor_enum,
             video_processor,
-            texture: (rotated_texture, false),
+            texture: ComPtr(ptr::null_mut()),
+            output_view: ComPtr(ptr::null_mut()),
+            output_shape: None,
+            input_views: Vec::new(),
         }
     }
 
@@ -434,11 +449,14 @@ impl Capturer {
     }
 
     pub fn set_gdi(&mut self) -> bool {
+        self.staged_sequence = None;
+        self.saved_raw_data.clear();
         self.gdi_capturer = self.display.create_gdi();
         self.is_gdi()
     }
 
     pub fn cancel_gdi(&mut self) {
+        self.staged_sequence = None;
         // Device/DuplicateOutput creation can fail before there is a duplicator.
         // Keep the working GDI capturer in that case; resuming a null COM pointer
         // would crash the next frame request.
@@ -446,6 +464,7 @@ impl Capturer {
             return;
         }
         self.gdi_buffer = Vec::new();
+        self.saved_raw_data = Vec::new();
         self.gdi_capturer.take();
     }
 
@@ -454,7 +473,7 @@ impl Capturer {
         self.output_texture = texture;
     }
 
-    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
+    unsafe fn load_frame(&mut self, timeout: UINT, regions: Option<&mut crate::CaptureRegions>) -> io::Result<(*const u8, i32)> {
         let mut frame = ptr::null_mut();
         let mut info = mem::zeroed();
 
@@ -474,6 +493,12 @@ impl Capturer {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         self.diag.record_delivered();
+        self.capture_sequence = self.capture_sequence.wrapping_add(1);
+        let regions = regions.map(|out| {
+            out.sequence = self.capture_sequence;
+            out.rects = self.capture_rects();
+            out
+        });
 
         // Creating an uninitialized Rust value before Map writes it is UB.
         let mut rect = mem::zeroed();
@@ -481,7 +506,7 @@ impl Capturer {
             wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
             self.frame_state = FrameState::Mapped;
         } else {
-            self.surface = ComPtr(self.ohgodwhat(frame.0)?);
+            self.copy_to_staging(frame.0, regions)?;
             wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
             self.frame_state = FrameState::Mapped;
         }
@@ -489,12 +514,12 @@ impl Capturer {
     }
 
     // copy from GPU memory to system memory
-    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
+    unsafe fn copy_to_staging(&mut self, frame: *mut IDXGIResource, mut regions: Option<&mut crate::CaptureRegions>) -> io::Result<()> {
         let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-        (*frame).QueryInterface(
+        wrap_hresult((*frame).QueryInterface(
             &IID_ID3D11Texture2D,
             &mut texture as *mut *mut _ as *mut *mut _,
-        );
+        ))?;
         let texture = ComPtr(texture);
 
         let mut texture_desc = mem::zeroed();
@@ -505,24 +530,122 @@ impl Capturer {
         texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         texture_desc.MiscFlags = 0;
 
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
-        ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
+        let mut current: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        if !self.staging.is_null() {
+            (*self.staging.0).GetDesc(&mut current);
+        }
+        if current.Width != texture_desc.Width || current.Height != texture_desc.Height
+            || current.Format != texture_desc.Format || current.ArraySize != texture_desc.ArraySize
+            || current.MipLevels != texture_desc.MipLevels || current.SampleDesc.Count != texture_desc.SampleDesc.Count
+            || current.SampleDesc.Quality != texture_desc.SampleDesc.Quality
+        {
+            let mut staging = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(&texture_desc, ptr::null(), &mut staging))?;
+            let staging = ComPtr(staging);
+            (*staging.0).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            let mut surface = ptr::null_mut();
+            wrap_hresult((*staging.0).QueryInterface(&IID_IDXGISurface, &mut surface as *mut _ as _))?;
+            self.surface = ComPtr(surface);
+            self.staging = staging;
+            self.staged_sequence = None;
+            self.changed_tiles = None;
+        }
+        if let Some(damage) = regions.as_deref_mut().filter(|_| self.try_gpu_diff) {
+            let filtered = (|| {
+                if self.changed_tiles.is_none() {
+                    self.changed_tiles = Some(changed_tiles::ChangedTiles::new(self.device.0, texture.0)?);
+                }
+                if let Some(filter) = self.changed_tiles.as_mut() {
+                    filter.filter(self.context.0, texture.0, damage)?;
+                }
+                Ok::<_, io::Error>(())
+            })();
+            if let Err(error) = filtered {
+                hbb_common::log::debug!("desktop GPU comparison unavailable: {error}");
+                self.try_gpu_diff = false;
+                self.changed_tiles = None;
+                damage.rects = None;
+            }
+        }
+        let changes = regions.and_then(|r| r.rects.as_deref());
+        if let Some(rects) = changes.filter(|_| self.staged_sequence == Some(self.capture_sequence.wrapping_sub(1))) {
+            for &[left, top, right, bottom] in rects {
+                let area = D3D11_BOX { left: left as _, top: top as _, right: right as _, bottom: bottom as _, front: 0, back: 1 };
+                (*self.context.0).CopySubresourceRegion(self.staging.0 as _, 0, area.left, area.top, 0, texture.0 as _, 0, &area);
+            }
+        } else {
+            (*self.context.0).CopyResource(self.staging.0 as _, texture.0 as _);
+        }
+        self.staged_sequence = Some(self.capture_sequence);
+        Ok(())
+    }
 
-        let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
-        );
+    pub fn frame_for_blocks(&mut self, timeout: UINT) -> io::Result<(Frame<'_>, Option<crate::CaptureRegions>)> {
+        if self.is_gdi() || self.output_texture || self.display.rotation() != DXGI_MODE_ROTATION_IDENTITY {
+            // A timeout leaves the last CPU surface valid. Mode switches and
+            // texture acquisitions invalidate it at their own boundaries.
+            return self.frame(timeout).map(|frame| (frame, None));
+        }
+        self.release_frame()?;
+        let mut regions = crate::CaptureRegions { sequence: 0, rects: None };
+        let (data, pitch) = unsafe { self.load_frame(timeout, Some(&mut regions))? };
+        if pitch < 0 || (pitch as usize) < self.width * 4 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DXGI row pitch"));
+        }
+        let pixels = unsafe { slice::from_raw_parts(data, pitch as usize * self.height) };
+        Ok((Frame::PixelBuffer(PixelBuffer::with_BGRA(pixels, self.width, self.height)), Some(regions)))
+    }
 
-        (*self.context.0).CopyResource(readable.0 as *mut _, texture.0 as *mut _);
+    #[cfg(feature = "vram")]
+    pub(crate) fn with_last_bgra(&mut self, read: &mut dyn FnMut(&[u8], usize)) -> io::Result<()> {
+        if self.output_texture {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if self.is_gdi() {
+            // The equality check keeps the last successful capture, even on a timeout.
+            if self.saved_raw_data.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            read(&self.saved_raw_data, self.width * 4);
+            return Ok(());
+        }
+        if self.staged_sequence != Some(self.capture_sequence) || self.frame_state == FrameState::Mapped {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if !matches!(self.display.rotation(), DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED) {
+            read(&self.rotated, self.width * 4);
+            return Ok(());
+        }
+        if self.fastlane {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // Only our staging texture survives ReleaseFrame. Re-map it once on idle,
+        // independent of the duplication lease (which may now be cursor-only).
+        cached_texture::read_staged_bgra(
+            &self.context, &self.staging, (self.width, self.height), read,
+        )
+    }
 
-        Ok(surface)
+    unsafe fn capture_rects(&self) -> Option<Vec<[usize; 4]>> {
+        let mut dirty: [RECT; 128] = mem::zeroed();
+        let mut moved: [DXGI_OUTDUPL_MOVE_RECT; 128] = mem::zeroed();
+        let mut nd = 0;
+        let mut nm = 0;
+        if (*self.duplication.0).GetFrameDirtyRects(mem::size_of_val(&dirty) as _, dirty.as_mut_ptr(), &mut nd) != S_OK
+            || (*self.duplication.0).GetFrameMoveRects(mem::size_of_val(&moved) as _, moved.as_mut_ptr(), &mut nm) != S_OK {
+            return None;
+        }
+        let dirty = dirty.get(..nd as usize / mem::size_of::<RECT>())?;
+        let moved = moved.get(..nm as usize / mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())?;
+        let mut changed = Vec::with_capacity(dirty.len() + moved.len());
+        // Copy destinations from the latest authoritative texture. Overlapping moves never
+        // depend on pixels from a previous CPU readback or the order of compositor moves.
+        for r in dirty.iter().chain(moved.iter().map(|m| &m.DestinationRect)) {
+            if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top
+                || r.right as usize > self.width || r.bottom as usize > self.height { return None; }
+            changed.push([r.left as _, r.top as _, r.right as _, r.bottom as _]);
+        }
+        (!changed.is_empty()).then_some(changed)
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
@@ -566,7 +689,7 @@ impl Capturer {
                     }
                 } else {
                     self.release_frame()?;
-                    let r = self.load_frame(timeout)?;
+                    let r = self.load_frame(timeout, None)?;
                     let rotate = match self.display.rotation() {
                         DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
                         DXGI_MODE_ROTATION_ROTATE90 => kRotate90,
@@ -633,6 +756,9 @@ impl Capturer {
     }
 
     fn get_texture(&mut self, timeout: UINT, measure: bool) -> io::Result<((*mut c_void, usize), crate::DesktopDamage)> {
+        // A texture-only acquisition advances duplication without updating CPU staging.
+        self.staged_sequence = None;
+        self.capture_sequence = self.capture_sequence.wrapping_add(1);
         unsafe {
             if self.duplication.0.is_null() {
                 return Err(std::io::ErrorKind::AddrNotAvailable.into());
@@ -687,61 +813,9 @@ impl Capturer {
                     desc.Width = desc.Height;
                     desc.Height = tmp;
                 }
-                if !self.rotate.texture.1 {
-                    self.rotate.texture.1 = true;
-                    let mut rotated_texture: *mut ID3D11Texture2D = ptr::null_mut();
-                    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-                    (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut rotated_texture);
-                    self.rotate.texture.0 = ComPtr(rotated_texture);
-                }
-                if !self.rotate.texture.0.is_null()
-                    && desc.Width == self.width as u32
-                    && desc.Height == self.height as u32
-                {
-                    let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                        FourCC: 0,
-                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            ArraySlice: 0,
-                            MipSlice: 0,
-                        },
-                    };
-                    let mut input_view = ptr::null_mut();
-                    (*self.rotate.video_device.0).CreateVideoProcessorInputView(
-                        self.texture.0 as *mut _,
-                        self.rotate.video_processor_enum.0 as *mut _,
-                        &input_view_desc,
-                        &mut input_view,
-                    );
-                    if !input_view.is_null() {
-                        let input_view = ComPtr(input_view);
-                        let mut output_view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC =
-                            mem::zeroed();
-                        output_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-                        output_view_desc.u.Texture2D_mut().MipSlice = 0;
-                        let mut output_view = ptr::null_mut();
-                        (*self.rotate.video_device.0).CreateVideoProcessorOutputView(
-                            self.rotate.texture.0 .0 as *mut _,
-                            self.rotate.video_processor_enum.0 as *mut _,
-                            &output_view_desc,
-                            &mut output_view,
-                        );
-                        if !output_view.is_null() {
-                            let output_view = ComPtr(output_view);
-                            let mut stream_data: D3D11_VIDEO_PROCESSOR_STREAM = mem::zeroed();
-                            stream_data.Enable = TRUE;
-                            stream_data.pInputSurface = input_view.0;
-                            (*self.rotate.video_context.0).VideoProcessorBlt(
-                                self.rotate.video_processor.0,
-                                output_view.0,
-                                0,
-                                1,
-                                &stream_data,
-                            );
-                            final_texture = self.rotate.texture.0 .0 as *mut c_void;
-                            rotation = 0;
-                        }
-                    }
+                if desc.Width == self.width as u32 && desc.Height == self.height as u32 {
+                    final_texture = self.rotate.blit(self.device.0, self.texture.0, desc)? as _;
+                    rotation = 0;
                 }
             }
             let damage = if measure && info.TotalMetadataBufferSize != 0 {
@@ -1081,5 +1155,61 @@ struct Rotate {
     video_device: ComPtr<ID3D11VideoDevice>,
     video_processor_enum: ComPtr<ID3D11VideoProcessorEnumerator>,
     video_processor: ComPtr<ID3D11VideoProcessor>,
-    texture: (ComPtr<ID3D11Texture2D>, bool),
+    texture: ComPtr<ID3D11Texture2D>,
+    output_view: ComPtr<ID3D11VideoProcessorOutputView>,
+    output_shape: Option<(u32, u32, winapi::shared::dxgiformat::DXGI_FORMAT)>,
+    input_views: Vec<(*mut ID3D11Texture2D, ComPtr<ID3D11VideoProcessorInputView>)>,
+}
+
+impl Rotate {
+    unsafe fn blit(
+        &mut self,
+        device: *mut ID3D11Device,
+        input: *mut ID3D11Texture2D,
+        mut desc: D3D11_TEXTURE2D_DESC,
+    ) -> io::Result<*mut ID3D11Texture2D> {
+        let shape = (desc.Width, desc.Height, desc.Format);
+        if self.output_shape != Some(shape) {
+            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            let mut texture = ptr::null_mut();
+            wrap_hresult((*device).CreateTexture2D(&desc, ptr::null(), &mut texture))?;
+            let texture = ComPtr(texture);
+            let mut view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC = mem::zeroed();
+            view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            let mut view = ptr::null_mut();
+            wrap_hresult((*self.video_device.0).CreateVideoProcessorOutputView(
+                texture.0 as _, self.video_processor_enum.0, &view_desc, &mut view,
+            ))?;
+            self.output_view = ComPtr(view);
+            self.texture = texture;
+            self.output_shape = Some(shape);
+            self.input_views.clear();
+        }
+        let input_view = if let Some((_, view)) = self.input_views.iter().find(|(src, _)| *src == input) {
+            view.0
+        } else {
+            let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Texture2D: D3D11_TEX2D_VPIV { ArraySlice: 0, MipSlice: 0 },
+            };
+            let mut view = ptr::null_mut();
+            wrap_hresult((*self.video_device.0).CreateVideoProcessorInputView(
+                input as _, self.video_processor_enum.0, &view_desc, &mut view,
+            ))?;
+            // The view owns its source resource, so a cached pointer cannot be recycled.
+            if self.input_views.len() == 2 {
+                self.input_views.remove(0);
+            }
+            self.input_views.push((input, ComPtr(view)));
+            view
+        };
+        let mut stream: D3D11_VIDEO_PROCESSOR_STREAM = mem::zeroed();
+        stream.Enable = TRUE;
+        stream.pInputSurface = input_view;
+        wrap_hresult((*self.video_context.0).VideoProcessorBlt(
+            self.video_processor.0, self.output_view.0, 0, 1, &stream,
+        ))?;
+        Ok(self.texture.0)
+    }
 }

@@ -70,12 +70,8 @@ pub(super) fn send(
     if peer.has_pair_agreement(&check)? {
         return Ok(());
     }
-    let mut raw = Vec::new();
-    serde_json::to_writer(super::limits::SnapshotWriter::new(&mut raw), agreed)?;
-    let bytes = hbb_common::compress::compress(&raw);
-    if bytes.is_empty() || bytes.len() > MAX {
-        bail!("无法压缩同步确认记录");
-    }
+    let mut bytes = Vec::new();
+    super::snapshot::write(agreed, &mut bytes)?;
     let digest = hex::encode(Sha256::digest(&bytes));
     for (i, chunk) in bytes.chunks(super::BLOCK_SIZE).enumerate() {
         peer.mutate(
@@ -275,8 +271,8 @@ pub(super) fn receive_at(
     if bytes.len() != total || hex::encode(Sha256::digest(&bytes)) != digest {
         bail!("同步确认记录校验失败");
     }
-    let raw = hbb_common::compress::decompress_with_limit(&bytes, MAX)?;
-    let proposed: FolderIndex = serde_json::from_slice(&raw)?;
+    let proposed = super::snapshot::read(&bytes)?;
+    drop(bytes);
     let local = checked_scan(
         root,
         proposed

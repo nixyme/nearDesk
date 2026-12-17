@@ -296,6 +296,9 @@ impl RendezvousMediator {
         const MIN_REG_TIMEOUT: i64 = 3_000;
         const MAX_REG_TIMEOUT: i64 = 30_000;
         let mut reg_timeout = MIN_REG_TIMEOUT;
+        let refresh_secs = crate::common::network_policy(base::nearlink_policy::StrategyParams {
+            mapping_refresh_secs: REG_INTERVAL as u64 / 1000, ..Default::default()
+        }).await.mapping_refresh_secs;
         const MAX_FAILS1: i64 = 2;
         const MAX_FAILS2: i64 = 4;
         const DNS_INTERVAL: i64 = 60_000;
@@ -363,7 +366,7 @@ impl RendezvousMediator {
                         continue;
                     }
                     let now = Some(Instant::now());
-                    let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL).unwrap_or(true);
+                    let expired = last_register_resp.map(|x| x.elapsed() >= Duration::from_secs(refresh_secs)).unwrap_or(true);
                     let timeout = last_register_sent.map(|x| x.elapsed().as_millis() as i64 >= reg_timeout).unwrap_or(false);
                     // temporarily disable exponential backoff for android before we add wakeup trigger to force connect in android
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -862,6 +865,9 @@ impl RendezvousMediator {
                 WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer),
             ),
         )?;
+        if let Some(answer) = WebRTCStream::answer_restart(&ph.webrtc_sdp_offer).await? {
+            return self.send_direct_candidates(ph.socket_addr, Default::default(), answer).await;
+        }
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
         let local_proxy = use_ws() || Config::is_proxy();
         let relay = local_proxy || ph.force_relay;
@@ -1293,8 +1299,8 @@ async fn udp_nat_listen(
         let init_packet = if udp_candidates::needs_candidate_search(peer_addr) || (peer_addr.is_ipv6() && mode != nearlink_transport::Mode::Off) {
             match udp_candidates::punch(socket.clone(), peer_addr, true, mode).await? {
                 udp_candidates::Transport::Kcp(packet) => packet,
-                udp_candidates::Transport::Nearlink => {
-                    let stream = nearlink_transport::mapped_udp::accept(socket).await?;
+                udp_candidates::Transport::Nearlink(confirmed) => {
+                    let stream = nearlink_transport::mapped_udp::accept(socket, confirmed).await?;
                     crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
                     return Ok(());
                 }

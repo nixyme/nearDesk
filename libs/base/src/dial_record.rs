@@ -9,7 +9,6 @@
 //! network identity it did not measure.
 
 use nearlink_strategy::{now_iso8601, NetworkEnvironment, Outcome, PluginId, RecordStore};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 /// The technique name a direct nearLink dial is recorded under.
@@ -17,12 +16,9 @@ const TECHNIQUE: &str = "nearDesk-direct";
 
 /// Record one dial attempt. Never panics and never blocks the caller on a write failure: a failed
 /// bookkeeping write must not turn a successful connection into an error.
-pub fn record_dial(candidates: &[SocketAddr], success: bool, elapsed: Duration) {
-    let environment = NetworkEnvironment {
-        local_addresses: candidates.to_vec(),
-        ipv6_usable: false,
-        isp: None,
-    };
+pub fn record_dial(environment: &NetworkEnvironment, success: bool, elapsed: Duration) {
+    crate::agent_face::align_data_dir_with_app_name();
+    if nearlink_strategy::privacy::private_mode() { return; }
     let plugin = PluginId::new(TECHNIQUE, "1.5");
     let outcome = if success {
         Outcome::Success
@@ -31,7 +27,7 @@ pub fn record_dial(candidates: &[SocketAddr], success: bool, elapsed: Duration) 
     };
     let mut store = RecordStore::load_default();
     store.note(
-        &environment,
+        environment,
         &plugin,
         outcome,
         Some(elapsed),
@@ -49,7 +45,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("NEARLINK_DATA_DIR", &dir);
         super::record_dial(
-            &["127.0.0.1:21115".parse().expect("addr")],
+            &nearlink_strategy::environment(vec!["192.0.2.4:0".parse().unwrap()], true, None),
             false,
             std::time::Duration::from_millis(120),
         );

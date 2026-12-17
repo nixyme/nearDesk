@@ -72,28 +72,88 @@ pub(super) fn window_moving_on_display(origin: (i32, i32), width: usize, height:
     }
 }
 
+pub(super) struct EncoderQuality {
+    pub(super) applied: f32,
+    retry: Option<(f32, Instant)>,
+}
+
+impl EncoderQuality {
+    pub(super) fn new(applied: f32) -> Self {
+        Self { applied, retry: None }
+    }
+
+    pub(super) fn apply(&mut self, encoder: &mut Encoder, target: f32) -> bool {
+        if self.applied == target {
+            return true;
+        }
+        if !encoder.support_changing_quality() {
+            return false;
+        }
+        if self.retry.is_some_and(|(failed, at)| {
+            // A failed boost may still need an immediate drop back to live quality.
+            let restoring = failed > self.applied && target < self.applied;
+            !restoring && Instant::now() < at
+        }) {
+            return false;
+        }
+        if let Err(err) = encoder.set_quality(target) {
+            self.retry = Some((target, Instant::now() + Duration::from_secs(1)));
+            log::debug!("Encoder could not apply the requested quality: {err}");
+            return false;
+        }
+        self.applied = target;
+        self.retry = None;
+        true
+    }
+}
+
 // Hardware reconfiguration can block. Report the applied pair only after the driver returns.
-pub(super) fn apply_live_quality(encoder: &mut Encoder, quality: &mut f32, target: f32, retry_at: &mut Option<Instant>) {
-    let now = Instant::now();
-    if retry_at.is_some_and(|at| now < at) { return; }
-    match encoder.set_quality(target) {
-        Ok(()) => {
-            *quality = target;
-            *retry_at = None;
-            let bitrate = encoder.bitrate();
-            VIDEO_QOS.lock().unwrap().report_encoder_bitrate(bitrate, target);
-        }
-        Err(error) => {
-            *retry_at = Some(now + Duration::from_secs(1));
-            log::debug!("Encoder could not apply the requested quality: {error}");
-        }
+pub(super) fn apply_live_quality(
+    encoder: &mut Encoder,
+    quality: &mut f32,
+    target: f32,
+    setting: &mut EncoderQuality,
+) {
+    if setting.apply(encoder, target) {
+        *quality = target;
+        let bitrate = encoder.bitrate();
+        VIDEO_QOS.lock().unwrap().report_encoder_bitrate(bitrate, target);
+    }
+}
+
+#[cfg(all(windows, feature = "vram"))]
+pub(super) enum IdleDetail {
+    Disabled,
+    Waiting(Instant),
+    Complete,
+}
+
+#[cfg(all(windows, feature = "vram"))]
+impl IdleDetail {
+    pub(super) fn due(&self, now: Instant) -> bool {
+        matches!(self, Self::Waiting(since) if now.saturating_duration_since(*since) >= Duration::from_millis(600))
     }
 }
 
 pub(super) enum StaticEncode {
+    #[cfg(all(windows, feature = "vram"))]
+    Repair,
     Skip,
     Plain,
     Enhance(f32),
+}
+
+impl StaticEncode {
+    pub(super) fn convergence_bytes(&self, encoder: &Encoder, applied: f32, bytes: usize) -> usize {
+        let ceiling = scrap::performance::STATIC_QUALITY;
+        if matches!(self, Self::Enhance(target) if *target >= ceiling)
+            && (applied >= ceiling || !encoder.support_changing_quality())
+        {
+            bytes
+        } else {
+            0
+        }
+    }
 }
 
 fn static_encode_plan(
@@ -129,48 +189,71 @@ pub(super) fn plan_static_encode(
         }
         Ok(())
     })?;
-    // A standalone picture gets no progressive refinement from encoding identical
-    // pixels again after the static-quality pass. New subscribers were handled above.
-    if state.latest_desktop.is_some() && !required && state.last_refresh_bytes > 0
-        && matches!(action, StaticAction::Refresh)
-    {
-        return Ok(StaticEncode::Skip);
+    Ok(plan_idle_work(state, action, required, Instant::now(), || {
+        // The receipt cap controls continuous motion. A still desktop cannot
+        // earn a higher rate, but input and every viewer's feedback still gate it.
+        VIDEO_QOS.lock().unwrap().qf_static_quality(&sp.name(), quality)
+    }))
+}
+
+fn plan_idle_work(
+    state: &StaticRefreshState,
+    action: &StaticAction,
+    required: bool,
+    now: Instant,
+    target: impl FnOnce() -> Option<f32>,
+) -> StaticEncode {
+    #[cfg(all(windows, feature = "vram"))]
+    if !required && matches!(state.detail, IdleDetail::Complete) {
+        // A watchdog video packet would overwrite the pixel-exact still picture.
+        return StaticEncode::Skip;
     }
-    let target = if !required && !state.window_motion.active(Instant::now())
-        && matches!(action, StaticAction::Refresh) {
-        let mut qos = VIDEO_QOS.lock().unwrap();
-        qos.qf_static_quality(&sp.name(), quality).map(|target| {
-            if state.live_desktop && state.latest_desktop.is_none() {
-                qos.live_desktop_quality(target)
-            } else { target }
-        })
+    // Convergence of an independent YUV picture does not restore chroma that
+    // was discarded before encoding. Original BGRA is a separate, one-shot pass.
+    let converged = state.latest_desktop.is_some() && !required && state.last_refresh_bytes > 0
+        && matches!(action, StaticAction::Refresh);
+    #[cfg(all(windows, feature = "vram"))]
+    let repair = !required && !state.interval.is_zero() && state.detail.due(now);
+    #[cfg(not(all(windows, feature = "vram")))]
+    let repair = false;
+    let target = if !required && (repair || (!converged && matches!(action, StaticAction::Refresh)))
+        && !state.window_motion.active(now) {
+        target()
     } else {
         None
     };
-    Ok(static_encode_plan(
+    #[cfg(all(windows, feature = "vram"))]
+    if repair && target.is_some() {
+        return StaticEncode::Repair;
+    }
+    if converged {
+        return StaticEncode::Skip;
+    }
+    static_encode_plan(
         action,
         required,
         target,
-        !state.interval.is_zero() && state.last_refresh.elapsed() >= state.interval,
-    ))
+        !state.interval.is_zero() && now.saturating_duration_since(state.last_refresh) >= state.interval,
+    )
 }
 
 pub(super) fn with_resource_quality<R>(
     encoder: &mut Encoder,
+    setting: &mut EncoderQuality,
     quality: f32,
-    target: f32,
+    plan: &StaticEncode,
     f: impl FnOnce(&mut Encoder) -> R,
 ) -> R {
-    let can_boost = target > quality && encoder.support_changing_quality();
-    if can_boost {
-        allow_err!(encoder.set_quality(target));
+    let StaticEncode::Enhance(target) = plan else {
+        setting.apply(encoder, quality);
+        return f(encoder);
+    };
+    if !setting.apply(encoder, quality.max(*target)) {
+        setting.apply(encoder, quality);
     }
     encoder.set_static_frame(true);
     let result = f(encoder);
     encoder.set_static_frame(false);
-    if can_boost {
-        allow_err!(encoder.set_quality(quality));
-    }
     result
 }
 

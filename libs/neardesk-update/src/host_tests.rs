@@ -13,6 +13,105 @@ struct Fixture {
 }
 
 #[test]
+fn worker_start_failure_reopens_admission_and_retry_clears_the_old_receipt() {
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    let request = crate::HostRequest::Apply { digest: "release".into() };
+    let request_path = state.join("request.json");
+    let result_path = state.join("result.json");
+    let write_request = || fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+    let lock = || Lease::acquire(&state.join("request.lock")).unwrap();
+    write_request();
+    assert!(host.launch_request(lock(), &request, || Err("worker unavailable".into())).is_err());
+    assert!(host.enter_session().is_ok());
+    let receipt = || serde_json::from_slice::<serde_json::Value>(&fs::read(&result_path).unwrap()).unwrap();
+    assert_eq!(receipt()["state"], "failed");
+    assert_eq!(receipt()["error"], "worker unavailable");
+    write_request();
+    host.launch_request(lock(), &request, || {
+        assert_eq!(receipt()["state"], "queued");
+        assert!(receipt()["error"].is_null());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn abandoned_receipt_releases_sessions_only_after_the_worker_exits() {
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    for status in ["failed", "installing"] {
+        let lock = Lease::acquire(&state.join("request.lock")).unwrap();
+        fs::write(state.join("request.json"), br#"{"action":"apply","digest":"release"}"#).unwrap();
+        fs::write(state.join("result.json"), serde_json::to_vec(&serde_json::json!({"state":status,"digest":"release","error":"reason"})).unwrap()).unwrap();
+        assert!(!host.recover_abandoned_request().unwrap());
+        assert!(host.enter_session().is_err());
+        drop(lock);
+        assert!(host.recover_abandoned_request().unwrap());
+        assert!(host.enter_session().is_ok());
+    }
+    fs::write(state.join("request.json"), br#"{"action":"apply","digest":"release"}"#).unwrap();
+    fs::write(state.join("result.json"), br#"{"state":"waiting-idle","digest":"release","error":null}"#).unwrap();
+    assert!(host.cancel_waiting_request("other").is_err());
+    assert!(host.enter_session().is_err());
+    host.cancel_waiting_request("release").unwrap();
+    assert!(host.enter_session().is_ok());
+}
+
+#[test]
+fn long_idle_wait_keeps_the_committed_host_reachable_without_losing_the_update() {
+    use std::time::{Duration, SystemTime};
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    let gate = ActivityGate::open(state).unwrap();
+    let old = host.enter_session().unwrap();
+    let request = state.join("request.json");
+    let receipt = state.join("result.json");
+    let queue = |action: &str, seconds| {
+        fs::write(&request, serde_json::json!({"action":action,"digest":"release"}).to_string()).unwrap();
+        File::options().write(true).open(&request).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+    };
+    let report = |status: &str, digest: &str| {
+        fs::write(&receipt, serde_json::json!({"state":status,"digest":digest}).to_string()).unwrap();
+    };
+    queue("apply", 30);
+    report("waiting-idle", "release");
+    assert!(host.enter_session().is_err());
+    queue("apply", 125);
+    for status in ["queued", "installing", "failed"] {
+        report(status, "release");
+        assert!(host.enter_session().is_err());
+    }
+    report("waiting-idle", "other");
+    assert!(host.enter_session().is_err());
+    report("waiting-idle", "release");
+    let resumed = host.enter_session().unwrap();
+    let retry = crate::HostRequest::Apply { digest: "release".into() };
+    host.launch_request(host.try_request_lease().unwrap().unwrap(), &retry, || Ok(())).unwrap();
+    report("waiting-idle", "release");
+    assert!(host.enter_session().is_err(), "an explicit retry must reopen the drain window");
+    assert!(gate.quiesce().is_err(), "existing sessions remain protected");
+    queue("apply", 125);
+    report("waiting-idle", "release");
+    assert!(host.enter_session().is_ok(), "routine retries do not extend the window");
+    drop(old);
+    assert!(gate.quiesce().is_err());
+    assert!(request.exists());
+    drop(resumed);
+    let exclusive = gate.quiesce().unwrap();
+    assert!(host.enter_session().is_err());
+    drop(exclusive);
+    queue("rollback", 125);
+    assert!(host.enter_session().is_err());
+}
+
+#[test]
 fn bootstrap_preflight_rejects_recovery_paths_and_pending_health_blocks_admission() {
     let fixture = Fixture::new();
     for (index, path) in [
@@ -209,6 +308,34 @@ fn verified_update_prepares_during_a_session_and_replaces_only_after_stop() {
 }
 
 #[test]
+fn idle_install_prepares_and_commits_with_the_already_acquired_exclusive_guard() {
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    let owner = Lease::acquire(&state.join("request.lock")).unwrap();
+    let gate = ActivityGate::open(state).unwrap();
+    let session = host.enter_session().unwrap();
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"new")]);
+    assert!(gate.quiesce().is_err());
+    drop(session);
+
+    let guard = gate.quiesce().unwrap();
+    let conflict = host.prepare_requested(&owner, &release, &stage, "1.5.0", 1).unwrap_err();
+    let error = conflict.downcast_ref::<std::io::Error>().unwrap();
+    #[cfg(windows)]
+    assert!(matches!(error.raw_os_error(), Some(32 | 33)));
+    #[cfg(unix)]
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(host.phase().unwrap(), Some(HostPhase::Committed));
+    host.prepare(&guard, &release, &stage, "1.5.0", 1).unwrap();
+    assert!(gate.enter().is_err());
+    host.apply(&guard).unwrap();
+    host.confirm_started(&guard, release.digest()).unwrap();
+    assert_eq!(host.installed_release().unwrap().unwrap().digest(), release.digest());
+}
+
+#[test]
 fn only_matching_health_confirmation_commits_and_obsolete_managed_files_are_removed() {
     let fixture = Fixture::new();
     let guard = fixture.guard();
@@ -311,6 +438,32 @@ fn interrupted_partial_replacement_and_failed_startup_restore_the_complete_previ
         b"original exe"
     );
     assert!(!fixture.host.root.join("extra.dll").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_leaves_a_matching_open_file_in_place_while_restoring_a_changed_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let executable = host.root.join("NearDesk.exe");
+    let library = host.root.join("engine.dll");
+    fs::write(&library, b"old dll").unwrap();
+    let guard = fixture.guard();
+    let (release, stage) = fixture.release(1, &[("NearDesk.exe", b"new exe"), ("engine.dll", b"new dll")]);
+    host.prepare(&guard, &release, &stage, "1.5.0", 1).unwrap();
+    let mut journal = host.journal().unwrap().unwrap();
+    journal.phase = HostPhase::Applying;
+    host.save(&journal).unwrap();
+    fs::write(&library, b"new dll").unwrap();
+    let _open = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&executable).unwrap();
+
+    assert!(host.recover(&guard).unwrap());
+    assert_eq!(fs::read(executable).unwrap(), b"baseline");
+    assert_eq!(fs::read(library).unwrap(), b"old dll");
+    assert_eq!(host.phase().unwrap(), Some(HostPhase::RolledBack));
 }
 
 #[test]

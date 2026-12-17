@@ -33,7 +33,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('验证并添加'));
     await tester.pumpAndSettle();
-    expect(find.text('请输入有效的 NearDesk 连接码'), findsOneWidget);
+    expect(find.text('请输入有效的连接码或 IP 地址'), findsOneWidget);
     expect(find.text('请输入对方密码'), findsOneWidget);
     expect(credentials, isNull);
     await tester.enterText(find.byKey(const ValueKey('contact-code')), '194 483 1557');

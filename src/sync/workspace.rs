@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -26,10 +26,23 @@ use std::{
 mod directories;
 #[path = "safety_plan.rs"]
 mod safety_plan;
+#[path = "source_watch.rs"]
+mod source_watch;
+use source_watch::SourceWatch;
+
+#[derive(Default)]
+pub(crate) struct Responder {
+    pub staging: super::staging::Staging,
+    source: Mutex<Option<(String, SourceWatch)>>,
+}
+
+pub type PendingIndex = Box<dyn FnOnce() -> ResultType<FolderIndex>>;
 
 pub trait WorkspacePeer: SyncPeer {
     fn connected(&self) -> bool;
+    fn source_changed(&self) -> bool { false }
     fn supports_pair_agreement(&self) -> bool { false }
+    fn supports_large_index(&self) -> bool { true }
     fn has_pair_agreement(&mut self, _query: &Mutation) -> ResultType<bool> { Ok(false) }
     fn transfer_progress(&self) -> Option<&super::progress::TransferProgress> { None }
     fn mutate(&mut self, command: &Mutation, data: &[u8]) -> ResultType<()>;
@@ -46,12 +59,10 @@ pub trait WorkspacePeer: SyncPeer {
         Ok(true)
     }
 
-    /// A network peer can start its scan while the coordinator hashes the local folder.
-    fn begin_folder_index<'a>(
-        &'a mut self,
-        root: &'a str,
-    ) -> ResultType<Box<dyn FnOnce() -> ResultType<FolderIndex> + 'a>> {
-        Ok(Box::new(move || self.folder_index(root)))
+    /// The pending reply must leave the connection available for cancellation checks
+    /// during the local scan. Synchronous peers can simply validate the root here.
+    fn begin_folder_index(&mut self, _root: &str) -> ResultType<Option<PendingIndex>> {
+        Ok(None)
     }
 
     fn witnesses(&mut self, command: &Mutation) -> ResultType<Vec<Option<Tombstone>>>;
@@ -113,6 +124,12 @@ fn both() -> Mode {
 
 #[derive(Default, Debug, Serialize)]
 struct Report {
+    #[serde(skip)]
+    staging: super::staging::Staging,
+    #[serde(skip)]
+    lease: Option<lease::Pair>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    landed_partials: Vec<(bool, String, String)>,
     history: Option<PathBuf>,
     held: usize,
     recheck: bool,
@@ -134,6 +151,10 @@ struct Report {
 
 pub fn receive(command: &str, data: &[u8], sender: Option<&WorkspaceSender>) -> Result<Vec<u8>, String> {
     super::mutation::receive(command, data, sender).map_err(|e| format!("{e:#}"))
+}
+
+pub(crate) fn receive_staged(command: &str, data: &[u8], sender: Option<&WorkspaceSender>, staging: &super::staging::Staging) -> Result<Vec<u8>, String> {
+    super::mutation::receive_staged(command, data, sender, staging).map_err(|e| format!("{e:#}"))
 }
 
 pub(super) fn inbox_directory() -> std::path::PathBuf {
@@ -170,48 +191,67 @@ pub fn resolve_inbox(path: &str) -> ResultType<String> {
         .into_owned())
 }
 
-pub async fn index_response(id: i32, root: String, accepts_unreadable_paths: bool) -> base::message_proto::Message {
-    let scan_root = root.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        peer_root(&root)?;
-        let index = super::wire::scan_wire_index(&root)?;
-        if !accepts_unreadable_paths && !index.unreadable.is_empty() {
-            bail!("同步目录内有文件暂时无法读取，解锁文件或更新发起端后重试");
-        }
-        Ok(index)
-    })
-    .await
-    .map_err(|e| anyhow!("{e}"))
-    .and_then(|r| r);
-    let index = match result {
-        Ok(index) => {
-            let wire = super::wire::to_wire(id, &index);
-            super::pair_agreement::remember_scan(scan_root, index);
-            wire
+pub(crate) async fn index_responses(
+    id: i32,
+    root: String,
+    accepts_unreadable_paths: bool,
+    accepts_index_parts: bool,
+    accepts_unreadable_subtrees: bool,
+    accepts_streamed_index: bool,
+    session: Arc<Responder>,
+) -> Vec<base::message_proto::Message> {
+    let result: ResultType<_> = async {
+        let root = tokio::task::spawn_blocking(move || peer_root(&root).map(|_| root)).await??;
+        // Windows signals pending directory notifications when their issuing thread
+        // exits. Arm on the connection runtime, which outlives idle scan workers.
+        let watch = SourceWatch::start(Path::new(&root));
+        tokio::task::spawn_blocking(move || -> ResultType<_> {
+            let index = super::wire::scan_wire_index(&root)?;
+            // A leaf-only client could propagate deletions beneath an inaccessible directory.
+            if index.skipped_directory && !accepts_unreadable_subtrees {
+                bail!("部分子目录无法读取，请恢复读取权限或更新发起同步的电脑后重试");
+            }
+            if !accepts_unreadable_paths && !index.unreadable.is_empty() {
+                bail!("同步目录内有文件暂时无法读取，解锁文件或更新发起端后重试");
+            }
+            let frames = super::wire::index_frames(id, &index, accepts_index_parts, accepts_streamed_index)?;
+            *session.source.lock().unwrap() = Some((root.clone(), watch));
+            Ok((root, index, frames))
+        }).await?
+    }.await;
+    let frames = match result {
+        Ok((root, index, frames)) => {
+            super::pair_agreement::remember_scan(root, index);
+            frames
         }
         Err(error) => {
             let mut index = super::wire::to_wire(id, &Default::default());
             index.error = format!("{error:#}");
-            index
+            vec![index]
         }
     };
-    let mut response = base::message_proto::FileResponse::new();
-    response.set_sync_index(index);
-    let mut message = base::message_proto::Message::new();
-    message.set_file_response(response);
-    message
+    frames.into_iter().map(|index| {
+        let mut response = base::message_proto::FileResponse::new();
+        response.set_sync_index(index);
+        let mut message = base::message_proto::Message::new();
+        message.set_file_response(response);
+        message
+    }).collect()
 }
 
-pub async fn block_response(
+pub(crate) async fn block_response(
     id: i32,
     root: String,
     path: String,
     block: u32,
+    session: Arc<Responder>,
 ) -> base::message_proto::Message {
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> ResultType<_> {
         peer_root(&root)?;
-        super::apply::safe_join(Path::new(&root), &path)?;
-        super::wire::read_wire_block(&root, &path, block as usize)
+        let data = super::wire::read_wire_block(&root, &path, block as usize)?;
+        let changed = session.source.lock().unwrap().as_ref()
+            .is_some_and(|(watched, watch)| watched == &root && watch.changed());
+        Ok((data, changed))
     })
     .await
     .map_err(|e| anyhow!("{e}"))
@@ -219,7 +259,10 @@ pub async fn block_response(
     let mut reply = base::message_proto::SyncBlock::new();
     reply.id = id;
     match result {
-        Ok(data) => reply.data = data.into(),
+        Ok((data, changed)) => {
+            reply.data = data.into();
+            reply.source_changed = changed;
+        }
         Err(error) => reply.error = format!("{error:#}"),
     }
     let mut response = base::message_proto::FileResponse::new();
@@ -245,6 +288,7 @@ pub fn response(id: i32, outcome: Result<Vec<u8>, String>) -> base::message_prot
     let mut reply = base::message_proto::SyncMutationReply::new();
     reply.id = id;
     reply.block_reuse_v1 = true;
+    reply.streamed_index = true;
     match outcome {
         Ok(data) => reply.data = data.into(),
         Err(error) => reply.error = error,
@@ -311,22 +355,13 @@ pub fn execute(json: &str, peer_id: &str, peer: &mut dyn WorkspacePeer) -> Strin
         // the lower device id; both ends compute the same key. Without a folder id (older
         // callers), there is no coordination.
         let self_id = Config::get_id();
-        let pair_lease = if self_id.is_empty() || peer_id.is_empty() || request.folder_id.is_empty() {
-            None
-        } else {
-            let key = lease::pair_key(&request.folder_id, &self_id, peer_id)?;
-            let local_authority = lease::self_is_authority(&self_id, peer_id);
-            let granted = if local_authority {
-                lease::acquire(&key, &self_id, lease::LEASE_TTL)?
-            } else {
-                peer.try_lease(&key, &self_id, lease::LEASE_TTL, false)?
-            };
-            if !granted {
+        if !self_id.is_empty() && !peer_id.is_empty() && !request.folder_id.is_empty() {
+            report.lease = lease::Pair::claim(&request.folder_id, self_id, peer_id, peer)?;
+            if report.lease.is_none() {
                 report.skipped = true;
                 return Ok(());
             }
-            Some((key, local_authority))
-        };
+        }
         let outcome = run(&request, &state, peer, &mut report);
         report.history = super::history::available(&root);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -343,14 +378,8 @@ pub fn execute(json: &str, peer_id: &str, peer: &mut dyn WorkspacePeer) -> Strin
                 request.mode, report.elapsed_ms
             ),
         }
-        if let Some((key, local_authority)) = pair_lease {
-            let released = if local_authority {
-                lease::release(&key, &self_id)
-            } else {
-                peer.try_lease(&key, &self_id, lease::LEASE_TTL, true)
-                    .map(|_| ())
-            };
-            if let Err(error) = released {
+        if let Some(pair) = report.lease.take() {
+            if let Err(error) = pair.release(peer) {
                 log::warn!("release sync pair lease: {error:#}");
             }
         }
@@ -409,35 +438,51 @@ fn read_raw_folder_records(path: &Path) -> ResultType<String> {
 
 /// Decide whether closing the last window should leave its scheduler running.
 pub fn has_active_folders(local_id: &str) -> bool {
-    folder_store_needs_scheduler(read_folder_records(&folder_record_path()), local_id, || {
+    configured_scheduler(local_id).unwrap_or(true)
+}
+
+pub(super) fn configured_scheduler(local_id: &str) -> ResultType<bool> {
+    folder_store_scheduler_state(read_folder_records(&folder_record_path()), local_id, || {
         let first = crate::get_local_option("workspace-sync-folders-v1");
         if first.is_empty() { crate::get_local_option("workspace-folder-pairs-v1") } else { first }
     })
 }
 
+#[cfg(test)]
 fn folder_store_needs_scheduler(current: ResultType<String>, local_id: &str, legacy: impl FnOnce() -> String) -> bool {
-    let Ok(raw) = current else { return true };
+    folder_store_scheduler_state(current, local_id, legacy).unwrap_or(true)
+}
+
+fn folder_store_scheduler_state(current: ResultType<String>, local_id: &str, legacy: impl FnOnce() -> String) -> ResultType<bool> {
+    let raw = current?;
     let migrated = raw.is_empty();
     let raw = if migrated { legacy() } else { raw };
-    if raw.is_empty() { return false; }
-    let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else { return true };
-    records.iter().any(|record| {
+    if raw.is_empty() { return Ok(false); }
+    let records: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+    for record in &records {
         let paused = record["paused"].as_bool() == Some(true);
-        if migrated { return !paused; }
+        if migrated {
+            if !paused { return Ok(true); }
+            continue;
+        }
         let (Some(owner), Some(participants)) = (record["owner"].as_str(), record["participants"].as_array())
-            else { return true };
-        if local_id.is_empty() { return true; }
+            else { bail!("Invalid folder sync membership"); };
+        if local_id.is_empty() { bail!("Waiting for local device ID"); }
         let owned = owner == local_id;
         if owned && record["pending_removals"].as_array().is_some_and(|peers| !peers.is_empty()) {
-            return true;
+            return Ok(true);
         }
         if record["deleted"].as_bool() == Some(true) {
             // The first tombstone format has no receipts. Only its owner replays it.
-            return owned && record.get("pending_removals").is_none()
-                && participants.iter().any(|p| p["peer"].as_str() != Some(owner));
+            if owned && record.get("pending_removals").is_none()
+                && participants.iter().any(|p| p["peer"].as_str() != Some(owner)) { return Ok(true); }
+            continue;
         }
-        !paused && (owned || participants.iter().any(|p| p["peer"].as_str() == Some(local_id)))
-    })
+        if !paused && (owned || participants.iter().any(|p| p["peer"].as_str() == Some(local_id))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn import_legacy_sync_folders(value: &str) -> ResultType<()> {
@@ -753,7 +798,7 @@ fn collect_directories(root: &Path, dir: &Path, dirs: &mut Vec<String>) -> Resul
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            if dirs.len() >= super::limits::MAX_FILES {
+            if dirs.len() >= super::limits::LEGACY_FILES {
                 bail!("too many folders");
             }
             let path = entry.path();
@@ -825,6 +870,7 @@ fn fresh_replica(
     previous.zip(current).is_some_and(|(previous, current)| !previous.same_root(current))
         && index.files.is_empty()
         && index.vault_dirs.is_empty()
+        && index.unreadable.is_empty()
 }
 /// A transfer leftover older than this cannot belong to a live round.
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -893,12 +939,25 @@ fn connected(peer: &dyn WorkspacePeer) -> ResultType<()> {
     Ok(())
 }
 
+impl Report {
+    fn checkpoint(&mut self, peer: &mut dyn WorkspacePeer) -> ResultType<()> {
+        connected(peer)?;
+        if let Some(pair) = &mut self.lease {
+            pair.renew(peer)?;
+        }
+        Ok(())
+    }
+}
+
 fn scan_pair(request: &Request, peer: &mut dyn WorkspacePeer) -> ResultType<(FolderIndex, FolderIndex)> {
     let root = Path::new(&request.local_root);
     let rules = IgnoreRules::from_folder(root)?;
     let receive_remote = peer.begin_folder_index(&request.remote_root).context("request remote sync folder index")?;
-    let mut local = scan::scan(root, &rules).context("scan local sync folder")?;
-    let mut remote = receive_remote().context("scan remote sync folder")?;
+    let mut local = scan::scan_while(root, &rules, &|| peer.connected()).context("scan local sync folder")?;
+    let mut remote = match receive_remote {
+        Some(receive) => receive(),
+        None => peer.folder_index(&request.remote_root),
+    }.context("scan remote sync folder")?;
     remote.validate()?;
     if let Some(observed) = &remote.observation { super::vault::filter_remote(&mut local,&observed.ignore)?; }
     super::vault::filter_remote(&mut remote,&rules)?;
@@ -931,7 +990,11 @@ fn run(
             clear_vault_stage(request, state, peer, id)?;
         }
     }
+    let source_watch = (request.mode != Mode::Receive).then(|| SourceWatch::start(root));
     let (mut mine, mut theirs) = scan_pair(request, peer)?;
+    if !peer.supports_large_index() && (mine.needs_large_index() || theirs.needs_large_index()) {
+        bail!("文件夹超过旧版索引容量，请更新对端 NearDesk 后重试");
+    }
     let mut agreement = scan::load_index(state, "agreed")
         .context("read previous sync completion record")?;
     if request.pair_id.len()>256 { bail!("invalid sync pair ID"); }
@@ -957,7 +1020,10 @@ fn run(
         super::vault::Plans::new(&mine, &theirs, &agreement, request.mode, request.deletions)?;
     let ordinary_dirs = directories::Plan::new(&mine, &theirs, &agreement, &vaults, request.mode, request.deletions);
     let mut safety = safety_plan::Safety::prepare(request, state, &mine, &theirs, &agreement, &vaults, &ordinary_dirs, peer, report)?;
-    if safety.stop { return Ok(()); }
+    if safety.stop {
+        safety.report_held(&mine, &theirs, report);
+        return Ok(());
+    }
     vaults.groups.retain(|g| !safety.held_vaults.contains(&g.root));
     // If removing the old file is disallowed or unproven, leave the colliding subtree in place.
     for (files, dirs) in [(&mine,&theirs),(&theirs,&mine)] {
@@ -972,19 +1038,6 @@ fn run(
             }
         }
     }
-    if !safety.held.is_empty() {
-        report.held = safety.held.len();
-        report.sample = safety.held.iter().take(5).cloned().collect();
-    }
-    // Files one side could not read this scan keep their last agreed entry and stay out of
-    // every transfer/delete decision below. Without that, the next healthy scan would
-    // compare them against nothing and a persistent lock could look like a deletion.
-    let unreadable: BTreeSet<String> = mine
-        .unreadable
-        .iter()
-        .chain(&theirs.unreadable)
-        .cloned()
-        .collect();
     let names: BTreeSet<_> = mine.files.keys().chain(theirs.files.keys()).collect();
     let mut names: Vec<_> = names.into_iter().collect();
     if request.deletions {
@@ -1008,7 +1061,8 @@ fn run(
     }).sum::<u64>();
     let mut files = Vec::new();
     for path in names {
-        if unreadable.contains(path) || vaults.contains(path) || safety.held.contains(path) {
+        if mine.unreadable_at(path) || theirs.unreadable_at(path)
+            || vaults.contains(path) || safety.held.contains(path) {
             continue;
         }
         connected(peer)?;
@@ -1057,15 +1111,32 @@ fn run(
         planned_bytes += incoming.size;
         files.push((path, Some((push, incoming, expected, conflict))));
     }
+    // Preserve every delete/replace boundary (including file-to-directory changes).
+    // Independent additions within a batch can land newest first, even on the first sync.
+    for additions in files.split_mut(|(_, transfer)| !matches!(transfer, Some((_, _, None, false)))) {
+        additions.sort_by_key(|(_, transfer)| std::cmp::Reverse(transfer.unwrap().1.mtime));
+    }
+    // Only a source with no writes of our own can signal a fresh arrival reliably.
+    // Yield between complete, new files. Keep the old agreement until a full verification.
+    let bulk_source = files.first().and_then(|(_, transfer)| {
+        let push = transfer.as_ref()?.0;
+        (files.len() > 1 && !vaults.groups.iter().any(|g| g.changed())
+            && files.iter().all(|(path, item)| {
+                matches!(item, Some((direction, _, None, false)) if *direction == push)
+                    && !agreement.files.contains_key(*path)
+            })).then_some(push)
+    });
     if let Some(progress) = peer.transfer_progress() {
         progress.plan(planned_bytes);
     }
-    let mut catalogs = reuse_supported.then(|| Catalogs::new(&mine, &theirs, &agreement));
+    let changed_files = !files.is_empty() || vaults.groups.iter().any(|group| group.changed());
+    let rescan = changed_files || !ordinary_dirs.is_empty();
+    let mut catalogs = (reuse_supported && changed_files).then(|| Catalogs::new(&mine, &theirs, &agreement));
     sync_vaults(
         request, state, &mine, &theirs, &agreement, &vaults.groups, &safety, catalogs.as_mut(), peer, report,
     )?;
     for (path, transfer) in files {
-        connected(peer)?;
+        report.checkpoint(peer)?;
         let Some((push, incoming, expected, conflict)) = transfer else {
             let (command, local) = &safety.deletes[path];
             let source = if *local { &request.remote_root } else { &request.local_root };
@@ -1079,26 +1150,37 @@ fn run(
             request, path, incoming, expected, push, None, catalog.as_deref_mut(), peer, report,
         )
         .with_context(|| format!("stage sync file: {path}"))?;
+        let source = if push { &mine } else { &theirs };
         publish(
-            request, path, incoming, expected, push, conflict, tag, None, peer, report,
+            request, path, source, expected, push, conflict, tag, None, peer, report,
         )
         .with_context(|| format!("{} sync file: {path}", if push { "send" } else { "receive" }))?;
         if let Some(catalog) = catalog {
             catalog.published(path, incoming);
         }
+        if bulk_source.is_some_and(|local| {
+            if local { source_watch.as_ref().is_some_and(SourceWatch::changed) }
+            else { peer.source_changed() }
+        }) {
+            safety.report_held(&mine, &theirs, report);
+            report.recheck = true;
+            return Ok(());
+        }
     }
-    connected(peer)?;
+    report.checkpoint(peer)?;
     ordinary_dirs.apply(request, &mine, &theirs, &safety, peer)?;
-    let (mut local, mut remote) = scan_pair(request,peer)?;
-    ordinary_dirs.verify(&local, &remote, request.mode, &safety.held, &vaults)?;
+    let verified = rescan.then(|| scan_pair(request, peer)).transpose()?;
+    let (local, remote) = verified.as_ref().map(|(a, b)| (a, b)).unwrap_or((&mine, &theirs));
+    ordinary_dirs.verify(local, remote, request.mode, &safety.held, &vaults)?;
     for (start,end) in [(&mine.observation,&local.observation),(&theirs.observation,&remote.observation)] {
         if start.as_ref().map(|s| (&s.root,&s.key)) != end.as_ref().map(|s| (&s.root,&s.key)) {
             bail!("同步期间根目录身份改变，已保留原基线");
         }
     }
     for group in &vaults.groups {
-        group.verify_complete(&local, &remote)?;
+        group.verify_complete(local, remote)?;
     }
+    let (mut local, mut remote) = verified.unwrap_or((mine, theirs));
     let source = if request.mode == Mode::Receive {
         &remote
     } else {
@@ -1111,34 +1193,46 @@ fn run(
     };
     // Recheck against the post-transfer scans; a file locked in either one is expected to
     // differ between the sides and must not fail the round as "folders changed".
-    let unreadable_after: BTreeSet<String> = local
-        .unreadable
-        .iter()
-        .chain(&remote.unreadable)
-        .cloned()
-        .collect();
+    let unavailable = |path: &str| local.unreadable_at(path) || remote.unreadable_at(path);
     if source
         .files
         .iter()
         .any(|(p, e)| {
-            !unreadable_after.contains(p)
+            !unavailable(p)
                 && !safety.held.contains(p)
                 && !same(Some(e), destination.files.get(p))
         })
         || (request.mode == Mode::Both
             && destination.files.keys().any(|p| {
-                !unreadable_after.contains(p)
+                !unavailable(p)
                     && !safety.held.contains(p)
                     && !source.files.contains_key(p)
             }))
     {
         bail!("folders changed during sync; agreement retained, retry will rescan");
     }
+    // Retain the last observation of every hidden descendant, including empty directories.
+    // Only visit old ranges under a blocked path, never the full tree for each lock.
+    safety.report_held(&local, &remote, report);
+    let finish_review = safety.held.is_empty();
+    let mut retained = safety.held;
+    for path in local.unreadable.union(&remote.unreadable) {
+        retained.insert(path.clone());
+        let prefix = format!("{path}/");
+        retained.extend(agreement.files.range(prefix.clone()..)
+            .take_while(|(name, _)| name.starts_with(&prefix)).map(|(name, _)| name.clone()));
+        for old in agreement.observation.iter().chain(&agreement.peer_observation) {
+            retained.extend(old.objects.range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .filter(|(name, _)| old.is_directory(name)).map(|(name, _)| name.clone()));
+        }
+    }
     // Destination-only files in one-way mode are not an agreement and must never be deleted.
     let mut agreed = FolderIndex {
         legacy_wire: false,
+        skipped_directory: false,
         pair_id:request.pair_id.clone(),
-        pending_missing:safety.missing.clone(),
+        pending_missing: safety.missing,
         observation: local.observation.take(),
         peer_observation: remote.observation.take(),
         vault_dirs: local.vault_dirs.intersection(&remote.vault_dirs).cloned().collect(),
@@ -1149,7 +1243,7 @@ fn run(
             .filter(|(p, e)| same(Some(e), remote.files.get(p)))
             .collect(),
     };
-    for path in safety.held.iter().chain(&unreadable_after) {
+    for path in &retained {
         if let Some(entry) = agreement.files.get(path) { agreed.files.insert(path.clone(),entry.clone()); }
         else { agreed.files.remove(path); }
         if agreement.vault_dirs.contains(path) { agreed.vault_dirs.insert(path.clone()); }
@@ -1168,7 +1262,7 @@ fn run(
             }
         }
     }
-    connected(peer)?;
+    report.checkpoint(peer)?;
     if request.mode == Mode::Both && !request.folder_id.is_empty() && peer.supports_pair_agreement() {
         super::lineage::remember(state, &agreement, &agreed)?;
         super::pair_agreement::send(peer, &request.folder_id, &request.remote_root, &request.local_root, &agreed)?;
@@ -1178,7 +1272,7 @@ fn run(
     // further filesystem event occurs. A stationary, unconfirmable candidate can wait.
     report.recheck |= agreed.pending_missing.iter()
         .any(|(path, observed)| agreement.pending_missing.get(path) != Some(observed));
-    if report.held==0 { safety_plan::finish(state)?; }
+    if finish_review { safety_plan::finish(state)?; }
     Ok(())
 }
 
@@ -1309,7 +1403,7 @@ fn sync_vaults(
             publish(
                 request,
                 path,
-                &src.files[path],
+                src,
                 dst.files.get(path),
                 group.push,
                 false,
@@ -1391,13 +1485,13 @@ fn stage(
     let reused = match catalog {
         Some(catalog) => super::delta::stage_reused(
             peer, catalog, &request.local_root, &request.remote_root, path, incoming,
-            expected, push, &tag, vault_stage,
+            expected, push, &tag, vault_stage, report.lease.as_mut(),
         )?,
         None => Vec::new(),
     };
     let total = incoming.blocks.len().max(1);
     for first in (0..total).step_by(STAGE_WINDOW) {
-        connected(peer)?;
+        report.checkpoint(peer)?;
         let range = (first..(first + STAGE_WINDOW).min(total))
             .filter(|&id| reused.get(id) != Some(&true));
         let remote_blocks: Vec<_> = range.clone().filter(|&id| {
@@ -1441,7 +1535,7 @@ fn stage(
                 bytes += data.len() as u64;
                 writes.push((command, data));
             } else {
-                super::mutation::apply(&command, &data)?;
+                super::mutation::apply_staged(&command, &data, &report.staging)?;
             }
         }
         if !writes.is_empty() {
@@ -1458,7 +1552,7 @@ fn stage(
 fn publish(
     request: &Request,
     path: &str,
-    incoming: &FileIndexEntry,
+    source: &FolderIndex,
     expected: Option<&FileIndexEntry>,
     push: bool,
     conflict: bool,
@@ -1467,7 +1561,7 @@ fn publish(
     peer: &mut dyn WorkspacePeer,
     report: &mut Report,
 ) -> ResultType<()> {
-    connected(peer)?;
+    report.checkpoint(peer)?;
     let destination = if push {
         &request.remote_root
     } else {
@@ -1479,18 +1573,24 @@ fn publish(
         tag,
         stage: vault_stage.map(str::to_owned),
         expected: expected.cloned(),
-        incoming: incoming.clone(),
+        incoming: super::mutation::IncomingFile::from_index(source, path),
         conflict,
     };
     if push {
         peer.mutate(&command, &[])?;
         report.sent += 1;
     } else {
-        super::mutation::apply(&command, &[])?;
+        super::mutation::apply_staged(&command, &[], &report.staging)?;
         report.received += 1;
     }
     if conflict {
         report.conflicts += 1;
+    }
+    if vault_stage.is_none() && report.landed_partials.len() < 256 {
+        if let Mutation::Commit { tag, .. } = &command {
+            let partial = super::apply::partial_path(Path::new(path), tag);
+            report.landed_partials.push((push, partial.to_string_lossy().into_owned(), path.into()));
+        }
     }
     Ok(())
 }

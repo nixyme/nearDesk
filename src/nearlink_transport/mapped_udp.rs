@@ -5,11 +5,11 @@ use hbb_common::{
     anyhow::anyhow,
     config, log,
     nearlink_engine::{Identity, Link, Message},
-    nearlink_stream::NearlinkStream,
     tokio::{self, net::UdpSocket},
     ResultType, Stream,
 };
 use std::{
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -42,20 +42,20 @@ pub(crate) fn peer_key(peer: &str, signed: &[u8], root: &str) -> Option<[u8; 32]
     (id == peer).then_some(key)
 }
 
-pub(crate) async fn connect(socket: Arc<UdpSocket>, expected: [u8; 32]) -> ResultType<Stream> {
-    open(socket, identity()?, Some(expected)).await
+pub(crate) async fn connect(socket: Arc<UdpSocket>, peer: SocketAddr, expected: [u8; 32]) -> ResultType<Stream> {
+    open(socket, peer, identity()?, Some(expected)).await
 }
 
-pub(crate) async fn accept(socket: Arc<UdpSocket>) -> ResultType<Stream> {
-    open(socket, identity()?, None).await
+pub(crate) async fn accept(socket: Arc<UdpSocket>, peer: SocketAddr) -> ResultType<Stream> {
+    open(socket, peer, identity()?, None).await
 }
 
 async fn open(
     mut socket: Arc<UdpSocket>,
+    peer: SocketAddr,
     identity: Identity,
     expected: Option<[u8; 32]>,
 ) -> ResultType<Stream> {
-    let peer = socket.peer_addr()?;
     // A short-lived registration resend may still own the socket. Only its sole owner
     // may deregister it from Tokio and switch to the engine's blocking I/O.
     let release_by = Instant::now() + Duration::from_secs(1);
@@ -68,14 +68,16 @@ async fn open(
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     socket.set_nonblocking(false)?;
-    let cadence = base::nearlink_policy::punch_interval();
     let cancel = StopDial(Arc::new(AtomicBool::new(false)));
     let stop = cancel.0.clone();
     let link = tokio::task::spawn_blocking(move || -> ResultType<Link> {
+        let policy = super::dial_policy(MIN_BUDGET, &base::nearlink_policy::local_environment(crate::common::verified_ipv6()));
+        let cadence = policy.punch_interval();
+        let budget = policy.connect_budget().min(Duration::from_millis(policy.direct_timeout_ms));
         let stopped = || stop.load(Ordering::Acquire);
         if let Some(key) = expected {
             let link = Link::connect_with_cadence_until(
-                socket, peer, &identity, MIN_BUDGET, cadence, &stopped,
+                socket, peer, &identity, budget, cadence, &stopped,
             )?;
             if link.peer_identity() != key {
                 return Err(anyhow!(
@@ -84,11 +86,11 @@ async fn open(
             }
             Ok(link)
         } else {
-            Ok(Link::accept_with_probe_cadence(
+            Ok(Link::accept_from(
                 socket,
+                peer,
                 &identity,
-                MIN_BUDGET,
-                &[],
+                budget,
                 &stopped,
                 cadence,
             )?)
@@ -96,7 +98,7 @@ async fn open(
     })
     .await??;
     log::info!("NearLink handshake completed on the confirmed UDP path");
-    Ok(Stream::Nearlink(NearlinkStream::open(link)?))
+    Ok(Stream::Nearlink(super::open_stream(link).await?))
 }
 
 #[cfg(test)]
@@ -116,10 +118,6 @@ mod tests {
         let listener = socket(bind).await;
         let controller_addr = controller.local_addr().unwrap();
         let listener_addr = listener.local_addr().unwrap();
-        if controller_addr.is_ipv6() {
-            // The rendezvous has connected the caller's socket to the advertised IPv6 endpoint.
-            controller.connect(listener_addr).await.unwrap();
-        }
         let device = Identity::generate();
         let key = if trust_listener {
             device.public_key()
@@ -127,20 +125,20 @@ mod tests {
             Identity::generate().public_key()
         };
         let connect = async move {
-            assert!(matches!(
-                punch(controller.clone(), listener_addr, false, Mode::Only).await?,
-                Transport::Nearlink
-            ));
-            assert_eq!(controller.peer_addr()?, listener_addr);
-            open(controller, Identity::generate(), Some(key)).await
+            let Transport::Nearlink(peer) = punch(controller.clone(), listener_addr, false, Mode::Only).await? else {
+                panic!("expected NearLink");
+            };
+            assert_eq!(peer, listener_addr);
+            assert!(controller.peer_addr().is_err());
+            open(controller, peer, Identity::generate(), Some(key)).await
         };
         let listen = async move {
-            assert!(matches!(
-                punch(listener.clone(), controller_addr, true, Mode::Prefer).await?,
-                Transport::Nearlink
-            ));
-            assert_eq!(listener.peer_addr()?, controller_addr);
-            open(listener, device, None).await
+            let Transport::Nearlink(peer) = punch(listener.clone(), controller_addr, true, Mode::Prefer).await? else {
+                panic!("expected NearLink");
+            };
+            assert_eq!(peer, controller_addr);
+            assert!(listener.peer_addr().is_err());
+            open(listener, peer, device, None).await
         };
         tokio::join!(connect, listen)
     }
@@ -150,6 +148,68 @@ mod tests {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             confirmed_round_trip(bind).await;
         }
+    }
+
+    #[tokio::test]
+    async fn mapped_session_receives_and_replies_after_nat_port_changes() {
+        let caller = socket("127.0.0.1:0").await;
+        let host = socket("127.0.0.1:0").await;
+        let old = socket("127.0.0.1:0").await;
+        let new = socket("127.0.0.1:0").await;
+        let caller_addr = caller.local_addr().unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let old_addr = old.local_addr().unwrap();
+        let new_addr = new.local_addr().unwrap();
+        let (rebind, mut rebound) = tokio::sync::watch::channel(false);
+        let forward = tokio::spawn(async move {
+            let mut packets = [[0; 2048]; 2];
+            let [old_packet, new_packet] = &mut packets;
+            loop {
+                tokio::select! {
+                    result = old.recv_from(old_packet) => {
+                        let (n, from) = result.unwrap();
+                        if from == host_addr {
+                            let source = if *rebound.borrow() { &new } else { &old };
+                            source.send_to(&old_packet[..n], caller_addr).await.unwrap();
+                        } else if from == caller_addr && !*rebound.borrow() {
+                            old.send_to(&old_packet[..n], host_addr).await.unwrap();
+                        }
+                    }
+                    result = new.recv_from(new_packet) => {
+                        let (n, from) = result.unwrap();
+                        if from == caller_addr && *rebound.borrow() {
+                            old.send_to(&new_packet[..n], host_addr).await.unwrap();
+                        }
+                    }
+                    closed = rebound.changed() => if closed.is_err() { break; }
+                }
+            }
+        });
+        let receiver = Identity::generate();
+        let key = receiver.public_key();
+        let client = async {
+            let Transport::Nearlink(peer) = punch(caller.clone(), old_addr, false, Mode::Only).await.unwrap() else { panic!("expected NearLink") };
+            open(caller, peer, Identity::generate(), Some(key)).await.unwrap()
+        };
+        let server = async {
+            let Transport::Nearlink(peer) = punch(host.clone(), old_addr, true, Mode::Only).await.unwrap() else { panic!("expected NearLink") };
+            open(host, peer, receiver, None).await.unwrap()
+        };
+        let (mut client, mut server) = tokio::join!(client, server);
+        rebind.send(true).unwrap();
+        server.send_raw(b"after rebind".to_vec()).await.unwrap();
+        assert_eq!(&client.next_timeout(3000).await.unwrap().unwrap()[..], b"after rebind");
+        // A reply can only travel through the new port once the challenge has returned.
+        let Stream::Nearlink(stream) = &client else { panic!("expected NearLink") };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while stream.link().peer_addr() != new_addr {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        client.send_raw(b"return path".to_vec()).await.unwrap();
+        assert_eq!(&server.next_timeout(3000).await.unwrap().unwrap()[..], b"return path");
+        drop(rebind);
+        forward.await.unwrap();
     }
 
     async fn confirmed_round_trip(bind: &str) {

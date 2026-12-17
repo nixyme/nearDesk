@@ -67,6 +67,7 @@ class AbModel {
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
+  Timer? _pollTimer;
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
@@ -84,15 +85,20 @@ class AbModel {
         getInitPeers: () => currentAbPeers,
         loadEvent: LoadEvent.addressBook);
     if (desktopType == DesktopType.main) {
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
+      _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) async {
         if (_timerCounter++ % 6 == 0) {
           if (!gFFI.userModel.isLogin) return;
           if (!listInitialized) return;
           if (!current.initialized || !current.canWrite()) return;
-          _syncFromRecent();
+          await _syncFromRecent();
         }
       });
     }
+  }
+
+  void dispose() {
+    _pollTimer?.cancel();
+    peersModel.dispose();
   }
 
   reset() async {
@@ -539,8 +545,11 @@ class AbModel {
   Future<void> _syncFromRecent({bool push = true}) async {
     if (!_syncFromRecentLock) {
       _syncFromRecentLock = true;
-      await _syncFromRecentWithoutLock(push: push);
-      _syncFromRecentLock = false;
+      try {
+        await _syncFromRecentWithoutLock(push: push);
+      } finally {
+        _syncFromRecentLock = false;
+      }
     }
   }
 

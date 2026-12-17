@@ -24,7 +24,7 @@ use std::{
     os::raw::{c_char, c_int, c_void},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, RwLock,
     },
 };
@@ -221,8 +221,9 @@ struct SessionHandler {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[repr(u8)]
 enum RenderType {
-    PixelBuffer,
+    PixelBuffer = 1,
     #[cfg(feature = "vram")]
     Texture,
 }
@@ -393,7 +394,7 @@ struct DisplaySessionInfo {
     size: (usize, usize),
     #[cfg(feature = "vram")]
     gpu_output_ptr: usize,
-    notify_render_type: Option<RenderType>,
+    notify_render_type: AtomicU8,
 }
 
 // Video Texture Renderer in Flutter
@@ -469,7 +470,7 @@ impl VideoRenderer {
         let mut sessions_lock = self.map_display_sessions.write().unwrap();
         if let Some(info) = sessions_lock.get_mut(&display) {
             info.size = (width, height);
-            info.notify_render_type = None;
+            *info.notify_render_type.get_mut() = 0;
         } else {
             sessions_lock.insert(
                 display,
@@ -478,7 +479,7 @@ impl VideoRenderer {
                     size: (width, height),
                     #[cfg(feature = "vram")]
                     gpu_output_ptr: usize::default(),
-                    notify_render_type: None,
+                    notify_render_type: AtomicU8::default(),
                 },
             );
         }
@@ -509,7 +510,7 @@ impl VideoRenderer {
                     );
                 }
                 info.texture_rgba_ptr = ptr as _;
-                info.notify_render_type = None;
+                *info.notify_render_type.get_mut() = 0;
             } else {
                 if ptr != 0 {
                     sessions_lock.insert(
@@ -519,7 +520,7 @@ impl VideoRenderer {
                             size: (0, 0),
                             #[cfg(feature = "vram")]
                             gpu_output_ptr: usize::default(),
-                            notify_render_type: None,
+                            notify_render_type: AtomicU8::default(),
                         },
                     );
                 }
@@ -550,7 +551,7 @@ impl VideoRenderer {
                     );
                 }
                 info.gpu_output_ptr = ptr as _;
-                info.notify_render_type = None;
+                *info.notify_render_type.get_mut() = 0;
             } else {
                 if ptr != usize::default() {
                     sessions_lock.insert(
@@ -559,7 +560,7 @@ impl VideoRenderer {
                             texture_rgba_ptr: usize::default(),
                             size: (0, 0),
                             gpu_output_ptr: ptr,
-                            notify_render_type: None,
+                            notify_render_type: AtomicU8::default(),
                         },
                     );
                 }
@@ -610,21 +611,17 @@ impl VideoRenderer {
                 )
             };
         }
-        if info.notify_render_type != Some(RenderType::PixelBuffer) {
-            info.notify_render_type = Some(RenderType::PixelBuffer);
-            true
-        } else {
-            false
-        }
+        let last = info.notify_render_type.get_mut();
+        std::mem::replace(last, RenderType::PixelBuffer as u8) != RenderType::PixelBuffer as u8
     }
 
     #[cfg(feature = "vram")]
     pub fn on_texture(&self, display: usize, texture: *mut c_void) -> bool {
-        let mut write_lock = self.map_display_sessions.write().unwrap();
+        let sessions = self.map_display_sessions.read().unwrap();
         let opt_info = if !self.is_support_multi_ui_session {
-            write_lock.values_mut().next()
+            sessions.values().next()
         } else {
-            write_lock.get_mut(&display)
+            sessions.get(&display)
         };
         let Some(info) = opt_info else {
             self.pending_frames.defer(display, RenderType::Texture);
@@ -638,20 +635,16 @@ impl VideoRenderer {
             return false;
         };
         unsafe { func(info.gpu_output_ptr as _, texture) };
-        if info.notify_render_type != Some(RenderType::Texture) {
-            info.notify_render_type = Some(RenderType::Texture);
-            true
-        } else {
-            false
-        }
+        let kind = RenderType::Texture as u8;
+        info.notify_render_type.load(Ordering::Relaxed) != kind
+            && info.notify_render_type.swap(kind, Ordering::Relaxed) != kind
     }
 
     pub fn reset_all_display_render_type(&self) {
         let mut write_lock = self.map_display_sessions.write().unwrap();
-        write_lock
-            .values_mut()
-            .map(|v| v.notify_render_type = None)
-            .count();
+        for info in write_lock.values_mut() {
+            *info.notify_render_type.get_mut() = 0;
+        }
     }
 }
 
@@ -795,10 +788,7 @@ impl InvokeUiSession for FlutterHandler {
                 ("hoty", &cd.hoty.to_string()),
                 ("width", &cd.width.to_string()),
                 ("height", &cd.height.to_string()),
-                (
-                    "colors",
-                    &serde_json::ser::to_string(&colors).unwrap_or("".to_owned()),
-                ),
+                ("rgba", &crate::encode64(&colors)),
             ],
             &[],
         );
@@ -839,6 +829,7 @@ impl InvokeUiSession for FlutterHandler {
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
+                ("receive_loss", &status.receive_loss_percent.map(|v| format!("{v:.1}")).unwrap_or_default()),
                 (
                     "fps",
                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
@@ -1022,6 +1013,21 @@ impl InvokeUiSession for FlutterHandler {
         }
     }
 
+    #[cfg(all(windows, feature = "vram"))]
+    fn desktop_gpu_ready(&self, display: usize) -> bool {
+        if !self.use_texture_render.load(Ordering::Relaxed) { return false; }
+        let views = self.session_handlers.read().unwrap();
+        let mut visible = false;
+        for view in views.values().filter(|view| !view.render_suspended) {
+            let renderer = &view.renderer;
+            let outputs = renderer.map_display_sessions.read().unwrap();
+            let output = if renderer.is_support_multi_ui_session { outputs.get(&display) } else { outputs.values().next() };
+            if output.is_none_or(|output| output.gpu_output_ptr == 0) || renderer.on_texture_func.is_none() { return false; }
+            visible = true;
+        }
+        visible
+    }
+
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
@@ -1160,6 +1166,7 @@ impl InvokeUiSession for FlutterHandler {
                 ("text", text),
                 ("link", link),
                 ("hasRetry", has_retry),
+                ("failure_kind", crate::client::connection_failure::connection_failure_kind(msgtype, title, text)),
             ],
             &[],
         );

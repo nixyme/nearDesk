@@ -2,7 +2,7 @@ use super::{create_audio_resampler, AudioDecoder, AudioFormat, AudioFrame, Audio
 use cpal::traits::StreamTrait;
 use hbb_common::{anyhow::anyhow, ResultType};
 use magnum_opus::{Application::LowDelay, Encoder};
-use ringbuf::Rb;
+use crate::client::audio_playback::{AudioBuffer, AudioPlaybackConfig};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -49,6 +49,7 @@ fn active_handler(input_rate: u32) -> (AudioHandler, Arc<AtomicBool>) {
     let dropped = Arc::new(AtomicBool::new(false));
     let handler = AudioHandler {
         audio_decoder: Some(decoder(input_rate)),
+        audio_buffer: Some(AudioBuffer::new(AudioPlaybackConfig { sample_rate: OUTPUT_RATE, channels: CHANNELS as _ }).unwrap()),
         audio_resampler: create_audio_resampler(input_rate, OUTPUT_RATE, CHANNELS).unwrap(),
         sample_rate: (input_rate, OUTPUT_RATE),
         audio_stream: Some(Box::new(TrackedAudioStream(dropped.clone()))),
@@ -75,9 +76,9 @@ fn audio_frame() -> AudioFrame {
 fn failed_output(candidate: &mut AudioHandler, _: AudioFormat) -> ResultType<()> {
     candidate.sample_rate = (INPUT_RATE, INPUT_RATE);
     candidate.device_channel = MONO_CHANNELS;
-    candidate
-        .audio_buffer
-        .resize(INPUT_RATE as _, MONO_CHANNELS as _);
+    candidate.audio_buffer = Some(AudioBuffer::new(AudioPlaybackConfig {
+        sample_rate: INPUT_RATE, channels: MONO_CHANNELS as _,
+    })?);
     candidate
         .playback_status
         .ready
@@ -102,7 +103,7 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
     retained_decoder.handle_frame(audio_frame());
     handler.handle_frame(audio_frame());
     reference.handle_frame(audio_frame());
-    let buffer = handler.audio_buffer.0.clone();
+    let buffer = handler.audio_buffer.clone().unwrap();
     let status = handler.playback_status.clone();
 
     handler.handle_format_with_start(format(INPUT_RATE, CHANNELS), failed_output);
@@ -111,7 +112,7 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
     reference.handle_frame(audio_frame());
 
     assert!(!dropped.load(Ordering::SeqCst));
-    assert!(Arc::ptr_eq(&buffer, &handler.audio_buffer.0));
+    assert!(Arc::ptr_eq(&buffer, handler.audio_buffer.as_ref().unwrap()));
     assert!(Arc::ptr_eq(&status, &handler.playback_status));
     assert_eq!(handler.sample_rate, (INPUT_RATE, OUTPUT_RATE));
     assert_eq!(handler.device_channel, CHANNELS);
@@ -124,5 +125,39 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
 }
 
 fn drain_audio(handler: &AudioHandler) -> Vec<f32> {
-    handler.audio_buffer.0.lock().unwrap().pop_iter().collect()
+    let packets = &handler.audio_buffer.as_ref().unwrap().packets;
+    let mut output = Vec::new();
+    while let Some((_, pcm)) = packets.ready.pop() {
+        output.extend_from_slice(&pcm);
+        packets.recycle(pcm);
+    }
+    output
+}
+
+#[test]
+fn five_percent_packet_loss_preserves_pcm_duration_and_rejects_duplicates() {
+    let (mut handler, _) = active_handler(OUTPUT_RATE);
+    let mut encoder = Encoder::new(OUTPUT_RATE, Stereo, magnum_opus::Application::Audio).unwrap();
+    encoder.set_inband_fec(true).unwrap();
+    encoder.set_packet_loss_perc(5).unwrap();
+    let samples = OUTPUT_RATE as usize * CHANNELS as usize / PACKETS_PER_SECOND;
+    let pcm: Vec<_> = (0..samples).map(|i| 0.3 * (i as f32 * 0.012).sin()).collect();
+    let mut count = 0;
+    for sequence in 1..=100 {
+        let frame = AudioFrame {
+            sequence,
+            data: encoder.encode_vec_float(&pcm, MAX_PACKET_BYTES).unwrap().into(),
+            ..Default::default()
+        };
+        if sequence % 20 == 19 {
+            continue;
+        }
+        handler.handle_frame(frame.clone());
+        handler.handle_frame(frame);
+        let decoded = drain_audio(&handler);
+        assert!(decoded.iter().all(|sample| sample.is_finite()));
+        assert_eq!(decoded.len(), if sequence % 20 == 0 { 2 * samples } else { samples });
+        count += decoded.len();
+    }
+    assert_eq!(count, 100 * samples);
 }

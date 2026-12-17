@@ -67,6 +67,9 @@ impl CapturerGDI {
             if name.is_empty() {
                 return Err("Empty display name".into());
             }
+            if width <= 0 || height <= 0 {
+                return Err("Invalid capture dimensions".into());
+            }
             let screen_dc = CreateDCW(&name[0], 0 as _, 0 as _, 0 as _);
             if screen_dc.is_null() {
                 return Err("Failed to create dc from monitor name".into());
@@ -86,13 +89,6 @@ impl CapturerGDI {
                 return Err("Can't create a Windows buffer".into());
             }
 
-            let res = SelectObject(dc, bmp as _);
-            if res.is_null() || res == HGDI_ERROR {
-                DeleteDC(screen_dc);
-                DeleteDC(dc);
-                DeleteObject(bmp as _);
-                return Err("Can't select Windows buffer".into());
-            }
             Ok(Self {
                 screen_dc,
                 dc,
@@ -113,7 +109,11 @@ impl CapturerGDI {
             } else {
                 SRCCOPY
             };
-            let res = BitBlt(
+            let previous = SelectObject(self.dc, self.bmp as _);
+            if previous.is_null() || previous == HGDI_ERROR {
+                return Err("Can't select Windows buffer".into());
+            }
+            let copied = BitBlt(
                 self.dc,
                 0,
                 0,
@@ -124,25 +124,34 @@ impl CapturerGDI {
                 0,
                 rop,
             );
-            if res == 0 {
-                return Err("Failed to copy screen to Windows buffer".into());
+            // Capture BitBlt's last error before SelectObject can replace it.
+            let copy_error = (copied == 0).then(std::io::Error::last_os_error);
+            // GetDIBits requires the bitmap to be deselected from its DC.
+            let restored = SelectObject(self.dc, previous);
+            if let Some(error) = copy_error {
+                return Err(format!(
+                    "BitBlt failed to copy {}x{} screen: {error}", self.width, self.height
+                ).into());
+            }
+            if restored.is_null() || restored == HGDI_ERROR {
+                return Err("Can't deselect Windows buffer".into());
             }
 
-            let stride = self.width * PIXEL_WIDTH;
-            let size: usize = (stride * self.height) as usize;
-            let mut data1: Vec<u8> = Vec::with_capacity(size);
-            data1.set_len(size);
+            let size = (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|pixels| pixels.checked_mul(PIXEL_WIDTH as usize))
+                .ok_or("Capture buffer is too large")?;
             data.resize(size, 0);
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as _,
                     biWidth: self.width as _,
-                    biHeight: self.height as _,
+                    biHeight: -self.height,
                     biPlanes: 1,
                     biBitCount: (8 * PIXEL_WIDTH) as _,
                     biCompression: BI_RGB,
-                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,
+                    biSizeImage: 0, // optional for BI_RGB
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
@@ -162,30 +171,13 @@ impl CapturerGDI {
                 self.bmp,
                 0,
                 self.height as _,
-                &mut data[0] as *mut u8 as _,
+                data.as_mut_ptr() as _,
                 &mut bmi as _,
                 DIB_RGB_COLORS,
             );
-            if res == 0 {
-                return Err("GetDIBits failed".into());
+            if res != self.height {
+                return Err("GetDIBits did not return the entire frame".into());
             }
-            crate::common::ARGBMirror(
-                data.as_ptr(),
-                stride,
-                data1.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-            );
-            crate::common::ARGBRotate(
-                data1.as_ptr(),
-                stride,
-                data.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-                crate::RotationMode::kRotate180,
-            );
             Ok(())
         }
     }
@@ -205,6 +197,86 @@ impl Drop for CapturerGDI {
 mod tests {
     use super::super::*;
     use super::*;
+
+    #[test]
+    fn offscreen_colors_keep_their_coordinates() {
+        use std::ptr::{null, null_mut};
+        use winapi::um::wingdi::{CreateBitmap, SetPixelV};
+
+        unsafe {
+            let screen_dc = CreateCompatibleDC(null_mut());
+            assert!(!screen_dc.is_null());
+            let pattern = CreateBitmap(4, 4, 1, 32, null());
+            assert!(!pattern.is_null());
+            let previous = SelectObject(screen_dc, pattern as _);
+            assert!(!previous.is_null() && previous != HGDI_ERROR);
+            let capture = CapturerGDI {
+                screen_dc,
+                dc: CreateCompatibleDC(screen_dc),
+                bmp: CreateCompatibleBitmap(screen_dc, 4, 4),
+                width: 4,
+                height: 4,
+                capture_layered: false,
+            };
+            assert!(!capture.dc.is_null() && !capture.bmp.is_null());
+
+            let mut data = Vec::with_capacity(4 * 4 * 4);
+            let buffer = data.as_ptr();
+            for blue in [0x25u8, 0xb9] {
+                for y in 0..4u8 {
+                    for x in 0..4u8 {
+                        let color = u32::from_le_bytes([x * 51, y * 63, blue, 0]);
+                        assert_ne!(SetPixelV(screen_dc, x.into(), y.into(), color), 0);
+                    }
+                }
+                capture.frame(&mut data).unwrap();
+                assert_eq!(data.as_ptr(), buffer);
+                assert_eq!(data.len(), 4 * 4 * 4);
+                let mut bottom_up = [0u8; 4 * 4 * 4];
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
+                info.bmiHeader.biWidth = 4;
+                info.bmiHeader.biHeight = 4;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                assert_eq!(GetDIBits(capture.dc, capture.bmp, 0, 4,
+                    bottom_up.as_mut_ptr() as _, &mut info, DIB_RGB_COLORS), 4);
+                for (row, old_row) in data.chunks_exact(16).zip(bottom_up.rchunks_exact(16)) {
+                    assert_eq!(row, old_row);
+                }
+                for (i, pixel) in data.chunks_exact(4).enumerate() {
+                    assert_eq!(&pixel[..3], &[blue, (i / 4) as u8 * 63, (i % 4) as u8 * 51]);
+                }
+            }
+            SelectObject(screen_dc, previous);
+            assert_ne!(DeleteObject(pattern as _), 0);
+        }
+    }
+
+    #[test]
+    fn failed_blit_restores_bitmap_and_preserves_frame() {
+        use std::ptr::{null, null_mut};
+        use winapi::um::wingdi::{CreateBitmap, GetCurrentObject, OBJ_BITMAP};
+
+        unsafe {
+            let capture = CapturerGDI {
+                screen_dc: null_mut(),
+                dc: CreateCompatibleDC(null_mut()),
+                bmp: CreateBitmap(4, 4, 1, 32, null()),
+                width: 4,
+                height: 4,
+                capture_layered: false,
+            };
+            assert!(!capture.dc.is_null() && !capture.bmp.is_null());
+            let bitmap = GetCurrentObject(capture.dc, OBJ_BITMAP);
+            let mut frame = vec![0x7f; 64];
+            let error = capture.frame(&mut frame).unwrap_err().to_string();
+            assert!(error.contains("BitBlt") && error.contains("os error"), "{}", error);
+            assert_eq!(GetCurrentObject(capture.dc, OBJ_BITMAP), bitmap);
+            assert_eq!(frame, [0x7f; 64]);
+        }
+    }
+
     #[test]
     fn test() {
         match Displays::new().unwrap().next() {
@@ -214,20 +286,7 @@ mod tests {
                 let c = CapturerGDI::new(d.name(), w, h).unwrap();
                 let mut data = Vec::new();
                 c.frame(&mut data).unwrap();
-                let mut bitflipped = Vec::with_capacity((w * h * 4) as usize);
-                for y in 0..h {
-                    for x in 0..w {
-                        let i = (w * 4 * y + 4 * x) as usize;
-                        bitflipped.extend_from_slice(&[data[i + 2], data[i + 1], data[i], 255]);
-                    }
-                }
-                repng::encode(
-                    std::fs::File::create("gdi_screen.png").unwrap(),
-                    d.width() as u32,
-                    d.height() as u32,
-                    &bitflipped,
-                )
-                .unwrap();
+                assert_eq!(data.len(), w as usize * h as usize * 4);
             }
             _ => {
                 assert!(false);

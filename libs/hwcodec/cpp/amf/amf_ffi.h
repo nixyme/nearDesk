@@ -14,6 +14,8 @@ void *amf_new_encoder(void *handle, int64_t luid,
 int amf_encode(void *encoder, void *texture, EncodeCallback callback, void *obj,
                int64_t ms);
 
+int amf_encode_idr(void *encoder, void *texture, EncodeCallback callback,
+                    void *obj, int64_t ms);
 int amf_destroy_encoder(void *encoder);
 
 void *amf_new_decoder(void *device, int64_t luid,

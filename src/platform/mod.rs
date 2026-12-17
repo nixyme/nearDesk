@@ -14,7 +14,7 @@ pub mod win_device;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "flutter")))]
 pub mod delegate;
 
 #[cfg(target_os = "linux")]

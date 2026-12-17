@@ -140,9 +140,20 @@ pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnC
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum FS {
-    WorkspaceIndex { id: i32, root: String, #[serde(default)] accepts_unreadable_paths: bool },
+    WorkspaceIndex {
+        id: i32, root: String,
+        #[serde(default)] accepts_unreadable_paths: bool,
+        #[serde(default)] accepts_index_parts: bool,
+        #[serde(default)] accepts_unreadable_subtrees: bool,
+        #[serde(default)] accepts_streamed_index: bool,
+        #[serde(default)] binary: bool,
+    },
     WorkspaceBlock { id: i32, root: String, path: String, block: u32 },
-    WorkspaceMutation { id: i32, command: String, data: Vec<u8>, #[serde(default)] sender: Option<crate::sync::workspace::WorkspaceSender> },
+    WorkspaceMutation {
+        id: i32, command: String, data: Vec<u8>,
+        #[serde(default)] sender: Option<crate::sync::workspace::WorkspaceSender>,
+        #[serde(default)] binary: bool,
+    },
     ReadEmptyDirs {
         dir: String,
         include_hidden: bool,
@@ -174,6 +185,8 @@ pub enum FS {
         /// Quick-transfer job: name collisions resolve to timestamped copies receiver-side
         /// instead of the overwrite-detection round trip, which a headless sender cannot answer.
         auto_dedup: bool,
+        #[serde(default)]
+        quick_resume_owner: Option<String>,
         total_size: u64,
         conn_id: i32,
     },
@@ -363,6 +376,7 @@ pub enum Data {
     ChatMessage {
         text: String,
     },
+    ConversationText { id: String, text: String, markdown: bool, device_key: String },
     SwitchPermission {
         name: String,
         enabled: bool,
@@ -375,6 +389,10 @@ pub enum Data {
     Close,
     #[cfg(windows)]
     SAS,
+    #[cfg(all(windows, feature = "flutter"))]
+    FolderSyncAtBoot(bool),
+    #[cfg(all(windows, feature = "flutter"))]
+    FolderSyncBootResult(Result<(), String>),
     UserSid(Option<u32>),
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
@@ -382,6 +400,8 @@ pub enum Data {
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
+    /// On an opted-in file connection the serialized reply follows in one raw IPC frame.
+    WorkspaceReply { #[serde(skip)] data: Vec<u8> },
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -824,7 +844,9 @@ async fn handle(data: Data, stream: &mut Connection) {
         #[cfg(windows)]
         Data::UpdateCommand(command) => {
             let response = match command {
-                request @ crate::auto_update::coordinator::Command::Import { .. } => {
+                request @ (crate::auto_update::coordinator::Command::Import { .. }
+                    | crate::auto_update::coordinator::Command::Apply { .. }
+                    | crate::auto_update::coordinator::Command::Cancel { .. }) => {
                     hbb_common::tokio::task::spawn_blocking(move || crate::auto_update::coordinator::accept(request))
                         .await.unwrap_or_else(|error| Err(error.to_string()))
                 }
@@ -1608,6 +1630,33 @@ where
         Ok(())
     }
 
+    pub async fn send_workspace_reply(&mut self, data: Vec<u8>, binary: bool) -> ResultType<()> {
+        if binary {
+            self.send(&Data::WorkspaceReply { data: Vec::new() }).await?;
+            self.send_raw(data.into()).await
+        } else {
+            self.send(&Data::RawMessage(data)).await
+        }
+    }
+
+    // The CM must acknowledge the index request with a binary reply before we
+    // split a write into two frames. Mixed-version installations keep using JSON.
+    pub async fn send_to_cm(&mut self, mut message: Data, binary_sync: bool) -> ResultType<()> {
+        let payload = match &mut message {
+            Data::FS(FS::WriteBlock { data, .. }) => Some(std::mem::take(data)),
+            Data::FS(FS::WorkspaceMutation { data, binary, .. }) if binary_sync && !data.is_empty() => {
+                *binary = true;
+                Some(std::mem::take(data).into())
+            }
+            _ => None,
+        };
+        self.send(&message).await?;
+        if let Some(bytes) = payload {
+            self.send_raw(bytes).await?;
+        }
+        Ok(())
+    }
+
     async fn send_config(&mut self, name: &str, value: String) -> ResultType<()> {
         self.send(&Data::Config((name.to_owned(), Some(value))))
             .await
@@ -1662,7 +1711,7 @@ pub async fn get_config(name: &str) -> ResultType<Option<String>> {
     get_config_async(name, 1_000).await
 }
 
-async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
+pub(crate) async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Config((name.to_owned(), None))).await?;
     if let Some(Data::Config((name2, value))) = c.next_timeout(ms_timeout).await? {

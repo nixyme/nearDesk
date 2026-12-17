@@ -30,7 +30,7 @@ fn software_decoder() -> RamDecoder {
 }
 
 // Readback is confined to the comparison. The production decoder returns the shared texture.
-unsafe fn read_shared_bgra(texture: *mut ID3D11Texture2D) -> (u32, u32, Vec<u8>) {
+pub(super) unsafe fn read_shared_bgra(texture: *mut ID3D11Texture2D) -> (u32, u32, Vec<u8>) {
     let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
     (*texture).GetDesc(&mut desc);
     assert_ne!(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED, 0);

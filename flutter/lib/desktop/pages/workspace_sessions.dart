@@ -55,9 +55,9 @@ class WorkspaceSessions extends StatelessWidget {
             child: sorted.isEmpty
                 ? _empty(context)
                 : ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+                    padding: const EdgeInsets.fromLTRB(24, 18, 24, 24),
                     itemCount: sorted.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 12),
+                    separatorBuilder: (_, __) => const SizedBox(height: 16),
                     itemBuilder: (context, index) {
                       final client = sorted[index];
                       return _SessionCard(key: ValueKey(client.id),
@@ -75,19 +75,33 @@ class WorkspaceSessions extends StatelessWidget {
     final pending = clients.where((c) => !c.authorized && !c.disconnected).length;
     final active = clients.length - pending - ended;
     return Container(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 14),
       decoration: BoxDecoration(
+          color: p.background,
           border: Border(bottom: BorderSide(color: p.border))),
       child: Wrap(alignment: WrapAlignment.spaceBetween, spacing: 16,
           runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
         const DeskSectionHeading(Icons.sensors_outlined, '访问本机的会话',
             subtitle: '在这里确认或断开其他电脑对本机的访问。后台同步也会显示为文件传输会话。'),
         if (clients.isNotEmpty)
-          Text([
-            if (pending > 0) '$pending 条待确认',
-            if (active > 0) '$active 条已连接',
-            if (ended > 0) '$ended 条已结束',
-          ].join(' · '), style: TextStyle(color: p.muted, fontSize: 12)),
+          DeskStatusBadge(
+            label: [
+              if (pending > 0) '$pending 条待确认',
+              if (active > 0) '$active 条已连接',
+              if (ended > 0) '$ended 条已结束',
+            ].join(' · '),
+            color: pending > 0
+                ? p.amber
+                : active > 0
+                    ? p.success
+                    : p.muted,
+            backgroundColor: pending > 0
+                ? p.warningSurface
+                : active > 0
+                    ? p.successSoft
+                    : p.inset,
+            showDot: active > 0 || pending > 0,
+          ),
       ]),
     );
   }
@@ -95,16 +109,26 @@ class WorkspaceSessions extends StatelessWidget {
   Widget _empty(BuildContext context) {
     final p = DeskPalette.of(context);
     return Center(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(Icons.desktop_access_disabled_outlined,
-            size: 42, color: p.outline),
-        const SizedBox(height: 12),
-        Text('当前没有电脑连接本机',
-            style: TextStyle(color: p.text, fontSize: 15, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 5),
-        Text('要访问其他电脑，请在左侧「电脑」中选择联系人。',
-            textAlign: TextAlign.center, style: TextStyle(color: p.muted, fontSize: 12)),
-      ]),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 30),
+        decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: p.border),
+            boxShadow: p.cardShadow),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          DeskIconTile(Icons.desktop_access_disabled_outlined,
+              size: 50, color: p.muted, backgroundColor: p.inset),
+          const SizedBox(height: 14),
+          Text('当前没有电脑连接本机',
+              style: TextStyle(
+                  color: p.text, fontSize: 15.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          Text('要访问其他电脑，请在左侧「电脑」中选择联系人。',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.muted, fontSize: 12.5)),
+        ]),
+      ),
     );
   }
 }
@@ -131,19 +155,53 @@ class _SessionCard extends StatelessWidget {
     final p = DeskPalette.of(context);
     final id = client.peerId.split('?').first;
     final name = client.name == client.peerId ? '' : SyncTarget.validHostname(id, client.name);
+    final ended = client.disconnected;
+    final borderColor = ended
+        ? p.border
+        : p.dark
+            ? const Color(0xFF3C3C48)
+            : const Color(0xFFCCCCD6);
+    final shadows = ended
+        ? p.subtleShadow
+        : p.dark
+            ? const [
+                BoxShadow(
+                  color: Color(0x40000000),
+                  blurRadius: 14,
+                  offset: Offset(0, 4),
+                ),
+              ]
+            : const [
+                BoxShadow(
+                  color: Color(0x12000000),
+                  blurRadius: 14,
+                  offset: Offset(0, 4),
+                ),
+                BoxShadow(
+                  color: Color(0x0A000000),
+                  blurRadius: 3,
+                  offset: Offset(0, 1),
+                ),
+              ];
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: p.surface,
+        color: ended
+            ? (p.dark ? const Color(0xFF17171C) : const Color(0xFFFAFAFC))
+            : p.surface,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.border),
+        border: Border.all(color: borderColor),
+        boxShadow: shadows,
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(children: [
-            _avatar(hostname.isEmpty ? name : hostname),
-            const SizedBox(width: 12),
+            Opacity(
+              opacity: ended ? 0.65 : 1.0,
+              child: _avatar(context, hostname.isEmpty ? name : hostname),
+            ),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -151,17 +209,36 @@ class _SessionCard extends StatelessWidget {
                   Text(
                     hostname.isEmpty ? '主机名未知' : hostname,
                     style: TextStyle(
-                        color: p.text,
-                        fontSize: 15,
+                        color: ended ? p.muted : p.text,
+                        fontSize: 15.5,
                         fontWeight: FontWeight.w600),
                   ),
-                  const SizedBox(height: 3),
-                  Wrap(spacing: 12, runSpacing: 2, children: [
-                    Text(_typeLabel(), style: TextStyle(color: p.text, fontSize: 12)),
+                  const SizedBox(height: 5),
+                  Wrap(
+                      spacing: 10,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: p.navySoft,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(_typeLabel(),
+                          style: TextStyle(
+                              color: ended ? p.muted : p.text,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500)),
+                    ),
                     SelectableText('设备 ID  $id',
-                        style: DeskTokens.mono.copyWith(color: p.muted, fontSize: 12)),
-                    if (name.isNotEmpty && name.toLowerCase() != hostname.toLowerCase())
-                      Text('对方名称  $name', style: TextStyle(color: p.muted, fontSize: 12)),
+                        style: DeskTokens.mono
+                            .copyWith(color: p.muted, fontSize: 12)),
+                    if (name.isNotEmpty &&
+                        name.toLowerCase() != hostname.toLowerCase())
+                      Text('对方名称  $name',
+                          style: TextStyle(color: p.muted, fontSize: 12)),
                   ]),
                 ],
               ),
@@ -175,44 +252,58 @@ class _SessionCard extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(
                         horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                        color: p.danger.withOpacity(0.14),
-                        borderRadius: BorderRadius.circular(20)),
+                        color: p.dangerSoft,
+                        border: Border.all(color: p.danger.withOpacity(.28)),
+                        borderRadius: BorderRadius.circular(999)),
                     child: Text('${client.unreadChatMessageCount.value}',
-                        style: TextStyle(color: p.danger, fontSize: 11)),
+                        style: TextStyle(
+                            color: p.danger,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600)),
                   )
                 : const SizedBox.shrink()),
             _statusChip(context),
           ]),
           if (_showsPermissions) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             PrivilegeBoard(client: client),
           ],
-          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.only(top: 14, bottom: 12),
+            child: Divider(
+                height: 1, color: p.border.withOpacity(p.dark ? 0.6 : 0.75)),
+          ),
           Wrap(spacing: 8, runSpacing: 8, children: _actions(context)),
         ],
       ),
     );
   }
 
-  Widget _avatar(String name) {
+  Widget _avatar(BuildContext context, String name) {
+    final p = DeskPalette.of(context);
+    final bg = p.dark ? const Color(0xFF26262E) : const Color(0xFFE9E9EE);
+    final fg = p.dark ? const Color(0xFFF4F4F6) : const Color(0xFF18181B);
+    final borderColor =
+        p.dark ? const Color(0xFF34343F) : const Color(0xFFDDDDE4);
     final fallback = Container(
-      width: 44,
-      height: 44,
+      width: 40,
+      height: 40,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: str2color(name.isEmpty ? client.peerId : name),
-        borderRadius: BorderRadius.circular(12),
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderColor),
       ),
       child: Text(
-        name.isEmpty ? '?' : name.characters.first,
-        style: const TextStyle(
-            color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+        name.isEmpty ? '?' : name.characters.first.toUpperCase(),
+        style: TextStyle(
+            color: fg, fontSize: 16, fontWeight: FontWeight.w600),
       ),
     );
     return buildAvatarWidget(
           avatar: client.avatar,
-          size: 44,
-          borderRadius: 12,
+          size: 40,
+          borderRadius: 10,
           fallback: fallback,
         ) ??
         fallback;
@@ -220,18 +311,16 @@ class _SessionCard extends StatelessWidget {
 
   Widget _statusChip(BuildContext context) {
     final p = DeskPalette.of(context);
-    final (label, color) = client.disconnected
-        ? ('已结束', p.muted)
+    final (label, color, bg) = client.disconnected
+        ? ('已结束', p.muted, p.inset)
         : !client.authorized
-            ? ('等待确认', p.amber)
-            : ('已连接', p.accent);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.14),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(label, style: TextStyle(color: color, fontSize: 12)),
+            ? ('等待确认', p.amber, p.warningSurface)
+            : ('已连接', p.success, p.successSoft);
+    return DeskStatusBadge(
+      label: label,
+      color: color,
+      backgroundColor: bg,
+      showDot: !client.disconnected,
     );
   }
 
@@ -312,11 +401,16 @@ class _SessionCard extends StatelessWidget {
       bool danger = false}) {
     final p = DeskPalette.of(context);
     final background = primary
-        ? p.accent
+        ? p.ctaBg
         : danger
-            ? p.danger.withOpacity(0.12)
-            : Colors.transparent;
-    final foreground = primary ? p.onAccent : (danger ? p.danger : p.text);
+            ? p.dangerSoft
+            : p.surface;
+    final foreground = primary ? p.ctaFg : (danger ? p.danger : p.text);
+    final borderColor = primary
+        ? Colors.transparent
+        : danger
+            ? p.danger.withOpacity(.28)
+            : p.outline;
     return SizedBox(
       height: 32,
       child: TextButton(
@@ -324,12 +418,14 @@ class _SessionCard extends StatelessWidget {
         style: TextButton.styleFrom(
           backgroundColor: background,
           foregroundColor: foreground,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          side: primary ? BorderSide.none : BorderSide(color: p.border),
+          padding: const EdgeInsets.symmetric(horizontal: 13),
+          side: primary ? BorderSide.none : BorderSide(color: borderColor),
           shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         ),
-        child: Text(label, style: const TextStyle(fontSize: 12)),
+        child: Text(label,
+            style:
+                const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
       ),
     );
   }

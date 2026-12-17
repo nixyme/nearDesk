@@ -1,5 +1,6 @@
-//! Thin user-process hooks. The executor is absent unless its explicit config exists.
+//! Start the user-scoped host and serve authenticated Agent requests.
 pub(crate) mod registration;
+mod defaults;
 pub(crate) mod diagnostics;
 pub(crate) mod operations;
 pub(crate) mod ssh;
@@ -42,9 +43,16 @@ pub(crate) fn start_user_host(default_config: PathBuf) {
         ssh_trust::setup_client();
         #[cfg(windows)]
         standby::start();
-        let path = std::env::var_os("NEARDESK_AGENT_HOST_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or(default_config);
+        let path = match std::env::var_os("NEARDESK_AGENT_HOST_CONFIG") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                if let Err(error) = defaults::initialize(&default_config, &base::agent_face::policy_directory()) {
+                    hbb_common::log::warn!("Could not prepare NearDesk Agent defaults: {error}");
+                    return;
+                }
+                default_config
+            }
+        };
         if !path.is_file() {
             return;
         }
@@ -96,8 +104,10 @@ fn run_host(path: &std::path::Path) -> Result<(), String> {
         let maintenance = || crate::auto_update::activity::maintenance_requested().unwrap_or(false);
         #[cfg(not(windows))]
         let maintenance = || false;
-        neardesk_agent::native::run_host_with_maintenance(path, identity()?, &hbb_common::config::Config::path(""),
-            &store, activity, &AtomicBool::new(false), maintenance)
+        let contact_info = neardesk_agent::native::contact_info::ContactInfoAccess::new(
+            base::agent_face::policy_directory().join("fleet-policy.json"), crate::contact_access::permits_contact_system_info);
+        neardesk_agent::native::run_host_with_contacts(path, identity()?, &hbb_common::config::Config::path(""),
+            &store, activity, &AtomicBool::new(false), maintenance, Some(contact_info))
     } else {
         neardesk_agent::run_client_host(path, &hbb_common::config::Config::path(""), &store, activity, &AtomicBool::new(false))
     }
@@ -109,6 +119,12 @@ pub(crate) fn identity() -> Result<neardesk_agent::native::Identity, String> {
 }
 
 fn run_cli(args: &[String]) -> Result<(), String> {
+    if let [action, client] = args {
+        if action == "register-mcp" {
+            println!("{}", registration::install(client)?);
+            return Ok(());
+        }
+    }
     if args == ["mcp-registration"] {
         let result = registration::prepare();
         let value: serde_json::Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;

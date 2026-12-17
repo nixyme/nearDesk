@@ -84,6 +84,9 @@ fn exchange_signed(remote: &mut WireSyncPeer) -> ResultType<Value> {
         return Ok(json!({"state":"current"}));
     }
     let push = order == Ordering::Greater;
+    if push && !super::SHARE_HOST_RELEASE {
+        return Ok(json!({"state":"disabled"}));
+    }
     let (release, recipient) = if push {
         (&local, &peer)
     } else {

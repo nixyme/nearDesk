@@ -202,9 +202,9 @@ impl Host {
 /// Composed on first *use* rather than at process start because both binaries of this product (the
 /// client and the service) reach this code, and the settings it reads are not available before
 /// startup has chosen an application name. Read-only after that: it exists to be asked questions.
-pub fn host() -> &'static Host {
-    static HOST: OnceLock<Host> = OnceLock::new();
-    HOST.get_or_init(|| compose(config::load(&composition_path())))
+pub fn host() -> Arc<Host> {
+    static HOST: OnceLock<crate::composition_reload::Live<Host>> = OnceLock::new();
+    crate::composition_reload::Live::get(&HOST, || compose(config::load(&composition_path())))
 }
 
 /// Composes a host from the requested names, or the built-in set when nothing was requested.
@@ -362,8 +362,8 @@ pub fn transport_mounted(name: &str) -> bool {
 }
 
 /// The composition report, for the diagnosis.
-pub fn report() -> &'static Report {
-    host().report()
+pub fn report() -> Report {
+    host().report().clone()
 }
 
 /// Where the composition file is looked for.

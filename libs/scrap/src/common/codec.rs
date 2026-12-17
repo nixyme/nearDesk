@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "hwcodec")]
@@ -45,9 +45,16 @@ lazy_static::lazy_static! {
     static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
-    static ref VP9_I444_PROBE: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    static ref VP9_I444_PROBE: Mutex<OfficeProbe> = Default::default();
 }
-static VP9_I444_PROBE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default)]
+struct OfficeProbe {
+    target: Option<(u32, u32, u32)>,
+    needed: bool,
+    running: bool,
+    result: Option<bool>,
+}
 
 // Test-only probe override: 0 = real measurement, 1 = force pass, 2 = force
 // fail, so the negotiation order stays testable without encoding 4K frames.
@@ -355,12 +362,6 @@ pub fn update(update: EncodingUpdate) {
                 .all(|d| d.prefer_chroma == Chroma::I444.into());
         let vp9_i444 = prefer_i444 && decodings.values().all(|d| d.ability_vp9 > 0 && d.i444.vp9);
         let av1_i444 = prefer_i444 && av1_useable && decodings.values().all(|d| d.i444.av1);
-        // 探针按需启动：只有「观看端一致要 4:4:4、且硬件编码在场挡路」时
-        // 才值得测软编速度。
-        #[cfg(not(test))]
-        if vp9_i444 && (h264_useable || h265_useable) && vp9_i444_probe_result().is_none() {
-            warm_up_vp9_i444_probe();
-        }
         // 硬件 4:4:4（任务07 A5，NVENC HEVC YUV444）：观看端一致要 4:4:4、
         // 全都报了 HEVC 4:4:4 解码能力、且原生 NV H265 特征真实在场时，
         // 硬件 4:4:4 直接胜出。NV 特征缺席（如 Blackwell 上 ffmpeg-only
@@ -375,6 +376,16 @@ pub fn update(update: EncodingUpdate) {
             && h265vram_encoding
             && nv_native_h265
             && decodings.values().all(|d| d.i444.h265);
+        #[cfg(not(test))]
+        {
+            let mut probe = VP9_I444_PROBE.lock().unwrap();
+            probe.needed = vp9_i444 && !h265vram_i444 && (h264_useable || h265_useable);
+            if decodings.is_empty() {
+                probe.target = None;
+                probe.result = None;
+            }
+            start_office_probe(&mut probe);
+        }
         // 画质门（需求05 优先级栈：输入>保底帧率>画质>高帧率）：观看端
         // 一致偏好 4:4:4 时，文字清晰度（ClearType 彩边、彩色文字）由色度
         // 抽样决定，4:2:0 硬编靠码率补不回来。本机 VP9 4:4:4 软编探针通过
@@ -440,6 +451,11 @@ pub fn update(update: EncodingUpdate) {
 
     pub fn negotiated_codec() -> CodecFormat {
         ENCODE_CODEC_FORMAT.lock().unwrap().clone()
+    }
+
+    pub fn vp9_full_chroma_requested() -> bool {
+        let peers = PEER_DECODINGS.lock().unwrap();
+        !peers.is_empty() && peers.values().all(|d| d.i444.vp9 && d.prefer_chroma == Chroma::I444.into())
     }
 
     /// 硬件 4:4:4 意图（任务07 A5）：已协商 H265 且所有观看端都能解
@@ -556,52 +572,111 @@ pub fn vp9_i444_probe_result() -> Option<bool> {
         2 => return Some(false),
         _ => {}
     }
-    *VP9_I444_PROBE.lock().unwrap()
+    VP9_I444_PROBE.lock().unwrap().result
 }
 
 fn vp9_i444_ready() -> bool {
     vp9_i444_probe_result() == Some(true)
 }
 
-/// 后台实测本机 VP9 4:4:4 软编在 4K 下能否实时跟上；幂等，只跑一次。
-/// 完成后触发一次重协商（Check），让探针通过时正在进行的会话能当场从
-/// 4:2:0 硬编切到 4:4:4 软编（video_service 已有 codec-changed SWITCH 路径）。
-pub fn warm_up_vp9_i444_probe() {
-    if VP9_I444_PROBE_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
+pub fn set_office_probe_target(width: usize, height: usize, fps: u32) {
+    let mut probe = VP9_I444_PROBE.lock().unwrap();
+    let (mut w, mut h, mut hz) = (width as u32, height as u32, fps.clamp(1, 240));
+    if let Some((old_w, old_h, old_hz)) = probe.target {
+        if u64::from(w) * u64::from(h) <= u64::from(old_w) * u64::from(old_h) {
+            (w, h) = (old_w, old_h);
+        }
+        hz = hz.max(old_hz);
     }
-    std::thread::spawn(|| {
-        let started = Instant::now();
-        let (pass, key, non_key) = run_vp9_i444_probe();
-        log::info!(
-            "vp9 i444 probe done in {:?}: pass={} (key={:?}, non-key={:?})",
-            started.elapsed(),
-            pass,
-            key,
-            non_key
-        );
-        *VP9_I444_PROBE.lock().unwrap() = Some(pass);
+    if probe.target != Some((w, h, hz)) {
+        probe.target = Some((w, h, hz));
+        probe.result = None;
+    }
+    start_office_probe(&mut probe);
+}
+
+fn start_office_probe(probe: &mut OfficeProbe) {
+    let Some(mut target) = probe.target else { return; };
+    if !probe.needed || probe.running || probe.result.is_some() { return; }
+    probe.running = true;
+    std::thread::spawn(move || loop {
+        let (pass, key, predicted) = run_vp9_i444_probe(target);
+        log::info!("VP9 4:4:4 {:?}: pass={pass}, key={key:?}, predicted={predicted:?}", target);
+        let mut probe = VP9_I444_PROBE.lock().unwrap();
+        if probe.target == Some(target) {
+            probe.result = Some(pass);
+        } else if let Some(new_target) = probe.target.filter(|_| probe.needed) {
+            target = new_target;
+            continue;
+        }
+        probe.running = false;
+        drop(probe);
         Encoder::update(EncodingUpdate::Check);
+        break;
     });
 }
 
-// 4K 是会碰到的最重分辨率，4K 跟得上则更小分辨率必然跟得上。预算含义：
-// 关键帧一次性 250ms、后续帧均值 60ms（≈15fps 保底的编码预算，给采集/
-// 转换/发送留余量）。达不到就维持硬件 4:2:0——输入实时性高于画质。
-fn run_vp9_i444_probe() -> (bool, std::time::Duration, std::time::Duration) {
-    use hbb_common::rand::Rng;
-    use std::time::Duration;
-    const WIDTH: u32 = 3840;
-    const HEIGHT: u32 = 2160;
-    const FRAME_COUNT: u32 = 10;
-    const BLOCK_SIZE: u32 = 300;
-    const MOVE_STEP: u32 = 50;
+fn encode_office_probe_frame(encoder: &mut VpxEncoder, yuv: &[u8], pts: i64) -> bool {
+    // The live encoder drains libvpx before sending. Timing submission alone can credit a buffered frame.
+    matches!(encoder.encode_to_message(EncodeInput::YUV(yuv), pts).map(|frame| frame.union),
+        Ok(Some(video_frame::Union::Vp9s(packets))) if packets.frames.iter().any(|frame|
+            frame.pts == pts && !frame.data.is_empty() && (pts != 0 || frame.key)))
+}
 
+type OfficeProbeMeasurement = (bool, Duration, Duration);
+const OFFICE_PROBE_FRAMES: u32 = 10;
+
+fn check_office_rate_modes(
+    mut measure: impl FnMut(f32) -> OfficeProbeMeasurement,
+) -> OfficeProbeMeasurement {
+    // Adaptive quality can take a passing constant-quality encoder into CBR, where
+    // libvpx may drop every predicted picture after an expensive first keyframe.
+    let mut key = Duration::ZERO;
+    let mut predicted = Duration::ZERO;
+    for quality in [BR_BEST, BR_SPEED] {
+        let sample = measure(quality);
+        if !sample.0 {
+            return sample;
+        }
+        key = key.max(sample.1);
+        predicted = predicted.max(sample.2);
+    }
+    (true, key, predicted)
+}
+
+fn run_vp9_i444_probe(target: (u32, u32, u32)) -> OfficeProbeMeasurement {
+    let (width, height, fps) = target;
+    // Keep automatic background benchmarking within the 4K memory budget.
+    if width == 0 || height == 0 || fps == 0 || width.max(height) > 8192 || u64::from(width) * u64::from(height) > 4096 * 2160 {
+        return (false, Duration::ZERO, Duration::ZERO);
+    }
+
+    // Each encoder sees the same scroll. Pattern generation is outside the timed interval.
+    let mut page = vec![0u8; (width * (height + OFFICE_PROBE_FRAMES * 9)) as usize];
+    for (y, row) in page.chunks_exact_mut(width as usize).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let cell = (y / 18) as u32 * 131 + (x / 10) as u32;
+            let glyph = cell.wrapping_mul(0x9e37_79b9).rotate_left((y % 18) as u32);
+            if y % 18 < 14 && x % 10 < 8 && (glyph >> (x % 10)) & 1 != 0 {
+                *pixel = 1 + (cell % 3) as u8;
+            }
+        }
+    }
+    let mut yuv = Vec::new();
+    check_office_rate_modes(|quality| measure_office_scroll(target, quality, &page, &mut yuv))
+}
+
+fn measure_office_scroll(
+    (width, height, fps): (u32, u32, u32),
+    quality: f32,
+    page: &[u8],
+    yuv: &mut Vec<u8>,
+) -> OfficeProbeMeasurement {
     let encoder = VpxEncoder::new(
         EncoderCfg::VPX(VpxEncoderConfig {
-            width: WIDTH,
-            height: HEIGHT,
-            quality: BR_BEST,
+            width,
+            height,
+            quality,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval: None,
         }),
@@ -610,61 +685,28 @@ fn run_vp9_i444_probe() -> (bool, std::time::Duration, std::time::Duration) {
     let Ok(mut encoder) = encoder else {
         return (false, Duration::ZERO, Duration::ZERO);
     };
-    let yuvfmt = encoder.yuvfmt();
-    let generate_fake_data = |frame_index: u32, dst_fmt: &EncodeYuvFormat| -> ResultType<Vec<u8>> {
-        let mut rng = hbb_common::rand::thread_rng();
-        let mut bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
-        let gradient = frame_index as f32 / FRAME_COUNT as f32;
-        let x0 = (frame_index * MOVE_STEP) % (WIDTH - BLOCK_SIZE);
-        let y0 = (frame_index * MOVE_STEP) % (HEIGHT - BLOCK_SIZE);
-        for y in 0..BLOCK_SIZE {
-            for x in 0..BLOCK_SIZE {
-                let index = (((y0 + y) * WIDTH + x0 + x) * 4) as usize;
-                if index + 3 < bgra.len() {
-                    let noise = rng.gen_range(0..255) as f32 / 255.0;
-                    let value = (255.0 * gradient + noise * 50.0) as u8;
-                    bgra[index] = value;
-                    bgra[index + 1] = value;
-                    bgra[index + 2] = value;
-                    bgra[index + 3] = 255;
-                }
-            }
-        }
-        let mut dst = vec![0u8; (dst_fmt.v + dst_fmt.stride[2] * dst_fmt.h) as usize];
-        let p = dst.as_mut_ptr();
-        let res = unsafe {
-            crate::ARGBToI444(
-                bgra.as_ptr(),
-                (WIDTH * 4) as _,
-                p,
-                dst_fmt.stride[0] as _,
-                p.add(dst_fmt.u),
-                dst_fmt.stride[1] as _,
-                p.add(dst_fmt.v),
-                dst_fmt.stride[2] as _,
-                WIDTH as _,
-                HEIGHT as _,
-            )
-        };
-        if res != 0 {
-            bail!("ARGBToI444 failed: {}", res);
-        }
-        Ok(dst)
-    };
+    let fmt = encoder.yuvfmt();
+    yuv.resize(fmt.v + fmt.stride[2] * fmt.h, 0);
+    let colors = [(232, 128, 128), (72, 168, 208), (126, 66, 96), (48, 178, 114)];
 
     let mut key_frame_time = Duration::ZERO;
     let mut non_key_frame_time_sum = Duration::ZERO;
-    let pts = Instant::now();
-    for i in 0..FRAME_COUNT {
-        let Ok(yuv) = generate_fake_data(i, &yuvfmt) else {
-            return (false, key_frame_time, Duration::ZERO);
-        };
+
+    for i in 0..OFFICE_PROBE_FRAMES {
+        for y in 0..height as usize {
+            let offset = (y + (i * 9) as usize) * width as usize;
+            for (x, &color) in page[offset..offset + width as usize].iter().enumerate() {
+                let (luma, cb, cr) = colors[color as usize];
+                yuv[y * fmt.stride[0] + x] = luma;
+                yuv[fmt.u + y * fmt.stride[1] + x] = cb;
+                yuv[fmt.v + y * fmt.stride[2] + x] = cr;
+            }
+        }
         let start = Instant::now();
-        if encoder
-            .encode(pts.elapsed().as_millis() as _, &yuv, super::STRIDE_ALIGN)
-            .is_err()
-        {
-            return (false, key_frame_time, non_key_frame_time_sum);
+        if !encode_office_probe_frame(&mut encoder, yuv, i64::from(i) * 1000 / i64::from(fps)) {
+            log::info!("VP9 4:4:4 probe at quality {quality} produced no matching picture at input {i}");
+            let mean = non_key_frame_time_sum.checked_div(i.saturating_sub(1)).unwrap_or_default();
+            return (false, key_frame_time, mean);
         }
         if i == 0 {
             key_frame_time = start.elapsed();
@@ -672,9 +714,9 @@ fn run_vp9_i444_probe() -> (bool, std::time::Duration, std::time::Duration) {
             non_key_frame_time_sum += start.elapsed();
         }
     }
-    let non_key_frame_time = non_key_frame_time_sum / (FRAME_COUNT - 1);
+    let non_key_frame_time = non_key_frame_time_sum / (OFFICE_PROBE_FRAMES - 1);
     let pass = key_frame_time <= Duration::from_millis(250)
-        && non_key_frame_time <= Duration::from_millis(60);
+        && non_key_frame_time <= Duration::from_secs_f64(0.85 / f64::from(fps));
     (pass, key_frame_time, non_key_frame_time)
 }
 
@@ -695,10 +737,8 @@ impl Decoder {
         };
         #[cfg(not(feature = "vram"))]
         let hevc_texture: Option<bool> = None;
-        #[cfg(feature = "hwcodec")]
-        let can_h265_i444 = hevc_texture
-            .unwrap_or_else(|| HwRamDecoder::try_get(CodecFormat::H265).is_some());
-        #[cfg(not(feature = "hwcodec"))]
+        // A generic HEVC software decoder also accepts 4:4:4, but its presence
+        // does not establish that it can sustain desktop playback.
         let can_h265_i444 = hevc_texture.unwrap_or(false);
         #[allow(unused_mut)]
         let mut decoding = SupportedDecoding {
@@ -1528,6 +1568,54 @@ fn gpu_backlog_recovers_at_the_last_queued_keyframe() {
 mod negotiation_tests {
     use super::*;
     use base::message_proto::supported_decoding;
+
+    #[test]
+    fn office_probe_rejects_a_fast_encoder_that_drops_cbr_pictures() {
+        let fast = (true, Duration::from_millis(8), Duration::from_millis(2));
+        let dropped = (false, Duration::from_millis(12), Duration::ZERO);
+        let mut sampled = Vec::new();
+        let result = check_office_rate_modes(|quality| {
+            sampled.push(quality);
+            if quality == BR_BEST { fast } else { dropped }
+        });
+        assert_eq!(result, dropped);
+        assert_eq!(sampled, [BR_BEST, BR_SPEED]);
+
+        let result = check_office_rate_modes(|quality| {
+            assert_eq!(quality, BR_BEST, "extra work after the timing budget already failed");
+            dropped
+        });
+        assert_eq!(result, dropped);
+
+        let slower_key = (true, Duration::from_millis(12), Duration::from_millis(1));
+        let result = check_office_rate_modes(|quality| if quality == BR_BEST { fast } else { slower_key });
+        assert_eq!(result, (true, slower_key.1, fast.2));
+    }
+
+    #[test]
+    fn office_probe_times_complete_pictures() {
+        let mut encoder = VpxEncoder::new(EncoderCfg::VPX(VpxEncoderConfig {
+            width: 320, height: 180, codec: VpxVideoCodecId::VP9,
+            quality: BR_BEST, keyframe_interval: None,
+        }), true).unwrap();
+        let fmt = encoder.yuvfmt();
+        let mut pixels = vec![128; fmt.v + fmt.stride[2] * fmt.h];
+        for pts in [0, 17, 34] {
+            pixels[0] = pts as u8;
+            assert!(encode_office_probe_frame(&mut encoder, &pixels, pts));
+            assert_eq!(encoder.flush().unwrap().count(), 0, "picture still buffered after probe timed it");
+        }
+    }
+
+    #[test]
+    #[ignore = "hardware-dependent 1080p60 office encoder timing"]
+    fn report_office_probe_1080p60() {
+        let fps = std::env::var("NEARDESK_TEST_OFFICE_FPS").map_or(60, |value| value.parse().unwrap());
+        let (pass, key, predicted) = run_vp9_i444_probe((1920, 1080, fps));
+        println!("1920x1080@{fps} pass={pass} key_ms={:.3} predicted_ms={:.3}",
+            key.as_secs_f64() * 1000.0, predicted.as_secs_f64() * 1000.0);
+        assert!(!key.is_zero() && (!pass || !predicted.is_zero()));
+    }
 
     fn decoding(h264: i32, h265: i32, prefer: supported_decoding::PreferCodec) -> SupportedDecoding {
         SupportedDecoding {

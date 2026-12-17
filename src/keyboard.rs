@@ -97,6 +97,8 @@ pub mod client {
     #[derive(Default)]
     struct GrabOwnerState {
         owner: Option<u128>,
+        #[cfg(all(feature = "flutter", any(windows, target_os = "macos", target_os = "linux")))]
+        shortcuts: session_shortcuts::Shortcuts,
         last_grab: Option<std::time::Instant>,
         /// True while a deferred-release thread is in flight. Prevents
         /// spawning redundant threads during the X11 feedback loop.
@@ -202,6 +204,11 @@ pub mod client {
 
                 #[cfg(target_os = "linux")]
                 let had_owner = gs.owner.is_some();
+                #[cfg(all(feature = "flutter", target_os = "linux"))]
+                if !had_owner {
+                    // X11 can miss releases while its grab is disabled.
+                    gs.shortcuts = Default::default();
+                }
                 gs.owner = Some(session_id);
                 gs.last_grab = Some(std::time::Instant::now());
                 // Invalidate any in-flight deferred release from the previous
@@ -343,6 +350,26 @@ pub mod client {
         for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
             session.send_key_event(&key_event);
         }
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "macos", target_os = "linux")))]
+    pub(super) fn handle_session_shortcut(key: Key, down: bool) -> bool {
+        if !session_shortcuts::Shortcuts::candidate(key) {
+            return false;
+        }
+        let mut grab = GRAB_STATE.lock().unwrap();
+        let owner = grab.owner;
+        let mods = owner.map(|_| get_modifiers_state(false, false, false, false));
+        let mut action = None;
+        let captured = grab.shortcuts.process(key, down, mods, |name| action = Some(name));
+        drop(grab);
+        if let (Some(name), Some(owner)) = (action, owner) {
+            let id = crate::flutter_ffi::SessionID::from_u128(owner);
+            if let Some(session) = flutter::sessions::get_session_by_session_id(&id) {
+                session.push_event_to("session_shortcut", &[("action", name)], &[&id]);
+            }
+        }
+        captured
     }
 
     pub fn get_modifiers_state(
@@ -609,6 +636,10 @@ fn should_block_relative_mouse_shortcut(key: Key, is_press: bool) -> bool {
     false
 }
 
+#[cfg(all(feature = "flutter", any(windows, target_os = "macos", target_os = "linux")))]
+#[path = "keyboard/session_shortcuts.rs"]
+mod session_shortcuts;
+
 fn start_grab_loop() {
     std::env::set_var("KEYBOARD_ONLY", "y");
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -623,7 +654,7 @@ fn start_grab_loop() {
             let _code = event.platform_code as KeyCode;
 
             #[cfg(feature = "flutter")]
-            if should_block_relative_mouse_shortcut(key, is_press) {
+            if client::handle_session_shortcut(key, is_press) || should_block_relative_mouse_shortcut(key, is_press) {
                 return None;
             }
 
@@ -691,7 +722,7 @@ fn start_grab_loop() {
                 log::error!("rdev get unknown key, keycode is {:?}", keycode);
             } else {
                 #[cfg(feature = "flutter")]
-                if should_block_relative_mouse_shortcut(key, is_press) {
+                if client::handle_session_shortcut(key, is_press) || should_block_relative_mouse_shortcut(key, is_press) {
                     return None;
                 }
                 client::process_event(&get_keyboard_mode(), &event, None);

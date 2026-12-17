@@ -13,31 +13,63 @@ if (!$service -or $service.State -ne 'Running' -or $service.PathName -ine ('"' +
     throw 'Current NearDesk service does not own this installation'
 }
 
-if ($env:NEARDESK_MAINTENANCE_ACTION -eq 'verify-task') {
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName 'NearDesk-update-recovery'
-    if ($task.State -eq 'Running') { throw 'Recovery task is running; retry the installer' }
+$action = $env:NEARDESK_MAINTENANCE_ACTION
+if ($action -in 'register','reconcile') {
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NearDesk'
+    if (!(Test-Path -LiteralPath $key)) { throw 'Current installation has no EXE uninstall registration' }
+    $entry = Get-Item -LiteralPath $key
+    if ($entry.GetValue('DisplayName') -ine 'NearDesk' -or $entry.GetValue('InstallLocation') -ine $root) {
+        throw 'Uninstall entry belongs to a different installation'
+    }
+    if ($entry.GetValue('WindowsInstaller', 0) -ne 0) { throw 'Installation is managed by Windows Installer' }
+    $versionText = $env:NEARDESK_MAINTENANCE_ARGUMENT
+    if ($action -eq 'reconcile') {
+        $registration = $versionText | ConvertFrom-Json
+        $versionText = $registration.version
+    }
+    $version = [Version]($versionText.Split('-')[0])
+}
+
+if ($action -in 'verify-task','queued-task','restore-task','reconcile') {
+    $helper = Join-Path $root '.neardesk-update\host-helper.exe'
+    try { $task = Get-ScheduledTask -TaskPath '\' -TaskName 'NearDesk-update-recovery' -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound,Get-ScheduledTask' -or
+            $_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+        $task = $null
+    }
+    if (!$task) {
+        if ($action -notin 'restore-task','reconcile') { Write-Output 'missing'; return }
+        $digest = if ($action -eq 'reconcile') { $registration.helper_sha256 } else { $env:NEARDESK_MAINTENANCE_ARGUMENT }
+        if ($digest -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ine $digest) {
+            throw 'Recovery registration requires the signed installer helper'
+        }
+        # The service will execute this path after the installer releases its lease.
+        $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+        $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+        foreach ($p in $root,([IO.Path]::GetDirectoryName($helper)),$helper) {
+            if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected recovery link: $p" }
+            $acl = Get-Acl -LiteralPath $p
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw "Unexpected recovery owner: $p" }
+            foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+                if ($ace.AccessControlType -eq 'Allow' -and ($ace.FileSystemRights -band $write) -and
+                    !($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                    $ace.IdentityReference.Value -notin $trusted) { throw "Writable recovery target: $p" }
+            }
+        }
+        $null = Register-EnrolledRecovery $root $helper
+        $task = Get-ScheduledTask -TaskPath '\' -TaskName 'NearDesk-update-recovery' -ErrorAction Stop
+    }
+    if ($task.State -eq 'Running' -and $action -eq 'verify-task') { throw 'Recovery task is running; retry the installer' }
     if ($task.Principal.UserId -notin 'SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18' -or
         @($task.Actions).Count -ne 1 -or
         $task.Actions[0].Execute -ine (Join-Path $root '.neardesk-update\host-helper.exe') -or
         $task.Actions[0].Arguments -ine ('--run "' + $root + '"')) {
         throw 'Recovery task does not belong to this installation'
     }
-    return
+    if ($action -ne 'reconcile') { Write-Output 'present'; return }
 }
-if ($env:NEARDESK_MAINTENANCE_ACTION -ne 'register') { throw 'Invalid maintenance action' }
-
-$key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NearDesk'
-$versionText = $env:NEARDESK_INSTALLATION_VERSION
-$version = [Version]($versionText.Split('-')[0])
-if (Test-Path -LiteralPath $key) {
-    $entry = Get-Item -LiteralPath $key
-    if ($entry.GetValue('DisplayName') -ine 'NearDesk' -or $entry.GetValue('InstallLocation') -ine $root) {
-        throw 'Uninstall entry belongs to a different installation'
-    }
-    if ($entry.GetValue('WindowsInstaller', 0) -ne 0) { throw 'Installation is managed by Windows Installer' }
-} else {
-    throw 'Current installation has no EXE uninstall registration'
-}
+if ($action -notin 'register','reconcile') { throw 'Invalid maintenance action' }
 # Publish the worker before pointing Installed Apps at it. The system launcher survives
 # product-file removal and propagates cancellation, partial cleanup, and retry results.
 $inner = @'

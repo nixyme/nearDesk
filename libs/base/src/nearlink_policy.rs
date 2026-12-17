@@ -11,32 +11,41 @@
 
 use std::path::Path;
 use std::time::Duration;
+pub use nearlink_strategy::{NetworkEnvironment, StrategyParams};
 
-/// The cadence to dial with, resolved against this machine's current network.
-pub fn punch_interval() -> Duration {
-    punch_interval_from(&nearlink_strategy::layers_dir())
+pub fn local_environment(verified_ipv6: bool) -> nearlink_strategy::NetworkEnvironment {
+    nearlink_strategy::environment(hbb_common::nearlink_engine::outbound_candidates(), verified_ipv6, None)
 }
 
-/// The resolution itself, with the layers directory passed in. A parameter rather than a hidden
-/// global so a test can point it at a scratch directory instead of moving the process-wide data
-/// directory that the rest of this crate's tests share.
-fn punch_interval_from(layers: &Path) -> Duration {
-    // The same environment the SDK resolves against: this machine's routable addresses, IPv6 not
-    // proven usable (nothing here has measured it), and no carrier guess. A report and the dial
-    // path that disagree here would apply different adaptations to the same machine.
-    let environment = nearlink_strategy::environment(
-        hbb_common::nearlink_engine::outbound_candidates(),
-        false,
-        None,
-    );
+pub fn params(environment: &nearlink_strategy::NetworkEnvironment) -> nearlink_strategy::StrategyParams {
+    resolve(&nearlink_strategy::layers_dir(), environment)
+}
+
+pub fn product_params(defaults: StrategyParams, verified_ipv6: bool) -> StrategyParams {
+    product_params_for(defaults, &local_environment(verified_ipv6))
+}
+
+pub fn product_params_for(defaults: StrategyParams, environment: &NetworkEnvironment) -> StrategyParams {
     nearlink_strategy::load_strategy(
-        nearlink_strategy::StrategyParams::default(),
-        layers,
-        &environment,
+        defaults, &nearlink_strategy::layers_dir(), environment,
         &nearlink_strategy::now_iso8601(),
-    )
-    .params
-    .punch_interval()
+    ).params
+}
+
+fn resolve(layers: &Path, environment: &nearlink_strategy::NetworkEnvironment) -> nearlink_strategy::StrategyParams {
+    nearlink_strategy::load_strategy(
+        nearlink_strategy::StrategyParams::default(), layers, environment,
+        &nearlink_strategy::now_iso8601(),
+    ).params
+}
+
+pub fn punch_interval() -> Duration {
+    params(&local_environment(false)).punch_interval()
+}
+
+#[cfg(test)]
+fn punch_interval_from(layers: &Path) -> Duration {
+    resolve(layers, &local_environment(false)).punch_interval()
 }
 
 #[cfg(test)]

@@ -53,6 +53,9 @@ class ContactMessage {
               ? text
               : '主机事件';
   String get statusLabel => switch (status) {
+        'queued' => '待发送',
+        'awaiting_receipt' => '等待送达回执',
+        'unconfirmed' => '旧版对端无法确认送达',
         'sending' => transferStatus ?? '等待发送结果',
         'sent' => averageLabel == null ? '已发送' : '已发送 · $averageLabel',
         'received' => '已接收',

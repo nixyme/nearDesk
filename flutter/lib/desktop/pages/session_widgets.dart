@@ -55,34 +55,37 @@ class _PrivilegeBoardState extends State<PrivilegeBoard> {
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
+    final p = DeskPalette.of(context);
     return Tooltip(
       message: "$tooltipText: ${enabled ? "ON" : "OFF"}",
       waitDuration: Duration.zero,
-      child: Container(
-        decoration: BoxDecoration(
-          color: enabled
-              ? (canModify
-                  ? DeskTokens.accent
-                  : DeskTokens.accent.withOpacity(0.6))
-              : Colors.grey[700],
+      child: Material(
+        color: enabled
+            ? (canModify ? p.ctaBg : p.ctaBg.withOpacity(0.6))
+            : p.surface,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10.0),
+          side: BorderSide(color: enabled ? Colors.transparent : p.border),
         ),
-        padding: EdgeInsets.all(8.0),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: canModify
               ? () =>
                   _checkClickTime(widget.client.id, () => onTap?.call(!enabled))
               : null,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              Expanded(
-                child: Icon(
-                  iconData,
-                  color: Colors.white,
+          child: Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Expanded(
+                  child: Icon(
+                    iconData,
+                    color: enabled ? p.ctaFg : p.muted,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -91,6 +94,7 @@ class _PrivilegeBoardState extends State<PrivilegeBoard> {
 
   @override
   Widget build(BuildContext context) {
+    final p = DeskPalette.of(context);
     final crossAxisCount = 4;
     final spacing = 10.0;
     final canModifyPermission =
@@ -98,29 +102,21 @@ class _PrivilegeBoardState extends State<PrivilegeBoard> {
             'N';
     return Container(
       width: double.infinity,
-      height: 160.0,
-      margin: EdgeInsets.all(5.0),
-      padding: EdgeInsets.all(5.0),
+      height: 156.0,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10.0),
-        color: Theme.of(context).colorScheme.background,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            spreadRadius: 1,
-            blurRadius: 1,
-            offset: Offset(0, 1.5),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(12.0),
+        color: p.surfaceAlt,
+        border: Border.all(color: p.border),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             translate("Permissions"),
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-            textAlign: TextAlign.center,
-          ).marginOnly(left: 4.0, bottom: 8.0),
+            style: TextStyle(
+                color: p.text, fontSize: 13, fontWeight: FontWeight.w600),
+          ).marginOnly(left: 4.0, bottom: 10.0),
           Expanded(
             child: GridView.count(
               crossAxisCount: crossAxisCount,

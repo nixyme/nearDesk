@@ -24,11 +24,66 @@ pub fn spawn() {
     });
 }
 
+pub fn policy_directory() -> std::path::PathBuf {
+    align_data_dir_with_app_name();
+    nearlink_strategy::data_dir()
+}
+
+/// Use the same probes and the same revocable grant as the user's local agent face.
+pub fn network_diagnosis() -> Result<serde_json::Value, String> {
+    use nearlink_mcp::diagnosis::{diagnose, WindowsSource};
+    align_data_dir_with_app_name();
+    serde_json::to_value(diagnose(&WindowsSource)).map_err(|e| e.to_string())
+}
+
+pub fn tune_network(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    align_data_dir_with_app_name();
+    let permitted = nearlink_mcp::auth::Authorization::load()
+        .is_some_and(|grant| grant.permits("write_strategy"));
+    apply_tuning(&nearlink_strategy::strategy_dir(), permitted, request)
+}
+
+fn apply_tuning(root: &std::path::Path, permitted: bool, request: &serde_json::Value)
+    -> Result<serde_json::Value, String>
+{
+    use nearlink_strategy as strategy;
+    use serde_json::json;
+    if !permitted {
+        return Err("authorization_required: write_strategy".into());
+    }
+    let args = request.as_object().ok_or("bad_args: expected an object")?;
+    let now = strategy::now_iso8601();
+    match (args.get("rule"), args.get("rollback_id")) {
+        (Some(value), None) if args.len() == 1 => {
+            let mut value = value.clone();
+            let rule = value.as_object_mut().ok_or("bad_args: expected a rule")?;
+            rule.insert("source".into(), json!("local_agent"));
+            let rule: strategy::AdaptationRule = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            if rule.id.trim().is_empty() || rule.id.len() > 128 || rule.params.is_empty() {
+                return Err("bad_args: specify a rule id and at least one parameter".into());
+            }
+            let before = strategy::load_strategy(strategy::StrategyParams::default(),
+                &root.join(strategy::LAYERS_DIR_NAME), &strategy::environment(Vec::new(), false, None), &now);
+            let written = strategy::write_adaptation(root, rule, &before.params, "agent:mcp", &now)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"status":"written","rule":written}))
+        }
+        (None, Some(id)) if args.len() == 1 => {
+            let id = id.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 128)
+                .ok_or("bad_args: expected a rule id")?;
+            let entry = strategy::rollback_adaptation(root, Some(id.into()), "agent:mcp", &now)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"status":if entry.is_some() {"rolled_back"} else {"no_change"},"entry":entry}))
+        }
+        _ => Err("bad_args: specify either rule or rollback_id".into()),
+    }
+}
+
 /// One product directory for the user.
 ///
 /// The strategy layers and the authorization file belong beside this application's own
 /// configuration, not in a second directory named after a component the user never installed.
-fn align_data_dir_with_app_name() {
+pub(crate) fn align_data_dir_with_app_name() {
     if std::env::var_os("NEARLINK_APP_NAME").is_some() {
         return;
     }
@@ -41,6 +96,26 @@ fn align_data_dir_with_app_name() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tuning_needs_a_current_grant_and_records_the_actual_actor() {
+        use serde_json::json;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp = std::env::temp_dir().join(format!("neardesk-tuning-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let root = temp.join("strategy");
+        let rule = json!({"rule":{"id":"office","why":"manual","params":{"direct_timeout_ms":2000}}});
+        assert!(super::apply_tuning(&root, false, &rule).unwrap_err().starts_with("authorization_required"));
+        assert!(!root.exists());
+        assert!(super::apply_tuning(&root, true, &json!({"rollback_id":""})).is_err());
+        let result = super::apply_tuning(&root, true, &rule).unwrap();
+        assert_eq!(result["status"], "written");
+        assert_eq!(result["rule"]["id"], "office");
+        let rollback = json!({"rollback_id":"office"});
+        assert!(super::apply_tuning(&root, false, &rollback).is_err());
+        assert_eq!(super::apply_tuning(&root, true, &rollback).unwrap()["status"], "rolled_back");
+        assert_eq!(result["rule"]["entry"]["actor"], "agent:mcp");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
     #[test]
     fn the_face_answers_the_manifest_on_a_loopback_port() {
         super::spawn();

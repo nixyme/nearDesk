@@ -20,8 +20,13 @@ pub(super) fn required(buffered_stream: bool, route: TransportKind, kind: ConnTy
         route,
         TransportKind::Udp | TransportKind::Ipv6 | TransportKind::WebRtc | TransportKind::Nearlink
     );
-    (buffered_stream || buffered_route)
-        && matches!(kind, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA)
+    // A successful TCP flush can leave seconds of video in the socket buffers.
+    // Use the existing decoder receipts for direct Windows desktops as well.
+    let direct_desktop =
+        cfg!(windows) && route == TransportKind::Tcp && kind == ConnType::DEFAULT_CONN;
+    direct_desktop
+        || ((buffered_stream || buffered_route)
+            && matches!(kind, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA))
 }
 
 pub(crate) struct DecoderStartup {
@@ -125,7 +130,17 @@ mod tests {
                 assert!(!required(buffered_stream, route, kind));
             }
         }
-        for kind in [ConnType::DEFAULT_CONN, ConnType::VIEW_CAMERA] {
+        assert_eq!(
+            required(false, TransportKind::Tcp, ConnType::DEFAULT_CONN),
+            cfg!(windows)
+        );
+        for kind in [
+            ConnType::VIEW_CAMERA,
+            ConnType::FILE_TRANSFER,
+            ConnType::PORT_FORWARD,
+            ConnType::RDP,
+            ConnType::TERMINAL,
+        ] {
             assert!(!required(false, TransportKind::Tcp, kind));
         }
     }

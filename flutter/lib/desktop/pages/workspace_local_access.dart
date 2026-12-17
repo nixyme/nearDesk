@@ -22,21 +22,12 @@ class WorkspaceLocalAccessDialog extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Container(
-                          padding: const EdgeInsets.fromLTRB(24, 20, 14, 20),
+                          padding: const EdgeInsets.fromLTRB(22, 16, 12, 16),
                           decoration: BoxDecoration(
                               color: p.surface,
                               border:
                                   Border(bottom: BorderSide(color: p.border))),
                           child: Row(children: [
-                            Container(
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                    color: p.accentSoft,
-                                    borderRadius: BorderRadius.circular(12)),
-                                child: Icon(Icons.laptop_outlined,
-                                    color: p.accent, size: 24)),
-                            const SizedBox(width: 14),
                             Expanded(
                                 child: Column(
                                     crossAxisAlignment:
@@ -45,9 +36,10 @@ class WorkspaceLocalAccessDialog extends StatelessWidget {
                                   Text('本机连接与访问',
                                       style: TextStyle(
                                           color: p.text,
-                                          fontSize: 20,
-                                          fontWeight: FontWeight.w600)),
-                                  const SizedBox(height: 5),
+                                          fontSize: 16.5,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: -.2)),
+                                  const SizedBox(height: 2),
                                   Text('让其他电脑连接到这里',
                                       style: TextStyle(
                                           color: p.muted, fontSize: 12)),
@@ -55,8 +47,14 @@ class WorkspaceLocalAccessDialog extends StatelessWidget {
                             IconButton(
                                 key: const ValueKey('local-access-close'),
                                 tooltip: '关闭',
+                                style: IconButton.styleFrom(
+                                  fixedSize: const Size(32, 32),
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8)),
+                                ),
                                 onPressed: () => Navigator.of(context).pop(),
-                                icon: const Icon(Icons.close, size: 20)),
+                                icon: Icon(Icons.close,
+                                    size: 18, color: p.muted)),
                           ])),
                       Flexible(
                           child: SingleChildScrollView(
@@ -70,7 +68,7 @@ class WorkspaceLocalAccessDialog extends StatelessWidget {
 
 class WorkspaceLocalAccessView extends StatefulWidget {
   final TextEditingController id, password;
-  final bool acceptsConnections, oneTimePassword;
+  final bool acceptsConnections, oneTimePassword, embedded;
   final Future<void> Function() refreshPassword;
   final VoidCallback? onSecurity, onNetwork, onTerminals;
   final Widget notices, status;
@@ -82,6 +80,7 @@ class WorkspaceLocalAccessView extends StatefulWidget {
       required this.refreshPassword,
       required this.notices,
       required this.status,
+      this.embedded = false,
       this.onSecurity,
       this.onNetwork,
       this.onTerminals,
@@ -120,136 +119,307 @@ class _WorkspaceLocalAccessViewState extends State<WorkspaceLocalAccessView> {
   @override
   Widget build(BuildContext context) {
     final p = DeskPalette.of(context);
+    final embedded = widget.embedded;
+    final securityAction = widget.onSecurity == null
+        ? null
+        : embedded
+            ? OutlinedButton.icon(
+                key: const ValueKey('local-access-security'),
+                style: OutlinedButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                  minimumSize: const Size(0, 34),
+                ),
+                onPressed: widget.onSecurity,
+                icon: const Icon(Icons.shield_outlined, size: 15.5),
+                label: const Text('密码与访问权限'))
+            : FilledButton.icon(
+                key: const ValueKey('local-access-security'),
+                onPressed: widget.onSecurity,
+                icon: const Icon(Icons.shield_outlined, size: 17),
+                label: const Text('密码与访问权限'));
+    final actions = <Widget>[
+      if (securityAction != null) securityAction,
+      if (widget.onTerminals != null)
+        OutlinedButton.icon(
+            onPressed: widget.onTerminals,
+            icon: const Icon(Icons.terminal, size: 17),
+            label: const Text('远程终端设置')),
+      if (widget.onNetwork != null)
+        OutlinedButton.icon(
+            key: const ValueKey('local-access-network'),
+            onPressed: widget.onNetwork,
+            icon: const Icon(Icons.settings_ethernet, size: 17),
+            label: const Text('连接设置')),
+    ];
+    Widget credentialsBlock() {
+      final second = widget.oneTimePassword
+          ? _credential(context, '连接密码', widget.password, true, embedded)
+          : _verificationHint(context, embedded);
+      if (!embedded) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _credential(context, '本机连接码', widget.id, false, false),
+          const SizedBox(height: 14),
+          second,
+        ]);
+      }
+      return LayoutBuilder(builder: (context, constraints) {
+        final first = _credential(context, '本机连接码', widget.id, false, true);
+        if (constraints.maxWidth < 540) {
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [first, const SizedBox(height: 10), second]);
+        }
+        return IntrinsicHeight(
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Expanded(child: first),
+            const SizedBox(width: 12),
+            Expanded(child: second),
+          ]),
+        );
+      });
+    }
+
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (widget.acceptsConnections) ...[
-        _credential(context, '本机连接码', widget.id, false),
-        const SizedBox(height: 14),
-        if (widget.oneTimePassword)
-          _credential(context, '连接密码', widget.password, true)
-        else
-          _surface(
-              context,
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Row(children: [
-                  Icon(Icons.verified_user_outlined, color: p.accent, size: 20),
-                  const SizedBox(width: 10),
-                  Text('访问验证',
-                      style: TextStyle(
-                          color: p.text,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600))
-                ]),
-                const SizedBox(height: 10),
-                Text('当前使用确认连接或固定密码验证，不提供连接密码。',
+        credentialsBlock(),
+        SizedBox(height: embedded ? 12 : 14),
+        if (embedded)
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 10,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 520),
+                child: Text(
+                    '将连接码提供给对方，即可从联系人会话连接本机。访问方式与权限可在安全设置中调整。',
                     style:
-                        TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
-              ])),
-        const SizedBox(height: 14),
-        Text('将连接码提供给对方，即可从联系人会话连接本机。访问方式与权限可在安全设置中调整。',
-            style: TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
+                        TextStyle(color: p.muted, fontSize: 12, height: 1.55)),
+              ),
+              if (actions.isNotEmpty)
+                Wrap(spacing: 8, runSpacing: 8, children: actions),
+            ],
+          )
+        else
+          Text('将连接码提供给对方，即可从联系人会话连接本机。访问方式与权限可在安全设置中调整。',
+              style: TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
       ] else
         Text('此客户端仅用于连接其他电脑，不接受远程访问。',
             style: TextStyle(color: p.muted, fontSize: 13, height: 1.7)),
       if (_message != null)
-        Padding(
-            padding: const EdgeInsets.only(top: 12),
+        Container(
+            margin: const EdgeInsets.only(top: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+                color: p.accentSoft,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: p.accentBorder)),
             child: Text(_message!,
-                style: TextStyle(color: p.accent, fontSize: 12))),
-      const SizedBox(height: 20),
-      Wrap(spacing: 10, runSpacing: 10, children: [
-        if (widget.onSecurity != null)
-          FilledButton.icon(
-              key: const ValueKey('local-access-security'),
-              onPressed: widget.onSecurity,
-              icon: const Icon(Icons.shield_outlined, size: 17),
-              label: const Text('密码与访问权限')),
-        if (widget.onTerminals != null)
-          OutlinedButton.icon(onPressed: widget.onTerminals,
-              icon: const Icon(Icons.terminal, size: 17), label: const Text('远程终端设置')),
-        if (widget.onNetwork != null)
-          OutlinedButton.icon(
-              key: const ValueKey('local-access-network'),
-              onPressed: widget.onNetwork,
-              icon: const Icon(Icons.settings_ethernet, size: 17),
-              label: const Text('连接设置')),
-      ]),
+                style: TextStyle(
+                    color: p.accent,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500))),
+      if (!embedded && actions.isNotEmpty) ...[
+        const SizedBox(height: 18),
+        Wrap(spacing: 10, runSpacing: 10, children: actions),
+      ],
       widget.notices,
-      const SizedBox(height: 22),
-      Divider(color: p.border),
-      const SizedBox(height: 8),
-      widget.status,
+      if (!embedded) ...[
+        const SizedBox(height: 20),
+        Divider(color: p.border),
+        const SizedBox(height: 10),
+        widget.status,
+      ],
     ]);
+  }
+
+  Widget _verificationHint(BuildContext context, bool embedded) {
+    final p = DeskPalette.of(context);
+    final child = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Row(children: [
+          Icon(Icons.verified_user_outlined, color: p.muted, size: 16),
+          const SizedBox(width: 7),
+          Text('访问验证',
+              style: TextStyle(
+                  color: p.text, fontSize: 12.5, fontWeight: FontWeight.w600))
+        ]),
+        const SizedBox(height: 6),
+        Text('当前使用确认连接或固定密码验证，不提供连接密码。',
+            style: TextStyle(color: p.muted, fontSize: 12, height: 1.55)),
+      ],
+    );
+    return embedded
+        ? Container(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            decoration: BoxDecoration(
+              color: p.surfaceAlt,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.border),
+            ),
+            child: child,
+          )
+        : _surface(context, child);
   }
 
   Widget _surface(BuildContext context, Widget child) {
     final p = DeskPalette.of(context);
     return Container(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.fromLTRB(16, 12, 12, 14),
         decoration: BoxDecoration(
             color: p.surface,
             border: Border.all(color: p.border),
-            borderRadius: BorderRadius.circular(12)),
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: p.cardShadow),
         child: child);
   }
 
   Widget _credential(BuildContext context, String label,
-      TextEditingController controller, bool password) {
+      TextEditingController controller, bool password, bool embedded) {
     final p = DeskPalette.of(context);
     return ValueListenableBuilder<TextEditingValue>(
         valueListenable: controller,
         builder: (context, value, _) {
           final available = value.text.trim().isNotEmpty && value.text != '-';
+          final actionButtons = <Widget>[
+            if (password) ...[
+              IconButton(
+                  key: const ValueKey('local-password-visibility'),
+                  tooltip: _reveal ? '隐藏密码' : '显示密码',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 28, height: 28),
+                  splashRadius: 16,
+                  style: IconButton.styleFrom(
+                    fixedSize: const Size(28, 28),
+                    minimumSize: const Size(28, 28),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(7)),
+                  ),
+                  onPressed: () => setState(() => _reveal = !_reveal),
+                  icon: Icon(
+                      _reveal
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 16.5)),
+              IconButton(
+                  key: const ValueKey('local-password-refresh'),
+                  tooltip: '更新密码',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 28, height: 28),
+                  splashRadius: 16,
+                  style: IconButton.styleFrom(
+                    fixedSize: const Size(28, 28),
+                    minimumSize: const Size(28, 28),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(7)),
+                  ),
+                  onPressed: _refreshing ? null : _refresh,
+                  icon:
+                      Icon(Icons.refresh_rounded, size: 16.5, color: p.muted)),
+            ],
+            IconButton(
+                key: ValueKey(
+                    password ? 'local-copy-password' : 'local-copy-id'),
+                tooltip: '复制$label',
+                padding: EdgeInsets.zero,
+                constraints:
+                    const BoxConstraints.tightFor(width: 28, height: 28),
+                splashRadius: 16,
+                style: IconButton.styleFrom(
+                  fixedSize: const Size(28, 28),
+                  minimumSize: const Size(28, 28),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(7)),
+                ),
+                onPressed: available ? () => _copy(value.text, label) : null,
+                icon: Icon(Icons.copy_outlined,
+                    size: 15.5,
+                    color: available ? p.text : p.muted.withOpacity(.5))),
+          ];
+          final field = TextField(
+              key: ValueKey(
+                  password ? 'local-access-password' : 'local-access-id'),
+              controller: controller,
+              readOnly: true,
+              obscureText: password && !_reveal,
+              enableSuggestions: false,
+              autocorrect: false,
+              style: DeskTokens.mono.copyWith(
+                  color: p.text,
+                  fontSize: embedded
+                      ? (password ? 18 : 20)
+                      : (password ? 19 : 24),
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: embedded ? 1.4 : 1.8),
+              decoration: const InputDecoration(
+                  isDense: true,
+                  filled: false,
+                  contentPadding: EdgeInsets.symmetric(vertical: 4),
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none));
+          if (embedded) {
+            return Container(
+              padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+              decoration: BoxDecoration(
+                color: p.surfaceAlt,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(children: [
+                    Expanded(
+                        child: Text(label,
+                            style: TextStyle(
+                                color: p.muted,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600))),
+                    ...actionButtons,
+                  ]),
+                  const SizedBox(height: 6),
+                  field,
+                ],
+              ),
+            );
+          }
           return _surface(
               context,
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Row(children: [
                   Expanded(
                       child: Text(label,
-                          style: TextStyle(color: p.muted, fontSize: 12))),
-                  if (password) ...[
-                    IconButton(
-                        key: const ValueKey('local-password-visibility'),
-                        tooltip: _reveal ? '隐藏密码' : '显示密码',
-                        onPressed: () => setState(() => _reveal = !_reveal),
-                        icon: Icon(
-                            _reveal
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                            size: 18)),
-                    IconButton(
-                        key: const ValueKey('local-password-refresh'),
-                        tooltip: '更新密码',
-                        onPressed: _refreshing ? null : _refresh,
-                        icon: Icon(Icons.refresh, size: 19, color: p.accent)),
-                  ],
-                  IconButton(
-                      key: ValueKey(
-                          password ? 'local-copy-password' : 'local-copy-id'),
-                      tooltip: '复制$label',
-                      onPressed:
-                          available ? () => _copy(value.text, label) : null,
-                      icon: Icon(Icons.copy_outlined,
-                          size: 17, color: available ? p.accent : p.muted)),
+                          style: TextStyle(
+                              color: p.muted,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600))),
+                  ...actionButtons,
                 ]),
-                TextField(
-                    key: ValueKey(
-                        password ? 'local-access-password' : 'local-access-id'),
-                    controller: controller,
-                    readOnly: true,
-                    obscureText: password && !_reveal,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    style: DeskTokens.mono.copyWith(
-                        color: p.text,
-                        fontSize: password ? 23 : 28,
-                        letterSpacing: 2),
-                    decoration: const InputDecoration(
-                        isDense: true,
-                        filled: false,
-                        contentPadding: EdgeInsets.symmetric(vertical: 4),
-                        border: InputBorder.none,
-                        enabledBorder: InputBorder.none,
-                        focusedBorder: InputBorder.none)),
+                const SizedBox(height: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: p.surfaceAlt,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: field,
+                ),
               ]));
         });
   }

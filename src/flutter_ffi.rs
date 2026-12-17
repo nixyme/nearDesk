@@ -85,6 +85,7 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     }
     #[cfg(windows)]
     crate::auto_update::start_scheduler();
+    crate::conversation::recover_on_startup();
 }
 
 #[inline]
@@ -970,11 +971,11 @@ pub fn main_get_async_status() -> String {
     get_async_job_status()
 }
 
-pub fn main_update_status() -> SyncReturn<String> {
+pub fn main_update_status() -> String {
     #[cfg(windows)]
-    return SyncReturn(crate::auto_update::status_json());
+    return crate::auto_update::status_json();
     #[cfg(not(windows))]
-    SyncReturn("{\"state\":\"unsupported\",\"enabled\":false}".into())
+    "{\"state\":\"unsupported\",\"enabled\":false}".into()
 }
 
 pub fn main_update_check_now() {
@@ -982,11 +983,14 @@ pub fn main_update_check_now() {
     crate::auto_update::check_now();
 }
 
-pub fn main_update_apply(digest: String) {
+pub fn main_update_apply(digest: String) -> anyhow::Result<String> {
     #[cfg(windows)]
-    crate::auto_update::apply_now(digest);
+    return crate::auto_update::apply_now(digest).map_err(|error| anyhow::anyhow!("{error}"));
     #[cfg(not(windows))]
-    let _ = digest;
+    {
+        let _ = digest;
+        Err(anyhow::anyhow!("host updates are only available on Windows"))
+    }
 }
 
 pub fn main_update_rollback(digest: String) {
@@ -994,6 +998,13 @@ pub fn main_update_rollback(digest: String) {
     crate::auto_update::rollback_now(digest);
     #[cfg(not(windows))]
     let _ = digest;
+}
+
+pub fn main_update_cancel(digest: String) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    return crate::auto_update::cancel_waiting(digest).map_err(|error| anyhow::anyhow!("{error}"));
+    #[cfg(not(windows))]
+    { let _ = digest; Err(anyhow::anyhow!("host updates are only available on Windows")) }
 }
 
 pub fn main_update_set_enabled(enabled: bool) {
@@ -1217,24 +1228,116 @@ impl From<ConversationEntry> for crate::conversation::ConversationRecord {
             items: e.items,
             size: e.size,
             status: e.status,
+            recipient_key: None,
         }
     }
 }
 
-pub fn main_conversation_load(peer: String) -> SyncReturn<Vec<ConversationEntry>> {
-    SyncReturn(crate::conversation::load(&peer).into_iter().map(Into::into).collect())
+pub fn main_conversation_load(peer: String) -> Vec<ConversationEntry> {
+    crate::conversation::load(&peer).into_iter().map(Into::into).collect()
 }
 
-pub fn main_conversation_append(peer: String, entry: ConversationEntry) -> SyncReturn<ConversationEntry> {
-    SyncReturn(crate::conversation::append(&peer, entry.into()).map(Into::into).unwrap_or_default())
+pub fn main_conversation_queue_text(peer: String, text: String, markdown: bool) -> anyhow::Result<String> {
+    if !peer_has_password(peer.clone()) && !crate::conversation::lan_chat::has_contact_key(&peer) {
+        anyhow::bail!("请先验证此联系人");
+    }
+    Ok(crate::conversation::outbox::enqueue(&peer, text, markdown)?.id)
 }
 
-pub fn main_conversation_set_status(peer: String, entry_id: String, status: String) -> SyncReturn<bool> {
-    SyncReturn(crate::conversation::set_status(&peer, &entry_id, &status).is_ok())
+pub fn main_agent_workspace_directory() -> anyhow::Result<String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::conversation::agent::workspace::queue_directory().map_err(anyhow::Error::msg);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Desktop workspace required")
 }
 
-pub fn main_conversation_clear(peer: String) -> SyncReturn<bool> {
-    SyncReturn(crate::conversation::clear(&peer).is_ok())
+pub fn main_agent_workspace_claim(id: String, sync_only: bool) -> anyhow::Result<String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::conversation::agent::workspace::claim(&id, sync_only).map_err(anyhow::Error::msg);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Desktop workspace required")
+}
+
+pub fn main_agent_workspace_finish(id: String, result: String) -> anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::conversation::agent::workspace::finish(&id, &result).map_err(anyhow::Error::msg);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Desktop workspace required")
+}
+
+pub fn session_send_agent_file(session_id: SessionID, job_id: i32, operation_id: String) -> anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        let session = sessions::get_session_by_session_id(&session_id).ok_or_else(|| anyhow::anyhow!("文件会话已关闭"))?;
+        let sender = session.sender.read().unwrap().clone().ok_or_else(|| anyhow::anyhow!("文件会话已关闭"))?;
+        sender.send(crate::client::Data::AgentFile(job_id, operation_id)).map_err(|_| anyhow::anyhow!("文件会话已关闭"))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Desktop workspace required")
+}
+
+pub fn main_conversation_pending_ids(peer: String) -> anyhow::Result<Vec<String>> {
+    Ok(crate::conversation::outbox::queued(&peer)?.into_iter().map(|entry| entry.id).collect())
+}
+
+pub fn main_conversation_image_draft(screenshot: bool) -> anyhow::Result<String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::conversation::images::draft(screenshot);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("本平台不支持此图片操作")
+}
+
+pub fn main_conversation_discard_image(path: String) -> anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    crate::conversation::images::discard_draft(std::path::Path::new(&path))?;
+    Ok(())
+}
+
+pub fn main_conversation_thumbnail(peer: String, entry_id: String, outgoing_path: Option<String>) -> anyhow::Result<Vec<u8>> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::conversation::images::thumbnail(&peer, &entry_id, outgoing_path.as_deref().map(std::path::Path::new));
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("本平台不支持缩略图")
+}
+
+pub fn main_conversation_deliver_lan(peer: String, entry_id: String) -> anyhow::Result<bool> {
+    crate::conversation::lan_chat::deliver_queued(&peer, &entry_id)
+}
+
+pub fn session_deliver_chat(session_id: SessionID, peer: String, entry_id: String) -> anyhow::Result<()> {
+    let session = sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| anyhow::anyhow!("会话已关闭"))?;
+    if !session.is_file_transfer() { anyhow::bail!("需要已验证的文件会话"); }
+    let reliable = {
+        let login = session.lc.read().unwrap();
+        let info = login.peer_info.as_ref().ok_or_else(|| anyhow::anyhow!("等待联系人上线"))?;
+        if login.get_id() != peer { anyhow::bail!("联系人会话不匹配"); }
+        info.features.as_ref().is_some_and(|features| features.chat_receipts)
+    };
+    let sender = session.sender.read().unwrap().clone().ok_or_else(|| anyhow::anyhow!("会话已关闭"))?;
+    let Some(row) = crate::conversation::outbox::prepare(&peer, &entry_id, reliable)? else { return Ok(()); };
+    let chat = base::message_proto::ChatMessage {
+        text: row.text, delivery_id: if reliable { entry_id.clone() } else { String::new() },
+        markdown: reliable && row.kind == crate::conversation::KIND_MARKDOWN, ..Default::default()
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    sender.send(crate::client::Data::ConversationText(chat, row.recipient_key, tx)).map_err(|_| anyhow::anyhow!("会话已关闭"))?;
+    rx.recv_timeout(std::time::Duration::from_secs(15)).map_err(|_| anyhow::anyhow!("尚未收到送达回执"))?;
+    if reliable { crate::conversation::outbox::confirm(&peer, &entry_id)?; }
+    Ok(())
+}
+
+pub fn main_conversation_append(peer: String, entry: ConversationEntry) -> ConversationEntry {
+    crate::conversation::append(&peer, entry.into()).map(Into::into).unwrap_or_default()
+}
+
+pub fn main_conversation_set_status(peer: String, entry_id: String, status: String) -> bool {
+    crate::conversation::set_status(&peer, &entry_id, &status).is_ok()
+}
+
+pub fn main_conversation_clear(peer: String) -> bool {
+    crate::conversation::clear(&peer).is_ok()
 }
 
 pub fn main_get_connect_status() -> String {
@@ -2144,6 +2247,15 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
     }
 }
 
+pub fn session_send_mouse_event(
+    session_id: SessionID, mask: i32, x: i32, y: i32,
+    alt: bool, ctrl: bool, shift: bool, command: bool,
+) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+    }
+}
+
 pub fn session_restart_remote_device(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.restart_remote_device();
@@ -2771,17 +2883,19 @@ pub fn main_audio_support_loopback() -> SyncReturn<bool> {
     SyncReturn(is_surpport)
 }
 
-pub fn main_get_printer_names() -> SyncReturn<String> {
+pub fn main_get_printer_names() -> String {
     #[cfg(target_os = "windows")]
-    return SyncReturn(
-        serde_json::to_string(&crate::platform::windows::get_printer_names().unwrap_or_default())
-            .unwrap_or_default(),
-    );
+    return serde_json::to_string(&crate::platform::windows::get_printer_names().unwrap_or_default())
+        .unwrap_or_default();
     #[cfg(not(target_os = "windows"))]
-    return SyncReturn("".to_owned());
+    return String::new();
 }
 
 pub fn main_get_common(key: String) -> String {
+    if let Some(action) = key.strip_prefix("privacy-data:") {
+        return base::privacy::query(action);
+    }
+    if key == "connection-diagnosis" { return base::privacy::diagnosis(); }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if let Some(root) = key.strip_prefix("sync-volume-space:") {
         return crate::sync::volume::query(root);
@@ -2792,7 +2906,7 @@ pub fn main_get_common(key: String) -> String {
     }
     #[cfg(windows)]
     if key == "workspace-sync-update-pending" {
-        return if crate::auto_update::activity::maintenance_requested().unwrap_or(true) { "Y" } else { "N" }.into();
+        return if crate::auto_update::activity::defer_folder_sync() { "Y" } else { "N" }.into();
     }
     if let Some(id) = key.strip_prefix("workspace-sync-has-credential:") {
         return if crate::client::has_background_file_credential(id) { "Y" } else { "N" }.into();

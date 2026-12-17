@@ -39,11 +39,11 @@ pub struct Observation {
 }
 
 impl Observation {
-    pub fn start(root: &Path) -> io::Result<Self> {
+    pub fn start(root: &Path, cursor: Option<Cursor>) -> io::Result<Self> {
         Ok(Self {
             root: object(root)?,
             key: hex::encode(hbb_common::config::Config::get_key_pair().1),
-            cursor: checkpoint(root),
+            cursor,
             objects: BTreeMap::new(),
             pending_cursors: BTreeMap::new(),
             safety_v2: true,
@@ -90,6 +90,13 @@ impl Observation {
     pub fn same_root(&self, other: &Self) -> bool {
         self.root == other.root && self.key == other.key
     }
+}
+
+#[cfg(unix)]
+pub(super) fn handle_object(file: &fs::File) -> io::Result<Object> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(Object(meta.dev(), meta.ino(), 0))
 }
 
 #[cfg(unix)]
@@ -145,7 +152,7 @@ impl Changes {
     }
 }
 #[cfg(not(windows))]
-pub fn checkpoint(_: &Path) -> Option<Cursor> {
+pub fn window(_: &Path) -> Option<(Cursor, i64)> {
     None
 }
 #[cfg(not(windows))]
@@ -154,7 +161,11 @@ pub fn changes(_: &Path, _: Cursor, _: &std::collections::HashSet<u64>) -> Optio
 }
 
 #[cfg(windows)]
-pub use windows::{changes, checkpoint, dispose_file, lock_file, object};
+pub use windows::{changes, dispose_file, file_usn, lock_file, object, window};
+#[cfg(windows)]
+pub(super) use windows::handle_object;
+#[cfg(windows)]
+pub(super) use windows::handle_links;
 
 #[cfg(windows)]
 mod windows {
@@ -185,23 +196,26 @@ mod windows {
             .open(path)?;
         handle_object(&file)
     }
-    fn handle_object(file: &fs::File) -> io::Result<Object> {
+    pub(in crate::sync) fn handle_object(file: &fs::File) -> io::Result<Object> {
+        let info = handle_info(file)?;
+        let join = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+        Ok(Object(
+            info.dwVolumeSerialNumber.into(),
+            join(info.nFileIndexHigh, info.nFileIndexLow),
+            join(info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime),
+        ))
+    }
+    pub(in crate::sync) fn handle_links(file: &fs::File) -> io::Result<u32> {
+        Ok(handle_info(file)?.nNumberOfLinks)
+    }
+    fn handle_info(file: &fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) }
             == 0
         {
             return Err(io::Error::last_os_error());
         }
-        let info = unsafe { info.assume_init() };
-        let join = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
-        Ok(Object(
-            info.dwVolumeSerialNumber.into(),
-            join(info.nFileIndexHigh, info.nFileIndexLow),
-            join(
-                info.ftCreationTime.dwHighDateTime,
-                info.ftCreationTime.dwLowDateTime,
-            ),
-        ))
+        Ok(unsafe { info.assume_init() })
     }
     pub fn lock_file(path: &Path, expected: Object) -> io::Result<fs::File> {
         use winapi::um::winnt::{DELETE, FILE_SHARE_READ, GENERIC_READ};
@@ -298,8 +312,20 @@ mod windows {
             (u64_at(&buf, 8)? as i64).max(u64_at(&buf, 24)? as i64),
         ))
     }
-    pub fn checkpoint(root: &Path) -> Option<Cursor> {
-        query(&volume(root)?).map(|s| s.0)
+    pub fn window(root: &Path) -> Option<(Cursor, i64)> {
+        query(&volume(root)?)
+    }
+
+    pub fn file_usn(file: &fs::File, expected: Object) -> Option<i64> {
+        if handle_object(file).ok()? != expected { return None; }
+        let mut bytes = [0u8; 512];
+        // FSCTL_READ_FILE_USN_DATA with a V2 record containing the NTFS file ID.
+        let count = control(file, 0x900eb, &[2, 0, 2, 0], &mut bytes)?;
+        let record = bytes.get(..count)?;
+        if record.get(4..6)? != 2u16.to_le_bytes() || u64_at(record, 8)? != expected.1 {
+            return None;
+        }
+        i64::try_from(u64_at(record, 24)?).ok()
     }
 
     pub fn changes(
@@ -330,69 +356,108 @@ mod windows {
             if next <= pos {
                 return None;
             }
-            let mut rows = buf.get(8..len)?;
-            while !rows.is_empty() {
-                let length = u32::from_le_bytes(rows.get(..4)?.try_into().ok()?) as usize;
-                if length < 60 || length % 8 != 0 {
-                    return None;
-                }
-                let rec = rows.get(..length)?;
-                let major = u16::from_le_bytes(rec.get(4..6)?.try_into().ok()?);
-                let (parent_off, usn_off, reason_off, name_off) = match major {
-                    2 => (16, 24, 40, 56),
-                    3 if u64_at(rec, 16)? == 0 && u64_at(rec, 32)? == 0 => (24, 40, 56, 72),
-                    _ => return None,
-                };
-                let usn = u64_at(rec, usn_off)? as i64;
-                if usn >= end.next {
-                    break;
-                }
-                let id = u64_at(rec, 8)?;
-                let parent = u64_at(rec, parent_off)?;
-                let flags =
-                    u32::from_le_bytes(rec.get(reason_off..reason_off + 4)?.try_into().ok()?);
-                let n =
-                    u16::from_le_bytes(rec.get(name_off..name_off + 2)?.try_into().ok()?) as usize;
-                let off = u16::from_le_bytes(rec.get(name_off + 2..name_off + 4)?.try_into().ok()?)
-                    as usize;
-                if n % 2 != 0 || off < name_off + 4 {
-                    return None;
-                }
-                if n > 0 && interested.contains(&id) {
-                    let name = String::from_utf16(
-                        &rec.get(off..off + n)?
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect::<Vec<_>>(),
-                    )
-                    .ok()?;
-                    let edge = (id, parent, name);
-                    if flags & 0x0200 != 0 {
-                        result.removed.insert(edge, usn);
-                    } else if flags & 0x2000 != 0 {
-                        // A later arrival at the same directory entry revokes a prior departure.
-                        result.removed.remove(&edge);
-                        if let Some((old, at)) = pending.remove(&id) {
-                            if old != edge {
-                                result.removed.insert(old, at);
-                            }
-                        }
-                    } else if flags & 0x1000 != 0 {
-                        pending.insert(id, (edge, usn));
-                    } else if flags & 0x0100 != 0 {
-                        result.removed.remove(&edge);
-                        pending.remove(&id);
-                    }
-                }
-                total += 1;
-                if total > super::super::limits::MAX_FILES {
-                    return None;
-                }
-                rows = &rows[length..];
-            }
+            examine_records(buf.get(8..len)?, end.next, interested,
+                &mut pending, &mut result, &mut total)?;
             pos = next;
         }
         let (last, first) = query(&file)?;
         (last.journal == end.journal && first <= from.next).then_some(result)
+    }
+
+    fn examine_records(
+        mut rows: &[u8],
+        end: i64,
+        interested: &std::collections::HashSet<u64>,
+        pending: &mut HashMap<u64, ((u64, u64, String), i64)>,
+        result: &mut Changes,
+        total: &mut usize,
+    ) -> Option<()> {
+        while !rows.is_empty() {
+            let length = u32::from_le_bytes(rows.get(..4)?.try_into().ok()?) as usize;
+            if length < 60 || length % 8 != 0 {
+                return None;
+            }
+            let rec = rows.get(..length)?;
+            let major = u16::from_le_bytes(rec.get(4..6)?.try_into().ok()?);
+            let (parent_off, usn_off, reason_off, name_off) = match major {
+                2 => (16, 24, 40, 56),
+                3 if u64_at(rec, 16)? == 0 && u64_at(rec, 32)? == 0 => (24, 40, 56, 72),
+                _ => return None,
+            };
+            let usn = u64_at(rec, usn_off)? as i64;
+            if usn >= end {
+                break;
+            }
+            let id = u64_at(rec, 8)?;
+            let parent = u64_at(rec, parent_off)?;
+            let flags =
+                u32::from_le_bytes(rec.get(reason_off..reason_off + 4)?.try_into().ok()?);
+            let n =
+                u16::from_le_bytes(rec.get(name_off..name_off + 2)?.try_into().ok()?) as usize;
+            let off = u16::from_le_bytes(rec.get(name_off + 2..name_off + 4)?.try_into().ok()?)
+                as usize;
+            if n % 2 != 0 || off < name_off + 4 {
+                return None;
+            }
+            if n > 0 && interested.contains(&id) {
+                *total += 1;
+                if *total > super::super::limits::LEGACY_FILES {
+                    return None;
+                }
+                let name = String::from_utf16(
+                    &rec.get(off..off + n)?
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect::<Vec<_>>(),
+                )
+                .ok()?;
+                let edge = (id, parent, name);
+                if flags & 0x0200 != 0 {
+                    result.removed.insert(edge, usn);
+                } else if flags & 0x2000 != 0 {
+                    // A later arrival at the same directory entry revokes a prior departure.
+                    result.removed.remove(&edge);
+                    if let Some((old, at)) = pending.remove(&id) {
+                        if old != edge {
+                            result.removed.insert(old, at);
+                        }
+                    }
+                } else if flags & 0x1000 != 0 {
+                    pending.insert(id, (edge, usn));
+                } else if flags & 0x0100 != 0 {
+                    result.removed.remove(&edge);
+                    pending.remove(&id);
+                }
+            }
+            rows = &rows[length..];
+        }
+        Some(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn volume_traffic_does_not_consume_the_tracked_file_budget() {
+        let mut row = [0u8; 64];
+        row[..4].copy_from_slice(&64u32.to_le_bytes());
+        row[4..6].copy_from_slice(&2u16.to_le_bytes());
+        row[8..16].copy_from_slice(&5u64.to_le_bytes());
+        row[16..24].copy_from_slice(&9u64.to_le_bytes());
+        row[24..32].copy_from_slice(&1i64.to_le_bytes());
+        row[40..44].copy_from_slice(&0x200u32.to_le_bytes());
+        row[56..58].copy_from_slice(&2u16.to_le_bytes());
+        row[58..60].copy_from_slice(&60u16.to_le_bytes());
+        row[60..62].copy_from_slice(&u16::from(b'x').to_le_bytes());
+        let interested = std::collections::HashSet::from([8]);
+        let mut changes = Changes::default();
+        let mut pending = HashMap::new();
+        let mut total = 0;
+        let batch = row.repeat(1000);
+        for _ in 0..150 {
+            examine_records(&batch, 10, &interested, &mut pending, &mut changes, &mut total).unwrap();
+        }
+        row[8..16].copy_from_slice(&8u64.to_le_bytes());
+        examine_records(&row, 10, &interested, &mut pending, &mut changes, &mut total).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(changes.removed.get(&(8, 9, "x".into())), Some(&1));
     }
 }

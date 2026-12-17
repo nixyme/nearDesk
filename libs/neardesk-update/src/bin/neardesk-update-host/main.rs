@@ -117,7 +117,7 @@ fn challenge(state: &Path, digest: &str) -> Result<HostHealthChallenge> {
     let challenge = HostHealthChallenge {
         nonce: sha256(&entropy),
         release_digest: digest.to_owned(),
-        expires_unix: now()? + 60,
+        expires_unix: now()? + 100,
     };
     atomic_write(
         &checked_path(state, "health-request.json")?,
@@ -160,13 +160,25 @@ fn restart(
         sessions.clone()
     };
     for session in &sessions {
-        // A user can log out during the update. The running service remains available even
-        // when that session can no longer host a tray process.
-        if let Err(error) = windows::start_tray(&root.join(&config.executable), *session) {
-            eprintln!("tray session {session}: {error}");
-        }
+        windows::start_tray(&root.join(&config.executable), &root.join(&config.library), *session)
+            .map_err(|error| format!("verify tray session {session}: {error}"))?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn admit_host_update(gate: &ActivityGate, state: &Path, digest: Option<&str>) -> Result<Option<QuiescenceGuard>> {
+    match gate.quiesce() {
+        Ok(guard) => Ok(Some(guard)),
+        Err(error) if install_update::share_conflict(&error) => {
+            if let Some(digest) = digest {
+                let receipt = serde_json::json!({"state":"waiting-idle","digest":digest,"error":null});
+                atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(windows)]
@@ -185,7 +197,7 @@ fn run() -> Result<()> {
         if args.next().is_some() { return Err("unexpected reconciliation argument".into()); }
         let host = HostInstallation::open(&root, "windows-x86_64")?;
         let _owner = Lease::acquire(&checked_path(host.activity_directory(), "request.lock")?)?;
-        return installation::reconcile(&root);
+        return installation::repair(&root, &host);
     }
     if action == "--verify-bundle" || action == "--verify-target" || action == "--enroll" || action == "--bootstrap-install" {
         let manifest = PathBuf::from(args.next().ok_or("missing signed baseline manifest")?);
@@ -272,7 +284,7 @@ fn run() -> Result<()> {
     if action != "--run" {
         return Err("unsupported host updater command".into());
     }
-    let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
+    let _owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
     let request_path = checked_path(state, "request.json")?;
     let request_bytes = if request_path.exists() {
         Some(read(&request_path, 4096)?)
@@ -293,21 +305,9 @@ fn run() -> Result<()> {
     });
     let applying = matches!(pending_request, Some(HostRequest::Apply { .. })) && !recovering;
     let gate = ActivityGate::open(state)?;
-    let exclusive = || install_update::wait_for_lease("host activity", Duration::from_secs(8), || gate.quiesce());
-    let mut guard = None;
-    if !applying {
-        match exclusive() {
-            Ok(lease) => guard = Some(lease),
-            Err(error) if error.is::<neardesk_update::InstallUpdateBusy>() => {
-                if let Some(digest) = &request_digest {
-                    let receipt = serde_json::json!({"state":"waiting-idle","digest":digest,"error":null});
-                    atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
-                }
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let Some(guard) = admit_host_update(&gate, state, request_digest.as_deref())? else {
+        return Ok(());
+    };
     let mut prepared_store =
         if applying {
             let downloads = checked_path(state, "downloads")?;
@@ -332,11 +332,11 @@ fn run() -> Result<()> {
     };
     let result: Result<&str> = (|| {
         if recovering {
-            restore(guard.as_ref().ok_or("missing recovery guard")?)?;
+            restore(&guard)?;
             return Ok("recovered");
         }
         let Some(request) = pending_request else {
-            host.cancel_prepared(guard.as_ref().ok_or("missing cancellation guard")?)?;
+            host.cancel_prepared(&guard)?;
             service.start()?;
             return Ok("cancelled");
         };
@@ -377,8 +377,8 @@ fn run() -> Result<()> {
                     }
                     atomic_write(&request_path, &serde_json::to_vec(&HostRequest::Apply { digest: release.digest().into() })?)?;
                 }
-                host.prepare_requested(
-                    &owner,
+                host.prepare(
+                    &guard,
                     &release,
                     &root_staged,
                     installed_version,
@@ -387,14 +387,16 @@ fn run() -> Result<()> {
                 drop(store);
                 let receipt = serde_json::json!({"state":"installing","digest":release.digest(),"error":null});
                 atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
-                // request.json prevents new sessions. Closing the installed processes releases
-                // the leases held by existing desktops, transfers and unattended background work.
                 let sessions = stop()?;
-                let exclusive = guard.insert(exclusive()?);
-                host.apply(exclusive).map_err(|error| format!("replace host files: {error}"))?;
-                restart(&root, &host, &config, &service, &release, &sessions)
-                    .map_err(|error| format!("confirm host startup: {error}"))?;
-                host.confirm_started(exclusive, release.digest())
+                host.apply(&guard).map_err(|error| format!("replace host files: {error}"))?;
+                if let Err(first) = restart(&root, &host, &config, &service, &release, &sessions) {
+                    // Transient AV scans and desktop startup races should get a fresh challenge
+                    // and a second boot before the transaction quarantines this release.
+                    stop().map_err(|e| format!("confirm host startup: {first}; stop before retry: {e}"))?;
+                    restart(&root, &host, &config, &service, &release, &sessions)
+                        .map_err(|second| format!("confirm host startup: {first}; second attempt: {second}"))?;
+                }
+                host.confirm_started(&guard, release.digest())
                     .map_err(|error| format!("commit healthy host: {error}"))?;
                 Ok("applied")
             }
@@ -410,7 +412,7 @@ fn run() -> Result<()> {
                 }
                 verified_digest = Some(digest.clone());
                 let sessions = stop()?;
-                host.rollback_committed(guard.as_ref().ok_or("missing rollback guard")?, &digest)
+                host.rollback_committed(&guard, &digest)
                     .map_err(|e| format!("restore manually selected baseline: {e}"))?;
                 let restored = host
                     .installed_release()?
@@ -438,18 +440,12 @@ fn run() -> Result<()> {
         let repair = (|| -> Result<()> {
             match host.phase()? {
                 Some(HostPhase::Applying | HostPhase::AwaitingHealth) if !recovering => {
-                    restore(guard.as_ref().ok_or("missing recovery guard")?)?;
+                    restore(&guard)?;
                 }
                 Some(HostPhase::Prepared) => {
                     // A failed stop (or a remaining external lock) leaves the baseline intact.
                     // Bring its service back even if cancellation has to be retried.
-                    let cancel = (|| -> Result<()> {
-                        let guard = match guard.as_ref() {
-                            Some(held) => held,
-                            None => &exclusive()?,
-                        };
-                        host.cancel_prepared(guard)
-                    })();
+                    let cancel = host.cancel_prepared(&guard);
                     let start = service.start();
                     cancel.map_err(|e| format!("cancel prepared host: {e}"))?;
                     start.map_err(|e| format!("restart unchanged service: {e}"))?;
@@ -513,6 +509,27 @@ fn run() -> Result<()> {
 #[cfg(all(test, windows))]
 mod failure_tests {
     use super::*;
+
+    #[test]
+    fn a_busy_apply_keeps_the_request_until_it_can_exclude_new_activity() {
+        let state = std::env::temp_dir().join(format!("nd-busy-host-{}", std::process::id()));
+        let gate = ActivityGate::open(&state).unwrap();
+        let digest = sha256(b"pending host");
+        let request = serde_json::to_vec(&HostRequest::Apply { digest: digest.clone() }).unwrap();
+        let path = state.join("request.json");
+        atomic_write(&path, &request).unwrap();
+        let session = gate.enter().unwrap();
+        assert!(admit_host_update(&gate, &state, Some(&digest)).unwrap().is_none());
+        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(state.join("result.json")).unwrap()).unwrap();
+        assert_eq!(receipt["state"], "waiting-idle");
+        assert_eq!(receipt["digest"], digest);
+        assert_eq!(fs::read(path).unwrap(), request);
+        drop(session);
+        let exclusive = admit_host_update(&gate, &state, Some(&digest)).unwrap().unwrap();
+        assert!(gate.enter().is_err());
+        drop(exclusive);
+        fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn original_failure_is_durable_across_recovery_errors_and_quarantined_retries() {

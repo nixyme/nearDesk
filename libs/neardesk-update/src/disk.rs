@@ -46,14 +46,21 @@ pub struct Lease {
 impl Lease {
     pub fn acquire(path: &Path) -> Result<Self> {
         reject_link(path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
         #[cfg(windows)]
-        {
+        let file = {
             use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(0);
-        }
-        let file = options.open(path)?;
+            // Share mode enforces exclusivity. An existing lease has no data to write.
+            let mut options = OpenOptions::new();
+            options.read(true).share_mode(0);
+            match options.open(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    options.write(true).create(true).truncate(false).open(path)?
+                }
+                result => result?,
+            }
+        };
+        #[cfg(not(windows))]
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;

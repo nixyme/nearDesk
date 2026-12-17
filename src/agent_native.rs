@@ -436,7 +436,7 @@ mod tests {
         assert!((6..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()));
         assert_eq!(std::env::var("RUSTDESK_APP_NAME").as_deref(), Ok("NearDesk"));
         *APP_NAME.write().unwrap() = "NearDesk".into();
-        hbb_common::init_log(false, "e2e");
+        hbb_common::init_log(false, &std::env::temp_dir().join("e2e").to_string_lossy());
         assert!(PeerConfig::exists(&id), "test contact must already be saved");
 
         let key = crate::get_key(false).await;

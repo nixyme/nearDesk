@@ -83,6 +83,8 @@ pub struct Remote<T: InvokeUiSession> {
     write_jobs: Vec<fs::TransferJob>,
     remove_jobs: HashMap<i32, RemoveJob>,
     pending_file_actions: HashMap<i32, usize>,
+    chat_receipt: Option<(String, std::sync::mpsc::SyncSender<()>)>,
+    chat_peer_key: Option<String>,
     sync_replies: crate::sync::wire_client::SessionReplies,
     timer: crate::RustDeskInterval,
     last_job_update: Instant,
@@ -98,6 +100,7 @@ pub struct Remote<T: InvokeUiSession> {
     video_threads: HashMap<usize, VideoThread>,
     pending_video_receipts: Option<super::video_receipts::Pending>,
     allow_latest_desktop: bool,
+    allow_desktop_regions: bool,
     host_capacity: Option<(std::time::Instant, HashMap<i32, u32>, HashMap<i32, VideoCapacityState>)>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
@@ -136,6 +139,8 @@ impl<T: InvokeUiSession> Remote<T> {
             write_jobs: Vec::new(),
             remove_jobs: Default::default(),
             pending_file_actions: HashMap::new(),
+            chat_receipt: None,
+            chat_peer_key: None,
             sync_replies: crate::sync::wire_client::SessionReplies::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_job_update: Instant::now(),
@@ -153,6 +158,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_threads: Default::default(),
             pending_video_receipts: None,
             allow_latest_desktop: false,
+            allow_desktop_regions: false,
             host_capacity: None,
             chroma: Default::default(),
             last_record_state: false,
@@ -204,6 +210,9 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                if self.handler.is_file_transfer() {
+                    self.chat_peer_key = pk.as_ref().map(hex::encode);
+                }
                 let video_ack_required = super::video_receipts::required(
                     kcp.is_some() || peer.is_webrtc() || matches!(&peer, Stream::Nearlink(_)),
                     stream_type,
@@ -213,6 +222,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.pending_video_receipts = video_ack_required.then(Default::default);
                 self.allow_latest_desktop = cfg!(all(windows, feature = "flutter"))
                     && matches!(&peer, Stream::Nearlink(_)) && conn_type == ConnType::DEFAULT_CONN;
+                self.allow_desktop_regions = cfg!(all(windows, feature = "flutter"))
+                    && matches!(&peer, Stream::Tcp(_) | Stream::WebSocket(_)) && conn_type == ConnType::DEFAULT_CONN;
                 self.handler
                     .connection_round_state
                     .lock()
@@ -277,13 +288,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
-                // Windows can round the file timer up to 15.6 ms. Allow up to four
-                // 128 KiB blocks per tick, yielding to peer and UI events after each.
-                let extra_file_blocks: u8 = if cfg!(windows) && matches!(&peer, Stream::Nearlink(_)) {
-                    3
-                } else {
-                    0
-                };
+                // Each send awaits transport backpressure and yields to UI and inbound traffic.
+                let extra_file_blocks: u8 = 15;
                 let mut remaining_file_blocks = 0;
 
                 loop {
@@ -393,8 +399,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             // this loop, so one in progress delays this tick - bounded on WebRTC
                             // by the timeout the stream was built with, not bounded at all on
                             // KCP. The 30s watchdog above shares the loop and the same delay.
+                            let grace = match &peer {
+                                Stream::WebRTC(stream) if stream.supports_restart() => Duration::from_secs(10),
+                                _ => WEBRTC_SUSPECT_GRACE,
+                            };
                             peer_gone = webrtc_suspect_since
-                                .map_or(false, |since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
+                                .map_or(false, |since| since.elapsed() >= grace)
                                 || kcp
                                     .as_ref()
                                     .and_then(|k| k.peer_silent_for())
@@ -452,6 +462,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if let Some(age) = reading.idle_age_seconds { capacity_idle.insert(display, age); }
                             }
                             self.handler.update_quality_status(QualityStatus {
+                                receive_loss_percent: match &peer {
+                                    Stream::Nearlink(link) => link.receive_loss_percent(),
+                                    _ => None,
+                                },
                                 speed: Some(speed),
                                 fps,
                                 capacity_fps: Some(capacity_fps),
@@ -705,8 +719,47 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        #[allow(unused_mut)]
+        let mut opened_source = None;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let data = if let Data::AgentFile(id, operation) = data {
+            let target = self.handler.get_id();
+            let key = self.chat_peer_key.clone().filter(|_| self.handler.is_file_transfer() && peer.is_secured());
+            let source = tokio::task::spawn_blocking(move ||
+                crate::conversation::agent::workspace::transfer(&operation, &target, key.as_deref())
+            ).await.map_err(|e| e.to_string()).and_then(|result| result);
+            match source {
+                Ok((source, inbox, file)) => {
+                    opened_source = Some(file);
+                    Data::SendFiles((id, fs::JobType::Generic, source, inbox, 0, false, false))
+                }
+                Err(error) => { self.handle_job_status(id, -1, Some(error)); return true; }
+            }
+        } else { data };
         match data {
             Data::VideoQueueReady => return self.flush_video_receipts(peer).await,
+            Data::ConversationText(chat, recipient_key, confirmed) => {
+                if self.handler.is_file_transfer() && peer.is_secured()
+                    && recipient_key.as_ref().map_or(true, |key| Some(key) == self.chat_peer_key.as_ref()) {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    if let Some(key) = &recipient_key {
+                        if let Err(error) = crate::contact_access::allow_agent_chat_delivery(&self.handler.get_id(), key).await {
+                            log::debug!("Chat delivery declined: {error}");
+                            return true;
+                        }
+                    }
+                    let id = chat.delivery_id.clone();
+                    let has_session = self.handler.lc.read().unwrap().peer_info.as_ref().is_some_and(|info|
+                        id.is_empty() || info.features.as_ref().is_some_and(|f| f.chat_receipts));
+                    if has_session && peer.send(&crate::conversation::outbox::wire(chat)).await.is_ok() {
+                        if id.is_empty() {
+                            let _ = confirmed.send(());
+                        } else {
+                            self.chat_receipt = Some((id, confirmed));
+                        }
+                    }
+                }
+            }
             #[cfg(windows)]
             Data::ContactRelease(result) => {
                 let contact = {
@@ -758,6 +811,12 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::Message(msg) => {
                 match &msg.union {
+                    #[cfg(windows)]
+                    Some(message::Union::FileAction(action))
+                        if matches!(&action.union, Some(file_action::Union::SyncIndexRequest(_))) =>
+                    {
+                        self.handler.update_activity.folder_sync();
+                    }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
@@ -782,9 +841,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.job_samples.insert(id, super::transfer_rate::JobRate::new(Instant::now(), 0));
                 }
                 log::info!("send files, is remote {}", is_remote);
-                let version = self.handler.lc.read().unwrap().version;
+                let (version, quick_resume) = {
+                    let lc = self.handler.lc.read().unwrap();
+                    (lc.version, lc.features.as_ref().is_some_and(|features| features.quick_resume))
+                };
                 let od = if is_remote { can_enable_overwrite_detection(version) }
-                    else { crate::sync::workspace::upload_overwrite_detection(version, &to) };
+                    else { crate::sync::workspace::upload_overwrite_detection(version, &to) || quick_resume && to.starts_with(":quick-inbox/") };
                 if is_remote {
                     // File names and paths are withheld from the log: they reveal what the user is
                     // working on (document names, browser tabs), which the product's privacy
@@ -812,7 +874,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             .await
                     );
                 } else {
-                    match fs::TransferJob::new_read(
+                    let job = if let Some(file) = opened_source {
+                        fs::TransferJob::from_open_file(id, to.clone(), PathBuf::from(&path), file, od)
+                    } else { fs::TransferJob::new_read(
                         id,
                         r#type,
                         to.clone(),
@@ -821,7 +885,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    ) {
+                    ) };
+                    match job {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
@@ -1301,7 +1366,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         let mut config: PeerConfig = self.handler.load_config();
         let mut transfer_metas = TransferSerde::default();
-        for job in self.read_jobs.iter() {
+        for job in self.read_jobs.iter().filter(|job| job.can_restore_from_path()) {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
             transfer_metas.read_jobs.push(json_str);
         }
@@ -1455,6 +1520,9 @@ impl<T: InvokeUiSession> Remote<T> {
             match msg_in.union {
                 Some(message::Union::VideoFrame(mut vf)) => {
                     vf.latest_desktop &= self.allow_latest_desktop;
+                    if crate::desktop_blocks::regions::is_frame(&vf) && !self.allow_desktop_regions {
+                        return true;
+                    }
                     if crate::desktop_blocks::is_frame(&vf)
                         && (!cfg!(all(windows, feature = "flutter")) || vf.display < 0
                             || vf.display as usize >= crate::desktop_blocks::MAX_DISPLAYS) {
@@ -1492,7 +1560,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    let needs_receipt = !vf.latest_desktop;
+                    let needs_receipt = !vf.latest_desktop && !crate::desktop_blocks::regions::is_frame(&vf);
                     if thread.video_queue.push_frame(vf) {
                         self.handler.refresh_video(display as _);
                     }
@@ -1753,6 +1821,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
+                            if digest.is_upload && !digest.quick_prefix_sha256.is_empty() {
+                                if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
+                                    match job.confirm_quick_source(&digest).await {
+                                        Ok(confirmation) => allow_err!(peer.send(&new_send_confirm(confirmation)).await),
+                                        Err(error) => {
+                                            self.cancel_transfer_job(digest.id, peer).await;
+                                            self.handle_job_status(digest.id, -1, Some(error.to_string()));
+                                        }
+                                    }
+                                }
+                                return true;
+                            }
                             if digest.is_upload {
                                 if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
@@ -1989,6 +2069,15 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::Misc(misc)) => match misc.union {
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
+                    }
+                    Some(misc::Union::ChatMessage(c)) if c.receipt => {
+                        if c.text.is_empty() && !c.markdown && self.chat_receipt.as_ref()
+                            .is_some_and(|(id, _)| id == &c.delivery_id)
+                        {
+                            if let Some((_, confirmed)) = self.chat_receipt.take() {
+                                let _ = confirmed.send(());
+                            }
+                        }
                     }
                     Some(misc::Union::ChatMessage(c)) => {
                         crate::conversation::contacts::received_text(&self.handler.lc.read().unwrap().id, &c.text);

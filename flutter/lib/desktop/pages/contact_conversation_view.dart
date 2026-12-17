@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../../common/desk_tokens.dart';
 import '../../common/widgets/contact_avatar.dart';
 import '../../common/widgets/transfer_progress_bar.dart';
 import '../../models/contact_model.dart';
+import '../../models/chat_model.dart' show isChatSendKey;
 import 'workspace_data.dart';
 import '../widgets/copyable_contact_name.dart';
 import '../widgets/contact_agent_dialog.dart';
+import '../widgets/conversation_markdown.dart';
+import '../widgets/conversation_thumbnail.dart';
 import '../widgets/split_button.dart';
 import 'workspace_file_drop.dart';
 
@@ -26,7 +28,7 @@ enum _ConversationOption { connection, access }
 
 /// Send types behind the composer's split send button. The main half sends the
 /// typed text; the arrow covers the other things a chat send button can send.
-enum _SendAction { files, folder }
+enum _SendAction { files, folder, screenshot, clipboard }
 
 const _fileActions = <SplitButtonAction<_SendFileAction>>[
   SplitButtonAction(
@@ -69,67 +71,9 @@ const _sendActions = <SplitButtonAction<_SendAction>>[
       label: '发送文件夹…'),
 ];
 
-/// QQ's chat palette, scoped to the conversation window. The rest of the
-/// workspace keeps the desk palette; only the chat pane borrows QQ's
-/// blue-and-white look, so this restyle cannot leak into other pages.
-class _QqPalette extends DeskPalette {
-  const _QqPalette(super.dark);
-
-  // ThemeData keys extensions by `type`. Keeping the base type makes
-  // DeskPalette.of() resolve this palette instead of missing the entry.
-  @override
-  Object get type => DeskPalette;
-
-  @override
-  Color get background =>
-      dark ? const Color(0xFF11181D) : const Color(0xFFF2F3F5);
-  @override
-  Color get surface => dark ? const Color(0xFF1B242B) : Colors.white;
-  @override
-  Color get inset =>
-      dark ? const Color(0xFF222C33) : const Color(0xFFF2F3F5);
-  @override
-  Color get field => dark ? const Color(0xFF222C33) : Colors.white;
-  @override
-  Color get border =>
-      dark ? const Color(0xFF2C363D) : const Color(0xFFE5E7EB);
-  @override
-  Color get outline =>
-      dark ? const Color(0xFF44525B) : const Color(0xFFC9CDD4);
-  @override
-  Color get text => dark ? const Color(0xFFEDEDED) : const Color(0xFF1A1A1A);
-  @override
-  Color get muted =>
-      dark ? const Color(0xFF9AA4AA) : const Color(0xFF8A8F99);
-  @override
-  Color get accent => dark ? const Color(0xFF4FC3F7) : const Color(0xFF12B7F5);
-  // The dark accent is a light blue, so white would all but disappear on it.
-  @override
-  Color get onAccent =>
-      dark ? const Color(0xFF06232E) : Colors.white;
-  @override
-  Color get accentSoft =>
-      dark ? const Color(0xFF17323D) : const Color(0xFFE3F5FE);
-  @override
-  Color get hover =>
-      dark ? const Color(0xFF26323A) : const Color(0xFFF2F6F8);
-  @override
-  Color get amber =>
-      dark ? const Color(0xFFEBBF83) : const Color(0xFFE6A23C);
-  @override
-  Color get warningSurface =>
-      dark ? const Color(0xFF3A3022) : const Color(0xFFFFF7E6);
-  @override
-  Color get danger =>
-      dark ? const Color(0xFFF1A89A) : const Color(0xFFE5484D);
-}
-
-/// Builds the whole Material theme from the QQ palette. Passing the palette
-/// through DeskTokens.theme (instead of replacing the extension afterwards)
-/// also recolors switches, checkboxes, sliders and progress bars inside the
-/// chat's dialogs; patching only the color scheme left those green.
-ThemeData _qqTheme(ThemeData base) =>
-    DeskTokens.theme(base, _QqPalette(base.brightness == Brightness.dark));
+/// Uses the unified NearDesk brand theme across both embedded and detached
+/// conversation windows so the entire desktop experience shares one palette.
+ThemeData _conversationTheme(ThemeData base) => DeskTokens.theme(base);
 
 class ContactConversationView extends StatefulWidget {
   final WorkspaceHost host;
@@ -142,6 +86,8 @@ class ContactConversationView extends StatefulWidget {
   final Map<String, dynamic>? sshProfiles;
   final bool openingTerminal;
   final Future<void> Function(String) onSend;
+  final Future<void> Function(String)? onSendMarkdown;
+  final ValueChanged<bool>? onImage;
   final VoidCallback onAttachFiles,
       onAttachFolder,
       onClose,
@@ -159,6 +105,8 @@ class ContactConversationView extends StatefulWidget {
       {required this.host,
       required this.entries,
       required this.onSend,
+      this.onSendMarkdown,
+      this.onImage,
       required this.onAttachFiles,
       required this.onAttachFolder,
       required this.onOpenReceived,
@@ -191,10 +139,13 @@ class ContactConversationView extends StatefulWidget {
 
 class _ContactConversationViewState extends State<ContactConversationView> {
   final _text = TextEditingController(), _scroll = ScrollController();
+  late List<ContactMessage> _timeline;
   int _newEntries = 0;
+  bool _markdown = false;
   @override
   void initState() {
     super.initState();
+    _timeline = contactTimeline(widget.entries);
     _scroll.addListener(_onScroll);
   }
 
@@ -207,6 +158,8 @@ class _ContactConversationViewState extends State<ContactConversationView> {
   @override
   void didUpdateWidget(covariant ContactConversationView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.entries, widget.entries)) return;
+    _timeline = contactTimeline(widget.entries);
     if (_scroll.hasClients && _scroll.offset > 60) {
       final previous = oldWidget.entries.map((e) => e.id).toSet();
       _newEntries +=
@@ -227,8 +180,9 @@ class _ContactConversationViewState extends State<ContactConversationView> {
         !_text.value.composing.isCollapsed) return;
     final original = _text.text;
     try {
-      await widget.onSend(original.trim());
-      if (mounted && _text.text == original) setState(_text.clear);
+      final send = _markdown ? widget.onSendMarkdown ?? widget.onSend : widget.onSend;
+      await send(original.trim());
+      if (mounted && _text.text == original) _text.clear();
     } catch (_) {
       /* The runtime displays the error; keep the draft for retry. */
     }
@@ -236,40 +190,65 @@ class _ContactConversationViewState extends State<ContactConversationView> {
 
   @override
   Widget build(BuildContext context) => Theme(
-      data: _qqTheme(Theme.of(context)),
+      data: _conversationTheme(Theme.of(context)),
       child: Builder(builder: (context) {
         final p = DeskPalette.of(context);
         final content = Material(
-                color: p.background,
+                color: p.surface,
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _header(context),
                       _hints(context),
                       if (widget.host.requiresVerification)
-                        Padding(padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 8),
-                          child: Row(children: [
-                            const Expanded(child: Text('局域网文字可直接发送；文件与远控需验证。',
-                                style: TextStyle(fontSize: 12))),
-                            TextButton(key: const ValueKey('verify-contact'),
-                                onPressed: _verify,
-                                child: const Text('验证并添加联系人')),
-                          ])),
+                        Container(
+                            decoration: BoxDecoration(
+                                color: p.warningSurface,
+                                border: Border(
+                                    bottom: BorderSide(
+                                        color: p.amber.withOpacity(.26)))),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 20, vertical: 7),
+                            child: Row(children: [
+                              Icon(Icons.verified_user_outlined,
+                                  size: 15, color: p.amber),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                  child: Text('局域网文字可直接发送；文件与远控需验证。',
+                                      style: TextStyle(
+                                          color: p.text, fontSize: 12.5))),
+                              TextButton(
+                                  key: const ValueKey('verify-contact'),
+                                  onPressed: _verify,
+                                  child: const Text('验证并添加联系人')),
+                            ])),
                       if (widget.error != null)
                         Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 22, vertical: 10),
-                            color: p.warningSurface,
-                            child: SelectableText(widget.error!,
-                                style:
-                                    TextStyle(color: p.amber, fontSize: 12))),
+                                horizontal: 20, vertical: 9),
+                            decoration: BoxDecoration(
+                                color: p.warningSurface,
+                                border: Border(
+                                    bottom: BorderSide(
+                                        color: p.amber.withOpacity(.26)))),
+                            child: Row(children: [
+                              Icon(Icons.error_outline_rounded,
+                                  size: 15, color: p.amber),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                  child: SelectableText(widget.error!,
+                                      style: TextStyle(
+                                          color: p.amber, fontSize: 12.5))),
+                            ])),
                       if (widget.loading)
                         const LinearProgressIndicator(minHeight: 2),
                       Expanded(child: _history(context)),
                       _composer(context),
                     ]));
-        return widget.host.canExchange ? WorkspaceFileDrop(
-            name: widget.host.name, onPaths: widget.onDrop, child: content) : content;
+        return WorkspaceFileDrop(name: widget.host.name,
+            verificationRequired: !widget.host.canExchange,
+            onPaths: widget.host.canExchange ? widget.onDrop : (_) => _verify(),
+            child: content);
       }));
 
   Widget _header(BuildContext context) {
@@ -278,27 +257,31 @@ class _ContactConversationViewState extends State<ContactConversationView> {
         onPanStart: widget.onDrag,
         behavior: HitTestBehavior.opaque,
         child: Container(
-            padding: const EdgeInsets.fromLTRB(18, 10, 8, 10),
+            constraints: const BoxConstraints(minHeight: 56),
+            padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
             decoration: BoxDecoration(
                 color: p.surface,
                 border: Border(bottom: BorderSide(color: p.border))),
             child: Row(children: [
-              ContactAvatar(host: widget.host, size: 36),
+              ContactAvatar(host: widget.host, size: 32),
               const SizedBox(width: 10),
               Expanded(
                   child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                    CopyableContactName(name: widget.host.name,
+                    CopyableContactName(
+                        name: widget.host.name,
+                        subtle: false,
                         style: TextStyle(
                             color: p.text,
-                            fontSize: 16,
+                            fontSize: 14.5,
                             fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 3),
                     Text('${widget.host.status}  ·  ${widget.host.address}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: p.muted, fontSize: 11)),
+                        style: DeskTokens.mono
+                            .copyWith(color: p.muted, fontSize: 11)),
                   ])),
               _headerAction(
                   context,
@@ -308,6 +291,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                   onPressed: widget.host.canExchange
                       ? () => widget.onOpen(WorkspaceAction.desktop)
                       : _verify),
+              const SizedBox(width: 2),
               SplitButton<_SendFileAction>(
                   key: const ValueKey('conversation-send-file'),
                   icon: Icons.upload_file_outlined,
@@ -319,6 +303,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                   onSelected: (action) => _selectFileAction(action,
                       allowed: widget.host.canExchange),
                   actions: _fileActions),
+              const SizedBox(width: 2),
               SplitButton<_TerminalAction>(
                   key: const ValueKey('conversation-terminal'),
                   icon: Icons.terminal,
@@ -329,6 +314,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                       widget.openingTerminal ? null : _openBuiltInTerminal,
                   onSelected: _selectTerminalAction,
                   actions: _terminalActions()),
+              const SizedBox(width: 2),
               _headerAction(
                   context,
                   key: const ValueKey('conversation-agent'),
@@ -337,6 +323,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                   onPressed: widget.host.canExchange
                       ? () => showContactAgentDialog(context, widget.host)
                       : _verify),
+              const SizedBox(width: 2),
               SplitButton<_ConversationOption>(
                   key: const ValueKey('conversation-options'),
                   icon: Icons.edit_note,
@@ -350,7 +337,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
               if (!widget.embedded) ...[
                 Container(
                     width: 1,
-                    height: 20,
+                    height: 16,
                     margin: const EdgeInsets.symmetric(horizontal: 6),
                     color: p.border),
                 _windowControl('最小化', Icons.remove, widget.onMinimize),
@@ -366,23 +353,33 @@ class _ContactConversationViewState extends State<ContactConversationView> {
           {required Key key,
           required IconData icon,
           required String tooltip,
-          required VoidCallback? onPressed}) =>
-      IconButton(
-          key: key,
-          tooltip: tooltip,
-          onPressed: onPressed,
-          color: DeskPalette.of(context).text,
-          icon: Icon(icon, size: 19),
-          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-          padding: EdgeInsets.zero);
+          required VoidCallback? onPressed}) {
+    final p = DeskPalette.of(context);
+    return IconButton(
+        key: key,
+        tooltip: tooltip,
+        onPressed: onPressed,
+        color: p.text,
+        style: IconButton.styleFrom(
+          hoverColor: p.hover,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        ),
+        icon: Icon(icon, size: 18.5),
+        constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+        padding: EdgeInsets.zero);
+  }
 
   Widget _windowControl(
           String tooltip, IconData icon, VoidCallback onPressed) =>
       IconButton(
           tooltip: tooltip,
           onPressed: onPressed,
-          icon: Icon(icon, size: 18),
-          constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+          style: IconButton.styleFrom(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          ),
+          icon: Icon(icon, size: 17),
+          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
           padding: EdgeInsets.zero);
 
   /// Thin strip under the header for the transient terminal-open state. It
@@ -468,6 +465,10 @@ class _ContactConversationViewState extends State<ContactConversationView> {
         widget.onAttachFiles();
       case _SendAction.folder:
         widget.onAttachFolder();
+      case _SendAction.screenshot:
+        widget.onImage?.call(true);
+      case _SendAction.clipboard:
+        widget.onImage?.call(false);
     }
   }
 
@@ -564,7 +565,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                         TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
               ])));
     }
-    final entries = contactTimeline(widget.entries);
+    final entries = _timeline;
     return Stack(children: [
       ListView.builder(
           key: const ValueKey('conversation-history'),
@@ -585,11 +586,20 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                 children: [
                   if (newDay)
                     Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        child: Text(
-                            '${date.year} 年 ${date.month} 月 ${date.day} 日',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: p.muted, fontSize: 10))),
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        child: Row(children: [
+                          Expanded(child: Divider(color: p.border)),
+                          Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
+                              child: Text(
+                                  '${date.year} 年 ${date.month} 月 ${date.day} 日',
+                                  style: TextStyle(
+                                      color: p.muted,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w500))),
+                          Expanded(child: Divider(color: p.border)),
+                        ])),
                   _entry(context, e),
                 ]);
           }),
@@ -615,58 +625,74 @@ class _ContactConversationViewState extends State<ContactConversationView> {
     if (!e.message && !e.attachment) {
       return Padding(
           key: ValueKey('entry-${e.id}'),
-          padding: const EdgeInsets.symmetric(vertical: 9),
+          padding: const EdgeInsets.symmetric(vertical: 10),
           child: Center(
               child: Container(
-                  constraints: const BoxConstraints(maxWidth: 600),
+                  constraints: const BoxConstraints(maxWidth: 520),
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                   decoration: BoxDecoration(
-                      color: p.surface,
+                      color: e.alert ? p.warningSurface : p.surfaceAlt,
                       border: Border.all(
-                          color: e.alert ? p.amber.withOpacity(.4) : p.border),
+                          color: e.alert ? p.amber.withOpacity(.35) : p.border),
                       borderRadius: BorderRadius.circular(10)),
                   child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Icon(
                             e.alert
-                                ? Icons.error_outline
+                                ? Icons.error_outline_rounded
                                 : e.kind == 'sync'
-                                    ? Icons.sync
+                                    ? Icons.sync_rounded
                                     : e.kind == 'desktop'
                                         ? Icons.desktop_windows_outlined
-                                        : Icons.info_outline,
-                            size: 17,
-                            color: e.alert ? p.amber : p.accent),
-                        const SizedBox(width: 10),
-                        Expanded(
+                                        : Icons.info_outline_rounded,
+                            size: 15,
+                            color: e.alert ? p.amber : p.muted),
+                        const SizedBox(width: 9),
+                        Flexible(
                             child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
                               SelectableText(e.preview,
                                   style: TextStyle(
                                       color: p.text,
-                                      fontSize: 12,
-                                      height: 1.6)),
-                              const SizedBox(height: 5),
+                                      fontSize: 12.5,
+                                      height: 1.45)),
+                              const SizedBox(height: 2),
                               Text(
-                                  '${contactTimelineTime(e.time)} · ${e.statusLabel}',
-                                  style:
-                                      TextStyle(color: p.muted, fontSize: 10)),
+                                  '${contactTimelineTime(e.time)}  ·  ${e.statusLabel}',
+                                  style: TextStyle(
+                                      color: e.alert ? p.amber : p.muted,
+                                      fontSize: 10.5)),
                             ])),
                       ]))));
     }
+    final bubbleRadius = e.outgoing
+        ? const BorderRadius.only(
+            topLeft: Radius.circular(16),
+            topRight: Radius.circular(4),
+            bottomLeft: Radius.circular(16),
+            bottomRight: Radius.circular(16),
+          )
+        : const BorderRadius.only(
+            topLeft: Radius.circular(4),
+            topRight: Radius.circular(16),
+            bottomLeft: Radius.circular(16),
+            bottomRight: Radius.circular(16),
+          );
     return Padding(
         key: ValueKey('entry-${e.id}'),
-        padding: const EdgeInsets.symmetric(vertical: 7),
+        padding: const EdgeInsets.symmetric(vertical: 6),
         child: Row(
             mainAxisAlignment:
                 e.outgoing ? MainAxisAlignment.end : MainAxisAlignment.start,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (!e.outgoing) ...[
-                ContactAvatar(host: widget.host, size: 30),
+                ContactAvatar(host: widget.host, size: 28),
                 const SizedBox(width: 10)
               ],
               Flexible(
@@ -681,40 +707,35 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 14, vertical: 10),
                                 decoration: BoxDecoration(
-                                    color:
-                                        e.outgoing ? p.accentSoft : p.surface,
+                                    color: e.outgoing
+                                        ? p.accentSoft
+                                        : p.surfaceAlt,
                                     border: e.outgoing
-                                        ? null
-                                        : Border.all(color: p.border),
-                                    borderRadius: BorderRadius.circular(8)),
+                                        ? Border.all(color: p.accentBorder)
+                                        : (p.dark
+                                            ? Border.all(color: p.border)
+                                            : null),
+                                    borderRadius: bubbleRadius),
                                 child: e.attachment
                                     ? _attachment(context, e)
-                                    : SelectableText(e.text,
-                                        style: TextStyle(
-                                            color: p.text,
-                                            fontSize: 14,
-                                            height: 1.6))),
-                            const SizedBox(height: 6),
+                                    : e.kind == 'markdown'
+                                        ? ConversationMarkdown(e.text,
+                                            style: TextStyle(
+                                                color: p.text,
+                                                fontSize: 13.5,
+                                                height: 1.55))
+                                        : SelectableText(e.text,
+                                            style: TextStyle(
+                                                color: p.text,
+                                                fontSize: 13.5,
+                                                height: 1.55))),
+                            const SizedBox(height: 4),
                             Text(
                                 '${contactTimelineTime(e.time)}  ·  ${e.statusLabel}',
                                 style: TextStyle(
-                                    fontSize: 10,
+                                    fontSize: 10.5,
                                     color: e.alert ? p.amber : p.muted)),
                           ]))),
-              if (e.outgoing) ...[
-                const SizedBox(width: 10),
-                Container(
-                    width: 30,
-                    height: 30,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                        color: p.accent,
-                        borderRadius: BorderRadius.circular(9)),
-                    child: Text('我',
-                        style: TextStyle(
-                            color: Theme.of(context).colorScheme.onPrimary,
-                            fontSize: 11)))
-              ],
             ]));
   }
 
@@ -724,44 +745,49 @@ class _ContactConversationViewState extends State<ContactConversationView> {
     final destination = e.outgoing ? '发往对方接收目录' : '本机接收';
     return Row(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Container(
               width: 38,
-              height: 42,
+              height: 40,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
-                  color: p.surface.withOpacity(.7),
-                  borderRadius: BorderRadius.circular(9)),
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: p.border)),
               child: Icon(
                   e.kind == 'folder'
                       ? Icons.folder_outlined
                       : Icons.insert_drive_file_outlined,
-                  color: p.accent,
-                  size: 25)),
-          const SizedBox(width: 12),
+                  color: p.text,
+                  size: 19)),
+          const SizedBox(width: 11),
           Flexible(
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                if (e.items.length == 1 && (e.status == 'received' || e.status == 'sent') &&
+                    RegExp(r'\.(png|jpe?g|webp|gif)$', caseSensitive: false).hasMatch(e.items.first))
+                  ConversationThumbnail(widget.host.id, e.id, key: ValueKey((widget.host.id, e.id))),
                 Text(e.items.isEmpty ? '文件' : e.items.join('、'),
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         color: p.text,
-                        fontSize: 12,
+                        fontSize: 13,
                         fontWeight: FontWeight.w600,
-                        height: 1.5)),
-                const SizedBox(height: 5),
+                        height: 1.4)),
+                const SizedBox(height: 3),
                 Text(
                     active || (e.kind == 'folder' && e.size <= 0)
                         ? destination : '${contactSize(e.size)} · $destination',
-                    style: TextStyle(color: p.muted, fontSize: 10)),
+                    style: TextStyle(color: p.muted, fontSize: 11)),
                 if (active)
-                  Padding(padding: const EdgeInsets.only(top: 6),
+                  Padding(padding: const EdgeInsets.only(top: 7),
                       child: TransferProgressBar(finished: e.finishedBytes, total: e.size)),
                 if (active && e.outgoing &&
                     e.transferStatus != null && widget.onTransferControl != null)
-                  Padding(padding: const EdgeInsets.only(top: 4),
+                  Padding(padding: const EdgeInsets.only(top: 6),
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
                         _transferButton(e.paused ? '继续' : '暂停',
                             e.paused ? 'resume-transfer' : 'pause-transfer', e.id),
@@ -772,69 +798,127 @@ class _ContactConversationViewState extends State<ContactConversationView> {
         ]);
   }
 
-  Widget _transferButton(String label, String action, String entry) =>
-      TextButton(
-          style: TextButton.styleFrom(
-              minimumSize: Size.zero,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-          onPressed: () => widget.onTransferControl?.call(action, entry),
-          child: Text(label, style: const TextStyle(fontSize: 11)));
+  Widget _transferButton(String label, String action, String entry) {
+    final p = DeskPalette.of(context);
+    return TextButton(
+        style: TextButton.styleFrom(
+            minimumSize: Size.zero,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            backgroundColor: p.surface,
+            side: BorderSide(color: p.border),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+        onPressed: () => widget.onTransferControl?.call(action, entry),
+        child: Text(label, style: const TextStyle(fontSize: 11.5)));
+  }
 
+  /// Floating rounded composer card inspired by Linear / Raycast / Notion.
   Widget _composer(BuildContext context) {
     final p = DeskPalette.of(context);
-    final sendable = !widget.sending && _text.text.trim().isNotEmpty;
-    return Container(
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-        decoration: BoxDecoration(
-            color: p.surface, border: Border(top: BorderSide(color: p.border))),
-        child:
-            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          CallbackShortcuts(
-              bindings: {
-                const SingleActivator(LogicalKeyboardKey.enter): _send
-              },
-              child: TextField(
-                  key: const ValueKey('conversation-composer'),
-                  controller: _text,
-                  minLines: 2,
-                  maxLines: 4,
-                  onChanged: (_) => setState(() {}),
-                  textInputAction: TextInputAction.newline,
-                  style: TextStyle(color: p.text, fontSize: 14, height: 1.6),
-                  decoration: const InputDecoration(
-                      filled: false,
-                      hintText: '发送消息，或把文件拖到这里…',
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      contentPadding: EdgeInsets.zero))),
-          const SizedBox(height: 8),
-          Row(children: [
-            SplitButton<_SendFileAction>(
-                icon: Icons.folder_outlined,
-                tooltip: '添加文件',
-                menuTooltip: '更多发送方式',
-                variant: SplitButtonVariant.plain,
-                onPressed:
-                    widget.host.canExchange ? widget.onAttachFiles : null,
-                onSelected: (action) => _selectFileAction(action,
-                    allowed: widget.host.canExchange),
-                actions: _fileActions),
-            const Spacer(),
-            Text('Enter 发送 · Shift+Enter 换行',
-                style: TextStyle(color: p.muted, fontSize: 10)),
-            const SizedBox(width: 12),
-            SplitButton<_SendAction>(
-                key: const ValueKey('conversation-send'),
-                label: widget.sending ? '发送中…' : '发送',
-                menuTooltip: '发送选项',
-                variant: SplitButtonVariant.filled,
-                onPressed: sendable ? _send : null,
-                menuEnabled: !widget.sending,
-                onSelected: _selectSendAction,
-                actions: _sendActions),
-          ]),
-        ]));
+    return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 6, 20, 16),
+        child: Container(
+            padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
+            decoration: BoxDecoration(
+                color: p.surfaceElevated,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: p.outline),
+                boxShadow: p.floatingShadow),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Focus(
+                      canRequestFocus: false,
+                      onKeyEvent: (_, event) {
+                        if (!isChatSendKey(event, _text.value)) {
+                          return KeyEventResult.ignored;
+                        }
+                        _send();
+                        return KeyEventResult.handled;
+                      },
+                      child: TextField(
+                          key: const ValueKey('conversation-composer'),
+                          controller: _text,
+                          minLines: 2,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.newline,
+                          style: TextStyle(
+                              color: p.text, fontSize: 13.5, height: 1.55),
+                          decoration: InputDecoration(
+                              filled: false,
+                              hintText: '发送消息，或把文件拖到这里…',
+                              hintStyle:
+                                  TextStyle(color: p.muted, fontSize: 13),
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              contentPadding: EdgeInsets.zero))),
+                  const SizedBox(height: 8),
+                  Row(children: [
+                    SplitButton<_SendFileAction>(
+                        icon: Icons.folder_outlined,
+                        tooltip: '添加文件',
+                        menuTooltip: '更多发送方式',
+                        variant: SplitButtonVariant.plain,
+                        onPressed: widget.host.canExchange
+                            ? widget.onAttachFiles
+                            : _verify,
+                        onSelected: (action) => _selectFileAction(action,
+                            allowed: widget.host.canExchange),
+                        actions: _fileActions),
+                    if (widget.onSendMarkdown != null)
+                      Padding(
+                          padding: const EdgeInsets.only(left: 4),
+                          child: IconButton(
+                              tooltip:
+                                  _markdown ? '切换为纯文本' : '使用 Markdown 格式',
+                              isSelected: _markdown,
+                              style: IconButton.styleFrom(
+                                backgroundColor: _markdown
+                                    ? p.selected
+                                    : Colors.transparent,
+                                foregroundColor:
+                                    _markdown ? p.text : p.muted,
+                                fixedSize: const Size(32, 32),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(8)),
+                              ),
+                              onPressed: () =>
+                                  setState(() => _markdown = !_markdown),
+                              icon: const Icon(Icons.text_format, size: 18))),
+                    const Spacer(),
+                    Text('Enter 发送 · Shift+Enter 换行',
+                        style: TextStyle(color: p.muted, fontSize: 11)),
+                    const SizedBox(width: 10),
+                    ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _text,
+                        builder: (_, value, __) => SplitButton<_SendAction>(
+                            key: const ValueKey('conversation-send'),
+                            label: widget.sending ? '发送中…' : '发送',
+                            menuTooltip: '发送选项',
+                            variant: SplitButtonVariant.filled,
+                            onPressed: !widget.sending &&
+                                    value.text.trim().isNotEmpty &&
+                                    value.composing.isCollapsed
+                                ? _send
+                                : null,
+                            menuEnabled: !widget.sending,
+                            onSelected: _selectSendAction,
+                            actions: [
+                              ..._sendActions,
+                              if (widget.onImage != null) ...[
+                                const SplitButtonAction(
+                                    value: _SendAction.screenshot,
+                                    icon: Icons.screenshot_monitor,
+                                    label: '截取本机屏幕…'),
+                                const SplitButtonAction(
+                                    value: _SendAction.clipboard,
+                                    icon: Icons.paste,
+                                    label: '粘贴剪贴板图片…'),
+                              ]
+                            ])),
+                  ]),
+                ])));
   }
 }

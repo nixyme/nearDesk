@@ -236,7 +236,8 @@ private:
 #ifdef USE_SHADER
     if (!native_->Nv12ToBgra(frame->width, frame->height, texture,
                              native_->GetCurrentTexture(),
-                             (int)frame->data[1])) {
+                             (int)(intptr_t)frame->data[1], frame->colorspace,
+                             frame->color_range == AVCOL_RANGE_JPEG)) {
       LOG_ERROR(std::string("Failed to Nv12ToBgra"));
       return false;
     }

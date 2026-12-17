@@ -393,6 +393,20 @@ async fn continuous_other_queue_does_not_starve_video_or_reorder_each_queue() {
 mod receipt_window;
 
 #[tokio::test]
+async fn encrypted_tcp_flush_waits_for_receipts_without_blocking_input() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let mut host = Stream::Tcp(FramedStream::from(server, address));
+    let mut viewer = Stream::Tcp(FramedStream::from(client, address));
+    let key = secretbox::gen_key();
+    host.set_key(key.clone());
+    viewer.set_key(key);
+    buffered_write_preserves_receipt_credit((host, viewer)).await;
+}
+
+#[tokio::test]
 async fn webrtc_flush_cannot_release_receipt_credit_or_block_incoming_input() {
     buffered_write_preserves_receipt_credit(webrtc_pair().await).await;
 }
@@ -426,7 +440,7 @@ async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream
             vec![pts as u8; 1024].into();
         assert!(window.try_send(0, 1024, std::time::Instant::now()));
         time::timeout(Duration::from_secs(5), sender.start(&mut host, message)).await.unwrap().unwrap();
-        // Nearlink accepts the buffered write inside start; WebRTC completes via Sent.
+        // Nearlink accepts the buffered write inside start. TCP and WebRTC complete via Sent.
         if !sender.is_idle() {
             assert!(matches!(
                 time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
