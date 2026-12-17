@@ -22,6 +22,14 @@
 发布结果以 `committed: true` 和 `http_verified: true` 为准；客户端安装结果需另外核对。
 详见 [发布说明](distribution/README.md#publish-an-already-signed-release)。
 
+## 开发临时文件与测试数据
+
+NearDesk 开发和测试产生的临时文件、测试数据、日志、截图、转储、构建中间产物与打包暂存禁止写入 Windows C 盘（包括 WSL 的 `/mnt/c`）。本机默认临时目录为 `D:\projects\neardesk\nearDesk\target\tmp`。已有的 D 盘增量构建和测试目录继续复用。
+
+- Windows CMD 手工运行构建或测试前，从源码树执行 `call tools\set-dev-temp.cmd`。PowerShell 手工运行时，创建同一目录，并将当前进程的 `TEMP`、`TMP`、`TMPDIR` 都设为该 Windows 绝对路径。
+- WSL 手工运行前执行 `export TMPDIR=/mnt/d/projects/neardesk/nearDesk/target/tmp` 和 `mkdir -p "$TMPDIR"`。从 WSL 启动 Windows 工具时，在 Windows 子进程中使用 Windows 格式的临时路径。
+- 对单独指定测试配置、缓存、日志或导出位置的工具，显式选择非 C 盘目录。旧安装验收脚本会使用 Windows 系统目录，须在实际测试写入位置满足本规则的环境中执行。
+
 ## Project Layout
 
 ### Directory Structure
