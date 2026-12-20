@@ -747,14 +747,17 @@ class _ContactConversationViewState extends State<ContactConversationView> {
   Widget _attachment(BuildContext context, ContactMessage e) {
     final p = DeskPalette.of(context);
     final active = e.status == 'sending' || e.status == 'receiving';
+    final openFolder = widget.onOpenAttachmentFolder;
+    final canOpenFolder =
+        !e.outgoing && e.status == 'received' && openFolder != null;
     final destination = e.outgoing
         ? '发往对方接收目录'
         : e.status == 'received'
             ? '已保存到本机接收目录'
             : '本机接收';
-    return Row(
+    final info = Row(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
               width: 38,
@@ -800,39 +803,52 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                       padding: const EdgeInsets.only(top: 7),
                       child: TransferProgressBar(
                           finished: e.finishedBytes, total: e.size)),
-                if (active &&
-                    e.outgoing &&
-                    e.transferStatus != null &&
-                    widget.onTransferControl != null)
-                  Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        _transferButton(
-                            e.paused ? '继续' : '暂停',
-                            e.paused ? 'resume-transfer' : 'pause-transfer',
-                            e.id),
-                        const SizedBox(width: 6),
-                        _transferButton('取消', 'cancel-transfer', e.id),
-                      ])),
-                if (!e.outgoing &&
-                    e.status == 'received' &&
-                    widget.onOpenAttachmentFolder != null)
-                  Padding(
-                      padding: const EdgeInsets.only(top: 7),
-                      child: OutlinedButton.icon(
-                          key: ValueKey('open-attachment-folder-${e.id}'),
-                          style: OutlinedButton.styleFrom(
-                              minimumSize: Size.zero,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 5),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                          onPressed: () =>
-                              widget.onOpenAttachmentFolder!.call(e.id),
-                          icon:
-                              const Icon(Icons.folder_open_outlined, size: 15),
-                          label: const Text('打开所在文件夹',
-                              style: TextStyle(fontSize: 11.5)))),
               ])),
+        ]);
+    final clickableInfo = !canOpenFolder
+        ? info
+        : Semantics(
+            button: true,
+            label: '打开所在文件夹：${e.items.isEmpty ? '文件' : e.items.join('、')}',
+            child: Tooltip(
+                message: '单击或双击打开所在文件夹',
+                child: GestureDetector(
+                    key: ValueKey('received-attachment-${e.id}'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => openFolder!(e.id),
+                    onDoubleTap: () => openFolder(e.id),
+                    child: info)));
+    return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          clickableInfo,
+          if (active &&
+              e.outgoing &&
+              e.transferStatus != null &&
+              widget.onTransferControl != null)
+            Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  _transferButton(e.paused ? '继续' : '暂停',
+                      e.paused ? 'resume-transfer' : 'pause-transfer', e.id),
+                  const SizedBox(width: 6),
+                  _transferButton('取消', 'cancel-transfer', e.id),
+                ])),
+          if (canOpenFolder)
+            Padding(
+                padding: const EdgeInsets.only(top: 7),
+                child: OutlinedButton.icon(
+                    key: ValueKey('open-attachment-folder-${e.id}'),
+                    style: OutlinedButton.styleFrom(
+                        minimumSize: Size.zero,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                    onPressed: () => openFolder!(e.id),
+                    icon: const Icon(Icons.folder_open_outlined, size: 15),
+                    label: const Text('打开所在文件夹',
+                        style: TextStyle(fontSize: 11.5)))),
         ]);
   }
 

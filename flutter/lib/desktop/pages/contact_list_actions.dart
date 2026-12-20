@@ -81,13 +81,11 @@ Future<void> showContactMenu(
                 checked: groups.group(host.id) == name,
                 child: Text(name.isEmpty ? '移至未分组' : '移至 $name')),
         ],
-        if (host.canExchange) ...[
-          const PopupMenuDivider(),
-          PopupMenuItem(
-              value: ContactListAction.remove,
-              child: Text('删除联系人',
-                  style: TextStyle(color: Theme.of(context).colorScheme.error))),
-        ]
+        const PopupMenuDivider(),
+        PopupMenuItem(
+            value: ContactListAction.remove,
+            child: Text('删除联系人',
+                style: TextStyle(color: Theme.of(context).colorScheme.error)))
       ]);
   if (selected is ContactListAction) onAction(selected);
   if (selected is String) await assign(selected);

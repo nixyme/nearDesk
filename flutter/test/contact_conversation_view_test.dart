@@ -527,4 +527,52 @@ void main() {
     await tester.pump();
     expect(opened, 'receipt-1');
   });
+
+  testWidgets(
+      'received attachment opens its folder from single and double click',
+      (tester) async {
+    var opened = <String>[];
+    await tester.pumpWidget(MaterialApp(
+        home: ContactConversationView(
+            host: const WorkspaceHost(id: 'pc9950', name: 'pc9950'),
+            entries: const [
+              ContactMessage(
+                  id: 'receipt-click',
+                  direction: 'in',
+                  kind: 'file',
+                  text: 'agent-sample.txt',
+                  status: 'received',
+                  timestamp: 1000),
+            ],
+            onSend: (_) async {},
+            onAttachFiles: () {},
+            onAttachFolder: () {},
+            onOpenReceived: () {},
+            onOpenAttachmentFolder: (id) async => opened.add(id),
+            onAccess: () {},
+            onOpen: (_) {},
+            onDrop: (_) {},
+            onClose: () {},
+            onMinimize: () {},
+            onMaximize: () {},
+            sharedBuilder: (_) => const SizedBox.shrink(),
+            hardwareBuilder: (_) => const SizedBox.shrink(),
+            connectionBuilder: (_) => const SizedBox.shrink(),
+            settingsBuilder: (_) => const SizedBox.shrink())));
+    await tester.pump();
+
+    final card =
+        find.byKey(const ValueKey('received-attachment-receipt-click'));
+    expect(card, findsOneWidget);
+    await tester.tap(card);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(opened, ['receipt-click']);
+
+    opened.clear();
+    await tester.tap(card);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(opened, ['receipt-click']);
+  });
 }

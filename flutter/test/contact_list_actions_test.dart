@@ -109,6 +109,21 @@ void main() {
     expect(selected, ContactListAction.copyName);
   });
 
+  testWidgets('unverified contacts keep the local delete action', (tester) async {
+    ContactListAction? selected;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+      TextButton(onPressed: () => showContactMenu(context, const Offset(30, 30),
+          const WorkspaceHost(id: '1944831557', name: 'desktop-9950x', requiresVerification: true),
+          const ContactGroups(), (action) => selected = action, (_) async {}),
+          child: const Text('Menu'))))));
+    await tester.tap(find.text('Menu'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除联系人'), findsOneWidget);
+    await tester.tap(find.text('删除联系人'));
+    await tester.pumpAndSettle();
+    expect(selected, ContactListAction.remove);
+  });
+
   test('timeline orders delayed events and retains the time on earlier days',
       () {
     ContactMessage message(String id, int ms) => ContactMessage(
