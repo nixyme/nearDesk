@@ -35,7 +35,7 @@ const AREAS: &[(&str, &str, &str)] = &[
 
 fn area(name: &str) -> &'static str {
     match name {
-        "neardesk_catalog" | "neardesk_ssh" | "neardesk_contacts" | "neardesk_host_status" | "fleet_peers" | "fleet_hosts"
+        "neardesk_catalog" | "neardesk_ssh" | "neardesk_contacts" | "neardesk_host_status" | "neardesk_managed_hosts" | "neardesk_get_policy" | "fleet_peers" | "fleet_hosts"
         | "fleet_devices" | "fleet_projects" | "fleet_workflows" => "discovery",
         "neardesk_network_diagnosis" | "neardesk_sync_status"
         | "neardesk_inbox"
@@ -60,7 +60,8 @@ fn area(name: &str) -> &'static str {
         | "fleet_operation_status"
         | "fleet_capabilities"
         | "fleet_update_state"
-        | "fleet_release_status" => "metadata",
+        | "fleet_release_status" | "neardesk_verify_host" => "metadata",
+        "neardesk_set_policy" | "neardesk_bootstrap_host" | "neardesk_rollback_host" | "neardesk_rotate_keys" => "action",
         _ => "action",
     }
 }

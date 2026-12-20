@@ -33,6 +33,7 @@ struct Grant {
     upload_roots: Vec<PathBuf>,
     workflows: BTreeMap<String, Workflow>,
     embedded: crate::embedded::Grant,
+    managed_host: Option<crate::managed_hosts::RemoteGrant>,
 }
 
 #[derive(Deserialize)]
@@ -169,7 +170,8 @@ impl Development {
     pub(super) fn respond(self: &Arc<Self>, peer: [u8; 32], request: &Request) -> Response {
         if self.grants.contains_key(&peer)
             && !matches!(request.op.as_str(), "workflows" | "submit" | "status")
-            && !crate::embedded::accepts_operation(&request.op) {
+            && !crate::embedded::accepts_operation(&request.op)
+            && !crate::managed_hosts::accepts_operation(&request.op) {
             return Response::error(code::UNSUPPORTED_OP, "development operation is not supported by this version");
         }
         let result = (|| {
@@ -207,6 +209,9 @@ impl Development {
                     }
                     Ok(record)
                 }
+                op if crate::managed_hosts::accepts_operation(op) => crate::managed_hosts::remote_respond(
+                    grant.managed_host.as_ref(), op, &request.args, &self.directory,
+                ),
                 op => self.embedded.respond(peer, &grant.embedded, op, &request.args),
             }
         })();
@@ -658,6 +663,7 @@ mod tests {
             embedded: crate::embedded::Grant::default(),
             upload_roots: vec![],
             workflows: BTreeMap::from([("query".into(), workflow)]),
+            managed_host: None,
         };
         let state = Development::new(
             &config(&tmp.0, &key),
@@ -745,6 +751,7 @@ printf '{"ok":true}'
                     verify: Some(command("readback")),
                 },
             )]),
+            managed_host: None,
         };
         let allowed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));

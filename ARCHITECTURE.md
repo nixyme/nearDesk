@@ -364,3 +364,24 @@ Regression surface of this port (existing paths):
 | `libs/hbb_common/src/compress.rs` | Expose the existing bounded decompression function for untrusted block payloads. |
 | `src/lib.rs`, `src/video_instrument.rs` | Register the block module and carry its capture PTS through existing timing taps. |
 | `src/client/video_queue_tests.rs` | Verify the new recording policy and real queue coalescing alongside legacy predictive recovery. |
+
+## AI Managed Host Bootstrap
+
+The control-center layer now has an incremental Managed Host policy and audit surface in
+`libs/neardesk-agent/src/managed_hosts.rs`. Its policy is separate from NearDesk's connection
+configuration and from the user's SSH/Codex files. `neardesk_set_policy` changes only the
+NearDesk-owned policy file. Trusted hosts are selected explicitly before any remote mutation.
+
+The remote `development` grant can expose a Windows Bootstrap Engine with separate permissions
+for SSH, firewall, Codex and key rotation. The engine uses the product-owned
+`res/managed-host/Invoke-NearDeskManagedHost.ps1` script. It supports dry-run planning, elevated
+identity checks, OpenSSH service/configuration work, administrator public-key and ACL handling,
+named firewall rules, root-level Codex TOML edits, verification, backup-aware rollback and key
+rotation that keeps the old key by default. Remote requests are authenticated by the existing
+paired controller key and every controller action appends an audit record.
+
+MCP entry points are `neardesk_managed_hosts`, `neardesk_get_policy`, `neardesk_set_policy`,
+`neardesk_bootstrap_host`, `neardesk_verify_host`, `neardesk_rollback_host` and
+`neardesk_rotate_keys`. The first slice verifies the host-local state through the NearDesk
+channel. LAN, Tailscale and proxy SSH route matrices remain separate evidence and must be
+verified by the controller before a host is reported fully end-to-end healthy.

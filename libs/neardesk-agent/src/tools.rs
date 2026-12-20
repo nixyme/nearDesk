@@ -44,6 +44,9 @@ fn transfer_timeout() -> u64 {
 fn state_timeout() -> u64 {
     30_000
 }
+fn default_managed_dry_run() -> bool {
+    true
+}
 fn max_bytes() -> u64 {
     4 * 1024 * 1024 * 1024
 }
@@ -122,6 +125,7 @@ pub(super) struct FileTools {
     release: Option<ReleaseRuntime>,
     session: String,
     local: Option<crate::host_tools::Local>,
+    managed: crate::managed_hosts::Manager,
 }
 
 impl FileTools {
@@ -147,11 +151,17 @@ impl FileTools {
             release,
             session,
             local: None,
+            managed: crate::managed_hosts::Manager::new(crate::managed_hosts::Settings::default()),
         })
     }
 
     pub(crate) fn with_local(mut self, local: Option<crate::host_tools::Local>) -> Self {
         self.local = local;
+        self
+    }
+
+    pub(crate) fn with_managed_hosts(mut self, managed: crate::managed_hosts::Manager) -> Self {
+        self.managed = managed;
         self
     }
 
@@ -179,6 +189,169 @@ impl FileTools {
         self.hosts().resolve(&peer).map_err(|e| e.to_string())?
             .call(op, Value::Object(args), Duration::from_millis(timeout))
             .map_err(|e| e.to_string())
+    }
+
+    fn managed_policy(&self) -> Result<Value, String> {
+        let policy = self.managed.read()?;
+        Ok(json!({"policy":policy,"paths":self.managed.paths()}))
+    }
+
+    fn managed_hosts(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            #[serde(default)]
+            include_live: bool,
+            #[serde(default = "state_timeout")]
+            timeout_ms: u64,
+        }
+        let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if !(100..=60_000).contains(&query.timeout_ms) { return Err("timeout_ms must be between 100 and 60000".into()); }
+        let policy = self.managed.read()?;
+        let mut rows = Vec::with_capacity(policy.hosts.len());
+        for host in policy.hosts.values() {
+            let mut row = serde_json::to_value(host).map_err(|e| e.to_string())?;
+            row["configured"] = json!(true);
+            if query.include_live {
+                row["live"] = match self.development("managed_probe", &json!({"peer":host.peer,"timeout_ms":query.timeout_ms})) {
+                    Ok(value) => value,
+                    Err(error) => json!({"status":"unavailable","error":error}),
+                };
+            }
+            rows.push(row);
+        }
+        Ok(json!({"schema_version":1,"control_center":policy.control_center,"hosts":rows,"retry":policy.retry,"paths":self.managed.paths()}))
+    }
+
+    fn managed_set_policy(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Update { patch: Value, reason: Option<String> }
+        let update: Update = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let patch = update.patch.as_object().ok_or("patch must be an object")?;
+        if let Some(value) = patch.get("control_center") {
+            policy.control_center = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        }
+        if let Some(value) = patch.get("retry") {
+            policy.retry = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        }
+        if let Some(hosts) = patch.get("hosts").and_then(Value::as_object) {
+            for (host_id, value) in hosts {
+                let object = value.as_object().ok_or("each hosts patch must be an object")?;
+                let mut current = policy.hosts.get(host_id).cloned().unwrap_or_else(|| crate::managed_hosts::HostRecord {
+                    host_id: host_id.clone(), state: crate::managed_hosts::ManagedState::Discovered, ..Default::default()
+                });
+                let mut merged = serde_json::to_value(&current).map_err(|e| e.to_string())?;
+                let merged_object = merged.as_object_mut().ok_or("host record serialization failed")?;
+                for (key, value) in object { merged_object.insert(key.clone(), value.clone()); }
+                current = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+                current.host_id = host_id.clone();
+                if current.trusted && matches!(current.state, crate::managed_hosts::ManagedState::Discovered | crate::managed_hosts::ManagedState::Paired) {
+                    current.state = crate::managed_hosts::ManagedState::Trusted;
+                }
+                if !current.trusted { current.state = crate::managed_hosts::ManagedState::Suspended; }
+                current.updated_at_ms = crate::managed_hosts::now_ms_for_tools();
+                policy.hosts.insert(host_id.clone(), current);
+            }
+        }
+        self.managed.write(&policy)?;
+        self.managed.audit("set_policy", None, json!({"reason":update.reason,"patch":update.patch}))?;
+        Ok(json!({"status":"saved","policy":policy,"paths":self.managed.paths()}))
+    }
+
+    fn managed_action(&self, name: &str, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Action {
+            host_id: String,
+            #[serde(default = "default_managed_dry_run")]
+            dry_run: bool,
+            #[serde(default)]
+            allowed_operations: Vec<String>,
+            request_id: Option<String>,
+            #[serde(default = "transfer_timeout")]
+            timeout_ms: u64,
+            new_public_key: Option<String>,
+            remove_old: Option<bool>,
+        }
+        let action: Action = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if action.host_id.is_empty() || action.host_id.len() > 128 { return Err("host_id is invalid".into()); }
+        if !(100..=600_000).contains(&action.timeout_ms) { return Err("timeout_ms must be between 100 and 600000".into()); }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let host = policy.hosts.get(&action.host_id).cloned().ok_or("managed host is not registered")?;
+        if !host.trusted { return Err("managed host is not explicitly trusted".into()); }
+        if matches!(host.state, crate::managed_hosts::ManagedState::Suspended) { return Err("managed host is suspended".into()); }
+        if name == "neardesk_rollback_host" && action.request_id.is_none() {
+            return Err("request_id is required for rollback".into());
+        }
+        let request_id = action.request_id.clone().unwrap_or_else(|| format!("managed-{}-{}", action.host_id, crate::managed_hosts::now_ms_for_tools()));
+        let dry_run = name == "neardesk_bootstrap_host" && action.dry_run;
+        let mut remote = json!({
+            "request_id":request_id,
+            "host_id":action.host_id,
+            "bootstrap_version":host.profile.bootstrap_version,
+            "profile":crate::managed_hosts::remote_profile(&host.profile),
+            "dry_run":dry_run,
+            "allowed_operations":action.allowed_operations,
+            "timeout_ms":action.timeout_ms,
+        });
+        let operation = match name {
+            "neardesk_bootstrap_host" => "managed_bootstrap",
+            "neardesk_verify_host" => "managed_verify",
+            "neardesk_rollback_host" => "managed_rollback",
+            "neardesk_rotate_keys" => {
+                let new_key = action.new_public_key.ok_or("new_public_key is required")?;
+                remote["new_public_key"] = json!(new_key);
+                remote["remove_old"] = json!(action.remove_old.unwrap_or(false));
+                "managed_rotate_keys"
+            }
+            _ => return Err("unknown managed host action".into()),
+        };
+        if name == "neardesk_bootstrap_host" && !dry_run {
+            self.managed.set_state(&mut policy, &action.host_id, crate::managed_hosts::ManagedState::Bootstrapping, None, None)?;
+            self.managed.write(&policy)?;
+        }
+        remote["peer"] = json!(host.peer);
+        remote["timeout_ms"] = json!(action.timeout_ms);
+        let mut result = match self.development(operation, &remote) {
+            Ok(result) => result,
+            Err(error) => {
+                if name == "neardesk_bootstrap_host" && !dry_run {
+                    let _ = self.managed.set_state(&mut policy, &action.host_id, crate::managed_hosts::ManagedState::Failed, None, Some(error.clone()));
+                    let _ = self.managed.write(&policy);
+                }
+                return Err(error);
+            }
+        };
+        let status = result["status"].as_str().unwrap_or("unknown");
+        if name == "neardesk_bootstrap_host" && !dry_run {
+            let state = if status == "healthy" { crate::managed_hosts::ManagedState::Healthy } else { crate::managed_hosts::ManagedState::Failed };
+            let error = (status != "healthy").then_some(status.to_owned());
+            self.managed.set_state(&mut policy, &action.host_id, state, Some(result.clone()), error)?;
+            self.managed.write(&policy)?;
+            if status == "healthy" {
+                if let Ok(aliases) = self.managed.ensure_ssh_aliases(&policy) { result["ssh_aliases"] = aliases; }
+            }
+        } else if name == "neardesk_verify_host" {
+            let state = if status == "healthy" { crate::managed_hosts::ManagedState::Healthy } else { crate::managed_hosts::ManagedState::Drifted };
+            let error = (status != "healthy").then_some(status.to_owned());
+            self.managed.set_state(&mut policy, &action.host_id, state, Some(result.clone()), error)?;
+            self.managed.write(&policy)?;
+        } else if name == "neardesk_rollback_host" {
+            self.managed.set_state(&mut policy, &action.host_id, crate::managed_hosts::ManagedState::Managed, Some(result.clone()), None)?;
+            self.managed.write(&policy)?;
+            if let Ok(aliases) = self.managed.remove_ssh_aliases() { result["ssh_aliases"] = aliases; }
+        } else if name == "neardesk_rotate_keys" && status == "healthy" {
+            if let Some(new_key) = remote["new_public_key"].as_str() {
+                if let Some(host) = policy.hosts.get_mut(&action.host_id) { host.profile.ssh.public_key = new_key.to_owned(); host.updated_at_ms = crate::managed_hosts::now_ms_for_tools(); }
+                self.managed.write(&policy)?;
+            }
+        }
+        self.managed.audit(name, Some(&action.host_id), json!({"request_id":request_id,"status":status,"result":result}))?;
+        Ok(result)
     }
 
     fn hosts(&self) -> crate::endpoints::Hosts<'_> {
@@ -639,6 +812,20 @@ impl AgentTools for FileTools {
                 "inputSchema":{"type":"object","properties":build,"required":[],"additionalProperties":false}}),
             json!({"name":"fleet_release_status","description":"Read the append-only release audit log, newest record first: session, action, sanitized arguments, outcome, release identity and, for pushes, each peer's result. History is only appended; no tool can rewrite or delete it. Reports not_configured without release tooling.",
                 "inputSchema":{"type":"object","properties":status,"required":[],"additionalProperties":false}}),
+            json!({"name":"neardesk_managed_hosts","description":"List the control center's AI Managed Host records. Explicit trust, management state, last bootstrap result and optional live probe are returned per host. This never changes a remote machine.",
+                "inputSchema":{"type":"object","properties":{"include_live":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":100,"maximum":60000,"default":30000}},"required":[],"additionalProperties":false}}),
+            json!({"name":"neardesk_get_policy","description":"Read the AI Managed Host policy and the exact policy, audit and SSH configuration paths. Reading does not create or change files.",
+                "inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
+            json!({"name":"neardesk_set_policy","description":"Apply a small declarative patch to the NearDesk-owned AI Managed Host policy. Host trust changes are explicit and audited. This does not rewrite sshd_config, Codex config or other user files.",
+                "inputSchema":{"type":"object","properties":{"patch":{"type":"object"},"reason":{"type":"string","maxLength":512}},"required":["patch"],"additionalProperties":false}}),
+            json!({"name":"neardesk_bootstrap_host","description":"Bootstrap one explicitly trusted Windows Managed Host. dry_run defaults to true. Apply mode requires a non-empty allowed_operations list and a remote grant for each selected operation. The result contains permission checks, actions, backup id, verification and errors.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"dry_run":{"type":"boolean","default":true},"allowed_operations":{"type":"array","items":{"type":"string","enum":["install_openssh","configure_sshd","authorized_keys","firewall","codex","restart_sshd"]}},"request_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":300000}},"required":["host_id"],"additionalProperties":false}}),
+            json!({"name":"neardesk_verify_host","description":"Run read-only Managed Host verification through the paired NearDesk channel and update the local state to healthy or drifted. It never repairs anything.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"request_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":120000}},"required":["host_id"],"additionalProperties":false}}),
+            json!({"name":"neardesk_rollback_host","description":"Rollback the NearDesk backup identified by the request id on one explicitly trusted host. The remote engine refuses to overwrite files changed after bootstrap and reports rollback_conflict.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"request_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":120000}},"required":["host_id","request_id"],"additionalProperties":false}}),
+            json!({"name":"neardesk_rotate_keys","description":"Prepare a new Ed25519 public key on one trusted host and verify it before the local policy switches to it. The old key is retained unless remove_old=true is explicitly requested.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"new_public_key":{"type":"string"},"remove_old":{"type":"boolean","default":false},"request_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"default":120000}},"required":["host_id","new_public_key"],"additionalProperties":false}}),
         ];
         definitions.extend(crate::embedded::definitions());
         definitions.push(crate::host_tools::download_definition());
@@ -651,6 +838,10 @@ impl AgentTools for FileTools {
     fn call(&self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         if let Some(op) = crate::embedded::operation(name) { return Some(self.development(op, args)); }
         match name {
+            "neardesk_managed_hosts" => Some(self.managed_hosts(args)),
+            "neardesk_get_policy" => Some(if args.as_object().is_some_and(|object| object.is_empty()) { self.managed_policy() } else { Err("expected an empty object".into()) }),
+            "neardesk_set_policy" => Some(self.managed_set_policy(args)),
+            "neardesk_bootstrap_host" | "neardesk_verify_host" | "neardesk_rollback_host" | "neardesk_rotate_keys" => Some(self.managed_action(name, args)),
             "fleet_device_logs" => Some(device_logs::collect(self, args)),
             "fleet_operation_status" => Some(operations::status(self, args)),
             "fleet_preflight" => Some(view::preflight(self, args)),

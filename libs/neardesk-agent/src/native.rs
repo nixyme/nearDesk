@@ -65,6 +65,8 @@ pub struct Controller {
     collections: BTreeMap<String, Collection>,
     #[serde(default)]
     release: Option<crate::ReleaseTools>,
+    #[serde(default)]
+    managed_hosts: crate::managed_hosts::Settings,
     #[serde(default = "connect_timeout")]
     connect_timeout_ms: u64,
 }
@@ -156,6 +158,7 @@ impl Controller {
                 audit
             });
         }
+        config.managed_hosts.resolve(parent);
         if !(100..=60_000).contains(&config.connect_timeout_ms) {
             return Err("connect_timeout_ms must be 100..60000".into());
         }
@@ -214,13 +217,14 @@ impl Controller {
             peers.insert(alias, remote);
         }
         let release = self.release.map(crate::ReleaseTools::resolve).transpose()?;
+        let managed_hosts = crate::managed_hosts::Manager::new(self.managed_hosts);
         Ok(Agent::new(hub).with_tools(Arc::new(tools::FileTools::new(
             peers,
             root,
             self.collections,
             release,
             release::new_session(),
-        )?.with_local(local))))
+        )?.with_local(local).with_managed_hosts(managed_hosts))))
     }
 }
 

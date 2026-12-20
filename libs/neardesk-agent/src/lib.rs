@@ -18,6 +18,7 @@ mod tool_contract;
 #[cfg(test)]
 mod interop_tests;
 mod embedded;
+mod managed_hosts;
 mod host_tools;
 mod endpoints;
 mod diagnostics;
