@@ -3,6 +3,9 @@ use crate::EncodeInput;
 use std::{ffi::c_void, io, ptr};
 use winapi::um::d3d11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
 
+mod interaction;
+pub use interaction::InteractionReadback;
+
 // Desktop-duplication resources may be reused after ReleaseFrame. Keep an
 // owned GPU copy for idle refinement; retaining the original COM pointer alone
 // does not preserve its pixels.
@@ -122,6 +125,16 @@ pub(super) fn read_staged_bgra<T>(
     size: (usize, usize),
     read: impl FnOnce(&[u8], usize) -> T,
 ) -> io::Result<T> {
+    map_staged_bgra(context, staging, size, 0, read)
+}
+
+fn map_staged_bgra<T>(
+    context: &ComPtr<ID3D11DeviceContext>,
+    staging: &ComPtr<ID3D11Texture2D>,
+    size: (usize, usize),
+    flags: u32,
+    read: impl FnOnce(&[u8], usize) -> T,
+) -> io::Result<T> {
     use winapi::{shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM, um::d3d11::*};
     struct Mapping<'a> {
         context: &'a ComPtr<ID3D11DeviceContext>,
@@ -143,7 +156,11 @@ pub(super) fn read_staged_bgra<T>(
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mut mapped = std::mem::zeroed();
-        super::wrap_hresult((*context.0).Map(staging.0 as _, 0, D3D11_MAP_READ, 0, &mut mapped))?;
+        let result = (*context.0).Map(staging.0 as _, 0, D3D11_MAP_READ, flags, &mut mapped);
+        if result == winapi::shared::winerror::DXGI_ERROR_WAS_STILL_DRAWING {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        super::wrap_hresult(result)?;
         let _mapping = Mapping { context, staging };
         let pitch = mapped.RowPitch as usize;
         let len = pitch.checked_mul(size.1).filter(|&n| n <= isize::MAX as usize)
@@ -163,8 +180,7 @@ mod tests {
         um::{d3d11::*, d3dcommon::D3D_DRIVER_TYPE_WARP},
     };
 
-    #[test]
-    fn cached_pixels_survive_source_overwrite_and_release() {
+    fn warp_device() -> (ComPtr<ID3D11Device>, ComPtr<ID3D11DeviceContext>) {
         unsafe {
             let mut device = ptr::null_mut();
             let mut context = ptr::null_mut();
@@ -182,8 +198,14 @@ mod tests {
                     &mut context
                 ) >= 0
             );
-            let device = ComPtr(device);
-            let context = ComPtr(context);
+            (ComPtr(device), ComPtr(context))
+        }
+    }
+
+    #[test]
+    fn cached_pixels_survive_source_overwrite_and_release() {
+        unsafe {
+            let (device, context) = warp_device();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: 2,
                 Height: 2,
@@ -242,6 +264,56 @@ mod tests {
                 cache.with_bgra((2, 2), check).unwrap();
                 read_staged_bgra(&context, &readback, (2, 2), check).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn interaction_compares_cropped_gpu_rows_once_and_ignores_changes_outside() {
+        unsafe {
+            let (device, context) = warp_device();
+            let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            desc.Width = 129;
+            desc.Height = 3;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            let mut source = ptr::null_mut();
+            assert!((*device.0).CreateTexture2D(&desc, ptr::null(), &mut source) >= 0);
+            let source = ComPtr(source);
+            let mut pixels = [0u32; 129 * 3];
+            let mut cache = CachedTexture::default();
+            let mut preview = InteractionReadback::default();
+            let upload = |pixels: &[u32]| {
+                (*context.0).UpdateSubresource(source.0.cast(), 0, ptr::null(), pixels.as_ptr().cast(), 129 * 4, 0);
+            };
+            upload(&pixels);
+            cache.update(source.0.cast(), 0).unwrap();
+            let size = (129, 3);
+            let crop = (128, 1, 1, 2);
+            assert!(preview.queue(&cache, source.0.cast(), 90, size, crop).is_err());
+            assert!(preview.queue(&cache, source.0.cast(), 0, size, (1, 1, 129, 2)).is_err());
+            assert!(preview.queue(&cache, source.0.cast(), 0, size, (128, 1, 2, 2)).is_err());
+            pixels[0] = 123;
+            upload(&pixels);
+            preview.queue(&cache, source.0.cast(), 0, size, crop).unwrap();
+            cache.update(source.0.cast(), 0).unwrap();
+            // Test-only fence on the same immediate context. The live path can
+            // skip this tile if the GPU is still working when encoding finishes.
+            cache.with_bgra(size, |_, _| ()).unwrap();
+            assert!(preview.try_changed(|_, _| ()).is_none());
+            pixels[129 * 2 + 128] = 0x11223344;
+            upload(&pixels);
+            preview.queue(&cache, source.0.cast(), 0, size, crop).unwrap();
+            cache.update(source.0.cast(), 0).unwrap();
+            drop(source);
+            cache.with_bgra(size, |_, _| ()).unwrap();
+            assert_eq!(preview.try_changed(|data, pitch| {
+                assert_eq!(&data[..4], &[0u8; 4]);
+                data[pitch..pitch + 4].to_vec()
+            }).unwrap(), 0x11223344u32.to_le_bytes());
+            assert!(preview.try_changed(|_, _| ()).is_none());
         }
     }
 }

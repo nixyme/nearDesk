@@ -819,6 +819,7 @@ pub(crate) fn query(raw: &str) -> String {
 pub(crate) fn dial_unavailable(error: &str) -> bool {
     let e = error
         .strip_prefix("No direct connection could be established; nearDesk does not use relays: ")
+        .or_else(|| error.strip_prefix(crate::connection_policy::DIRECT_UNAVAILABLE)?.strip_prefix(": "))
         .unwrap_or(error);
     let e = e
         .strip_prefix("WebRTC failed: WebRTC wait_connected timeout; fallback failed: ")
@@ -1009,6 +1010,7 @@ mod tests {
         }
         assert!(dial_unavailable("Remote desktop is offline"));
         assert!(dial_unavailable("No direct connection could be established; nearDesk does not use relays: no direct path was found within the budget"));
+        assert!(dial_unavailable("No direct connection could be established: no direct path was found within the budget"));
         for msg in [
             "key mismatch",
             "NearDesk login refused: Remote desktop is offline",

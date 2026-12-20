@@ -26,6 +26,7 @@ impl std::error::Error for InstallUpdateBusy {}
 mod activity;
 mod disk;
 mod host;
+pub mod host_download;
 mod local_source;
 mod manifest;
 mod managed;

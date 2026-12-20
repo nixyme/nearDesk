@@ -29,6 +29,27 @@ fn take(queue: &VideoQueue) -> VideoFrame {
     }
 }
 
+#[test]
+fn interaction_feedback_is_disposable_and_never_retires_a_picture() {
+    let prefix = || MediaData::Interaction(Box::default());
+    let q = VideoQueue::new(false);
+    assert!(q.send(prefix()).is_ok());
+    assert!(matches!(q.recv(), Ok(MediaData::Interaction(_))));
+    assert_eq!(q.ordered_position(), 0);
+    assert!(q.send(prefix()).is_ok());
+    q.push_frame(frame(2, false));
+    assert!(q.send(prefix()).is_ok());
+    assert_eq!(take(&q), frame(2, false));
+    assert_eq!(q.ordered_position(), 1);
+    assert!(q.send(MediaData::RecordScreen(true)).is_ok());
+    assert!(matches!(q.recv(), Ok(MediaData::RecordScreen(true))));
+    assert!(q.send(prefix()).is_ok());
+    assert!(q.state.lock().unwrap().items.is_empty());
+    let mut other = frame(3, false);
+    other.feedback_generation = 1;
+    assert!(!can_batch(&frame(2, false), &other));
+}
+
 fn pts(vf: &VideoFrame) -> Vec<i64> {
     packets(vf).unwrap().frames.iter().map(|p| p.pts).collect()
 }

@@ -87,10 +87,21 @@ pub(super) struct Pacer {
     clock: Option<RefreshClock>,
     sampled: Option<Instant>,
     last: Option<(u64, Instant)>,
+    handoff: Duration,
     pub pending: Option<Pending>,
 }
 
 impl Pacer {
+    // A late timer or a slow texture copy needs more lead on the next refresh.
+    // Increase immediately, ease back over subsequent samples, never defer a
+    // ready frame past its original deadline. Ignore long pauses and outliers.
+    pub fn submitted(&mut self, deadline: Instant, finished: Instant) {
+        let cost = finished.saturating_duration_since(deadline);
+        if cost <= Duration::from_millis(20) {
+            self.handoff = cost.max(self.handoff * 7 / 8).min(Duration::from_millis(3));
+        }
+    }
+
     pub fn defer(&mut self, generation: u64, use_texture: bool, pts: &[i64], now: Instant) -> bool {
         let previous = self.last.filter(|(g, _)| *g == generation);
         if previous.is_none_or(|(_, at)| now.duration_since(at) >= Duration::from_millis(50)) {
@@ -109,7 +120,10 @@ impl Pacer {
             .clock
             .as_ref()
             .zip(previous)
-            .map(|(clock, (_, at))| clock.next_after(at))
+            .and_then(|(clock, (_, at))| {
+                let extra = self.handoff.min(clock.period / 4);
+                clock.next_after(at).checked_sub(extra)
+            })
             .filter(|d| *d > now)
         else {
             self.pending = None;
@@ -137,6 +151,25 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_handoff_advances_slow_submissions_within_one_refresh() {
+        let at = Instant::now();
+        let period = Duration::from_millis(8);
+        let mut p = Pacer {
+            clock: Some(RefreshClock { anchor: at, period }),
+            sampled: Some(at),
+            ..Default::default()
+        };
+        assert!(!p.defer(1, true, &[], at));
+        p.submitted(at, at + Duration::from_millis(5));
+        assert!(p.defer(1, true, &[], at + Duration::from_millis(2)));
+        assert_eq!(p.take(at + period).unwrap().deadline, at + Duration::from_millis(6));
+        assert!(!p.defer(1, true, &[], at + Duration::from_millis(15)));
+        p.submitted(at, at + Duration::from_secs(2));
+        for _ in 0..30 { p.submitted(at, at + Duration::from_micros(50)); }
+        assert!(p.handoff < Duration::from_micros(100));
+    }
 
     #[test]
     fn desktop_blocks_pacing_coalesces_a_burst_and_does_not_delay_first_or_idle_update() {

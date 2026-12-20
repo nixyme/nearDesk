@@ -1291,8 +1291,13 @@ class InputModel {
 
   // https://docs.flutter.dev/release/breaking-changes/trackpad-gestures
   void onPointerPanZoomUpdate(PointerPanZoomUpdateEvent e) {
-    if (isViewOnly) return;
     if (isViewCamera) return;
+    if (isViewOnly) {
+      if (isWindows && e.scale == 1.0) {
+        parent.target?.canvasModel.panViewOnly(-e.panDelta);
+      }
+      return;
+    }
     if (peerPlatform != kPeerPlatformAndroid) {
       final scale = ((e.scale - _lastScale) * 1000).toInt();
       _lastScale = e.scale;
@@ -1367,7 +1372,7 @@ class InputModel {
     }
 
     _flingTimer = Timer(Duration(milliseconds: delay), () {
-      if (_stopFling) {
+      if (_stopFling || isViewOnly) {
         return;
       }
 
@@ -1401,6 +1406,11 @@ class InputModel {
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
+    if (isViewOnly) {
+      waitLastFlingDone();
+      _trackpadLastDelta = Offset.zero;
+      return;
+    }
     if (isViewCamera) return;
     if (peerPlatform == kPeerPlatformAndroid) {
       handlePointerEvent('touch', kMouseEventTypePanEnd, e.position);
@@ -1605,8 +1615,16 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
-    if (isViewOnly) return;
     if (isViewCamera) return;
+    if (isViewOnly) {
+      if (isWindows && e is PointerScrollEvent) {
+        final raw = e.scrollDelta;
+        final sideways = HardwareKeyboard.instance.isShiftPressed && raw.dx == 0;
+        parent.target?.canvasModel.panViewOnly(
+            sideways ? Offset(raw.dy, 0) : raw);
+      }
+      return;
+    }
     if (e is PointerScrollEvent) {
       final rawDx = e.scrollDelta.dx;
       final rawDy = e.scrollDelta.dy;
@@ -1864,8 +1882,7 @@ class InputModel {
     bool edgeScroll = false,
   }) {
     final ffiModel = parent.target!.ffiModel;
-    CanvasCoords canvas =
-        CanvasCoords.fromCanvasModel(parent.target!.canvasModel);
+    CanvasCoords? otherCanvas;
     Rect? rect = ffiModel.rect;
 
     if (isMove) {
@@ -1876,7 +1893,7 @@ class InputModel {
             findRemoteCoords(x, y, _remoteWindowCoords, devicePixelRatio);
         if (coords != null) {
           isMove = false;
-          canvas = coords.canvas;
+          otherCanvas = coords.canvas;
           rect = coords.remoteRect;
           x -= isWindows
               ? coords.relativeOffset.dx / devicePixelRatio
@@ -1902,6 +1919,10 @@ class InputModel {
       canvasModel.updateLocalCursor(x, y);
     }
 
+    // Automatic panning changes the offset in this very event. Map against
+    // the pixels that will be displayed, including on the last move before a click.
+    final canvas = otherCanvas ??
+        CanvasCoords.fromCanvasModel(parent.target!.canvasModel);
     return _handlePointerDevicePos(
       kind,
       x,
@@ -1966,12 +1987,16 @@ class InputModel {
       x += imageWidth * canvas.scrollX;
       y += imageHeight * canvas.scrollY;
 
-      // boxed size is a center widget
+      // The scrollbar layout uses integer padding on the centered axis.
+      final overflow = imageWidth > canvas.size.width ||
+          imageHeight > canvas.size.height;
       if (canvas.size.width > imageWidth) {
-        x -= ((canvas.size.width - imageWidth) / 2);
+        final pad = (canvas.size.width - imageWidth) / 2;
+        x -= overflow ? pad.floorToDouble() : pad;
       }
       if (canvas.size.height > imageHeight) {
-        y -= ((canvas.size.height - imageHeight) / 2);
+        final pad = (canvas.size.height - imageHeight) / 2;
+        y -= overflow ? pad.floorToDouble() : pad;
       }
     } else {
       x -= canvas.x;

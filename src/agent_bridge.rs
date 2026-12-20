@@ -7,6 +7,8 @@ pub(crate) mod ssh;
 mod ssh_profiles;
 pub(crate) mod ssh_trust;
 #[cfg(windows)]
+pub(crate) mod peer_relay;
+#[cfg(windows)]
 pub(crate) mod standby;
 use std::{
     path::PathBuf,
@@ -41,8 +43,6 @@ pub(crate) fn start_user_host(default_config: PathBuf) {
     START.call_once(|| {
         #[cfg(windows)]
         ssh_trust::setup_client();
-        #[cfg(windows)]
-        standby::start();
         let path = match std::env::var_os("NEARDESK_AGENT_HOST_CONFIG") {
             Some(path) => PathBuf::from(path),
             None => {

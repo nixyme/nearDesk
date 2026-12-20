@@ -37,8 +37,8 @@ void main() {
             onRefresh: () {},
             onSettings: () {},
             onLocalAccess: () {},
-                onOpenReceived: () {},
-                conversationBuilder: (host) => Text(host.name),
+            onOpenReceived: () {},
+            conversationBuilder: (host) => Text(host.name),
             syncPage: const SizedBox(),
             sessionsPage: const SizedBox(),
             onConnect: (_) {},
@@ -97,5 +97,56 @@ void main() {
     await nativeEvent(tester, 'performOperation', [r'C:\file.txt']);
     expect(drops, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('drop feedback reports queueing and actionable failures',
+      (tester) async {
+    tester.view.physicalSize = const Size(600, 400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var shouldFail = false;
+    await tester.pumpWidget(MaterialApp(
+        home: WorkspaceFileDrop(
+            name: 'pc9950',
+            onPaths: (paths) async {
+              expect(paths, [r'C:\agent-sample.txt']);
+              if (shouldFail) throw StateError('目标设备未准备好');
+            },
+            child: const SizedBox(width: 500, height: 300))));
+
+    final location = tester.getCenter(find.byType(WorkspaceFileDrop));
+    await nativeEvent(tester, 'entered', [location.dx, location.dy]);
+    await nativeEvent(tester, 'performOperation', [r'C:\agent-sample.txt']);
+    await tester.pump();
+    expect(find.textContaining('已加入发送队列'), findsOneWidget);
+
+    shouldFail = true;
+    await nativeEvent(tester, 'entered', [location.dx, location.dy]);
+    await nativeEvent(tester, 'performOperation', [r'C:\agent-sample.txt']);
+    await tester.pump();
+    expect(find.textContaining('发送失败'), findsOneWidget);
+    expect(find.textContaining('目标设备未准备好'), findsOneWidget);
+    expect(find.textContaining('发送文件'), findsOneWidget);
+  });
+
+  testWidgets('an unverified drop reports verification recovery',
+      (tester) async {
+    var verificationRequests = 0;
+    await tester.pumpWidget(MaterialApp(
+        home: WorkspaceFileDrop(
+            name: 'pc9950',
+            verificationRequired: true,
+            onPaths: (_) => verificationRequests++,
+            child: const SizedBox(width: 500, height: 300))));
+
+    final location = tester.getCenter(find.byType(WorkspaceFileDrop));
+    await nativeEvent(tester, 'entered', [location.dx, location.dy]);
+    await nativeEvent(tester, 'performOperation', [r'C:\agent-sample.txt']);
+    await tester.pump();
+    expect(verificationRequests, 1);
+    expect(find.textContaining('已请求验证'), findsOneWidget);
+    expect(find.textContaining('验证后重试发送'), findsOneWidget);
   });
 }

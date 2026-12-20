@@ -133,11 +133,13 @@ pub struct Client {
     pub authorized: bool,
     pub disconnected: bool,
     pub is_file_transfer: bool,
+    pub is_folder_sync: bool,
     pub is_view_camera: bool,
     pub is_terminal: bool,
     pub port_forward: String,
     pub name: String,
     pub hostname: String,
+    pub stream_type: String,
     pub avatar: String,
     pub peer_id: String,
     pub keyboard: bool,
@@ -228,6 +230,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         peer_id: String,
         name: String,
         hostname: String,
+        stream_type: String,
         avatar: String,
         authorized: bool,
         keyboard: bool,
@@ -246,11 +249,13 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             authorized,
             disconnected: false,
             is_file_transfer,
+            is_folder_sync: false,
             is_view_camera,
             is_terminal,
             port_forward,
             name: name.clone(),
             hostname,
+            stream_type,
             avatar,
             peer_id: peer_id.clone(),
             keyboard,
@@ -376,6 +381,48 @@ pub fn authorize(id: i32) {
     };
 }
 
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) fn desktop_view_only(id: i32, peer: &str, approve: bool) -> ResultType<()> {
+    if !option2bool(
+        OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
+        &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
+    ) || (approve && Config::get_option("approve-mode") == "password") {
+        bail!("View-only approval blocked by policy");
+    }
+    let mut clients = CLIENTS.write().unwrap();
+    let Some(client) = clients.get_mut(&id) else { bail!("Connection ended") };
+    client.restrict_desktop(peer, approve)
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+impl Client {
+    fn restrict_desktop(&mut self, peer: &str, approve: bool) -> ResultType<()> {
+        if self.disconnected || self.authorized == approve || self.peer_id != peer
+            || self.is_file_transfer || self.is_view_camera || self.is_terminal
+            || !self.port_forward.is_empty()
+        {
+            bail!("Desktop request changed");
+        }
+        // All restrictions for this connection must precede Authorize in the CM FIFO.
+        for (name, enabled) in [
+            ("keyboard", &mut self.keyboard), ("clipboard", &mut self.clipboard),
+            ("file", &mut self.file), ("audio", &mut self.audio),
+            ("restart", &mut self.restart), ("recording", &mut self.recording),
+            ("block_input", &mut self.block_input), ("privacy_mode", &mut self.privacy_mode),
+        ] {
+            self.tx.send(Data::SwitchPermission { name: name.into(), enabled: false })
+                .map_err(|_| hbb_common::anyhow::anyhow!("Connection closed"))?;
+            *enabled = false;
+        }
+        if approve {
+            self.tx.send(Data::Authorize)
+                .map_err(|_| hbb_common::anyhow::anyhow!("Connection closed"))?;
+            self.authorized = true;
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn close(id: i32) {
@@ -487,6 +534,22 @@ pub fn switch_back(id: i32) {
     };
 }
 
+// File sessions also carry quick sends and update checks. Only a sync round's
+// own requests identify it, even when the same peer is sending files elsewhere.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn identifies_folder_sync(request: &ipc::FS) -> bool {
+    match request {
+        ipc::FS::WorkspaceIndex { .. } | ipc::FS::WorkspaceBlock { .. } => true,
+        ipc::FS::WorkspaceMutation { command, data, .. } if data.is_empty() && command.len() <= 512 * 1024 => {
+            #[derive(serde_derive::Deserialize)]
+            struct Operation<'a> { op: &'a str }
+            matches!(serde_json::from_str::<Operation>(command),
+                Ok(Operation { op: "sync_pair_lease" | "probe" | "sync_folder_record" }))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl<T: InvokeUiCM> IpcTaskRunner<T> {
     async fn run(&mut self) {
@@ -500,6 +563,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
         let sync_session = std::sync::Arc::default();
         let mut binary_sync = false;
+        let mut announced_sync = false;
         // File timer for processing read_jobs
         let mut file_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
@@ -589,9 +653,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     allow_err!(self.stream.send(&Data::LanChatAck(id, error)).await);
                                     break;
                                 }
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, ..} => {
+                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, stream_type, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, ..} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, hostname, stream_type, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -633,6 +697,17 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         Err(error) => log::warn!("Could not persist received chat: {error}"),
                                     }
                                 }
+                                Data::ConnectionPath(path) => {
+                                    let client = CLIENTS.write().unwrap().get_mut(&self.conn_id)
+                                        .filter(|c| c.authorized && !c.disconnected)
+                                        .map(|c| {
+                                            c.stream_type = path;
+                                            c.clone()
+                                        });
+                                    if let Some(client) = client {
+                                        self.cm.ui_handler.add_connection(&client);
+                                    }
+                                }
                                 Data::SwitchPermission { name, enabled } => {
                                     // Keep this branch scoped to privacy mode rollback.
                                     // Other CM permission toggles are updated optimistically by the UI itself.
@@ -662,6 +737,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             *data = bytes.into();
                                         }
                                         _ => {}
+                                    }
+                                    if !announced_sync && identifies_folder_sync(&fs) {
+                                        let client = CLIENTS.write().unwrap().get_mut(&self.conn_id)
+                                            .filter(|c| c.is_file_transfer && c.authorized && !c.disconnected)
+                                            .map(|c| {
+                                                c.is_folder_sync = true;
+                                                c.clone()
+                                            });
+                                        if let Some(client) = client {
+                                            announced_sync = true;
+                                            self.cm.ui_handler.add_connection(&client);
+                                        }
                                     }
                                     let write_ack = match &fs {
                                         ipc::FS::WriteBlock { id, .. } | ipc::FS::WriteDone { id, .. } => Some(*id),
@@ -1064,6 +1151,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                 peer_id,
                 name,
                 hostname,
+                stream_type,
                 avatar,
                 authorized,
                 keyboard,
@@ -1087,6 +1175,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     peer_id,
                     name,
                     hostname,
+                    stream_type,
                     avatar,
                     authorized,
                     keyboard,
@@ -2048,6 +2137,61 @@ mod tests {
     use base::message_proto::{FileDirectory, Message};
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn identifies_sync_operations_only_on_their_own_file_channel() {
+        let mutation = |command: &str| ipc::FS::WorkspaceMutation {
+            id: 1, command: command.into(), data: vec![], sender: None, binary: false,
+        };
+        for op in ["sync_pair_lease", "probe", "sync_folder_record"] {
+            assert!(identifies_folder_sync(&mutation(&format!(r#"{{"op":"{op}"}}"#))));
+        }
+        assert!(identifies_folder_sync(&ipc::FS::WorkspaceIndex {
+            id: 1, root: String::new(), accepts_unreadable_paths: false, accepts_index_parts: false,
+            accepts_unreadable_subtrees: false, accepts_streamed_index: false, binary: false,
+        }));
+        assert!(!identifies_folder_sync(&ipc::FS::ReadDir { dir: String::new(), include_hidden: false }));
+        for command in [r#"{"op":"inbox_directories","top":"sync_pair_lease"}"#,
+            r#"{"op":"host_update_manifest_v1"}"#, "invalid"] {
+            assert!(!identifies_folder_sync(&mutation(command)));
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn view_only_precedes_approval_and_never_approves_a_changed_request() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut client = Client {
+            id: 5, authorized: false, disconnected: false, is_file_transfer: false, is_folder_sync: false,
+            is_view_camera: false, is_terminal: false, port_forward: String::new(),
+            name: String::new(), hostname: String::new(), stream_type: "UDP/IPv6".into(), avatar: String::new(),
+            peer_id: "peer".into(), keyboard: true, clipboard: true, audio: true,
+            file: true, restart: true, recording: true, block_input: true, privacy_mode: true,
+            from_switch: false, in_voice_call: false, incoming_voice_call: false, tx,
+        };
+        assert!(client.restrict_desktop("other", true).is_err());
+        assert!(client.restrict_desktop("peer", false).is_err());
+        client.is_file_transfer = true;
+        assert!(client.restrict_desktop("peer", true).is_err());
+        client.is_file_transfer = false;
+        assert!(rx.try_recv().is_err());
+        client.restrict_desktop("peer", true).unwrap();
+        assert!(client.authorized && !client.keyboard && !client.file);
+        for expected in ["keyboard", "clipboard", "file", "audio", "restart", "recording", "block_input", "privacy_mode"] {
+            assert!(matches!(rx.try_recv(), Ok(Data::SwitchPermission {name, enabled:false}) if name == expected));
+        }
+        assert!(matches!(rx.try_recv(), Ok(Data::Authorize)));
+        assert!(client.restrict_desktop("peer", true).is_err());
+        client.restrict_desktop("peer", false).unwrap();
+        while let Ok(message) = rx.try_recv() {
+            assert!(matches!(message, Data::SwitchPermission {enabled: false, ..}));
+        }
+        drop(rx);
+        client.authorized = false;
+        assert!(client.restrict_desktop("peer", true).is_err());
+        assert!(!client.authorized);
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]

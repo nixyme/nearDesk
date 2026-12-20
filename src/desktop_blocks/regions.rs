@@ -7,6 +7,8 @@ use std::{
 };
 mod copies;
 pub(crate) use copies::{apply_copies, validate_copies};
+mod cache;
+pub(super) use cache::{History, MAX_TRANSACTION};
 
 pub(crate) const MAX_SURFACE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_CREDIT: usize = 256 * 1024;
@@ -74,11 +76,16 @@ struct Surface {
     dirty: Vec<bool>,
     queued: bool,
     credit: usize,
+    idle_minimum: Option<usize>,
     next_id: u64,
     flight: Option<DesktopBlocks>,
     deadline: Option<Instant>,
     retry_delay: Duration,
     planned_copy: Vec<base::message_proto::DesktopRegionCopy>,
+    history: Option<History>,
+    // On a negative receipt, resend the outstanding dirty prefix without
+    // references, even if a later capture supersedes some of its pixels.
+    absolute_remaining: usize,
 }
 
 impl Surface {
@@ -106,7 +113,7 @@ impl Surface {
             return Some(flight.clone());
         }
         // Allow for the outer frame, protobuf lengths and each tile's metadata.
-        let mut budget = self.credit - 64;
+        let mut budget = self.credit.checked_sub(64)?;
         let mut batch = DesktopBlocks {
             generation: self.generation,
             width: self.width,
@@ -117,21 +124,31 @@ impl Surface {
             ..Default::default()
         };
         batch.copies = std::mem::take(&mut self.planned_copy);
+        batch.cache_tiles = self.history.is_some()
+            && batch.copies.is_empty()
+            && batch.transaction <= MAX_TRANSACTION;
         if !batch.copies.is_empty() {
             for index in self.due.drain(..) {
                 self.dirty[index] = false;
             }
         }
+        let mut local = cache::InBatch::default();
         while let Some(&index) = self.due.front() {
             let tile = &self.latest[index];
-            let cost = tile.data.len() + 48;
+            let reference = self
+                .history
+                .as_ref()
+                .filter(|_| self.absolute_remaining == 0)
+                .and_then(|history| local.encode(history, &batch, tile));
+            let cost = reference.as_ref().map_or(tile.data.len(), |_| 11) + 48;
             if cost > budget {
                 break;
             }
             budget -= cost;
             self.due.pop_front();
             self.dirty[index] = false;
-            batch.blocks.push(tile.clone());
+            self.absolute_remaining = self.absolute_remaining.saturating_sub(1);
+            batch.blocks.push(reference.unwrap_or_else(|| tile.clone()));
         }
         if batch.blocks.is_empty() && batch.copies.is_empty() {
             return None;
@@ -149,6 +166,7 @@ impl Surface {
 pub(crate) struct Sender {
     surfaces: HashMap<i32, Surface>,
     pub(crate) allow_copy: bool,
+    pub(crate) allow_cache: bool,
 }
 
 impl Sender {
@@ -162,6 +180,7 @@ impl Sender {
             || !(MIN_CREDIT..=MAX_CREDIT).contains(&credit)
             || !update.region_stream
             || update.transaction != 0
+            || update.cache_tiles
             || !update.copies.is_empty()
         {
             bail!("desktop region capture was not negotiated");
@@ -198,11 +217,14 @@ impl Sender {
                     latest,
                     queued: true,
                     credit,
+                    idle_minimum: None,
                     next_id: 1,
                     flight: None,
                     deadline: None,
                     retry_delay: RETRY,
                     planned_copy: Vec::new(),
+                    history: self.allow_cache.then(History::default),
+                    absolute_remaining: 0,
                 },
             );
             return Ok(true);
@@ -244,16 +266,50 @@ impl Sender {
         self.surfaces.remove(&display);
     }
 
+    pub(crate) fn limit_idle(&mut self, display: i32, credit: usize) {
+        if let Some(surface) = self.surfaces.get_mut(&display) {
+            surface.idle_minimum = surface.latest.iter().map(|t| 64 + 48 + t.data.len()).max();
+            surface.credit = surface.credit.min(credit);
+        }
+    }
+
+    pub(crate) fn take_ready(
+        &mut self,
+        display: i32,
+        generation: u64,
+        now: Instant,
+        idle_credit: usize,
+    ) -> Option<DesktopBlocks> {
+        let surface = self
+            .surfaces
+            .get_mut(&display)
+            .filter(|s| s.generation == generation)?;
+        if let Some(minimum) = surface.idle_minimum {
+            let required = surface.flight.as_ref().map_or(minimum, |batch| {
+                64 + 48 * batch.blocks.len() + super::bytes(batch)
+            });
+            if idle_credit < required {
+                // Pause even a retransmission. Motion immediately forgets this surface,
+                // while cursor-only input lets it resume on the next quiet timeout.
+                surface.queued = false;
+                surface.deadline = Some(now + RETRY);
+                return None;
+            }
+            // A previously proven fast-link sample can expire during a still.
+            // Continue in smaller transactions if each literal still fits.
+            surface.credit = surface.credit.min(idle_credit);
+        }
+        surface.take(now)
+    }
+
+    #[cfg(test)]
     pub(crate) fn take(
         &mut self,
         display: i32,
         generation: u64,
         now: Instant,
     ) -> Option<DesktopBlocks> {
-        self.surfaces
-            .get_mut(&display)
-            .filter(|s| s.generation == generation)?
-            .take(now)
+        self.take_ready(display, generation, now, MAX_CREDIT)
     }
 
     pub(crate) fn acknowledge(&mut self, ack: &DesktopRegionReceipt) -> bool {
@@ -272,6 +328,13 @@ impl Sender {
             return false;
         };
         surface.deadline = None;
+        if let Some(history) = surface.history.as_mut() {
+            if ack.reset_surface || ack.repair {
+                *history = History::default();
+            } else {
+                history.commit(&flight, true);
+            }
+        }
         if ack.reset_surface {
             for index in 0..surface.latest.len() {
                 surface.mark(index);
@@ -283,6 +346,9 @@ impl Sender {
             for copy in flight.copies {
                 surface.mark(copy.target as usize);
             }
+        }
+        if ack.reset_surface || ack.repair {
+            surface.absolute_remaining = surface.due.len();
         }
         surface.arm()
     }

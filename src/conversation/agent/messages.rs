@@ -1,5 +1,5 @@
 use super::{fail, required, Tools};
-use crate::conversation::{event_log, outbox, STATUS_SENT};
+use crate::conversation::{event_log, outbox};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -82,8 +82,13 @@ impl Tools {
         let (peer, key) = self.paired_target(args, None)?;
         let row = outbox::enqueue_message(&peer, format!("{header}\n{text}"), false, id, Some(hex::encode(key)))
             .map_err(|e| fail("queue_failed", e))?;
+        let delivery = super::delivery_report(&row.dir, &row.kind, &row.status);
+        let peer_confirmed = delivery
+            .as_ref()
+            .and_then(|value| value["peer_stored"].as_bool())
+            .unwrap_or(false);
         Ok(json!({"peer":peer,"id":row.id,"role":event_log::ROLE_AGENT,"status":row.status,
-            "peer_confirmed":row.status == STATUS_SENT,
+            "delivery":delivery,"peer_confirmed":peer_confirmed,
             "content_ref":{"peer":peer,"source":"conversation","id":row.id}}))
     }
 }

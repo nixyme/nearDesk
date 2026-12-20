@@ -26,14 +26,18 @@ use tokio_util::codec::Framed;
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 
+// Keep the optional inbound key beside its nonce. The video sender can
+// consume input through Encrypt::dec even while a frame is still flushing.
 #[derive(Clone)]
-pub struct Encrypt(pub Key, pub u64, pub u64);
+pub struct Encrypt(pub Key, pub u64, pub u64, Option<Key>);
 
 pub struct FramedStream(
     pub Framed<DynTcpStream, BytesCodec>,
     pub SocketAddr,
     pub Option<Encrypt>,
     pub u64,
+    // KCP and standby bridges use this framing for a different network path.
+    Option<&'static str>,
 );
 
 impl Deref for FramedStream {
@@ -115,17 +119,29 @@ impl FramedStream {
         self.1
     }
 
+    pub fn with_network_path(mut self, path: &'static str) -> Self {
+        self.4 = Some(path);
+        self
+    }
+
+    pub fn network_path(&self) -> Option<&'static str> {
+        self.4
+    }
+
     pub fn set_send_timeout(&mut self, ms: u64) {
         self.3 = ms;
     }
 
     pub fn from(stream: impl TcpStreamTrait + Send + Sync + 'static, addr: SocketAddr) -> Self {
-        Self(
-            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-            addr,
-            None,
-            0,
-        )
+        Self::from_dyn(DynTcpStream(Box::new(stream)), addr)
+    }
+
+    pub(crate) fn from_dyn(stream: DynTcpStream, addr: SocketAddr) -> Self {
+        Self(Framed::new(stream, BytesCodec::new()), addr, None, 0, None)
+    }
+
+    pub fn set_session_keys(&mut self, receive: Key, send: Key) {
+        self.2 = Some(Encrypt(send, 0, 0, Some(receive)));
     }
 
     pub fn set_raw(&mut self) {
@@ -283,16 +299,16 @@ impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}
 
 impl Encrypt {
     pub fn new(key: Key) -> Self {
-        Self(key, 0, 0)
+        Self(key, 0, 0, None)
     }
 
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
-        if bytes.len() <= 1 {
+        if self.3.is_none() && bytes.len() <= 1 {
             return Ok(());
         }
         self.2 += 1;
         let nonce = FramedStream::get_nonce(self.2);
-        match secretbox::open(bytes, &nonce, &self.0) {
+        match secretbox::open(bytes, &nonce, self.3.as_ref().unwrap_or(&self.0)) {
             Ok(res) => {
                 bytes.clear();
                 bytes.put_slice(&res);

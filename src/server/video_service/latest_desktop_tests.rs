@@ -123,6 +123,8 @@ async fn latest_desktop_drag_finishes_on_the_last_pixels_without_viewer_receipts
                 width,
                 height,
                 Some(&mut headers),
+                #[cfg(all(windows, feature = "vram"))]
+                None,
             )
             .unwrap();
         }

@@ -256,6 +256,41 @@ unsafe fn changing_desktop_packets(
     sequence
 }
 
+// A host does not need a local NVDEC/CUDA context to send images to a
+// different GPU. Exercise the actual capture device with synthetic pixels.
+#[test]
+#[ignore = "requires an NVIDIA display with DXGI duplication and HEVC 4:4:4 NVENC"]
+fn host_encodes_4k_on_capture_device_without_local_nvdec() {
+    use ::hwcodec::ffmpeg::AVPixelFormat::AV_PIX_FMT_YUV444P;
+    let display = Displays::new().unwrap().find(|display| unsafe {
+        let mut desc = mem::zeroed();
+        !display.adapter.is_null() && (*display.adapter.0).GetDesc1(&mut desc) == S_OK
+            && desc.VendorId == 0x10de
+    }).expect("NVIDIA display");
+    let mut capture = Capturer::new(display).unwrap();
+    assert!(!capture.is_gdi());
+    let before = capture.device();
+    assert!(!before.device.is_null());
+    assert!(capture.set_gdi());
+    capture.cancel_gdi();
+    assert!(!capture.is_gdi());
+    capture.set_output_texture(true);
+    let device = capture.device();
+    assert_eq!(device.device, before.device);
+    let packets = unsafe {
+        changing_desktop_packets(device.device.cast(), device.luid, DataFormat::H265, true)
+    };
+    let mut decoder = software_decoder();
+    for (index, packet) in packets.iter().enumerate() {
+        assert_eq!(packet.pts, index as i64 * 16);
+        let frames = decoder.decode(&packet.data).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (3840, 2160));
+        assert_eq!(frames[0].pixfmt, AV_PIX_FMT_YUV444P);
+    }
+    assert_eq!(packets.len(), 33);
+}
+
 #[test]
 #[ignore = "requires NVIDIA NVENC, NVDEC and D3D11VA at 4K"]
 fn gpu_backlog_preserves_prediction_pixels() {

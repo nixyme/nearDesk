@@ -13,6 +13,7 @@ import '../../models/contact_model.dart';
 import '../../models/contact_workspace_bridge.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../models/workspace_connections.dart';
 import 'workspace_data.dart';
 import 'contact_ssh_service.dart';
 
@@ -45,6 +46,17 @@ class _SshWindowState extends State<WorkspaceSshWindow>
       DesktopMultiWindow.addListener(this);
       windowManager.addListener(this);
       DesktopMultiWindow.setMethodHandler((call, from) async {
+        if (from == 0 && call.method == sessionAction) {
+          if (_tunnel == null || call.arguments['id'] != _tunnel!.sessionId.toString()) return false;
+          if (call.arguments['close'] == true) {
+            await _stop();
+            if (mounted) setState(() => _message = '已断开 SSH 隧道');
+          } else {
+            await windowManager.show();
+            await windowManager.focus();
+          }
+          return true;
+        }
         if (from == 0 && call.method == 'stop-ssh') {
           _closing = true;
           try {

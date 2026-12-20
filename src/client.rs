@@ -102,6 +102,8 @@ mod audio_playback_recovery;
 #[cfg(all(test, not(target_os = "linux")))]
 #[path = "client/tests/audio_state_tests.rs"]
 mod audio_state_tests;
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+pub(crate) mod decoder_warmup;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
@@ -109,7 +111,8 @@ mod transfer_rate;
 mod udp_mapping;
 mod webrtc_restart;
 mod ipv6_priority;
-mod connection_status;
+pub(crate) mod connection_status;
+mod path_health;
 pub mod peer_online;
 pub mod screenshot;
 pub(crate) mod video_queue;
@@ -389,7 +392,23 @@ impl Client {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        // Both the reconnect scope and the initial dial may carry this future.
+        // Keep the transport state out of the caller's thread stack.
+        let dial = Box::pin(Self::_start(peer, key, token, conn_type, interface.clone()));
+        #[cfg(windows)]
+        let dial = {
+            let expected = interface.get_lch().read().unwrap().recovery_key.clone();
+            async move {
+                if let Some(pin) = expected {
+                    let result = crate::agent_bridge::standby::recover(&pin, dial).await?;
+                    if !result.0.0.is_secured() || result.0.2.as_deref() != Some(pin.as_slice()) {
+                        bail!("Desktop device identity changed during reconnect");
+                    }
+                    Ok(result)
+                } else { dial.await }
+            }
+        };
+        match dial.await {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -439,17 +458,46 @@ impl Client {
         }
         crate::connection_policy::require_direct(Config::is_proxy(), interface.is_policy_relay())?;
         #[cfg(windows)]
-        if !interface.is_force_relay()
+        let try_standby = !interface.is_force_relay()
             && interface.get_lch().read().unwrap().other_server.is_none()
             // Background agent/port-forward work must not consume the single parked
             // transport: that ticket is the manual connection's fast path, and a
             // background take leaves the next manual connect without it.
-            && crate::agent_bridge::standby::BACKGROUND.try_with(|_| ()).is_err()
-        {
-            if let Some((stream, pin, kind)) = crate::agent_bridge::standby::take(peer).await {
-                return Ok(((stream, true, Some(pin), None, kind), (0, String::new()), false));
-            }
+            && crate::agent_bridge::standby::BACKGROUND.try_with(|_| ()).is_err();
+        // One allocation per dial, never per packet. By value, the parallel
+        // transport candidates multiply across timeout, scope and race states
+        // even when standby is skipped by a background connection.
+        let direct = Box::pin(Self::start_direct(peer, key, token, conn_type, interface));
+        #[cfg(windows)]
+        if try_standby {
+            return crate::agent_bridge::standby::connect(
+                peer,
+                conn_type == ConnType::DEFAULT_CONN,
+                direct,
+                |stream, pin, kind| ((stream, true, Some(pin), None, kind), (0, String::new()), false),
+            )
+            .await;
         }
+        direct.await
+    }
+
+    async fn start_direct(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+    ) -> ResultType<(
+        (
+            Stream,
+            bool,
+            Option<Vec<u8>>,
+            Option<KcpStream>,
+            TransportKind,
+        ),
+        (i32, String),
+        bool,
+    )> {
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -1029,6 +1077,8 @@ impl Client {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
+                            #[cfg(windows)]
+                            crate::agent_bridge::peer_relay::observe_key(&peer, &signed_id_pk, &key);
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             feedback = ph.feedback;
@@ -1069,6 +1119,8 @@ impl Client {
                         let mut connect_futures = Vec::new();
                         let nearlink = crate::nearlink_transport::mode();
                         signed_id_pk = rr.pk().into();
+                        #[cfg(windows)]
+                        crate::agent_bridge::peer_relay::observe_key(&peer, &signed_id_pk, &key);
                         if let Some(s) = ipv6_socket {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.is_ipv6() && addr.port() > 0 && candidates::usable(addr) {
@@ -1386,6 +1438,7 @@ impl Client {
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let peer_usable = peer_scope != candidates::PeerScope::Unusable;
+        let path_candidates = [peer_usable.then_some(peer), udp_socket_v6.as_ref().map(|(_, addr)| *addr)];
         let is_local = peer_scope == candidates::PeerScope::Local;
         if !peer_usable {
             log::info!("Skipping unusable peer address {peer}; other direct paths remain eligible");
@@ -1634,6 +1687,11 @@ impl Client {
                 let _ = guard.into_inner();
             }
         }
+        if let Stream::Nearlink(link) = &conn {
+            for candidate in path_candidates.into_iter().flatten() {
+                crate::nearlink_transport::desktop_paths::remember_alternate(link, candidate);
+            }
+        }
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ))
     }
@@ -1674,6 +1732,8 @@ impl Client {
                 log::error!("Handshake failed: invalid public key from rendezvous server");
             }
         }
+        #[cfg(windows)]
+        let paired = crate::agent_bridge::standby::paired_handshake(option_pk.as_deref())?;
         let sign_pk = match sign_pk {
             Some(v) => v,
             None => {
@@ -1691,6 +1751,12 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
+                        #[cfg(windows)]
+                        let role = crate::agent_bridge::peer_relay::role();
+                        #[cfg(windows)]
+                        if role != 0 && si.device_relay_version != 1 {
+                            bail!("peer does not offer device relay");
+                        }
                         #[cfg(windows)]
                         if crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok() && si.standby_version != 1 {
                             bail!("peer does not offer standby");
@@ -1715,12 +1781,23 @@ impl Client {
                                 msg_out.set_public_key(PublicKey {
                                     #[cfg(windows)]
                                     standby_proof: crate::agent_bridge::standby::proof(&si.id, &asymmetric_value, &symmetric_value).into(),
+                                    #[cfg(windows)]
+                                    device_relay: role,
+                                    #[cfg(windows)]
+                                    standby_native: role == 0 && matches!(conn, Stream::Nearlink(_))
+                                        && crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok(),
+                                    #[cfg(windows)]
+                                    standby_preflight: role == 0 && crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok(),
                                     asymmetric_value,
                                     symmetric_value,
                                     ..Default::default()
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
                                 conn.set_key(key);
+                                // A paired dial must also verify the fresh signed greeting.
+                                // It can neither fall back to plaintext nor rewrite the pin.
+                                #[cfg(windows)]
+                                if paired && conn.is_secured() { return Ok(option_pk); }
                             } else {
                                 if is_webrtc {
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
@@ -1757,6 +1834,8 @@ impl Client {
                 bail!("Reset by the peer");
             }
         }
+        #[cfg(windows)]
+        if paired { bail!("Standby device did not complete a signed handshake"); }
         if conn.is_secured() {
             if let Some(pk) = option_pk.as_ref() { crate::contact_access::remember_verified_peer(peer_id, pk); }
         }
@@ -2407,7 +2486,33 @@ impl VideoHandler {
     /// Create a new video handler.
     pub fn new(format: CodecFormat, _display: usize) -> Self {
         let luid = Self::get_adapter_luid();
-        log::info!("new video handler for display #{_display}, format: {format:?}, luid: {luid:?}");
+        Self::with_decoder(Decoder::new(format, luid), _display)
+    }
+
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    pub(crate) fn first_picture(
+        format: CodecFormat,
+        display: usize,
+        pixelbuffer_only: bool,
+        warmup: Option<decoder_warmup::Warmup>,
+    ) -> Self {
+        let luid = if pixelbuffer_only {
+            None
+        } else {
+            Self::get_adapter_luid()
+        };
+        let prepared = warmup.and_then(|w| w.take(display, format, luid));
+        let mut handler =
+            Self::with_decoder(Decoder::with_prepared(format, luid, prepared), display);
+        handler.pixelbuffer_only = pixelbuffer_only;
+        handler
+    }
+
+    fn with_decoder(decoder: Decoder, _display: usize) -> Self {
+        log::info!(
+            "new video handler for display #{_display}, format: {:?}",
+            decoder.format()
+        );
         let rgba_format =
             if cfg!(feature = "flutter") && (cfg!(windows) || cfg!(target_os = "linux")) {
                 ImageFormat::ABGR
@@ -2415,7 +2520,7 @@ impl VideoHandler {
                 ImageFormat::ARGB
             };
         VideoHandler {
-            decoder: Decoder::new(format, luid),
+            decoder,
             rgb: ImageRgb::new(rgba_format, crate::get_dst_align_rgba()),
             texture: Default::default(),
             recorder: Default::default(),
@@ -2609,6 +2714,8 @@ pub struct LoginConfigHandler {
     pub(crate) ssh_login_key: String,
     pub(crate) ssh_login: bool,
     pub(crate) ssh_verified_key: Option<Vec<u8>>,
+    #[cfg(windows)]
+    recovery_key: Option<Vec<u8>>,
     /// Set once per window, before its mappings start: every accept's claim
     /// reads it.
     pub(crate) port_forward_mux: bool,
@@ -2665,6 +2772,14 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    #[cfg(all(test, windows))]
+    pub(crate) fn configure_read_only_measurement(&mut self) {
+        self.video_ack_required = true;
+        self.config.view_only.v = true;
+        self.config.disable_audio.v = true;
+        self.config.image_quality = "best".into();
+    }
+
     pub(crate) fn set_hash(&mut self, hash: Hash) {
         self.hash = hash;
     }
@@ -3222,8 +3337,14 @@ impl LoginConfigHandler {
         );
         decoding.desktop_blocks = cfg!(all(windows, feature = "flutter"));
         if decoding.desktop_blocks {
-            decoding.desktop_region_credit = crate::desktop_blocks::regions::MAX_CREDIT as u32;
-            decoding.desktop_region_copy = true;
+            if Config::get_option("enable-desktop-regions") != "N" {
+                decoding.desktop_region_credit = crate::desktop_blocks::regions::MAX_CREDIT as u32;
+            }
+            decoding.desktop_region_copy = Config::get_option("enable-desktop-region-copy") != "N";
+            decoding.desktop_tile_cache = Config::get_option("enable-desktop-tile-cache") != "N";
+            decoding.interaction_feedback = cfg!(all(windows, feature = "vram"))
+                && use_texture_render()
+                && self.adapter_luid.is_some();
         }
         decoding
     }
@@ -3696,6 +3817,8 @@ impl LoginConfigHandler {
             my_id,
             my_name: display_name,
             my_hostname: crate::hostname(),
+            desktop_multipath: self.conn_type == ConnType::DEFAULT_CONN
+                && self.other_server.is_none() && crate::nearlink_transport::desktop_paths::enabled(),
             my_platform,
             video_ack_required: self.video_ack_required,
             supports_latest_desktop: cfg!(all(windows, feature = "flutter"))
@@ -3813,6 +3936,7 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoFrame(Box<VideoFrame>),
+    Interaction(Box<base::message_proto::DesktopBlocks>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -3874,6 +3998,8 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 mod desktop_canvas;
 #[cfg(all(windows, feature = "vram", feature = "flutter"))]
 mod desktop_present;
+#[cfg(all(windows, feature = "vram", feature = "flutter"))]
+mod interaction;
 
 pub(crate) enum VideoOutput<'a> {
     DesktopBlocks(&'a ImageRgb, &'a mut ImageRgb),
@@ -3893,6 +4019,9 @@ pub(crate) fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     receipt_startup: Option<Arc<video_receipts::DecoderStartup>>,
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))] mut decoder_warmup: Option<
+        decoder_warmup::Warmup,
+    >,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, VideoOutput<'_>) + Send,
@@ -3910,6 +4039,8 @@ pub(crate) fn start_video_thread<F, T>(
         #[cfg(all(windows, feature = "vram", feature = "flutter"))]
         let mut pacer = desktop_present::Pacer::default();
         #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        let mut preview = interaction::Interaction::default();
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
         let mut present_wait = video_queue::PresentWait::new();
         get_hwcodec_config();
         let recording_session = session.clone();
@@ -3924,6 +4055,16 @@ pub(crate) fn start_video_thread<F, T>(
         let mut skip_beginning = 0;
         loop {
             #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            if preview
+                .deadline
+                .is_some_and(|d| !video_receiver.ready_before(d, &mut present_wait))
+            {
+                preview.finish(None, |texture| {
+                    session.ui_handler.on_texture(display, texture)
+                });
+                continue;
+            }
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
             if pacer.pending.as_ref().is_some_and(|p| !video_receiver.ready_before(p.deadline, &mut present_wait)) {
                 if let Some(present) = pacer.take(std::time::Instant::now()) {
                     if let Some(handler) = video_handler.as_mut().filter(|h| h.desktop_blocks.initialized_for(present.generation)) {
@@ -3933,6 +4074,7 @@ pub(crate) fn start_video_thread<F, T>(
                             None => VideoOutput::DesktopBlocks(handler.desktop_blocks.image(), &mut handler.rgb),
                         };
                         video_callback(display, output);
+                        pacer.submitted(present.deadline, std::time::Instant::now());
                         crate::video_instrument::tap_submission(&present.pts, display as i32);
                     }
                 }
@@ -3946,6 +4088,17 @@ pub(crate) fn start_video_thread<F, T>(
                     pacer.pending = None;
                 }
                 match data {
+                    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                    MediaData::Interaction(block) => {
+                        if let Some(handler) = video_handler
+                            .as_ref()
+                            .filter(|_| session.ui_handler.desktop_gpu_ready(display))
+                        {
+                            if let Some(texture) = preview.render(&block, handler) {
+                                session.ui_handler.on_texture(display, texture);
+                            }
+                        }
+                    }
                     MediaData::VideoFrame(vf) => {
                         let _startup = receipt_startup.as_ref().and_then(|s| s.attempt());
                         let vf = *vf;
@@ -3973,6 +4126,14 @@ pub(crate) fn start_video_thread<F, T>(
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
+                            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                            let mut handler = VideoHandler::first_picture(
+                                format,
+                                display,
+                                texture_recovery.pixelbuffer_only,
+                                decoder_warmup.take(),
+                            );
+                            #[cfg(not(all(windows, feature = "vram", feature = "flutter")))]
                             let mut handler = VideoHandler::new(format, display);
                             let record_state = session.lc.read().unwrap().record_state;
                             let record_permission = session.lc.read().unwrap().record_permission;
@@ -4001,6 +4162,18 @@ pub(crate) fn start_video_thread<F, T>(
                                 .map(|b| (b.generation, b.transaction,
                                     b.transaction > 1 && !handler.desktop_blocks.initialized_for(b.generation)));
                             let applied = handler.handle_frame(&vf, &mut pixelbuffer, &mut tmp_chroma);
+                            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                            {
+                                let drawn = matches!(applied, Ok(true));
+                                let base = (drawn && !pixelbuffer && !handler.record)
+                                    .then(|| interaction::identity(&vf))
+                                    .flatten();
+                                preview.finish(base, |texture| {
+                                    if !drawn {
+                                        session.ui_handler.on_texture(display, texture);
+                                    }
+                                });
+                            }
                             let repair = applied.is_err();
                             // A failed batch leaves the generation intact. Only build an index
                             // list for a repair, and release payloads before invoking the renderer.
@@ -4049,7 +4222,11 @@ pub(crate) fn start_video_thread<F, T>(
                                     #[cfg(not(all(windows, feature = "vram", feature = "flutter")))]
                                     let deferred = false;
                                     if !deferred {
+                                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                                        let submit_at = transaction.map(|_| std::time::Instant::now());
                                         video_callback(display, output);
+                                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                                        if let Some(at) = submit_at { pacer.submitted(at, std::time::Instant::now()); }
                                         crate::video_instrument::tap_submission(&decoded_ids, display as i32);
                                     }
 
@@ -4120,11 +4297,21 @@ pub(crate) fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::Reset => {
+                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                        {
+                            preview = Default::default();
+                        }
+                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                        drop(decoder_warmup.take());
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
                     }
                     MediaData::RecordScreen(start) => {
+                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                        preview.finish(None, |texture| {
+                            session.ui_handler.on_texture(display, texture)
+                        });
                         let id = session.lc.read().unwrap().id.clone();
                         if let Some(handler) = video_handler.as_mut() {
                             handler.record_screen(start, id, display, is_view_camera, record_error.clone());
@@ -4924,6 +5111,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
         self.get_lch().write().unwrap().direct = direct;
     }
 
+    fn on_tunnel_connected(&self, _secure: bool, _direct: bool, _stream_type: &str) {}
+
     fn update_received(&self, received: bool) {
         self.get_lch().write().unwrap().received = received;
     }
@@ -5374,7 +5563,7 @@ async fn hc_connection_(
     Ok(())
 }
 
-async fn test_udp_uat(
+pub(crate) async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     udp_port: tokio::sync::watch::Sender<u16>,

@@ -30,7 +30,13 @@ int ffmpeg_ram_decode(void *decoder, const uint8_t *data, int length,
 // Playback can choose the Windows HEVC device after seeing the stream format.
 // Capability probes use ffmpeg_ram_new_decoder to validate the requested device upfront.
 void *ffmpeg_ram_new_playback_decoder(const char *name, int device_type,
-                                      int thread_count, RamDecodeCallback callback);
+                                      int thread_count, RamDecodeCallback callback,
+                                      int cuda_i444);
+void *ffmpeg_ram_new_adapter_decoder(const char *name, int device_type,
+                                    int thread_count, RamDecodeCallback callback,
+                                    int64_t luid);
+// Called on a new, unused playback decoder before transferring ownership.
+int ffmpeg_ram_prepare_playback_device(void *decoder);
 // Decode reference dependencies without GPU readback or image callbacks.
 int ffmpeg_ram_decode_no_output(void *decoder, const uint8_t *data, int length);
 // The callback may only borrow its image planes until it returns.

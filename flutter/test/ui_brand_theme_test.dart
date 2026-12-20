@@ -164,8 +164,10 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String path) =>
 
 void main() {
   test('brand palette meets WCAG AA contrast across light and dark modes', () {
-    expect(DeskTokens.navy, const Color(0xFF1B2A4A));
-    expect(DeskTokens.cyan, const Color(0xFF00C2D1));
+    expect(DeskTokens.navy, const Color(0xFF203653));
+    expect(DeskTokens.cyan, const Color(0xFF45DCE6));
+    expect(const DeskPalette(true).surface, const Color(0xFF1C2637));
+    expect(const DeskPalette(true).background, const Color(0xFF111A28));
     for (final dark in [false, true]) {
       final p = DeskPalette(dark);
       expect(_contrast(p.text, p.surface), greaterThanOrEqualTo(12.0));

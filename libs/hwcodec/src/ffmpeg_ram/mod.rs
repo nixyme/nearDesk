@@ -31,6 +31,13 @@ pub struct CodecInfo {
     pub format: DataFormat,
     pub priority: i32,
     pub hwdevice: AVHWDeviceType,
+    /// Derived from the current session's GPU probe. Never persist a DXGI LUID here.
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub adapter_luid: Option<i64>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub cuda_i444: bool,
 }
 
 impl Default for CodecInfo {
@@ -41,6 +48,10 @@ impl Default for CodecInfo {
             format: DataFormat::H264,
             priority: Default::default(),
             hwdevice: AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+            #[cfg(windows)]
+            adapter_luid: None,
+            #[cfg(windows)]
+            cuda_i444: false,
         }
     }
 }
@@ -110,17 +121,17 @@ impl CodecInfo {
         CodecInfos {
             h264: Some(CodecInfo {
                 name: "h264".to_owned(),
-                mc_name: Default::default(),
                 format: H264,
                 hwdevice: AV_HWDEVICE_TYPE_NONE,
                 priority: Priority::Soft as _,
+                ..Default::default()
             }),
             h265: Some(CodecInfo {
                 name: "hevc".to_owned(),
-                mc_name: Default::default(),
                 format: H265,
                 hwdevice: AV_HWDEVICE_TYPE_NONE,
                 priority: Priority::Soft as _,
+                ..Default::default()
             }),
             vp8: None,
             vp9: None,

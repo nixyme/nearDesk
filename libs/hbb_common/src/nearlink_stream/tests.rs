@@ -102,6 +102,35 @@ async fn moving_frames_to_flight_keeps_budget_until_acknowledged() {
 }
 
 #[tokio::test]
+async fn bridge_wakes_after_capacity_is_released_even_if_the_ack_arrives_first() {
+    use futures::FutureExt;
+    for negotiate in [false, true] {
+        let (link, peer) = loopback_link();
+        let mut sender = NearlinkStream::open_inner(link, READ_SLICE, negotiate).unwrap();
+        let progress = sender.ack_progress();
+        sender.send_raw(vec![0x11; 32768]).await.unwrap();
+        assert!(sender.queued_bytes() >= 32768);
+        assert!(progress.notified().now_or_never().is_none());
+        let mut receiver = NearlinkStream::open_inner(peer, READ_SLICE, negotiate).unwrap();
+        assert_eq!(receiver.next_timeout(2000).await.unwrap().unwrap().len(), 32768);
+        tokio::time::timeout(Duration::from_secs(2), progress.notified()).await.unwrap();
+        assert_eq!(sender.queued_bytes(), 0);
+
+        // A late registration must consume the stored wake, even if the bridge
+        // was busy writing reverse-direction traffic when the ACK arrived.
+        sender.send_raw(vec![0x22; 32768]).await.unwrap();
+        assert_eq!(receiver.next_timeout(2000).await.unwrap().unwrap().len(), 32768);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sender.queued_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+            progress.notified().await;
+        }).await.unwrap();
+        assert!(progress.notified().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
 async fn a_silent_peer_backpressures_and_ack_progress_reopens_admission() {
     let (link, peer) = loopback_link();
     let mut a = NearlinkStream::open(link).unwrap();
@@ -285,8 +314,9 @@ async fn close_cancels_a_receiver_blocked_on_session_delivery() {
     let cancel = b.cancel.clone();
     cancel.cancel();
     let weak = Arc::downgrade(b.link());
+    let workers = Arc::downgrade(&b.paths);
     tokio::time::timeout(Duration::from_secs(3), async {
-        while weak.strong_count() != 1 {
+        while workers.strong_count() != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -791,6 +821,41 @@ async fn a_single_packet_probe_uses_clean_acks_and_preserves_bulk_recovery() {
     assert_eq!(sender.check_rto(), 0);
     sender.flight.front_mut().unwrap().last_activity = Instant::now() - rto - Duration::from_millis(1);
     assert_eq!(sender.check_rto(), 2);
+}
+
+#[tokio::test]
+async fn video_only_lane_times_clean_tails_without_changing_timeout_backoff() {
+    let (link, _peer) = loopback_link();
+    let mut sender = Sender::new(Arc::new(link), CancellationToken::new());
+    sender.lane = TrafficLane::Video as u8;
+    sender.desktop_pacing.store(true, Ordering::Relaxed);
+    sender.small_ack_rtt = None;
+    let size = SEND_CHUNK * 3;
+    let budget = SendBudget::new(size * 2, 2);
+    for count in [2, 1, 1, 1] {
+        for _ in 0..count {
+            sender.handle(ToSender::Frame(budget.reserve(size as u32).await.frame(Bytes::from(vec![1; size]))));
+        }
+        assert_eq!(sender.pace(1), count * 3);
+        if sender.next_id == 3 { sender.flight[0].retransmitted = true; }
+        sender.flight[0].last_activity = Instant::now() - Duration::from_millis(20);
+        if sender.next_id == 5 { break; }
+        sender.on_ack(sender.next_id, Vec::new());
+        if sender.next_id < 4 {
+            assert!(sender.video_tail_rtt.is_none(), "ambiguous or repaired ACK");
+        }
+    }
+    assert!(sender.small_ack_rtt.is_none());
+    let now = Instant::now();
+    let rtt = sender.fresh_video_rtt(now).unwrap();
+    assert!(rtt >= Duration::from_millis(20));
+    assert!(sender.fresh_video_rtt(now + Duration::from_secs(5)).is_none());
+    sender.rto = MAX_RTO;
+    sender.flight[0].last_activity = now - rtt * 2;
+    let state = (sender.rto, sender.cwnd, sender.unacked);
+    assert_eq!(sender.check_rto(), 2);
+    assert_eq!(sender.check_rto(), 0);
+    assert_eq!((sender.rto, sender.cwnd, sender.unacked), state);
 }
 
 #[tokio::test]

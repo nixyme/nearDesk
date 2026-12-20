@@ -1,6 +1,6 @@
 //! Transfer an already received release from a user process to the protected update store.
 //! The service accepts bounded bytes, never a caller-controlled filesystem path.
-use crate::{checked_path, manifest::valid_hash, DirectorySource, Result, Store, VerifiedRelease};
+use crate::{checked_path, manifest::valid_hash, store::matches_file, Result, Store, VerifiedRelease};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -110,7 +110,16 @@ fn receive_with_key(
         IpcPush::Begin { .. } => {
             fs::create_dir_all(checked_path(&root, "objects")?)?;
             crate::atomic_write(&checked_path(&root, "manifest.json")?, release.bytes())?;
-            Ok(json!({"digest":release.digest(),"staged":false}))
+            // This is a transfer hint only. Stage rechecks every cached hash
+            // under the writer lease even when a sender skips those objects.
+            let mut cached = std::collections::BTreeSet::new();
+            for entry in release.manifest().components.iter().flat_map(|c| &c.files) {
+                let object = checked_path(store.root(), &format!("objects/{}", entry.sha256))?;
+                if !cached.contains(&entry.sha256) && matches_file(&object, entry)? {
+                    cached.insert(&entry.sha256);
+                }
+            }
+            Ok(json!({"digest":release.digest(),"staged":false,"cached":cached}))
         }
         IpcPush::Chunk {
             object,
@@ -134,7 +143,10 @@ fn receive_with_key(
         IpcPush::Finish { .. } => {
             // Store::stage rehashes each object into immutable storage before publishing staged.json.
             let digest = release.digest().to_owned();
-            DirectorySource::from_verified(release, &root)?.stage_into(store)?;
+            store.stage(&release, |entry| {
+                let path = checked_path(&root, &format!("objects/{}", entry.sha256))?;
+                Ok(Box::new(fs::File::open(path)?))
+            })?;
             // The digest is validated and the root is owned by this store. Preserve the
             // successful stage even when disposable transfer-cache cleanup fails.
             let cleanup_error = fs::remove_dir_all(&root)
@@ -327,10 +339,21 @@ mod tests {
         assert_eq!(done["staged"], true);
         assert_eq!(store.staged().unwrap().unwrap().digest, digest);
         assert_eq!(
-            call(IpcPush::Begin { manifest: envelope }).unwrap()["staged"],
+            call(IpcPush::Begin { manifest: envelope.clone() }).unwrap()["staged"],
             true,
             "lost completion reply is idempotent"
         );
+        let staged = root.join("staged.json");
+        fs::remove_file(&staged).unwrap();
+        let begin = || call(IpcPush::Begin { manifest: envelope.clone() }).unwrap();
+        assert_eq!(begin()["cached"], json!([sha256(data)]));
+        let cached = root.join("objects").join(sha256(data));
+        fs::write(&cached, vec![b'x'; data.len()]).unwrap();
+        assert!(call(IpcPush::Finish { digest: digest.clone() }).is_err());
+        assert!(store.staged().unwrap().is_none());
+        assert_eq!(begin()["cached"], json!([]));
+        fs::write(cached, data).unwrap();
+        assert_eq!(call(IpcPush::Finish { digest: digest.clone() }).unwrap()["staged"], true);
         let view = Store::view(&root).unwrap();
         assert!(receive_with_key(
             &view,

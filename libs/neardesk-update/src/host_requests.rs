@@ -1,5 +1,5 @@
 use super::*;
-use crate::{store::read_bounded, HostRequest};
+use crate::{host_download, store::read_bounded, HostRequest, ManagedHost, Store};
 use serde_json::{json, Value};
 
 impl HostInstallation {
@@ -46,15 +46,63 @@ impl HostInstallation {
         Ok(())
     }
 
+    /// Move only an unstarted apply to a newer signed download. Keep request.lock
+    /// and the download writer until the exact verified identity is on disk.
+    pub fn retarget_waiting_apply(&self, owner: &Lease, expected: Option<&str>, now: u64) -> Result<Option<HostRequest>> {
+        if !owner.holds(&checked_path(&self.state, "request.lock")?) {
+            return Err("installation request lease required".into());
+        }
+        let Some(HostRequest::Apply { digest }) = self.request_record("request.json")? else { return Ok(None) };
+        if !self.settled()? { return Ok(None); }
+        let Some(mut receipt) = self.request_record::<Value>("result.json")? else { return Ok(None) };
+        if receipt["digest"] != digest || !matches!(receipt["state"].as_str(), Some("queued" | "waiting-idle")) {
+            return Ok(None);
+        }
+        let store = Store::open(&checked_path(&self.state, "downloads")?)?;
+        let Some(staged) = store.staged()? else { return Ok(None) };
+        if staged.digest == digest || expected.is_some_and(|d| d != staged.digest) { return Ok(None); }
+        let installed = self.installed_release()?.ok_or("host update has no installed baseline")?;
+        let target = host_download::select_downloaded_host(&store, &digest, &self.public_key, now,
+            true, &installed.manifest().components[0].version)?;
+        if target.digest() != staged.digest || self.quarantines_candidate(&target)?
+            || !host_download::strictly_newer(&installed, &target)? { return Ok(None); }
+        let config = ManagedHost::read(&self.state)?;
+        let files = &target.manifest().components[0].files;
+        if !files.iter().any(|file| file.path == config.executable)
+            || !files.iter().any(|file| file.path == config.library) {
+            return Err("host release does not contain the managed executable and library".into());
+        }
+        Self::validate_payload(&target)?;
+        store.verify_staged(&target)?;
+        let request = HostRequest::Apply { digest: staged.digest };
+        atomic_write(&checked_path(&self.state, "request.json")?, &serde_json::to_vec(&request)?)?;
+        receipt["digest"] = json!(request.digest());
+        receipt["manual"] = json!(false);
+        atomic_write(&checked_path(&self.state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
+        Ok(Some(request))
+    }
+
     pub fn launch_request(&self, owner: Lease, request: &HostRequest, start: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.launch(owner, request, false, |_| start())
+    }
+
+    /// Manual installs pin the reviewed release for this launch only. The attempt
+    /// id correlates a live service response, it never authorizes a disconnect.
+    pub fn launch_manual_apply(&self, owner: Lease, request: &HostRequest, start: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        if !matches!(request, HostRequest::Apply { .. }) { return Err("expected a host update".into()); }
+        self.launch(owner, request, true, start)
+    }
+
+    fn launch(&self, owner: Lease, request: &HostRequest, manual: bool, start: impl FnOnce(&str) -> Result<()>) -> Result<()> {
         use ring::rand::{SecureRandom, SystemRandom};
         if !owner.holds(&checked_path(&self.state, "request.lock")?) ||
             self.request_record::<HostRequest>("request.json")?.as_ref() != Some(request) {
             return Err("the selected installation request changed".into());
         }
         if !self.settled()? {
+            if manual { return Err("installation worker is recovering the previous update".into()); }
             drop(owner);
-            return start();
+            return start("");
         }
         // A launch (including Install now) requests a new drain window. The
         // periodic recovery task only updates the receipt and never extends it.
@@ -67,11 +115,12 @@ impl HostInstallation {
         }
         let mut attempt = [0; 16];
         SystemRandom::new().fill(&mut attempt).map_err(|_| "could not identify installation attempt")?;
+        let attempt = crate::manifest::encode_hex(&attempt);
         let queued = json!({"state":"queued", "error":null, "digest":request.digest(),
-            "attempt":crate::manifest::encode_hex(&attempt)});
+            "attempt":attempt, "manual":manual});
         atomic_write(&checked_path(&self.state, "result.json")?, &serde_json::to_vec(&queued)?)?;
         drop(owner);
-        let Err(error) = start() else { return Ok(()) };
+        let Err(error) = start(&attempt) else { return Ok(()) };
         if let Some(_owner) = self.try_request_lease()? {
             if self.settled()? && self.request_record::<HostRequest>("request.json")?.as_ref() == Some(request)
                 && self.request_record::<Value>("result.json")?.as_ref() == Some(&queued) {

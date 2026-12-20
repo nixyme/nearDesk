@@ -5,6 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn usable_adapter(luid: Option<i64>) -> Option<i64> {
+    luid.filter(|&id| id != 0)
+}
+
 #[derive(Default)]
 pub(crate) struct FailedDisplays(HashSet<usize>);
 
@@ -16,6 +20,34 @@ impl FailedDisplays {
     fn insert(&mut self, display: usize, multi: bool) -> bool {
         self.0.insert(if multi { display } else { 0 })
     }
+}
+
+#[cfg(windows)]
+pub(super) fn pixel_texture_failed(id: SessionID, display: usize) {
+    let Some(session) = sessions::get_session_by_session_id(&id) else {
+        return;
+    };
+    let multi = {
+        let mut views = session.ui_handler.session_handlers.write().unwrap();
+        let Some(view) = views.get_mut(&id) else {
+            return;
+        };
+        let multi = view.renderer.is_support_multi_ui_session;
+        if !view.direct_pixels.insert(display, multi) {
+            return;
+        }
+        multi
+    };
+    // Both external texture types require a live Flutter graphics device. A
+    // failed pixel registration must not keep routing decoded pixels to it.
+    session
+        .lc
+        .write()
+        .unwrap()
+        .gpu_texture_fallback
+        .insert(display, multi);
+    log::warn!("Pixel texture unavailable for display {display}, using direct RGBA");
+    session.refresh_video(display as i32);
 }
 
 pub(crate) fn texture_failed(id: SessionID, display: usize) {
@@ -194,13 +226,84 @@ mod tests {
     }
 
     #[test]
+    fn missing_adapter_and_zero_luid_use_direct_pixels_without_disabling_valid_adapters() {
+        assert_eq!(usable_adapter(None), None);
+        assert_eq!(usable_adapter(Some(0)), None);
+        assert_eq!(usable_adapter(Some(42)), Some(42));
+        assert_eq!(usable_adapter(Some(i64::MIN)), Some(i64::MIN));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pixel_failure_switches_only_the_affected_visible_single_screen() {
+        let mut view = SessionHandler::default();
+        view.renderer.is_support_multi_ui_session = true;
+        assert!(!view.needs_direct_pixels(2, true));
+        assert!(view.direct_pixels.insert(2, true));
+        assert!(view.needs_direct_pixels(2, true));
+        assert!(!view.needs_direct_pixels(0, true));
+        assert!(view.needs_direct_pixels(0, false));
+        assert!(!SessionHandler::default().needs_direct_pixels(2, true));
+        view.render_suspended = true;
+        assert!(!view.needs_direct_pixels(2, true));
+        view.render_suspended = false;
+        view.displays = vec![0, 2];
+        assert!(!view.needs_direct_pixels(2, false));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_pixel_registration_delivers_rgba_without_claiming_a_gpu_frame() {
+        let handler = FlutterHandler::default();
+        handler.update_use_texture_render(true);
+        let mut view = SessionHandler::default();
+        view.renderer.is_support_multi_ui_session = true;
+        view.displays.push(0);
+        let id = SessionID::new_v4();
+        handler.session_handlers.write().unwrap().insert(id, view);
+        let rgba = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+        assert!(!handler.submit_rgba_to_textures(0, &rgba));
+        handler
+            .session_handlers
+            .write()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .direct_pixels
+            .insert(0, true);
+        assert!(handler.submit_rgba_to_textures(0, &rgba));
+        assert!(!handler.desktop_gpu_ready(0));
+        assert!(!handler.submit_rgba_to_textures(1, &rgba));
+        handler.set_view_visible(&id, false);
+        assert!(!handler.submit_rgba_to_textures(0, &rgba));
+        handler.set_view_visible(&id, true);
+        assert!(handler.submit_rgba_to_textures(0, &rgba));
+    }
+
+    #[test]
+    fn missing_pixel_submit_symbol_does_not_report_a_presented_frame() {
+        let mut renderer = VideoRenderer::default();
+        renderer.on_rgba_func = None;
+        renderer.register_pixelbuffer_texture(0, 1);
+        let rgba = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+        assert!(!renderer.on_rgba(0, &rgba));
+        assert_eq!(
+            renderer.map_display_sessions.read().unwrap()[&0]
+                .notify_render_type
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
     fn missing_gpu_submit_symbol_does_not_report_a_presented_frame() {
         let mut renderer = VideoRenderer::default();
         renderer.on_texture_func = None;
         renderer.register_gpu_output(0, 1);
         assert!(!renderer.on_texture(0, std::ptr::null_mut()));
         assert_eq!(
-            renderer.map_display_sessions.read().unwrap()[&0].notify_render_type
+            renderer.map_display_sessions.read().unwrap()[&0]
+                .notify_render_type
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );

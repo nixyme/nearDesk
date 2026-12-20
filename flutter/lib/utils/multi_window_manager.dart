@@ -9,6 +9,9 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/workspace_connections.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:get/get.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -507,7 +510,43 @@ class RustDeskMultiWindowManager {
 
   void setMethodHandler(
       Future<dynamic> Function(MethodCall call, int fromWindowId)? handler) {
-    DesktopMultiWindow.setMethodHandler(handler);
+    if (handler == null) {
+      DesktopMultiWindow.setMethodHandler(null);
+      return;
+    }
+    DesktopMultiWindow.setMethodHandler((call, from) async {
+      if (call.method == sessionUpdate && isMainDesktopWindow && from > 0) {
+        WorkspaceConnections.instance.update(from, call.arguments as Map);
+        return true;
+      }
+      if (call.method == sessionAction && from == kMainWindowId && !isMainDesktopWindow) {
+        final session = SessionReporter.lookup(call.arguments['id']);
+        if (session == null) return false;
+        final controller = Get.find<DesktopTabController>();
+        final terminal = session.kind == SessionKind.terminal;
+        final tabs = controller.state.value.tabs;
+        final index = tabs.indexWhere((tab) => terminal
+            ? tab.key.startsWith('${session.peer}_') : tab.key == session.peer);
+        if (index < 0) return false;
+        final tab = tabs[index];
+        controller.jumpToByKey(tab.key);
+        await windowOnTop(kWindowId);
+        if (call.arguments['close'] == true) {
+          if (!tabs.contains(tab) || !identical(session, SessionReporter.lookup(session.id))) return false;
+          if (terminal && tabs.length > 1) {
+            // A terminal window shares one peer transport. Keep its confirmation
+            // and persistent-terminal handling on the normal window close path.
+            await WindowController.fromWindowId(kWindowId!).close();
+          } else if (tab.onTabCloseButton != null) {
+            tab.onTabCloseButton!();
+          } else {
+            controller.closeBy(tab.key);
+          }
+        }
+        return true;
+      }
+      return handler(call, from);
+    });
   }
 
   Future<void> closeAllSubWindows() async {
@@ -601,6 +640,7 @@ class RustDeskMultiWindowManager {
   /// For other windows, please post a unregister(hide) event to main window handler:
   /// `rustDeskWinManager.call(WindowType.Main, kWindowEventHide, {"id": windowId!});`
   Future<void> unregisterActiveWindow(int windowId) async {
+    WorkspaceConnections.instance.removeWindow(windowId);
     _activeWindows.remove(windowId);
     if (windowId != kMainWindowId) {
       _inactiveWindows.add(windowId);

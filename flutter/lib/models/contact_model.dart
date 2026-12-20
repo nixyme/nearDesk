@@ -23,22 +23,35 @@ class ContactMessage {
       this.finishedBytes,
       this.paused = false,
       this.items = const []});
-  factory ContactMessage.fromJson(Map<String, dynamic> value, {String? transferStatus, String? transferResult, String? averageLabel, int? finishedBytes, int? totalBytes, bool paused = false}) => ContactMessage(
-      id: value['id'] as String? ?? '',
-      direction: value['dir'] as String? ?? '',
-      kind: value['kind'] as String? ?? '',
-      text: value['text'] as String? ?? '',
-      status: value['dir'] == 'out' && value['status'] == 'sending' && transferResult != null
-          ? transferResult : value['status'] as String? ?? '',
-      transferStatus: value['status'] == 'failed' && transferResult != 'failed'
-          ? null : transferStatus,
-      averageLabel: averageLabel,
-      timestamp: (value['ts'] as num?)?.toInt() ?? 0,
-      size: totalBytes ?? (value['size'] as num?)?.toInt() ?? 0,
-      finishedBytes: finishedBytes,
-      paused: paused,
-      items:
-          (value['items'] as List? ?? const []).whereType<String>().toList());
+  factory ContactMessage.fromJson(Map<String, dynamic> value,
+          {String? transferStatus,
+          String? transferResult,
+          String? averageLabel,
+          int? finishedBytes,
+          int? totalBytes,
+          bool paused = false}) =>
+      ContactMessage(
+          id: value['id'] as String? ?? '',
+          direction: value['dir'] as String? ?? '',
+          kind: value['kind'] as String? ?? '',
+          text: value['text'] as String? ?? '',
+          status: value['dir'] == 'out' &&
+                  value['status'] == 'sending' &&
+                  transferResult != null
+              ? transferResult
+              : value['status'] as String? ?? '',
+          transferStatus:
+              value['status'] == 'failed' && transferResult != 'failed'
+                  ? null
+                  : transferStatus,
+          averageLabel: averageLabel,
+          timestamp: (value['ts'] as num?)?.toInt() ?? 0,
+          size: totalBytes ?? (value['size'] as num?)?.toInt() ?? 0,
+          finishedBytes: finishedBytes,
+          paused: paused,
+          items: (value['items'] as List? ?? const [])
+              .whereType<String>()
+              .toList());
   bool get outgoing => direction == 'out';
   bool get attachment => const {'file', 'folder', 'screenshot'}.contains(kind);
   bool get message => kind == 'text' || kind == 'markdown';
@@ -57,7 +70,11 @@ class ContactMessage {
         'awaiting_receipt' => '等待送达回执',
         'unconfirmed' => '旧版对端无法确认送达',
         'sending' => transferStatus ?? '等待发送结果',
-        'sent' => averageLabel == null ? '已发送' : '已发送 · $averageLabel',
+        'sent' => message
+            ? '已送达对方'
+            : averageLabel == null
+                ? '已发送'
+                : '已发送 · $averageLabel',
         'received' => '已接收',
         'receiving' => transferStatus ?? '接收中',
         'failed' => transferStatus ?? '失败',

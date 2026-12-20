@@ -359,6 +359,8 @@ pub enum Data {
         peer_platform: String,
         #[serde(default)]
         peer_ip: String,
+        #[serde(default)]
+        stream_type: String,
         avatar: String,
         authorized: bool,
         port_forward: String,
@@ -373,6 +375,7 @@ pub enum Data {
         privacy_mode: bool,
         from_switch: bool,
     },
+    ConnectionPath(String),
     ChatMessage {
         text: String,
     },

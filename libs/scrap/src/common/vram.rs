@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     codec::{enable_vram_option, EncoderApi, EncoderCfg},
-    hwcodec::HwCodecConfig,
+    hwcodec::{HwCodecConfig, HwRamDecoder},
     AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, ImageTexture, Pixfmt,
 };
 use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
@@ -56,6 +56,42 @@ pub struct VRamEncoder {
     force_idr: bool,
 }
 
+// FFmpeg can pass the small device probe yet reject the desktop's actual
+// dimensions or rate. Retry only a proven native front end for that adapter.
+fn open_texture_encoder<T>(
+    mut ctx: EncodeContext,
+    adapter: AdapterDevice,
+    available: impl FnOnce(CodecFormat) -> Vec<FeatureContext>,
+    mut open: impl FnMut(EncodeContext) -> Result<T, ()>,
+) -> Result<T, ()> {
+    if ctx.d.yuv444 && (ctx.f.data_format != DataFormat::H265
+        || ctx.f.driver != Driver::NV || ctx.f.vendor != Driver::NV)
+    {
+        return Err(());
+    }
+    if let Ok(encoder) = open(ctx.clone()) {
+        return Ok(encoder);
+    }
+    if ctx.f.driver != Driver::FFMPEG || ctx.f.vendor != Driver::NV
+        || adapter.vendor_id != 0x10de || adapter.luid != ctx.f.luid
+        || adapter.device.is_null() || ctx.d.device != Some(adapter.device)
+    {
+        return Err(());
+    }
+    let format = match ctx.f.data_format {
+        DataFormat::H264 => CodecFormat::H264,
+        DataFormat::H265 => CodecFormat::H265,
+        _ => return Err(()),
+    };
+    ctx.f.driver = Driver::NV;
+    if !available(format).contains(&ctx.f) {
+        return Err(());
+    }
+    let encoder = open(ctx)?;
+    log::info!("FFmpeg NVENC initialization failed, using native NVENC for {format:?}");
+    Ok(encoder)
+}
+
 impl EncoderApi for VRamEncoder {
     fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
@@ -70,13 +106,8 @@ impl EncoderApi for VRamEncoder {
                     config.quality,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
-                // HEVC-only 4:4:4: NVENC converts the ARGB input texture to
-                // YUV444 in hardware when the encoder is created with
-                // yuv444=1 (chromaFormatIDC=3, RExt profile). H264 and other
-                // backends ignore the flag and stay 4:2:0.
-                let yuv444 = i444 && config.feature.data_format == DataFormat::H265;
                 let ctx = EncodeContext {
-                    f: config.feature.clone(),
+                    f: config.feature,
                     d: DynamicContext {
                         device: Some(config.device.device),
                         width: config.width as _,
@@ -84,24 +115,23 @@ impl EncoderApi for VRamEncoder {
                         kbitrate: bitrate as _,
                         framerate: crate::hwcodec::DEFAULT_FPS,
                         gop,
-                        yuv444,
+                        yuv444: i444,
                     },
                 };
-                match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(VRamEncoder {
-                        encoder,
-                        ctx,
-                        format: config.feature.data_format,
-                        quality: config.quality,
-                        rate_hint: crate::performance::REFERENCE_FPS,
-                        bitrate,
-                        last_frame_len: 0,
-                        same_bad_len_counter: 0,
-                        static_frame: false,
-                        force_idr: false,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
-                }
+                let encoder = open_texture_encoder(ctx, config.device, Self::available, Encoder::new)
+                    .map_err(|_| anyhow!("Failed to create encoder"))?;
+                Ok(VRamEncoder {
+                    ctx: encoder.ctx.clone(),
+                    format: encoder.ctx.f.data_format,
+                    encoder,
+                    quality: config.quality,
+                    rate_hint: crate::performance::REFERENCE_FPS,
+                    bitrate,
+                    last_frame_len: 0,
+                    same_bad_len_counter: 0,
+                    static_frame: false,
+                    force_idr: false,
+                })
             }
             _ => Err(anyhow!("encoder type mismatch")),
         }
@@ -386,8 +416,87 @@ impl VRamEncoder {
     }
 }
 
+/// Owns a fresh device. No stream data can be submitted before adoption.
+pub struct PreparedDecoder(PreparedDevice);
+
+enum PreparedDevice {
+    Texture(Decoder),
+    #[cfg(windows)]
+    Ram { luid: Option<i64>, signature: u64, decoder: Box<HwRamDecoder> },
+}
+
+impl PreparedDecoder {
+    fn texture(ctx: DecodeContext) -> Option<Self> {
+        // A speculative allocation failure must never invalidate the hardware cache.
+        Decoder::new(ctx).ok().map(|decoder| Self(PreparedDevice::Texture(decoder)))
+    }
+
+    /// Match the normal playback preference. If a texture device was selected
+    /// but failed to open, let the normal first-frame path retry it.
+    pub fn prepare_playback(format: CodecFormat, luid: Option<i64>) -> Option<Self> {
+        if enable_vram_option(false) {
+            if let Some(ctx) = VRamDecoder::try_get(format, luid) {
+                return Self::texture(ctx);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (signature, info) = HwRamDecoder::hardware(format)?;
+            let decoder = Box::new(HwRamDecoder::prepare(info)?);
+            Some(Self(PreparedDevice::Ram { luid, signature, decoder }))
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// Recheck capabilities and mode at handoff. A newly available texture
+    /// path always wins, including when the worker prepared a RAM device.
+    pub(crate) fn open_or_reuse(
+        format: CodecFormat,
+        luid: Option<i64>,
+        prepared: Option<Self>,
+    ) -> (Option<VRamDecoder>, Option<HwRamDecoder>) {
+        if enable_vram_option(false) {
+            if let Some(ctx) = VRamDecoder::try_get(format, luid) {
+                if let Some(Self(PreparedDevice::Texture(decoder))) = prepared {
+                    if decoder.ctx == ctx {
+                        log::info!("using prepared texture decoder for {format:?}");
+                        return (Some(VRamDecoder::from_device(decoder)), None);
+                    }
+                }
+                return (VRamDecoder::open(ctx), None);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(candidate) = prepared {
+            if let Some(decoder) = candidate.take_ram(luid, || HwRamDecoder::hardware(format)) {
+                log::info!("using prepared RAM decoder for {format:?}");
+                return (None, Some(decoder));
+            }
+        }
+        (None, None)
+    }
+
+    #[cfg(windows)]
+    fn take_ram(
+        self,
+        luid: Option<i64>,
+        current: impl FnOnce() -> Option<(u64, hwcodec::ffmpeg_ram::CodecInfo)>,
+    ) -> Option<HwRamDecoder> {
+        let PreparedDevice::Ram { luid: original, signature, decoder } = self.0 else { return None };
+        if original != luid { return None; }
+        let (gpu, info) = current()?;
+        (signature == gpu && decoder.info == info).then_some(*decoder)
+    }
+}
+
+#[cfg(dxgi)]
+mod stall;
+
 pub struct VRamDecoder {
     decoder: Decoder,
+    #[cfg(dxgi)]
+    recovery: stall::Recovery,
 }
 
 impl VRamDecoder {
@@ -438,10 +547,18 @@ impl VRamDecoder {
             .with_context(|| format!("Failed to open texture decoder for {format:?}"))
     }
 
+    fn from_device(decoder: Decoder) -> Self {
+        Self {
+            #[cfg(dxgi)]
+            recovery: stall::Recovery::new(&decoder.ctx),
+            decoder,
+        }
+    }
+
     pub(crate) fn open(ctx: DecodeContext) -> Option<Self> {
         log::info!("try create vram decoder: {ctx:?}");
         match Decoder::new(ctx) {
-            Ok(decoder) => Some(Self { decoder }),
+            Ok(decoder) => Some(Self::from_device(decoder)),
             Err(()) => {
                 log::warn!("failed to open the probed texture decoder");
                 HwCodecConfig::clear(true, false);
@@ -462,6 +579,10 @@ impl VRamDecoder {
         let mut drawn = false;
         for (index, packet) in packets.iter().enumerate() {
             let output = index + 1 == packets.len();
+            #[cfg(dxgi)]
+            let start = self.recovery.start(packet.key);
+            #[cfg(dxgi)]
+            let trial = if output && packet.key { self.recovery.submit(packet) } else { None };
             let frames = self
                 .decoder
                 .decode_packet(&packet.data, output)
@@ -473,6 +594,12 @@ impl VRamDecoder {
                     h: frame.height as _,
                 };
                 drawn = true;
+            }
+            #[cfg(dxgi)]
+            if let Some(start) = start {
+                self.recovery.observe(&self.decoder.ctx, start);
+            } else if let Some(trial) = trial.filter(|_| drawn) {
+                stall::try_switch(&mut self.decoder, trial, texture);
             }
         }
         Ok(drawn)
@@ -518,6 +645,145 @@ pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn speculative_playback_rejects_software_without_touching_global_settings() {
+        fn require_send<T: Send>() {}
+        require_send::<PreparedDecoder>();
+        let soft = hwcodec::ffmpeg_ram::CodecInfo::soft();
+        assert!(HwRamDecoder::prepare(soft.h264.unwrap()).is_none());
+        assert!(HwRamDecoder::prepare(soft.h265.unwrap()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows D3D11VA H.264 and HEVC playback"]
+    fn prepared_ram_handoff_preserves_pixels_and_chroma() {
+        use crate::{ImageFormat, ImageRgb};
+        use hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
+        use hwcodec::ffmpeg_ram::CodecInfo;
+        let soft = CodecInfo::soft();
+        let avc = include_bytes!("../../../hwcodec/src/res/720p.h264").as_slice();
+        let hevc = include_bytes!("../../../hwcodec/src/res/720p.h265").as_slice();
+        let full = include_bytes!("../../../hwcodec/src/res/full-chroma-96x64.h265").as_slice();
+        for (mut info, packets) in [
+            (soft.h264.unwrap(), vec![avc]),
+            (soft.h265.unwrap(), vec![hevc, full, hevc]),
+        ] {
+            info.hwdevice = AV_HWDEVICE_TYPE_D3D11VA;
+            // Compare independent sessions. A second live hardware device
+            // needlessly competes with the first one for driver resources.
+            let decode = |mut decoder: HwRamDecoder| {
+                packets.iter().map(|packet| {
+                    let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
+                    let mut chroma = None;
+                    let drawn = decoder.decode_to_rgb(packet, &mut rgb, &mut Vec::new(), &mut chroma).ok()?;
+                    (drawn && !rgb.raw.is_empty()).then_some((rgb, chroma))
+                }).collect::<Option<Vec<_>>>()
+            };
+            let mut alternate = false;
+            let reference = HwRamDecoder::prepare(info.clone()).and_then(decode).unwrap_or_else(|| {
+                eprintln!("{:?} default device failed, checking an alternate D3D11VA adapter", info.format);
+                alternate = true;
+                decode(HwRamDecoder::alternate(info.clone()).unwrap()).unwrap()
+            });
+            let prepare = || {
+                let selected = info.clone();
+                std::thread::spawn(move || PreparedDecoder(PreparedDevice::Ram {
+                    luid: None,
+                    signature: 12,
+                    decoder: Box::new(if alternate {
+                        HwRamDecoder::alternate(selected)
+                    } else {
+                        HwRamDecoder::prepare(selected)
+                    }.unwrap()),
+                })).join().unwrap()
+            };
+            let warm = prepare().take_ram(None, || Some((12, info.clone()))).unwrap();
+            for ((got, actual), (expected, wanted)) in decode(warm).unwrap().into_iter().zip(reference) {
+                assert_eq!((got.w, got.h, actual), (expected.w, expected.h, wanted));
+                assert!(got.raw == expected.raw, "prepared decoder changed pixels");
+            }
+            assert!(prepare().take_ram(Some(17), || panic!("wrong adapter")).is_none());
+            assert!(prepare().take_ram(None, || None).is_none());
+            assert!(prepare().take_ram(None, || Some((13, info.clone()))).is_none());
+            assert!(prepare().take_ram(None, || Some((12, CodecInfo::default()))).is_none());
+        }
+    }
+
+    fn nvenc_context(data_format: DataFormat) -> (EncodeContext, AdapterDevice) {
+        let adapter = AdapterDevice {
+            device: std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+            vendor_id: 0x10de,
+            luid: 17,
+        };
+        let ctx = EncodeContext {
+            f: FeatureContext { driver: Driver::FFMPEG, vendor: Driver::NV, luid: adapter.luid, data_format },
+            d: DynamicContext {
+                device: Some(adapter.device), width: 3840, height: 2160,
+                kbitrate: 2850, framerate: 60, gop: MAX_GOP as _, yuv444: false,
+            },
+        };
+        (ctx, adapter)
+    }
+
+    #[test]
+    fn nvenc_retry_preserves_device_format_rate_and_chroma_once() {
+        for (data, format) in [(DataFormat::H264, CodecFormat::H264), (DataFormat::H265, CodecFormat::H265)] {
+            let (ctx, adapter) = nvenc_context(data);
+            let mut native = ctx.clone();
+            native.f.driver = Driver::NV;
+            for success in [false, true] {
+                let mut attempts = Vec::new();
+                let result = open_texture_encoder(ctx.clone(), adapter, |requested| {
+                    assert_eq!(requested, format);
+                    vec![native.f.clone(), native.f.clone()]
+                }, |candidate| {
+                    attempts.push(candidate.clone());
+                    if success && candidate.f.driver == Driver::NV { Ok(candidate) } else { Err(()) }
+                });
+                assert_eq!(attempts, [ctx.clone(), native.clone()]);
+                assert_eq!(result.ok(), success.then_some(native.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn nvenc_retry_requires_matching_probe_and_only_follows_ffmpeg_nv_failure() {
+        let (ctx, adapter) = nvenc_context(DataFormat::H265);
+        let native = FeatureContext { driver: Driver::NV, ..ctx.f.clone() };
+        for candidate in [
+            FeatureContext { luid: 18, ..native.clone() },
+            FeatureContext { data_format: DataFormat::H264, ..native.clone() },
+            FeatureContext { vendor: Driver::MFX, ..native.clone() },
+            ctx.f.clone(),
+        ] {
+            let mut attempts = 0;
+            let result = open_texture_encoder(ctx.clone(), adapter, |_| vec![candidate], |_| {
+                attempts += 1;
+                Err::<(), _>(())
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+        let no_lookup = |_| -> Vec<FeatureContext> { panic!("unexpected fallback") };
+        assert_eq!(open_texture_encoder(ctx.clone(), adapter, no_lookup, Ok), Ok(ctx.clone()));
+        let fail = |_| Err::<(), _>(());
+        assert!(open_texture_encoder(ctx.clone(), AdapterDevice { luid: 18, ..adapter }, no_lookup, fail).is_err());
+        let mut intel = ctx.clone();
+        intel.f.vendor = Driver::MFX;
+        assert!(open_texture_encoder(intel, adapter, no_lookup, fail).is_err());
+        let mut full = ctx;
+        full.d.yuv444 = true;
+        let no_open = |_| -> Result<(), ()> { panic!("4:2:0 backend cannot accept 4:4:4") };
+        assert!(open_texture_encoder::<()>(full.clone(), adapter, no_lookup, no_open).is_err());
+        full.f = native;
+        assert_eq!(open_texture_encoder(full.clone(), adapter, no_lookup, Ok), Ok(full.clone()));
+        assert!(open_texture_encoder(full.clone(), adapter, no_lookup, fail).is_err());
+        full.f.data_format = DataFormat::H264;
+        assert!(open_texture_encoder::<()>(full, adapter, no_lookup, no_open).is_err());
+    }
 
     #[test]
     fn texture_selection_uses_proven_chroma_or_keeps_subsampled_playback_on_gpu() {

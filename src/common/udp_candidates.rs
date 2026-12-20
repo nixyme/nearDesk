@@ -33,6 +33,8 @@ const RADIUS: usize = 32;
 /// accumulated mappings in the measured burst, and a large offset on the controller's port
 /// is the controller's sweep's job to cover.
 const LISTEN_RADIUS: usize = 8;
+/// The primary socket and the extra local mappings raced by punch_symmetric.
+const SYMMETRIC_CANDIDATES: usize = 4;
 const BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(20);
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
@@ -133,7 +135,8 @@ pub(crate) async fn punch_symmetric(
         let transport = punch(socket.clone(), peer, false, mode).await?;
         Ok::<_, hbb_common::anyhow::Error>((socket, transport))
     }.boxed());
-    for _ in 0..if extra_allowed { 3 } else { 0 } {
+    let extra_count = if extra_allowed { SYMMETRIC_CANDIDATES - 1 } else { 0 };
+    for _ in 0..extra_count {
         attempts.push(async move {
             let extra = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
             let selected = search(extra.clone(), peer, false, mode, Duration::from_millis(900), 0,
@@ -183,15 +186,27 @@ async fn search(
     let mut next_probe = start;
     let mut index = 0;
     let mut candidate = None;
+    // The controller can read the ACK on a later mapping first. Only a native
+    // handshake can select one of these paths. KCP keeps the nominated path.
+    let mut answered = [None; SYMMETRIC_CANDIDATES];
+    // Current peers send the NearLink offer and the legacy ACK back to back.
+    // UDP may deliver the legacy ACK first. Keep that exact fallback for one
+    // tick, without extending the punch deadline or retrying the handshake.
+    let mut fallback: Option<(SocketAddr, Instant)> = None;
     let mut sent = 0u32;
     let mut received = 0u32;
     let mut errors = 0u32;
     let mut data = [0u8; 1500];
 
     loop {
+        let until = fallback.map_or(deadline, |(_, at)| at);
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(until) => {
+                if let Some((peer, _)) = fallback {
+                    socket.connect(peer).await?;
+                    return Ok(Transport::Kcp(None));
+                }
                 bail!("UDP candidate search timed out: {sent} probes sent, {received} received, {errors} socket errors");
             }
             _ = tick.tick() => {
@@ -259,6 +274,10 @@ async fn search(
                 if native || ack == Some(tid) {
                     candidate = Some(from);
                     if !listen && (native || mode != Mode::Only) {
+                        if !native && mode == Mode::Prefer {
+                            fallback.get_or_insert((from, (Instant::now() + TICK).min(deadline)));
+                            continue;
+                        }
                         log::info!("UDP candidate confirmed: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
                         if native {
                             return Ok(Transport::Nearlink(from));
@@ -278,6 +297,12 @@ async fn search(
                         let offer = punch_packet(&PUNCH_ACK, mapped_udp::offer_ack(peer_tid));
                         if let Err(error) = socket.send_to(&offer, from).await {
                             log::debug!("NearLink capability reply failed: {error}");
+                        } else if advertised.is_ipv4() && from.ip() == advertised.ip()
+                            && !answered.contains(&Some(from))
+                        {
+                            if let Some(slot) = answered.iter_mut().find(|slot| slot.is_none()) {
+                                *slot = Some(from);
+                            }
                         }
                     }
                     socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), from).await?;
@@ -286,18 +311,19 @@ async fn search(
                         socket.send_to(&probe, from).await?;
                         sent += 1;
                     }
-                } else if listen
-                    && (candidate == Some(from) || (advertised.is_ipv6() && mode != Mode::Only))
-                    && n >= std::mem::size_of::<kcp_sys::packet_def::KcpPacketHeader>()
-                    && punch_tid(&data[..n], &PUNCH_ACK).is_none()
-                {
-                    log::info!("UDP candidate accepted: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
-                    if mode != Mode::Off && candidate == Some(from) {
+                } else if listen && ack.is_none() {
+                    if mode != Mode::Off && (candidate == Some(from) || answered.contains(&Some(from))) {
                         if let Some(ack) = mapped_udp::initial_ack(&data[..n]) {
                             socket.send_to(&ack, from).await?;
                             return Ok(Transport::Nearlink(from));
                         }
                     }
+                    if !(candidate == Some(from) || (advertised.is_ipv6() && mode != Mode::Only))
+                        || n < std::mem::size_of::<kcp_sys::packet_def::KcpPacketHeader>()
+                    {
+                        continue;
+                    }
+                    log::info!("UDP candidate accepted: advertised {advertised}, actual {from}, {sent} probes, {:?}", start.elapsed());
                     if mode == Mode::Only {
                         bail!("NearLink-only peer did not select NearLink on the confirmed UDP path");
                     }
@@ -312,6 +338,84 @@ async fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::nearlink_engine::{Message, SessionId};
+
+    async fn wait_for_offer(socket: &UdpSocket, listener: SocketAddr, tid: u64) {
+        socket.send_to(&punch_packet(&PUNCH_PROBE, tid), listener).await.unwrap();
+        let mut buf = [0; 64];
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, listener);
+            if punch_tid(&buf[..n], &PUNCH_ACK) == Some(mapped_udp::offer_ack(tid)) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_follows_the_mapping_that_won_the_native_race() {
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let mut callers = Vec::new();
+        for _ in 0..SYMMETRIC_CANDIDATES {
+            callers.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let primary = callers[0].local_addr().unwrap();
+        let last = callers.last().unwrap();
+        let session = SessionId::random();
+        let handshake = Message::Punch { session }.encode();
+        let expected = Message::PunchAck { session }.encode();
+        let exchange = async {
+            // Retries on the initial mapping must not crowd out the other mappings.
+            wait_for_offer(&callers[0], addr, 100).await;
+            for (i, socket) in callers.iter().enumerate() {
+                wait_for_offer(socket, addr, 100 + i as u64).await;
+            }
+            last.send_to(&handshake, addr).await.unwrap();
+            let mut buf = [0; 64];
+            loop {
+                let (n, peer) = last.recv_from(&mut buf).await.unwrap();
+                assert_eq!(peer, addr);
+                if buf[..n] == expected { break; }
+            }
+        };
+        let accept = punch_with_budget(listener.clone(), primary, true, Mode::Only, Duration::from_secs(1));
+        let (selected, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(accept, exchange)
+        }).await.unwrap();
+        assert!(matches!(selected.unwrap(), Transport::Nearlink(peer) if peer == last.local_addr().unwrap()));
+        assert!(listener.peer_addr().is_err());
+    }
+
+    #[tokio::test]
+    async fn extra_mapping_requires_a_recorded_offer_and_an_exact_native_handshake() {
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let mut callers = Vec::new();
+        for _ in 0..SYMMETRIC_CANDIDATES + 2 {
+            callers.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let primary = callers[0].local_addr().unwrap();
+        let exchange = async {
+            for (i, socket) in callers[..=SYMMETRIC_CANDIDATES].iter().enumerate() {
+                wait_for_offer(socket, addr, 100 + i as u64).await;
+            }
+            let mut packet = Message::Punch { session: SessionId::random() }.encode();
+            // One overflow port and one never seen by this listener.
+            for socket in &callers[SYMMETRIC_CANDIDATES..] {
+                socket.send_to(&packet, addr).await.unwrap();
+            }
+            packet.push(0);
+            callers[1].send_to(&packet, addr).await.unwrap();
+            callers[1].send_to(&[0x42; 32], addr).await.unwrap();
+        };
+        let accept = punch_with_budget(listener.clone(), primary, true, Mode::Prefer, Duration::from_millis(350));
+        let (selected, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(accept, exchange)
+        }).await.unwrap();
+        assert!(selected.unwrap_err().to_string().contains("timed out"));
+        assert!(listener.peer_addr().is_err());
+    }
 
     #[test]
     fn search_never_targets_lan_overlay_or_ipv6() {
@@ -340,6 +444,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reordered_legacy_ack_does_not_preempt_the_nearlink_offer() {
+        for bind in ["[::1]:0", "127.0.0.1:0"] {
+            let caller = Arc::new(UdpSocket::bind(bind).await.unwrap());
+            let peer = UdpSocket::bind(bind).await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            let reply = async {
+                let mut data = [0; 64];
+                let (n, from) = peer.recv_from(&mut data).await.unwrap();
+                let tid = punch_tid(&data[..n], &PUNCH_PROBE).unwrap();
+                for echo in [tid, mapped_udp::offer_ack(tid)] {
+                    peer.send_to(&punch_packet(&PUNCH_ACK, echo), from).await.unwrap();
+                }
+            };
+            let (winner, ()) = tokio::join!(
+                punch_with_budget(caller.clone(), addr, false, Mode::Prefer, Duration::from_secs(1)),
+                reply
+            );
+            assert!(matches!(winner.unwrap(), Transport::Nearlink(remote) if remote == addr));
+            assert!(caller.peer_addr().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn accepts_changed_source_port_and_preserves_first_kcp_packet() {
         let controller = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -353,7 +480,7 @@ mod tests {
         let expected = syn.clone();
         let c = controller.clone();
         let connect = async move {
-            punch_with_budget(c.clone(), advertised, false, Mode::Off, Duration::from_secs(2))
+            punch_with_budget(c.clone(), advertised, false, Mode::Prefer, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert_eq!(c.peer_addr().unwrap(), listener_addr);

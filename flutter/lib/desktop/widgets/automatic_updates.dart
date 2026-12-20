@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/desk_tokens.dart';
+import 'package:flutter_hbb/desktop/pages/workspace_view.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart' show FfiException;
 
@@ -22,7 +23,10 @@ class AutomaticUpdates extends StatefulWidget {
 }
 
 class _AutomaticUpdatesState extends State<AutomaticUpdates> {
-  static const _listener = 'workspace-restart-update';
+  // Moving between the two footers mounts the new listener before the old
+  // one is disposed. Each instance must unregister only its own subscription.
+  static int _nextListener = 0;
+  late final _listener = 'workspace-restart-update-${_nextListener++}';
   Timer? _timer;
   String _lastStatus = '';
   Map<String, dynamic> _status = {};
@@ -72,12 +76,23 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
   void _receive(String raw) {
     if (!mounted || raw == _lastStatus) return;
     final status = jsonDecode(raw) as Map<String, dynamic>;
+    final acceptedDigest = _acceptedDigest;
+    final downloadedDigest = status['downloaded_digest'];
+    final state = status['state'];
+    final acceptedStillActive = acceptedDigest != null &&
+        downloadedDigest == acceptedDigest &&
+        state != 'action-error' &&
+        state != 'deferred' &&
+        !(state == 'applied' && status['running_digest'] == acceptedDigest) &&
+        !(state == 'rolled-back' && status['running_digest'] != acceptedDigest);
     setState(() {
       if (!_requesting && !_installFailed && _status['state'] != status['state'] &&
           const {'waiting-idle', 'queued', 'action-error'}.contains(status['state'])) {
         _installNotice = null;
       }
-      _acceptedDigest = null;
+      if (acceptedDigest != null && !acceptedStillActive) {
+        _acceptedDigest = null;
+      }
       _lastStatus = raw;
       _status = status;
     });
@@ -101,16 +116,17 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     final target = version is String ? ' ($version)' : '';
     setState(() {
       _installDigest = digest;
-      _installNotice = translate('Waiting');
+      _acceptedDigest = digest;
+      _installNotice = translate('Installing update');
       _installFailed = false;
     });
     try {
-      final receipt = await bind.mainUpdateApply(digest: digest);
+      // Clicking the install action is the user's confirmation. Close active
+      // sessions and hand the verified release to the installer immediately.
+      final receipt = await bind.mainUpdateApply(digest: digest, disconnect: true);
       if (!mounted) return;
       final message = switch (receipt) {
-        'waiting-idle' => '${translate('Queued for installation')}$target · ${translate('Will update when idle')}',
-        'queued' => '${translate('Queued for installation')}$target',
-        'applying' => '${translate('Installing update')}$target',
+        'waiting-idle' || 'queued' || 'applying' => '${translate('Installing update')}$target',
         'applied' => '${translate('Finished')}$target',
         _ => '${translate('Install latest version')}$target · ${translate('Waiting')}',
       };
@@ -124,6 +140,7 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
       if (!mounted) return;
       setState(() {
         _installFailed = true;
+        _acceptedDigest = null;
         final detail = error is FfiException ? error.message : error.toString();
         _installNotice = '${translate('Error')} · $detail';
       });
@@ -131,51 +148,119 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
   });
 
   Widget _restartButton(BuildContext context) {
+    final state = _status['state'] as String? ?? 'idle';
     final digest = _installableDigest(_status);
-    if (_status['restart_required'] != true || digest == null ||
-        _status['state'] == 'downloading') {
+    final activeStates = const {
+      'checking',
+      'downloading',
+      'ready',
+      'queued',
+      'waiting-idle',
+      'applying',
+      'action-error',
+      'deferred',
+    };
+    if (!activeStates.contains(state) && digest == null) {
       return const SizedBox.shrink();
     }
     final p = DeskPalette.of(context);
-    final failed = _installFailed && _installDigest == digest;
+    final error = _installFailed && _installDigest == digest
+        ? _installNotice
+        : state == 'action-error'
+            ? _status['action_error'] ?? _status['error']
+            : null;
+    final failed = error is String && error.isNotEmpty;
     final queued = !failed &&
         (_status['queued_digest'] == digest || _acceptedDigest == digest);
+    final acceptedInstalling = !failed && _acceptedDigest == digest;
     final version = _status['downloaded_version'];
-    final label = translate(failed
-        ? 'Retry installation'
-        : queued
-            ? 'Queued for installation'
-            : 'Update now');
+    final waiting = _status['waiting_for_session'] == true;
+    final openSessions = waiting ? WorkspaceView.openSessionsAction(context) : null;
+    final canRetry = waiting ||
+        state == 'waiting-idle' && _status['waiting_for_session'] == false;
+    final progress = _downloadProgress(_status);
+    final downloading = state == 'downloading';
+    final checking = state == 'checking';
+    final installing = acceptedInstalling || state == 'applying';
+    final label = switch ((failed, downloading, checking, installing, waiting, queued)) {
+      (true, _, _, _, _, _) => translate('Retry installation'),
+      (_, true, _, _, _, _) => progress == null
+          ? translate('Downloading {}').replaceAll('{}', '')
+          : '${(progress * 100).round()}%',
+      (_, _, true, _, _, _) => translate('Waiting'),
+      (_, _, _, true, _, _) => translate('Installing update'),
+      (_, _, _, _, true, _) => translate('Update now'),
+      (_, _, _, _, _, true) when canRetry => translate('Retry installation'),
+      (_, _, _, _, _, true) => translate('Queued for installation'),
+      _ => translate('Update now'),
+    };
     final hint = [
       if (version is String && version.isNotEmpty) 'NearDesk $version',
-      if (failed) _installNotice! else translate('Update requires an idle restart'),
-      if (_status['waiting_for_session'] == true)
-        translate('Installation will start when remote control, manual transfers and other sessions end'),
+      if (failed)
+        error.toString()
+      else if (waiting && !acceptedInstalling)
+        translate('Disconnect all devices?')
+      else if (downloading && progress != null)
+        '${translate('Downloading')} ${(progress * 100).round()}%',
     ].join('\n');
+    final canInstall = digest != null &&
+        !downloading && !checking && !installing && (!queued || canRetry) &&
+        !acceptedInstalling;
     return Padding(
       padding: const EdgeInsets.only(right: 6),
-      child: Tooltip(
-        message: hint,
-        child: TextButton.icon(
-          key: const ValueKey('workspace-restart-update'),
-          onPressed: _requesting || queued ? null : () => _install(digest),
-          style: TextButton.styleFrom(
-            foregroundColor: failed ? p.danger : p.onAccent,
-            backgroundColor: failed ? p.dangerSoft : p.accent,
-            disabledForegroundColor: p.muted,
-            disabledBackgroundColor: p.inset,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            minimumSize: const Size(0, 26),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
-            textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        if (openSessions != null)
+          IconButton(
+            tooltip: translate('Waiting for the current session to end'),
+            icon: const Icon(Icons.devices, size: 16),
+            constraints: const BoxConstraints.tightFor(width: 28, height: 26),
+            padding: EdgeInsets.zero,
+            onPressed: _requesting ? null : openSessions,
           ),
-          icon: Icon(queued ? Icons.schedule : Icons.restart_alt_rounded, size: 16),
-          label: Text(_requesting ? translate('Waiting') : label),
+        Tooltip(
+          message: hint,
+          child: TextButton.icon(
+            key: const ValueKey('workspace-restart-update'),
+            onPressed: _requesting || !canInstall ? null : () => _install(digest!),
+            style: TextButton.styleFrom(
+              foregroundColor: failed ? p.danger : p.onAccent,
+              backgroundColor: failed ? p.dangerSoft : p.accent,
+              disabledForegroundColor: downloading || checking || installing
+                  ? p.onAccent.withOpacity(.9)
+                  : p.muted,
+              disabledBackgroundColor: downloading || checking || installing
+                  ? p.accent.withOpacity(.7)
+                  : p.inset,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              minimumSize: const Size(0, 26),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+              textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+            icon: downloading || checking || installing
+                ? SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      value: downloading ? progress : null,
+                      color: p.onAccent,
+                    ),
+                  )
+                : Icon(queued && !canRetry ? Icons.schedule : Icons.restart_alt_rounded, size: 16),
+            label: Text(_requesting ? translate('Waiting') : label),
+          ),
         ),
-      ),
+      ]),
     );
   }
+
+double? _downloadProgress(Map<String, dynamic> status) {
+  final downloaded = status['downloaded_bytes'];
+  final total = status['download_total'];
+  if (downloaded is! num || total is! num || total <= 0) return null;
+  return (downloaded / total).clamp(0.0, 1.0).toDouble();
+}
 
   @override
   Widget build(BuildContext context) {
@@ -193,32 +278,41 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
     final runningDigest = _status['running_digest'];
     final queuedDigest = _status['queued_digest'];
     final error = _status['error'] as String?;
+    final acceptedInstalling = _acceptedDigest != null &&
+        _acceptedDigest == _status['downloaded_digest'] &&
+        state != 'action-error' &&
+        state != 'deferred' &&
+        !(state == 'applied' && runningDigest == _acceptedDigest) &&
+        !(state == 'rolled-back' && runningDigest != _acceptedDigest);
     final busy = _requesting ||
+        acceptedInstalling ||
         state == 'applying' ||
         state == 'queued' ||
         state == 'rolling-back' ||
         state == 'waiting-idle';
     final checking = state == 'checking' || state == 'downloading';
     final waitingForSession = _status['waiting_for_session'];
-    final label = switch (state) {
-      'checking' => translate('Waiting'),
-      'waiting-idle' when waitingForSession == true =>
-        translate('Waiting for the current session to end'),
-      'waiting-idle' when waitingForSession == false =>
-        translate('Preparing to install update'),
-      'waiting-idle' => translate('Will update when idle'),
-      'queued' => translate('Queued for installation'),
-      'applying' => translate('Installing update'),
-      'rolling-back' => translate('Waiting'),
-      'downloading' =>
-        translate('Downloading {}').replaceAll('{}', target ?? ''),
-      'applied' => translate('Finished'),
-      'ready' => translate('Update downloaded'),
-      'staged-unsupported' || 'unconfigured' => translate('Unsupported'),
-      'rolled-back' => translate('Finished'),
-      'action-error' || 'deferred' => translate('Retry'),
-      _ => translate('Ready'),
-    };
+    final label = acceptedInstalling
+        ? translate('Installing update')
+        : switch (state) {
+            'checking' => translate('Waiting'),
+            'waiting-idle' when waitingForSession == true =>
+              translate('Waiting for the current session to end'),
+            'waiting-idle' when waitingForSession == false =>
+              translate('Preparing to install update'),
+            'waiting-idle' => translate('Will update when idle'),
+            'queued' => translate('Queued for installation'),
+            'applying' => translate('Installing update'),
+            'rolling-back' => translate('Waiting'),
+            'downloading' =>
+              translate('Downloading {}').replaceAll('{}', target ?? ''),
+            'applied' => translate('Finished'),
+            'ready' => translate('Update downloaded'),
+            'staged-unsupported' || 'unconfigured' => translate('Unsupported'),
+            'rolled-back' => translate('Finished'),
+            'action-error' || 'deferred' => translate('Retry'),
+            _ => translate('Ready'),
+          };
     final p = DeskPalette.of(context);
     final downloaded = _status['downloaded_version'] as String?;
     final canRollback = !busy &&
@@ -338,7 +432,7 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
                     ),
                   ),
                 ]),
-                if (state == 'waiting-idle')
+                if (state == 'waiting-idle' && !acceptedInstalling)
                   Padding(
                     padding: const EdgeInsets.only(top: 4, left: 15),
                     child: Text(
@@ -359,8 +453,11 @@ class _AutomaticUpdatesState extends State<AutomaticUpdates> {
               children: [
                 InstallDownloadedUpdateButton(
                   status: _status,
-                  label: translate(acknowledged ? 'Retry installation' : 'Install latest version'),
-                  submitting: _requesting,
+                  label: translate(acceptedInstalling
+                      ? 'Installing update'
+                      : acknowledged && waitingForSession != true
+                      ? 'Retry installation' : 'Install latest version'),
+                  submitting: _requesting || acceptedInstalling,
                   onInstall: _install,
                 ),
                 OutlinedButton.icon(

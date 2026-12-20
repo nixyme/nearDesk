@@ -17,6 +17,18 @@ extern "C" {
 
 namespace util_encode {
 
+// FFmpeg otherwise allocates two seconds of NVENC reservoir. A desktop can
+// spend that on a single repaint. Keep the requested bitrate, but bound the
+// reservoir to one nominal picture, including after a live reconfiguration.
+static void desktop_vbv(AVCodecContext *c, const std::string &name) {
+  if (c->gop_size != MAX_GOP || name.find("nvenc") == std::string::npos ||
+      c->bit_rate <= 0 || c->framerate.num <= 0 || c->framerate.den != 1)
+    return;
+  const auto bits = (c->bit_rate + c->framerate.num - 1) / c->framerate.num;
+  if (bits <= std::numeric_limits<int>::max())
+    c->rc_buffer_size = static_cast<int>(bits);
+}
+
 void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
                       int gop, int fps) {
   c->has_b_frames = 0;
@@ -43,6 +55,7 @@ void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
   /* frames per second */
   c->time_base = av_make_q(1, 1000);
   c->framerate = av_make_q(fps, 1);
+  desktop_vbv(c, name);
   c->flags |= AV_CODEC_FLAG2_LOCAL_HEADER;
   c->flags |= AV_CODEC_FLAG_LOW_DELAY;
   c->slices = 1;
@@ -304,6 +317,7 @@ bool set_others(void *priv_data, const std::string &name) {
 bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
   if (kbs > 0) {
     c->bit_rate = kbs * 1000;
+    desktop_vbv(c, name);
     if (name.find("qsv") != std::string::npos) {
       c->rc_max_rate = c->bit_rate;
     }

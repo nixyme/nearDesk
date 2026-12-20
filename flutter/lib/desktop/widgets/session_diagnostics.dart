@@ -1,9 +1,8 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../common/desk_tokens.dart';
 import '../../models/model.dart';
-import '../../models/platform_model.dart';
+import 'ipv6_advice.dart';
 
 class DiagnosticsShortcut {
   bool _captured = false;
@@ -24,8 +23,7 @@ class DiagnosticsShortcut {
 }
 
 Future<String> _diagnose() async {
-  final result =
-      jsonDecode(await bind.mainGetCommon(key: 'connection-diagnosis')) as Map;
+  final result = await localDiagnosis();
   const labels = {
     'no_usable_address': '当前没有可用的公网 IPv6 地址',
     'adapter_binding_disabled': '部分网卡未启用 IPv6',
@@ -128,8 +126,7 @@ class _SessionDiagnosticsState extends State<SessionDiagnostics> {
                             : loss < 5
                                 ? const Color(0xFFF5B969)
                                 : const Color(0xFFF87171);
-                    final path =
-                        widget.model.transport?.replaceAll('(Direct)', '（直连）');
+                    final path = data.path?.label ?? widget.model.transport;
                     return Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -178,6 +175,8 @@ class _SessionDiagnosticsState extends State<SessionDiagnostics> {
                           '${data.codecFormat ?? "待测"} ${data.chroma ?? ""}'.trim(),
                         ),
                         _metric('连接路径', path ?? '待测'),
+                        if (data.ipv4.comparison case final comparison?)
+                          _metric('近期 IPv6', '${comparison.ipv6} ms'),
                         const Padding(
                           padding: EdgeInsets.symmetric(vertical: 8),
                           child: Divider(
@@ -212,48 +211,61 @@ class SessionStatusLine extends StatelessWidget {
   Widget build(BuildContext context) => AnimatedBuilder(
         animation: model,
         builder: (context, _) {
-          final direct = model.parent.target?.ffiModel.direct;
-          if (direct == null) return const SizedBox.shrink();
           final data = model.data;
-          return IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xE6141418),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: const Color(0xFF2E2E36)),
-              ),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: Color(0xFF22C55E),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      [
-                        direct ? '直连' : '已连接',
-                        if (data.delay != null) '${data.delay} ms',
-                        if (data.codecFormat != null) data.codecFormat!,
-                        if (data.chroma != null) data.chroma!,
-                      ].join(' · '),
-                      style: DeskTokens.mono.copyWith(
-                        fontSize: 11,
-                        color: Colors.white,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ],
+          final path = data.path;
+          if (path == null) return const SizedBox.shrink();
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (path.family == 'IPv4')
+                Ipv6Advice(
+                    overlay: true,
+                    visible: data.ipv4.suggestIpv6,
+                    comparison: data.ipv4.comparison),
+              IgnorePointer(
+                  child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: const Color(0xE6141418),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: const Color(0xFF2E2E36)),
                 ),
-              ),
-            ),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Color(0xFF22C55E),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                          child: Text(
+                        [
+                          path.label,
+                          if (data.delay != null) '${data.delay} ms',
+                          if (data.codecFormat != null) data.codecFormat!,
+                          if (data.chroma != null) data.chroma!,
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: DeskTokens.mono.copyWith(
+                          fontSize: 11,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      )),
+                    ],
+                  ),
+                ),
+              )),
+            ],
           );
         },
       );

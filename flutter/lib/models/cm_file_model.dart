@@ -16,12 +16,12 @@ class CmFileModel {
 
   CmFileModel(this.parent);
 
+  RxList<CmFileLog> jobsFor(int id) => _jobTables.putIfAbsent(id, () => RxList<CmFileLog>());
+
   void updateCurrentClientId(int id) {
-    if (_jobTables[id] == null) {
-      _jobTables[id] = RxList<CmFileLog>();
-    }
+    final jobs = jobsFor(id);
     Future.delayed(Duration.zero, () {
-      currentJobTable.value = _jobTables[id]!;
+      currentJobTable.value = jobs;
     });
   }
 
@@ -56,7 +56,7 @@ class CmFileModel {
 
   _dealOneJob(dynamic l, int elapsedMilliseconds) {
     final data = TransferJobSerdeData.fromJson(l);
-    final table = _jobTables.putIfAbsent(data.connId, () => RxList<CmFileLog>());
+    final table = jobsFor(data.connId);
     final existing = table.firstWhereOrNull((e) => e.id == data.id);
     if (existing != null) {
       existing.updateTransfer(data, elapsedMilliseconds);

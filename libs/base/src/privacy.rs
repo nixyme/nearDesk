@@ -108,7 +108,11 @@ pub fn query(action: &str) -> String {
 pub fn diagnosis() -> String {
     use nearlink_mcp::diagnosis::{diagnose, WindowsSource};
     let result = diagnose(&WindowsSource);
-    json!({"status": result.status, "blockers": result.blockers.iter().map(|b| &b.kind).collect::<Vec<_>>()}).to_string()
+    json!({
+        "status": result.status,
+        "has_public_ipv6": result.network_environment.has_public_ipv6,
+        "blockers": result.blockers.iter().map(|b| &b.kind).collect::<Vec<_>>()
+    }).to_string()
 }
 
 #[cfg(test)]

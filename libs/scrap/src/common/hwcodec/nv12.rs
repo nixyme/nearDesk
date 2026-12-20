@@ -1,9 +1,10 @@
 use super::{AVPixelFormat, HwRamDecoderImage};
 use crate::{
-    convert::{NV12ToABGR, NV12ToARGB},
+    convert::{I420ToABGR, I420ToARGB, NV12ToABGR, NV12ToARGB, SplitUVPlane},
     ImageFormat, ImageRgb,
 };
-use hbb_common::{bail, log, ResultType};
+use hbb_common::{anyhow::Context, bail, log, ResultType};
+use hwcodec::ffmpeg_ram::decode::I444Frame as YuvPlanes;
 use std::time::{Duration, Instant};
 
 const WARMUP_PAIRS: usize = 2;
@@ -98,17 +99,26 @@ impl Converter {
         if image.frame.pixfmt != AVPixelFormat::AV_PIX_FMT_NV12 {
             return image.to_fmt(rgb, i420);
         }
-        let layout = validate(image, rgb)?;
+        self.convert_nv12(&planes(image)?, rgb, i420)
+    }
+
+    pub(super) fn convert_nv12(
+        &mut self,
+        frame: &YuvPlanes<'_>,
+        rgb: &mut ImageRgb,
+        i420: &mut Vec<u8>,
+    ) -> ResultType<()> {
+        let layout = validate(frame, rgb)?;
         let path = self.selection.path(layout);
         // Only the initial normal frames are timed; no frame is converted twice to benchmark it.
         let start = self.selection.selected.is_none().then(Instant::now);
         match path {
-            Path::Planar => image.to_fmt(rgb, i420)?,
+            Path::Planar => planar(frame, rgb, layout, i420)?,
             Path::Direct => {
-                if let Err(error) = direct(image, rgb, layout) {
+                if let Err(error) = direct(frame, rgb, layout) {
                     self.selection.reject_direct();
                     log::warn!("Direct NV12 conversion failed; using planar conversion: {error}");
-                    return image.to_fmt(rgb, i420);
+                    return planar(frame, rgb, layout, i420);
                 }
             }
         }
@@ -131,21 +141,31 @@ impl Converter {
     }
 }
 
-fn validate(image: &HwRamDecoderImage<'_>, rgb: &ImageRgb) -> ResultType<Layout> {
+fn planes<'a>(image: &HwRamDecoderImage<'a>) -> ResultType<YuvPlanes<'a>> {
     let frame = image.frame;
+    if frame.data.len() < 2 || frame.linesize.len() < 2 {
+        bail!("Missing NV12 planes");
+    }
+    Ok(YuvPlanes {
+        width: frame.width,
+        height: frame.height,
+        planes: [&frame.data[0], &frame.data[1], &[]],
+        strides: [frame.linesize[0], frame.linesize[1], 0],
+    })
+}
+
+fn validate(frame: &YuvPlanes<'_>, rgb: &ImageRgb) -> ResultType<Layout> {
     if frame.width <= 0
         || frame.height <= 0
         || !rgb.align().is_power_of_two()
         || !matches!(rgb.fmt(), ImageFormat::ARGB | ImageFormat::ABGR)
-        || frame.data.len() < 2
-        || frame.linesize.len() < 2
     {
         bail!("Invalid NV12 conversion layout");
     }
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let sy = frame.linesize[0];
-    let suv = frame.linesize[1];
+    let sy = frame.strides[0];
+    let suv = frame.strides[1];
     let uv_width = w.div_ceil(2) * 2;
     let uv_height = h.div_ceil(2);
     if sy <= 0 || suv <= 0 || (sy as usize) < w || (suv as usize) < uv_width {
@@ -157,8 +177,8 @@ fn validate(image: &HwRamDecoderImage<'_>, rgb: &ImageRgb) -> ResultType<Layout>
             .and_then(|n| n.checked_add(width))
             .is_some_and(|needed| bytes >= needed)
     };
-    if !plane_fits(frame.data[0].len(), sy as _, w, h)
-        || !plane_fits(frame.data[1].len(), suv as _, uv_width, uv_height)
+    if !plane_fits(frame.planes[0].len(), sy as _, w, h)
+        || !plane_fits(frame.planes[1].len(), suv as _, uv_width, uv_height)
     {
         bail!("Truncated NV12 source plane");
     }
@@ -169,7 +189,7 @@ fn validate(image: &HwRamDecoderImage<'_>, rgb: &ImageRgb) -> ResultType<Layout>
     let Some(stride) = stride.filter(|n| *n <= i32::MAX as usize) else {
         bail!("NV12 output stride overflow");
     };
-    if stride.checked_mul(h).is_none() {
+    if stride.checked_mul(h).is_none_or(|len| len > isize::MAX as usize) {
         bail!("NV12 output size overflow");
     }
     Ok(Layout {
@@ -182,8 +202,44 @@ fn validate(image: &HwRamDecoderImage<'_>, rgb: &ImageRgb) -> ResultType<Layout>
     })
 }
 
-fn direct(image: &HwRamDecoderImage<'_>, rgb: &mut ImageRgb, layout: Layout) -> ResultType<()> {
-    let frame = image.frame;
+fn planar(
+    frame: &YuvPlanes<'_>,
+    rgb: &mut ImageRgb,
+    layout: Layout,
+    scratch: &mut Vec<u8>,
+) -> ResultType<()> {
+    // The luma plane already has the required layout. Only split interleaved chroma.
+    let w = layout.width.div_ceil(2);
+    let h = layout.height.div_ceil(2);
+    let size = w.checked_mul(h).context("NV12 chroma size overflow")?;
+    scratch.resize(size * 2, 0);
+    let (u, v) = scratch.split_at_mut(size);
+    let convert = match rgb.fmt() {
+        ImageFormat::ARGB => I420ToARGB,
+        ImageFormat::ABGR => I420ToABGR,
+        _ => bail!("Unsupported NV12 destination format"),
+    };
+    rgb.raw.resize(layout.rgb_stride * layout.height, 0);
+    let rc = unsafe {
+        SplitUVPlane(
+            frame.planes[1].as_ptr(), frame.strides[1],
+            u.as_mut_ptr(), w as _, v.as_mut_ptr(), w as _, w as _, h as _,
+        );
+        convert(
+            frame.planes[0].as_ptr(), frame.strides[0],
+            u.as_ptr(), w as _, v.as_ptr(), w as _,
+            rgb.raw.as_mut_ptr(), layout.rgb_stride as _, frame.width, frame.height,
+        )
+    };
+    if rc != 0 {
+        bail!("NV12 planar conversion failed: {rc}");
+    }
+    rgb.w = layout.width;
+    rgb.h = layout.height;
+    Ok(())
+}
+
+fn direct(frame: &YuvPlanes<'_>, rgb: &mut ImageRgb, layout: Layout) -> ResultType<()> {
     rgb.raw.resize(layout.rgb_stride * layout.height, 0);
     let convert = match rgb.fmt() {
         ImageFormat::ARGB => NV12ToARGB,
@@ -193,10 +249,10 @@ fn direct(image: &HwRamDecoderImage<'_>, rgb: &mut ImageRgb, layout: Layout) -> 
     // validate checked visible row lengths, strides, destination alignment and arithmetic.
     let rc = unsafe {
         convert(
-            frame.data[0].as_ptr(),
-            frame.linesize[0],
-            frame.data[1].as_ptr(),
-            frame.linesize[1],
+            frame.planes[0].as_ptr(),
+            frame.strides[0],
+            frame.planes[1].as_ptr(),
+            frame.strides[1],
             rgb.raw.as_mut_ptr(),
             layout.rgb_stride as _,
             frame.width,

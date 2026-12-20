@@ -138,6 +138,33 @@ fn resumable_objects_survive_interruption_but_corrupt_prefixes_never_stage() {
 }
 
 #[test]
+fn resumable_staging_reports_monotonic_byte_progress() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    let content = b"progress payload";
+    let release = verified(&manifest(3, content));
+    let mut observations = Vec::new();
+    store
+        .stage_resumable_with_progress(
+            &release,
+            |_, offset| {
+                assert_eq!(offset, 0);
+                Ok(bytes_reader(content))
+            },
+            |done, total| observations.push((done, total)),
+        )
+        .unwrap();
+
+    assert!(!observations.is_empty());
+    let total = content.len() as u64;
+    assert_eq!(observations.first().copied(), Some((0, total)));
+    assert_eq!(observations.last().copied(), Some((total, total)));
+    assert!(observations
+        .windows(2)
+        .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 == total && pair[1].1 == total));
+}
+
+#[test]
 fn verifies_exact_payload_bytes_and_rejects_tampering() {
     let bytes = signed(&manifest(1, b"hello"));
     let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

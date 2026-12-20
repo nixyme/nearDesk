@@ -137,11 +137,19 @@ fn direct_matches_planar_pixels_for_color_formats_odd_sizes_and_strides() {
                 for align in [1usize, 16, 64] {
                     let mut fast = ImageRgb::new(format, align);
                     let mut old = fast.clone();
-                    let layout = validate(&image, &fast).unwrap();
+                    let mut borrowed = planes(&image).unwrap();
+                    let layout = validate(&borrowed, &fast).unwrap();
+                    borrowed.planes[0] = &source.data[0][..(h - 1) * layout.y_stride + w];
+                    borrowed.planes[1] = &source.data[1][..(h.div_ceil(2) - 1) * layout.uv_stride + w.div_ceil(2) * 2];
                     fast.raw = vec![0xa5; layout.rgb_stride * h];
                     old.raw = fast.raw.clone();
-                    direct(&image, &mut fast, layout).unwrap();
+                    let mut split = fast.clone();
+                    let mut scratch = Vec::new();
+                    direct(&borrowed, &mut fast, layout).unwrap();
+                    planar(&borrowed, &mut split, layout, &mut scratch).unwrap();
                     image.to_fmt(&mut old, &mut Vec::new()).unwrap();
+                    assert_eq!(scratch.len(), 2 * w.div_ceil(2) * h.div_ceil(2));
+                    assert!(split.raw == old.raw, "split chroma differs at {}x{}", w, h);
                     assert_eq!((fast.w, fast.h), (w, h));
                     assert!(
                         fast.raw == old.raw,
@@ -255,7 +263,7 @@ fn selecting_direct_releases_the_unused_intermediate_image() {
     image.to_fmt(&mut rgb, &mut scratch).unwrap();
     assert!(!scratch.is_empty());
     let mut converter = Converter::default();
-    converter.selection.layout = Some(validate(&image, &rgb).unwrap());
+    converter.selection.layout = Some(validate(&planes(&image).unwrap(), &rgb).unwrap());
     converter.selection.selected = Some(Path::Direct);
     converter.convert(&image, &mut rgb, &mut scratch).unwrap();
     assert_eq!(scratch.capacity(), 0);
@@ -338,7 +346,8 @@ fn conversion_benchmark() {
         let image = HwRamDecoderImage { frame: &source };
         let mut rgb = ImageRgb::new(ImageFormat::ARGB, 1);
         let mut scratch = Vec::new();
-        let layout = validate(&image, &rgb).unwrap();
+        let borrowed = planes(&image).unwrap();
+        let layout = validate(&borrowed, &rgb).unwrap();
         let mut converter = Converter::default();
         let mut adaptive_scratch = Vec::new();
         for _ in 0..CALIBRATION_FRAMES {
@@ -354,8 +363,8 @@ fn conversion_benchmark() {
                 let path = (round + offset) % 3;
                 let at = Instant::now();
                 match path {
-                    0 => image.to_fmt(&mut rgb, &mut scratch).unwrap(),
-                    1 => direct(&image, &mut rgb, layout).unwrap(),
+                    0 => planar(&borrowed, &mut rgb, layout, &mut scratch).unwrap(),
+                    1 => direct(&borrowed, &mut rgb, layout).unwrap(),
                     _ => converter
                         .convert(&image, &mut rgb, &mut adaptive_scratch)
                         .unwrap(),

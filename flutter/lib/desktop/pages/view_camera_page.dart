@@ -530,20 +530,13 @@ class _ImagePaintState extends State<ImagePaint> {
               ? _BuildPaintTextureRender(
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
-      return NotificationListener<ScrollNotification>(
-        onNotification: (notification) {
-          c.updateScrollPercent();
-          return false;
-        },
-        child: Container(
-            child: _buildCrossScrollbarFromLayout(
-          context,
-          _buildListener(paintWidget),
-          c.size,
-          paintSize,
-          c.scrollHorizontal,
-          c.scrollVertical,
-        )),
+      return _buildCrossScrollbarFromLayout(
+        context,
+        _buildListener(paintWidget),
+        c.size,
+        paintSize,
+        c.scrollHorizontal,
+        c.scrollVertical,
       );
     } else {
       if (c.size.width > 0 && c.size.height > 0) {

@@ -1624,10 +1624,16 @@ fn press_modifiers(en: &mut Enigo, key_event: &KeyEvent, to_release: &mut Vec<Ke
                 if key == Key::Alt && is_altgr_pressed() {
                     continue;
                 }
-                en.key_down(key.clone()).ok();
-                to_release.push(key.clone());
-                #[cfg(windows)]
-                modifier_sleep();
+                match en.key_down(key.clone()) {
+                    Ok(()) => {
+                        to_release.push(key.clone());
+                        #[cfg(windows)]
+                        modifier_sleep();
+                    }
+                    Err(error) => {
+                        log::error!("Remote modifier {:?} was rejected: {}", key, error);
+                    }
+                }
             }
         }
     }
@@ -1647,7 +1653,9 @@ fn sync_modifiers(en: &mut Enigo, key_event: &KeyEvent, _to_release: &mut Vec<Ke
 fn process_control_key(en: &mut Enigo, ck: &EnumOrUnknown<ControlKey>, down: bool) {
     if let Some(key) = control_key_value_to_key(ck.value()) {
         if down {
-            en.key_down(key).ok();
+            if let Err(error) = en.key_down(key.clone()) {
+                log::error!("Remote control key {:?} down was rejected: {}", key, error);
+            }
         } else {
             en.key_up(key);
         }
@@ -1715,6 +1723,26 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
     }
 }
 
+#[inline]
+fn send_key_sequence(en: &mut Enigo, sequence: &str, source: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(error) = en.key_sequence_checked(sequence) {
+            log::error!(
+                "Windows remote text input rejected source={} chars={}: {}",
+                source,
+                sequence.chars().count(),
+                error
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = source;
+        en.key_sequence(sequence);
+    }
+}
+
 fn process_unicode(en: &mut Enigo, chr: u32) {
     // On Wayland with uinput mode:
     // - ASCII printable: input via key sequence (custom keyboard path)
@@ -1732,7 +1760,8 @@ fn process_unicode(en: &mut Enigo, chr: u32) {
     }
 
     if let Ok(chr) = char::try_from(chr) {
-        en.key_sequence(&chr.to_string());
+        let text = chr.to_string();
+        send_key_sequence(en, &text, "unicode");
     }
 }
 
@@ -1750,7 +1779,7 @@ fn process_seq(en: &mut Enigo, sequence: &str) {
         return;
     }
 
-    en.key_sequence(&sequence);
+    send_key_sequence(en, sequence, "sequence");
 }
 
 /// Delay in milliseconds to wait for clipboard to sync on Wayland.
@@ -2157,9 +2186,12 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
                     // But for this case, char comes from keyboard. We only need 2 bytes.
                     #[cfg(target_os = "windows")]
                     if simulate_win_hot_key {
-                        rdev::simulate_char(chr, true).ok();
+                        if let Err(error) = rdev::simulate_char(chr, true) {
+                            log::error!("Windows hotkey character input rejected: {}", error);
+                        }
                     } else {
-                        rdev::simulate_unicode(chr as _).ok();
+                        let text = chr.to_string();
+                        send_key_sequence(&mut en, &text, "translate");
                     }
                     #[cfg(target_os = "linux")]
                     en.key_click(Key::Layout(chr));

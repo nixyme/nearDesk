@@ -190,6 +190,19 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
 
 #[inline]
 pub fn use_texture_render() -> bool {
+    let requested = texture_render_requested();
+    #[cfg(all(windows, feature = "flutter", feature = "vram"))]
+    {
+        // Flutter's software renderer cannot present external textures, including
+        // pixel-buffer textures. Use the same decision for the UI and the decoder.
+        return requested && crate::flutter::texture_adapter().is_some();
+    }
+    #[cfg(not(all(windows, feature = "flutter", feature = "vram")))]
+    requested
+}
+
+#[inline]
+pub(crate) fn texture_render_requested() -> bool {
     #[cfg(target_os = "android")]
     return false;
     #[cfg(target_os = "ios")]

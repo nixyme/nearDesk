@@ -24,8 +24,8 @@ class ConversationPage extends StatefulWidget {
   final String id;
   final bool embedded;
   final WorkspaceHost? initialHost;
-  const ConversationPage({required this.id, this.embedded = false,
-      this.initialHost, super.key});
+  const ConversationPage(
+      {required this.id, this.embedded = false, this.initialHost, super.key});
   @override
   State<ConversationPage> createState() => _ConversationPageState();
 }
@@ -63,14 +63,17 @@ class _ConversationPageState extends State<ConversationPage>
       });
     } else {
       DesktopMultiWindow.setMethodHandler((call, from) async {
-        if (from == 0 && call.method == contactChangedMethod && call.arguments == widget.id) {
+        if (from == 0 &&
+            call.method == contactChangedMethod &&
+            call.arguments == widget.id) {
           ContactWorkspaceBridge.notifyLocal(widget.id);
         }
         return null;
       });
       DesktopMultiWindow.addListener(this);
     }
-    _changes = ContactWorkspaceBridge.changes.where((peer) => peer == widget.id)
+    _changes = ContactWorkspaceBridge.changes
+        .where((peer) => peer == widget.id)
         .listen((_) => _changed());
     _reload();
     _enableFallback();
@@ -140,6 +143,7 @@ class _ConversationPageState extends State<ConversationPage>
       _checkedHistoryPath = null;
       _enableFallback();
     }
+
     try {
       // The connection manager writes incoming receipts in a separate process.
       _history = contactHistoryChanges(file).listen(
@@ -166,8 +170,8 @@ class _ConversationPageState extends State<ConversationPage>
     try {
       // The toolbar exposes terminal choices on the same page as the chat, so
       // every snapshot carries the peer's published terminal profiles.
-      final response =
-          await ContactWorkspaceBridge.request('snapshot', widget.id, {'terminal': true});
+      final response = await ContactWorkspaceBridge.request(
+          'snapshot', widget.id, {'terminal': true});
       if (!mounted) return;
       final thread = Map<String, dynamic>.from(response['thread']);
       _watchHistory(thread['history_file'] as String?);
@@ -178,40 +182,46 @@ class _ConversationPageState extends State<ConversationPage>
       final outgoingBytes = response['transfer_bytes'] as Map? ?? const {};
       final paused = response['transfer_paused'] as Map? ?? const {};
       final incomingBytes = thread['receiving_finished'] as Map? ?? const {};
-      if ((thread['entries'] as List).any((e) => e['dir'] == 'in' && e['status'] == 'receiving')) {
-        _receiveProgress ??= Timer.periodic(const Duration(seconds: 1), (_) => _changed());
+      if ((thread['entries'] as List)
+          .any((e) => e['dir'] == 'in' && e['status'] == 'receiving')) {
+        _receiveProgress ??=
+            Timer.periodic(const Duration(seconds: 1), (_) => _changed());
       } else {
         _receiveProgress?.cancel();
         _receiveProgress = null;
       }
       final incoming = (thread['receiving_bps'] as Map? ?? const {}).map(
-          (id, speed) => MapEntry(id, '接收中 · ${readableFileSize((speed as num).toDouble())}/s'));
+          (id, speed) => MapEntry(
+              id, '接收中 · ${readableFileSize((speed as num).toDouble())}/s'));
       setState(() {
         _host =
             contactHostFromJson(Map<String, dynamic>.from(response['host']));
-        _entries = (thread['entries'] as List)
-            .map((e) {
-              final id = e['id'];
-              final received = e['dir'] == 'in';
-              final sent = received ? null : outgoingBytes[id] as Map?;
-              return ContactMessage.fromJson(Map<String, dynamic>.from(e),
-                  transferResult: results[id] as String?,
-                  averageLabel: averages[id] as String?,
-                  transferStatus: (received ? incoming[id] : transfers[id]) as String?,
-                  finishedBytes: (received ? incomingBytes[id] : sent?['finished']) as int?,
-                  totalBytes: sent?['total'] as int?,
-                  paused: !received && paused[id] == true);
-            })
-            .toList();
+        _entries = (thread['entries'] as List).map((e) {
+          final id = e['id'];
+          final received = e['dir'] == 'in';
+          final sent = received ? null : outgoingBytes[id] as Map?;
+          return ContactMessage.fromJson(Map<String, dynamic>.from(e),
+              transferResult: results[id] as String?,
+              averageLabel: averages[id] as String?,
+              transferStatus:
+                  (received ? incoming[id] : transfers[id]) as String?,
+              finishedBytes:
+                  (received ? incomingBytes[id] : sent?['finished']) as int?,
+              totalBytes: sent?['total'] as int?,
+              paused: !received && paused[id] == true);
+        }).toList();
         _muted = thread['muted'] == true;
         if (response.containsKey('ssh_profiles')) {
-          _sshProfiles = publishedSshProfiles(response['ssh_profiles'] as String?);
+          _sshProfiles =
+              publishedSshProfiles(response['ssh_profiles'] as String?);
         }
         _loading = false;
         _pollError = null;
       });
-      if (!_refreshAgain && _focused && (!widget.embedded || TickerMode.of(context))
-          && (thread['unread'] as num) > 0) {
+      if (!_refreshAgain &&
+          _focused &&
+          (!widget.embedded || TickerMode.of(context)) &&
+          (thread['unread'] as num) > 0) {
         unawaited(_markRead(Map<String, dynamic>.from(thread['versions'])));
       }
     } catch (error) {
@@ -241,7 +251,8 @@ class _ConversationPageState extends State<ConversationPage>
         final displayed = _pendingReadVersions!;
         _pendingReadVersions = null;
         try {
-          await ContactWorkspaceBridge.request('read', peer, {'versions': displayed});
+          await ContactWorkspaceBridge.request(
+              'read', peer, {'versions': displayed});
         } catch (error) {
           if (mounted) setState(() => _pollError = error.toString());
         }
@@ -293,34 +304,50 @@ class _ConversationPageState extends State<ConversationPage>
   Future<void> _image(bool screenshot) async {
     String? draft;
     try {
-      final path = await bind.mainConversationImageDraft(screenshot: screenshot);
+      final path =
+          await bind.mainConversationImageDraft(screenshot: screenshot);
       draft = path;
       if (!mounted) return;
-      final approved = await showDialog<bool>(context: context, builder: (dialog) =>
-          AlertDialog(title: Text('将图片发送给 ${_host.name}'),
-            content: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 560, maxHeight: 360),
-                child: Image.file(File(path), cacheWidth: 900, fit: BoxFit.contain)),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('发送图片')),
-            ]));
+      final approved = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+                  title: Text('将图片发送给 ${_host.name}'),
+                  content: ConstrainedBox(
+                      constraints:
+                          const BoxConstraints(maxWidth: 560, maxHeight: 360),
+                      child: Image.file(File(path),
+                          cacheWidth: 900, fit: BoxFit.contain)),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(dialog, false),
+                        child: const Text('取消')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(dialog, true),
+                        child: const Text('发送图片')),
+                  ]));
       if (approved != true || !mounted) return;
-      await ContactWorkspaceBridge.request('send-files', widget.id, {'paths': [path], 'image_draft': true});
-      draft = null; // The transfer owner now removes it on completion or cancellation.
+      await ContactWorkspaceBridge.request('send-files', widget.id, {
+        'paths': [path],
+        'image_draft': true
+      });
+      draft =
+          null; // The transfer owner now removes it on completion or cancellation.
       _changed();
     } catch (error) {
       if (mounted) setState(() => _error = '图片发送失败：$error');
     } finally {
       if (draft != null) {
-        try { await bind.mainConversationDiscardImage(path: draft); }
-        catch (error) { debugPrint('无法移除图片草稿：$error'); }
+        try {
+          await bind.mainConversationDiscardImage(path: draft);
+        } catch (error) {
+          debugPrint('无法移除图片草稿：$error');
+        }
       }
     }
   }
 
-  void _drop(List<String> paths) {
-    _act('send-files', {'paths': paths}).catchError((_) {});
-  }
+  Future<void> _drop(List<String> paths) =>
+      _act('send-files', {'paths': paths});
 
   void _open(WorkspaceAction action) {
     _act('open', {'mode': action.name}).catchError((_) {});
@@ -328,7 +355,10 @@ class _ConversationPageState extends State<ConversationPage>
 
   Future<void> _terminal(String target) async {
     if (_openingTerminal) return;
-    setState(() { _openingTerminal = true; _error = null; });
+    setState(() {
+      _openingTerminal = true;
+      _error = null;
+    });
     try {
       await ContactWorkspaceBridge.request('ssh-authorize', widget.id);
       if (!mounted) return;
@@ -336,7 +366,8 @@ class _ConversationPageState extends State<ConversationPage>
         final profiles = await refreshContactTerminals(widget.id);
         if (mounted) setState(() => _sshProfiles = profiles);
       } else {
-        await launchContactSsh(widget.id, target, 'auto', stillOpen: () => mounted);
+        await launchContactSsh(widget.id, target, 'auto',
+            stillOpen: () => mounted);
       }
       if (mounted) await _reload();
     } catch (error) {
@@ -351,6 +382,15 @@ class _ConversationPageState extends State<ConversationPage>
       await openReceivedFilesDirectory();
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _openAttachmentFolder(String entryId) async {
+    try {
+      final folder = await conversationAttachmentFolder(widget.id, entryId);
+      await openWorkspaceDirectory(folder);
+    } catch (error) {
+      if (mounted) setState(() => _error = '无法打开接收文件夹：$error');
     }
   }
 
@@ -375,6 +415,7 @@ class _ConversationPageState extends State<ConversationPage>
         onAttachFiles: () => _files(),
         onAttachFolder: () => _files(folder: true),
         onOpenReceived: _openReceived,
+        onOpenAttachmentFolder: _openAttachmentFolder,
         onVerify: () => _act('ssh-verify').catchError((_) {}),
         onOpenTerminal: _terminal,
         openingTerminal: _openingTerminal,
@@ -395,7 +436,8 @@ class _ConversationPageState extends State<ConversationPage>
           }
         },
         onDrag: (_) => startDragging(false),
-        sharedBuilder: (_) => WorkspaceFilesPanel(hosts: [_host], showDropGuide: false),
+        sharedBuilder: (_) =>
+            WorkspaceFilesPanel(hosts: [_host], showDropGuide: false),
         hardwareBuilder: (_) =>
             ContactHardwarePanel(host: _host, onOpen: _open),
         connectionBuilder: (_) => ContactConnectionPanel(
@@ -407,8 +449,11 @@ class _ConversationPageState extends State<ConversationPage>
             remember: (value) =>
                 _preferences('remember-password', {'remember': value}),
             forget: () => _preferences('forget-password')),
-        settingsBuilder: (_) => _ContactSettings(host: _host, muted: _muted,
-            save: (alias, muted) => _act('save-contact', {'alias': alias, 'muted': muted})),
+        settingsBuilder: (_) => _ContactSettings(
+            host: _host,
+            muted: _muted,
+            save: (alias, muted) =>
+                _act('save-contact', {'alias': alias, 'muted': muted})),
       );
 }
 
@@ -488,7 +533,6 @@ class _ContactSettingsState extends State<_ContactSettings> {
       SelectableText(
           '连接码  ${widget.host.id}\n计算机  ${widget.host.hostname}\nIP  ${widget.host.addresses}',
           style: DeskTokens.mono.copyWith(color: p.muted, height: 1.9)),
-
     ]);
   }
 }

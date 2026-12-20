@@ -39,13 +39,15 @@ pub(crate) fn data_limit(command: &Value) -> usize {
 }
 
 pub(crate) fn serve(command: &Value, data: &[u8], sender: Option<&crate::sync::workspace::WorkspaceSender>) -> ResultType<Vec<u8>> {
+    if !super::SHARE_HOST_RELEASE && matches!(command["op"].as_str(), Some(MANIFEST | OBJECT)) {
+        bail!("private host release");
+    }
     if !sender.is_some_and(|s| s.verified_key.is_some() && s.peer != s.recipient)
         || crate::get_app_name() != "NearDesk" {
         bail!("contact update exchange is unavailable");
     }
     if data.len() > data_limit(command) { bail!("invalid contact update payload"); }
     match command["op"].as_str() {
-        Some(MANIFEST | OBJECT) if !super::SHARE_HOST_RELEASE => bail!("private host release"),
         Some(MANIFEST) if command.as_object().is_some_and(|o| o.len() == 1) => manifest(),
         Some(OBJECT) if command.as_object().is_some_and(|o| o.len() == 4) => object(
             command["release"].as_str().ok_or_else(|| anyhow!("missing release digest"))?,
@@ -183,6 +185,15 @@ pub(crate) fn object(release: &str, object: &str, offset: u64) -> ResultType<Vec
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn private_build_does_not_serve_installed_files_to_contacts() {
+        if option_env!("NEARDESK_LOCAL_RELEASE").is_none() { return; }
+        for op in [MANIFEST, OBJECT] {
+            let request = serde_json::json!({"op":op});
+            assert_eq!(serve(&request, &[], None).unwrap_err().to_string(), "private host release");
+        }
+    }
 
     #[test]
     fn only_the_signed_offer_accepts_a_manifest_sized_request() {

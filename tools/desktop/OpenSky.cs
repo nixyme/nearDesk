@@ -13,12 +13,17 @@ internal sealed class OpenSky : IDisposable
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     Process child;
     StreamWriter input;
+    internal Desktop.InputObservation LastInput;
 
+#if LOCAL_DESKTOP
+    public OpenSky() { directory = @"D:\Tools\OpenSky"; }
+#else
     public OpenSky(string root, string digest)
     {
         if (!Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z")) throw new ArgumentException("Invalid OpenSky digest.");
         directory = Path.Combine(root, "Opensky-" + digest);
     }
+#endif
 
     public void Prepare()
     {
@@ -32,8 +37,10 @@ internal sealed class OpenSky : IDisposable
         foreach (string key in new[] { "OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "OPENSKY_CUSTOM_BASE_URL",
                                        "OPENSKY_CUSTOM_API_KEY", "NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE" })
             start.EnvironmentVariables.Remove(key);
+#if !LOCAL_DESKTOP
         foreach (string key in new[] { "TMP", "TEMP", "TMPDIR" })
             start.EnvironmentVariables[key] = Path.GetDirectoryName(directory);
+#endif
         child = Process.Start(start);
         child.BeginErrorReadLine();
         input = new StreamWriter(child.StandardInput.BaseStream, new UTF8Encoding(false, true)) { AutoFlush = true };

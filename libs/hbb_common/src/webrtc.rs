@@ -1158,19 +1158,32 @@ impl WebRTCStream {
         )
     }
 
+    /// The session owner watches pair changes without polling ICE on the video path.
+    pub fn watch_remote_family(&self) -> watch::Receiver<Option<bool>> {
+        let (tx, rx) = watch::channel(None);
+        self.pc.sctp().transport().ice_transport()
+            .on_selected_candidate_pair_change(Box::new(move |pair| {
+                tx.send_replace(Self::remote_family(&pair.to_string()));
+                Box::pin(async {})
+            }));
+        rx
+    }
+
     /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
     /// The remote side on purpose: it is the address the peer is actually reached at, which the
     /// rendezvous-observed address the session is otherwise identified by cannot report.
     pub async fn is_remote_ipv6(&self) -> Option<bool> {
         let dtls = self.pc.sctp().transport();
         let pair = dtls.ice_transport().get_selected_candidate_pair().await?;
-        // Same `Display` parse as `is_relayed`, one token over: a side renders as
-        // `(remote) <protocol> <typ> <address>:<port>`, and `protocol` is only udp/tcp, so the
-        // family has to come from the address — an IPv6 literal is the only one with two colons.
-        let pair = pair.to_string();
-        log::info!("Selected WebRTC ICE pair: {}", pair);
+        Self::remote_family(&pair.to_string())
+    }
+
+    fn remote_family(pair: &str) -> Option<bool> {
+        // 0.13 exposes only Display. The address precedes the final port separator.
         let remote = pair.split(" <-> ").nth(1)?;
-        Some(remote.split_whitespace().nth(3)?.matches(':').count() > 1)
+        let (host, _) = remote.split_whitespace().nth(3)?.rsplit_once(':')?;
+        let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        Some(matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none()))
     }
 
     #[inline]
@@ -2454,11 +2467,25 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         answerer.close().await;
     }
 
+    #[test]
+    fn test_selected_pair_family_uses_only_the_remote_literal() {
+        for (address, expected) in [
+            ("2001:db8::8", Some(true)),
+            ("192.0.2.5", Some(false)),
+            ("::ffff:192.0.2.5", Some(false)),
+            ("name.local", None),
+        ] {
+            let pair = format!("(local) udp host [::1]:8000 <-> (remote) udp host {address}:80");
+            assert_eq!(WebRTCStream::remote_family(&pair), expected);
+        }
+    }
+
     // One-shot callers exchange only the endpoints and never consume `take_local_ice_rx`.
     #[tokio::test]
     async fn test_webrtc_loopback_gathered_endpoints() {
         let connect = async {
             let mut offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+            let mut selected = offerer.watch_remote_family();
             let offer = offerer.get_local_endpoint().await.unwrap();
             let mut answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
             let answer = answerer.get_local_endpoint().await.unwrap();
@@ -2466,6 +2493,10 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
 
             offerer.wait_connected(20000).await.unwrap();
             answerer.wait_connected(20000).await.unwrap();
+            selected.changed().await.unwrap();
+            let family = offerer.is_remote_ipv6().await;
+            assert!(family.is_some());
+            assert_eq!(*selected.borrow(), family);
             offerer.close().await;
             answerer.close().await;
         };

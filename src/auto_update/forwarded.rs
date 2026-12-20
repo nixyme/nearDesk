@@ -14,6 +14,14 @@ use std::{
 /// service command. Unprivileged caller paths never enter the privileged process.
 pub(super) fn accept(request: IpcPush) -> std::result::Result<String, String> {
     super::ensure_enabled(false).map_err(|e| e.to_string())?;
+    // A user click takes priority over the next incoming block. Do not
+    // contend for the store with local activation or publish a new target
+    // after a manual request has pinned its reviewed digest.
+    let _handoff = super::HANDOFF.lock().unwrap();
+    if matches!(request, IpcPush::Finish { .. }) && super::host::pending_request().map_err(|e| e.to_string())?.is_some()
+        && super::host::action_result().map_err(|e| e.to_string())?.is_some_and(|r| r["manual"] == true && r["state"] == "queued") {
+        return Err("a host installation is pending".into());
+    }
     let store = super::open_store().map_err(|e| e.to_string())?;
     let result = neardesk_update::receive_ipc_push(
         &store,
@@ -27,6 +35,7 @@ pub(super) fn accept(request: IpcPush) -> std::result::Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     drop(store);
+    drop(_handoff);
     if result["staged"] == true {
         super::notify_staged();
     }
@@ -89,17 +98,31 @@ pub(super) fn ingest(
                 continue;
             }
         };
+        // Authenticate once per handoff. A lost reply invalidates this stream
+        // only; replay the same idempotent block on a new connection.
+        let mut connection = None;
+        let epoch = super::DOWNLOAD_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         let result = forward(&path, &arrival, &mut |request| {
+            let command = crate::ipc::Data::UpdateCommand(super::coordinator::Command::Import { request });
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                match rpc.block_on(super::coordinator::request(
-                    super::coordinator::Command::Import {
-                        request: request.clone(),
-                    },
-                )) {
+                if epoch != super::DOWNLOAD_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("update handoff yielded to a user action".into());
+                }
+                let reply = rpc.block_on(async {
+                    let stream = match &mut connection {
+                        Some(current) => current,
+                        None => connection.insert(crate::ipc::connect(1000, "").await.map_err(|e| e.to_string())?),
+                    };
+                    super::coordinator::exchange(stream, &command).await
+                });
+                match reply {
                     Ok(reply) => return Ok(serde_json::from_str(&reply)?),
                     Err(error) if Instant::now() >= deadline => return Err(error),
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => {
+                        connection = None;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         });
@@ -151,10 +174,11 @@ fn forward(
     if response["staged"] == true {
         return Ok(());
     }
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<&str> = response["cached"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
     for component in &release.manifest().components {
         for entry in &component.files {
-            if !seen.insert(&entry.sha256) {
+            if !seen.insert(entry.sha256.as_str()) {
                 continue;
             }
             let mut file =

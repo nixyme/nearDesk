@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/consts.dart';
 import '../../models/contact_workspace_owner.dart';
 import '../../models/agent_workspace.dart';
 import '../../models/contact_ssh.dart';
@@ -53,6 +54,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   static const _listener = 'neardesk-workspace';
   static const _onlineError = '暂时无法更新在线状态，请稍后刷新。';
   final _online = WorkspacePresence();
+  late final _localVersion = bind.mainGetVersion();
   final _restoredOutboxes = <String>{};
   final _peerListeners = <Peers, VoidCallback>{};
   late final FolderSyncModel _folderSync;
@@ -107,18 +109,23 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     platformFFI.registerEventHandler('callback_query_onlines', _listener,
         (event) async {
       if (!mounted) return;
+      final returned = <String>[];
       for (final field in ['onlines', 'offlines']) {
         final ids = event[field];
         if (ids is String) {
           for (final id in ids.split(',').where((id) => id.isNotEmpty)) {
             final online = field == 'onlines';
             if (online && _online.status(id) != true) {
+              if (_online.status(id) == false) returned.add(id);
               _folderSync.peerCameOnline(id);
               unawaited(QuickTransferManager.instance.outbox.wake(id));
             }
             _online.record(id, online);
           }
         }
+      }
+      if (returned.isNotEmpty) {
+        unawaited(_standbyHint('online', returned.join(',')));
       }
       final next = <WorkspaceHost>[];
       var changed = false;
@@ -148,6 +155,15 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   void _contactChanged() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _standbyHint(String kind, String value) async {
+    if (!isWindows) return;
+    try {
+      await bind.mainSetCommon(key: 'neardesk-standby-$kind', value: value);
+    } catch (error) {
+      debugPrint('NearDesk standby hint unavailable: $error');
+    }
   }
 
   List<Peers> get _models =>
@@ -573,11 +589,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             syncAccessReason: FolderSyncAccess.instance.reasonFor,
             onVerifySyncAccess: _verifySyncAccess,
             localId: gFFI.serverModel.deviceId,
+            localVersion: _localVersion,
             localReady: stateGlobal.svcStatus.value == SvcStatus.ready,
             refreshing: _refreshing,
             error: _error ?? _groups.error ?? _contacts.error,
             summaries: _contacts.summaries,
             onConversation: _conversation,
+            onPrepareDesktop: (id) => unawaited(_standbyHint('focus', id)),
             onRefresh: _refresh,
             onConnect: _connect,
             onFavorite: _favorite,
@@ -609,8 +627,18 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     read: () => bind.mainGetLocalOption(key: remoteFoldersOption),
                     write: (value) => bind.mainSetLocalOption(key: remoteFoldersOption, value: value),
                     open: _openRemoteFolder)),
-            sessionsPage: WorkspaceSessions(clients: gFFI.serverModel.clients,
-                hosts: _hosts, folderPeers: _folderSync.folders.expand((f) => f.participants)),
+            startOnOverview: true,
+            sessionsPage: WorkspaceSessions(
+                clients: gFFI.serverModel.clients, hosts: _hosts,
+                localId: gFFI.serverModel.deviceId,
+                localReady: stateGlobal.svcStatus.value == SvcStatus.ready,
+                onNew: () => _addContact(''), onLocal: _localAccess,
+                onAction: _contactAction,
+                onViewOnly: bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) == 'N'
+                    ? null : gFFI.serverModel.viewOnly,
+                fileModel: gFFI.cmFileModel,
+                allowApproval: gFFI.serverModel.approveMode != 'password',
+                folderPeers: _folderSync.folders.expand((f) => f.participants)),
             sessionCount: gFFI.serverModel.clients.where((c) => !c.disconnected).length,
             onDropFiles: (host, paths) async {
               if (!host.canExchange) {

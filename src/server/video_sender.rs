@@ -19,6 +19,7 @@ type LaneWrite = hbb_common::futures::future::BoxFuture<'static, ResultType<()>>
 pub(super) enum Event {
     Received(Option<io::Result<BytesMut>>),
     Sent(ResultType<()>),
+    PictureTransmitted,
 }
 
 enum Pending {
@@ -33,6 +34,7 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct VideoSender {
     pending: Option<Pending>,
+    measure_transmission: bool,
     other_write: Option<LaneWrite>,
     // The other queue carries audio and clipboard as well as control. Waiting for it
     // to become empty can starve video indefinitely; alternate when both have work.
@@ -44,6 +46,31 @@ pub(super) struct VideoSender {
     pending_frames: Vec<i64>,
     capacity_pending: Option<(usize, std::time::Instant)>,
     capacity: std::collections::HashMap<usize, crate::video_capacity::WorkWindow>,
+}
+
+// Keep the two parts together through admission, discard and resynchronization.
+// Only the coded frame owns a decoder receipt and a spot in the backlog.
+fn take_interaction(message: &mut Arc<Message>, secured: bool) -> Option<Message> {
+    use base::message_proto::{video_frame::Union, VideoFrame};
+    if !matches!(&message.union, Some(message::Union::VideoFrame(v)) if v.interaction.is_some()) {
+        return None;
+    }
+    let Some(message::Union::VideoFrame(v)) = &mut Arc::make_mut(message).union else { return None };
+    let block = v.interaction.take()?;
+    if !secured || v.latest_desktop || !crate::desktop_blocks::valid_interaction(&block, v.feedback_generation) {
+        return None;
+    }
+    let (Union::H264s(packets) | Union::H265s(packets)) = v.union.as_ref()? else { return None };
+    let last = packets.frames.last()?;
+    if last.pts != block.pts || last.data.len() < 16 * 1024 { return None; }
+    let mut prefix = Message::new();
+    prefix.set_video_frame(VideoFrame {
+        display: v.display,
+        feedback_generation: v.feedback_generation,
+        interaction: Some(block).into(),
+        ..Default::default()
+    });
+    Some(prefix)
 }
 
 impl VideoSender {
@@ -83,6 +110,10 @@ impl VideoSender {
     }
 
     pub async fn start(&mut self, stream: &mut Stream, message: Arc<Message>) -> ResultType<()> {
+        self.start_ordered(stream, message, false).await
+    }
+
+    pub async fn start_ordered(&mut self, stream: &mut Stream, mut message: Arc<Message>, measure: bool) -> ResultType<()> {
         if !self.is_idle() {
             if self.other_write.is_none() && !matches!(message.union, Some(message::Union::VideoFrame(_))) {
                 self.other_write = match (&self.pending, stream) {
@@ -107,20 +138,22 @@ impl VideoSender {
             Vec::new()
         };
         let is_video = matches!(&message.union, Some(message::Union::VideoFrame(_)));
+        let prefix = take_interaction(&mut message, stream.is_secured());
         match stream {
             Stream::Tcp(tcp) => {
-                let mut bytes = message.write_to_bytes()?;
-                if let Some(key) = tcp.2.as_mut() {
-                    bytes = key.enc(&bytes);
-                }
-                // Feed exactly one whole encrypted message. The session polls its flush
-                // alongside incoming input; no framing or cipher counters leave the stream.
+                // Both encrypted records fit in one flush. Preserve the nonce order.
                 let deadline =
                     (tcp.3 > 0).then(|| Box::pin(time::sleep(Duration::from_millis(tcp.3))));
-                if tcp.3 > 0 {
-                    time::timeout(Duration::from_millis(tcp.3), tcp.0.feed(bytes.into())).await??;
-                } else {
-                    tcp.0.feed(bytes.into()).await?;
+                for part in prefix.iter().chain(std::iter::once(message.as_ref())) {
+                    let mut bytes = part.write_to_bytes()?;
+                    if let Some(key) = tcp.2.as_mut() {
+                        bytes = key.enc(&bytes);
+                    }
+                    if tcp.3 > 0 {
+                        time::timeout(Duration::from_millis(tcp.3), tcp.0.feed(bytes.into())).await??;
+                    } else {
+                        tcp.0.feed(bytes.into()).await?;
+                    }
                 }
                 self.pending = Some(Pending::Tcp(deadline));
             }
@@ -134,12 +167,34 @@ impl VideoSender {
                     stream: webrtc.clone(),
                 });
             }
-            Stream::Nearlink(link) if matches!(&message.union, Some(message::Union::VideoFrame(vf)) if vf.latest_desktop) => {
+            Stream::Nearlink(link) if matches!(&message.union, Some(message::Union::VideoFrame(vf))
+                if vf.latest_desktop || crate::desktop_blocks::regions::is_frame(vf)) => {
                 let display = match &message.union {
                     Some(message::Union::VideoFrame(vf)) if crate::latest_desktop::independent_picture(vf) => Some(vf.display),
                     _ => None,
                 };
                 self.pending = Some(Pending::Nearlink(link.send_picture(message.as_ref(), display)?));
+            }
+            Stream::Nearlink(link) if is_video => {
+                // Admission can wait for the peer to release byte credit. Poll
+                // it alongside incoming input and decoder receipts, even for
+                // ordinary predictive pictures with no interaction prefix.
+                self.measure_transmission = measure;
+                let full = if measure {
+                    link.send_paced(message.as_ref())?
+                } else {
+                    link.queue_message(message.as_ref())?
+                };
+                let write: LaneWrite = if let Some(prefix) = prefix {
+                    let first = link.queue_preview(&prefix)?;
+                    Box::pin(async move {
+                        first.await?;
+                        full.await
+                    })
+                } else {
+                    full
+                };
+                self.pending = Some(Pending::Nearlink(write));
             }
             Stream::Nearlink(_) => {
                 stream.send(message.as_ref()).await?;
@@ -235,6 +290,9 @@ impl VideoSender {
             }
             self.pending_frames.clear();
             self.pending = None;
+            if std::mem::take(&mut self.measure_transmission) && result.is_ok() {
+                return Event::PictureTransmitted;
+            }
         }
         event
     }

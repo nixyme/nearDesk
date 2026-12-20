@@ -145,14 +145,21 @@ impl Budget {
         f32::from(self.steps) / f32::from(MAX_STEPS)
     }
 
+    pub(super) fn admit_repair(&mut self, now: Instant, feedback: Instant) -> bool {
+        if self.refined_at.is_some_and(|at| feedback <= at) {
+            return false;
+        }
+        self.refined_at = Some(now);
+        true
+    }
+
     pub(super) fn refinement(&mut self, now: Instant, feedback: Instant) -> Option<f32> {
-        if !self.can_refine(now) || self.refined_at.is_some_and(|at| feedback <= at) {
+        if !self.can_refine(now) || !self.admit_repair(now, feedback) {
             return None;
         }
         // Active frames and required buffered output never use this gate.
         // Optional encodes need new delivery feedback before adding more work.
         self.probe(now, feedback, false, 1);
-        self.refined_at = Some(now);
         // A still picture can spend the spare encode time on detail. Keep the
         // motion budget at its proven level when the next real frame arrives.
         let steps = if self.compression_headroom(now) {

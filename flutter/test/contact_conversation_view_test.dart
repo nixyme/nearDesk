@@ -11,12 +11,13 @@ import 'package:flutter_hbb/models/contact_model.dart';
 
 void main() {
   for (final brightness in Brightness.values) {
-    testWidgets('remote control icon contrast in ${brightness.name} mode', (tester) async {
+    testWidgets('remote control icon contrast in ${brightness.name} mode',
+        (tester) async {
       ContactWorkspaceBridge.handler = (_) async => {
-        'host': {'id': 'peer', 'name': 'Desktop'},
-        'thread': {'unread': 0, 'entries': []},
-        'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
-      };
+            'host': {'id': 'peer', 'name': 'Desktop'},
+            'thread': {'unread': 0, 'entries': []},
+            'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
+          };
       addTearDown(() => ContactWorkspaceBridge.handler = null);
       await tester.pumpWidget(MaterialApp(
           theme: ThemeData(brightness: brightness),
@@ -30,34 +31,55 @@ void main() {
       final foreground = IconTheme.of(context).color!;
       final background = palette.surface;
       expect(foreground, palette.text);
-      final levels = [foreground.computeLuminance(), background.computeLuminance()]..sort();
-      expect((levels.last + 0.05) / (levels.first + 0.05), greaterThanOrEqualTo(4.5));
+      final levels = [
+        foreground.computeLuminance(),
+        background.computeLuminance()
+      ]..sort();
+      expect((levels.last + 0.05) / (levels.first + 0.05),
+          greaterThanOrEqualTo(4.5));
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
 
-  test('the OS notifies an open conversation when another writer publishes its receipt', () async {
+  test(
+      'the OS notifies an open conversation when another writer publishes its receipt',
+      () async {
     final dir = await Directory.systemTemp.createTemp('neardesk-receipt-');
     addTearDown(() => dir.delete(recursive: true));
     final file = File('${dir.path}/pc.conversation.jsonl');
     await file.writeAsString('receiving\n');
-    final event = contactHistoryChanges(file.path).first.timeout(const Duration(seconds: 3));
-    await File('${dir.path}/other.conversation.jsonl').writeAsString('unrelated');
+    final event = contactHistoryChanges(file.path)
+        .first
+        .timeout(const Duration(seconds: 3));
+    await File('${dir.path}/other.conversation.jsonl')
+        .writeAsString('unrelated');
     await file.writeAsString('received\n', mode: FileMode.append, flush: true);
     expect(await event, isA<FileSystemEvent>());
   });
 
-  testWidgets('a receipt during an outstanding snapshot repaints without a polling tick', (tester) async {
+  testWidgets(
+      'a receipt during an outstanding snapshot repaints without a polling tick',
+      (tester) async {
     tester.view.physicalSize = const Size(900, 760);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     Map<String, dynamic> view(String status) => {
-      'host': {'id':'peer', 'name':'Desktop'},
-      'thread': {'unread':0, 'entries':[{'id':'attachment','kind':'file','dir':'in',
-        'status':status,'items':['test.bin']}]},
-      'sync': {'loaded':true, 'pairs':[], 'statuses':{}},
-    };
+          'host': {'id': 'peer', 'name': 'Desktop'},
+          'thread': {
+            'unread': 0,
+            'entries': [
+              {
+                'id': 'attachment',
+                'kind': 'file',
+                'dir': 'in',
+                'status': status,
+                'items': ['test.bin']
+              }
+            ]
+          },
+          'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
+        };
     final stale = Completer<Map<String, dynamic>>();
     var requests = 0;
     ContactWorkspaceBridge.handler = (_) async {
@@ -66,7 +88,8 @@ void main() {
       return view(requests == 1 ? 'receiving' : 'received');
     };
     addTearDown(() => ContactWorkspaceBridge.handler = null);
-    await tester.pumpWidget(const MaterialApp(home: ConversationPage(id:'peer')));
+    await tester
+        .pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
     await tester.pump();
     expect(find.textContaining('接收中'), findsOneWidget);
     ContactWorkspaceBridge.notifyLocal('peer');
@@ -82,28 +105,43 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('opening a conversation picks up a receipt written before the watcher was installed', (tester) async {
+  testWidgets(
+      'opening a conversation picks up a receipt written before the watcher was installed',
+      (tester) async {
     tester.view.physicalSize = const Size(900, 760);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     var reads = 0;
     ContactWorkspaceBridge.handler = (_) async => {
-      'host': {'id': 'peer', 'name': 'Desktop'},
-      'thread': {'unread': 0, 'history_file': '${Directory.systemTemp.path}/neardesk-open-receipt.jsonl',
-        'entries': [{'id': 'attachment', 'kind': 'file', 'dir': 'in',
-          'status': ++reads == 1 ? 'receiving' : 'received', 'items': ['open.bin']}]},
-      'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
-    };
+          'host': {'id': 'peer', 'name': 'Desktop'},
+          'thread': {
+            'unread': 0,
+            'history_file':
+                '${Directory.systemTemp.path}/neardesk-open-receipt.jsonl',
+            'entries': [
+              {
+                'id': 'attachment',
+                'kind': 'file',
+                'dir': 'in',
+                'status': ++reads == 1 ? 'receiving' : 'received',
+                'items': ['open.bin']
+              }
+            ]
+          },
+          'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
+        };
     addTearDown(() => ContactWorkspaceBridge.handler = null);
-    await tester.pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
+    await tester
+        .pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
     await tester.pump();
     expect(reads, 2);
     expect(find.textContaining('已接收'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('file completion is visible while saving a read marker', (tester) async {
+  testWidgets('file completion is visible while saving a read marker',
+      (tester) async {
     final firstRead = Completer<void>();
     final acknowledged = <String>[];
     var status = 'receiving';
@@ -119,14 +157,21 @@ void main() {
           'unread': 1,
           'versions': {'file': status},
           'entries': [
-            {'id': 'file', 'kind': 'file', 'dir': 'in', 'status': status, 'items': ['receipt.bin']},
+            {
+              'id': 'file',
+              'kind': 'file',
+              'dir': 'in',
+              'status': status,
+              'items': ['receipt.bin']
+            },
           ],
         },
         'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
       };
     };
     addTearDown(() => ContactWorkspaceBridge.handler = null);
-    await tester.pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
+    await tester
+        .pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
     await tester.pump();
     expect(acknowledged, ['receiving']);
     expect(find.textContaining('接收中'), findsOneWidget);
@@ -144,33 +189,59 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('attachment bars use sent and written bytes and retire on receipt', (tester) async {
+  testWidgets(
+      'attachment bars use sent and written bytes and retire on receipt',
+      (tester) async {
     tester.view.physicalSize = const Size(1000, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     var done = false, waitingForReceipt = false;
     ContactWorkspaceBridge.handler = (_) async => {
-      'host': {'id': 'peer', 'name': 'Desktop'},
-      'thread': {
-        'unread': 0,
-        'entries': [
-          {'id': 'out', 'kind': 'folder', 'dir': 'out', 'status': 'sending', 'size': 0},
-          {'id': 'in', 'kind': 'file', 'dir': 'in', 'status': done ? 'received' : 'receiving', 'size': 1024},
-          {'id': 'empty', 'kind': 'file', 'dir': 'in', 'status': done ? 'failed' : 'receiving', 'size': 0},
-        ],
-        'receiving_finished': {'in': 512, 'empty': 0},
-      },
-      'transfer_bytes': {'out': {'finished': waitingForReceipt ? 2048 : 512, 'total': 2048}},
-      'transfers': {'out': waitingForReceipt ? '等待对方完成接收' : '发送中'},
-      'transfer_results': {if (done) 'out': 'sent'},
-      'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
-    };
+          'host': {'id': 'peer', 'name': 'Desktop'},
+          'thread': {
+            'unread': 0,
+            'entries': [
+              {
+                'id': 'out',
+                'kind': 'folder',
+                'dir': 'out',
+                'status': 'sending',
+                'size': 0
+              },
+              {
+                'id': 'in',
+                'kind': 'file',
+                'dir': 'in',
+                'status': done ? 'received' : 'receiving',
+                'size': 1024
+              },
+              {
+                'id': 'empty',
+                'kind': 'file',
+                'dir': 'in',
+                'status': done ? 'failed' : 'receiving',
+                'size': 0
+              },
+            ],
+            'receiving_finished': {'in': 512, 'empty': 0},
+          },
+          'transfer_bytes': {
+            'out': {'finished': waitingForReceipt ? 2048 : 512, 'total': 2048}
+          },
+          'transfers': {'out': waitingForReceipt ? '等待对方完成接收' : '发送中'},
+          'transfer_results': {if (done) 'out': 'sent'},
+          'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
+        };
     addTearDown(() => ContactWorkspaceBridge.handler = null);
-    await tester.pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
+    await tester
+        .pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
     await tester.pump();
-    double? bar(String id) => tester.widget<LinearProgressIndicator>(find.descendant(
-        of: find.byKey(ValueKey('entry-$id')), matching: find.byType(LinearProgressIndicator))).value;
+    double? bar(String id) => tester
+        .widget<LinearProgressIndicator>(find.descendant(
+            of: find.byKey(ValueKey('entry-$id')),
+            matching: find.byType(LinearProgressIndicator)))
+        .value;
     expect(bar('out'), .25);
     expect(bar('in'), .5);
     expect(bar('empty'), isNull);
@@ -190,7 +261,9 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('a completed attachment is visible while more receipts are arriving', (tester) async {
+  testWidgets(
+      'a completed attachment is visible while more receipts are arriving',
+      (tester) async {
     final snapshots = <Completer<Map<String, dynamic>>>[];
     ContactWorkspaceBridge.handler = (_) {
       final snapshot = Completer<Map<String, dynamic>>();
@@ -199,14 +272,30 @@ void main() {
     };
     addTearDown(() => ContactWorkspaceBridge.handler = null);
     Map<String, dynamic> view(String first) => {
-      'host': {'id': 'peer', 'name': 'Desktop'},
-      'thread': {'unread': 0, 'entries': [
-        {'id': 'one', 'kind': 'file', 'dir': 'in', 'status': first, 'items': ['one.bin']},
-        {'id': 'two', 'kind': 'file', 'dir': 'in', 'status': 'receiving', 'items': ['two.bin']},
-      ]},
-      'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
-    };
-    await tester.pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
+          'host': {'id': 'peer', 'name': 'Desktop'},
+          'thread': {
+            'unread': 0,
+            'entries': [
+              {
+                'id': 'one',
+                'kind': 'file',
+                'dir': 'in',
+                'status': first,
+                'items': ['one.bin']
+              },
+              {
+                'id': 'two',
+                'kind': 'file',
+                'dir': 'in',
+                'status': 'receiving',
+                'items': ['two.bin']
+              },
+            ]
+          },
+          'sync': {'loaded': true, 'pairs': [], 'statuses': {}},
+        };
+    await tester
+        .pumpWidget(const MaterialApp(home: ConversationPage(id: 'peer')));
     snapshots.single.complete(view('receiving'));
     await tester.pump();
     expect(find.textContaining('接收中'), findsNWidgets(2));
@@ -223,12 +312,20 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  test('the outgoing receipt completes a stale snapshot and preserves stored failures', () {
+  test(
+      'the outgoing receipt completes a stale snapshot and preserves stored failures',
+      () {
     final stale = {'dir': 'out', 'kind': 'file', 'status': 'sending'};
-    expect(ContactMessage.fromJson(stale,
-        transferStatus: '发送中', transferResult: 'sent').statusLabel, '已发送');
-    expect(ContactMessage.fromJson({...stale, 'status': 'failed'},
-        transferResult: 'sent').statusLabel, '失败');
+    expect(
+        ContactMessage.fromJson(stale,
+                transferStatus: '发送中', transferResult: 'sent')
+            .statusLabel,
+        '已发送');
+    expect(
+        ContactMessage.fromJson({...stale, 'status': 'failed'},
+                transferResult: 'sent')
+            .statusLabel,
+        '失败');
   });
 
   test('attachment cards show a live rate only while transferring', () {
@@ -237,16 +334,31 @@ void main() {
       ('in', 'receiving', '接收中 · 256.00 KB/s', 'received', '已接收'),
     ]) {
       final record = {'kind': 'file', 'dir': entry.$1, 'status': entry.$2};
-      expect(ContactMessage.fromJson(record, transferStatus: entry.$3).statusLabel,
+      expect(
+          ContactMessage.fromJson(record, transferStatus: entry.$3).statusLabel,
           entry.$3);
       record['status'] = entry.$4;
-      expect(ContactMessage.fromJson(record, transferStatus: entry.$3).statusLabel,
+      expect(
+          ContactMessage.fromJson(record, transferStatus: entry.$3).statusLabel,
           entry.$5);
       if (entry.$1 == 'out') {
-        expect(ContactMessage.fromJson(record, averageLabel: '平均 1.20 MB/s').statusLabel,
+        expect(
+            ContactMessage.fromJson(record, averageLabel: '平均 1.20 MB/s')
+                .statusLabel,
             '已发送 · 平均 1.20 MB/s');
       }
     }
+  });
+
+  test('a text receipt says it reached the peer inbox', () {
+    expect(
+        ContactMessage.fromJson({
+          'kind': 'text',
+          'dir': 'out',
+          'status': 'sent',
+          'text': 'ACK-9950-ND-20261220'
+        }).statusLabel,
+        '已送达对方');
   });
 
   testWidgets(
@@ -296,7 +408,7 @@ void main() {
             settingsBuilder: (_) => const Text('Peer settings'))));
     expect(find.byTooltip('打开远程桌面'), findsOneWidget);
     expect(find.text('发送文件夹'), findsNothing);
-    expect(find.byTooltip('发送文件'), findsOneWidget);
+    expect(find.byTooltip('发送文件'), findsNWidgets(2));
     expect(find.text('设备已接好'), findsOneWidget);
     expect(find.textContaining('自动重试'), findsOneWidget);
     await tester.enterText(
@@ -374,5 +486,45 @@ void main() {
             .text,
         '保留草稿');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('received attachment exposes its entry-specific folder action',
+      (tester) async {
+    String? opened;
+    await tester.pumpWidget(MaterialApp(
+        home: ContactConversationView(
+            host: const WorkspaceHost(id: 'pc9950', name: 'pc9950'),
+            entries: const [
+              ContactMessage(
+                  id: 'receipt-1',
+                  direction: 'in',
+                  kind: 'file',
+                  text: 'agent-sample.txt',
+                  status: 'received',
+                  timestamp: 1000),
+            ],
+            onSend: (_) async {},
+            onAttachFiles: () {},
+            onAttachFolder: () {},
+            onOpenReceived: () {},
+            onOpenAttachmentFolder: (id) async => opened = id,
+            onAccess: () {},
+            onOpen: (_) {},
+            onDrop: (_) {},
+            onClose: () {},
+            onMinimize: () {},
+            onMaximize: () {},
+            sharedBuilder: (_) => const SizedBox.shrink(),
+            hardwareBuilder: (_) => const SizedBox.shrink(),
+            connectionBuilder: (_) => const SizedBox.shrink(),
+            settingsBuilder: (_) => const SizedBox.shrink())));
+    await tester.pump();
+
+    final button =
+        find.byKey(const ValueKey('open-attachment-folder-receipt-1'));
+    expect(button, findsOneWidget);
+    await tester.tap(button);
+    await tester.pump();
+    expect(opened, 'receipt-1');
   });
 }

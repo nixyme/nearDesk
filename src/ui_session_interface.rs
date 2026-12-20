@@ -1815,6 +1815,10 @@ impl<T: InvokeUiSession> FileManager for Session<T> {}
 
 #[async_trait]
 impl<T: InvokeUiSession> Interface for Session<T> {
+    fn on_tunnel_connected(&self, secure: bool, direct: bool, stream_type: &str) {
+        self.set_connection_type(secure, direct, stream_type);
+    }
+
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
         return self.lc.clone();
     }
@@ -1994,27 +1998,22 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    #[cfg(any(windows, feature = "flutter"))]
+    let mut handler = handler;
     #[cfg(feature = "flutter")]
-    let handler = {
-        let mut worker = handler;
-        if worker.is_file_transfer() {
-            worker.ui_handler.bind_file_view_round(worker.connection_round_state.clone(), round);
-        }
-        worker
-    };
-    #[cfg(windows)]
-    if let Err(error) = handler.update_activity.enter() {
-        #[cfg(feature = "flutter")]
-        if handler.is_file_transfer() {
-            handler.connection_round_state.lock().unwrap().set_disconnected(round);
-        }
-        handler.msgbox("error", "Connection Error", &error.to_string(), "");
-        return;
+    if handler.is_file_transfer() {
+        handler.ui_handler.bind_file_view_round(handler.connection_round_state.clone(), round);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+    #[cfg(windows)]
+    if let Err(error) = handler.update_activity.enter(&sender) {
+        handler.connection_round_state.lock().unwrap().set_disconnected(round);
+        handler.msgbox("error", "Connection Error", &error.to_string(), "");
+        return;
+    }
     *handler.sender.write().unwrap() = Some(sender.clone());
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;

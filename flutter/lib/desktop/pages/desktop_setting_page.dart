@@ -36,6 +36,7 @@ import 'local_ssh_profiles.dart';
 import 'contact_access_panel.dart';
 import 'workspace_data.dart';
 import '../widgets/mcp_registration.dart';
+import '../widgets/ipv6_advice.dart' show showIpv6Guide;
 
 const double _kCardFixedWidth = 840;
 const double _kCardLeftMargin = 24;
@@ -806,7 +807,14 @@ class _GeneralState extends State<_General> {
         ).marginOnly(left: _kCheckBoxLeftMargin * 3),
       ));
     }
-    return _Card(title: 'Other', children: children);
+    return _Card(title: 'Other', children: children, title_suffix: [
+      if (!isWeb)
+        TextButton.icon(
+          onPressed: () => showIpv6Guide(context),
+          icon: const Icon(Icons.help_outline_rounded, size: 16),
+          label: const Text('如何开启 IPv6'),
+        ),
+    ]);
   }
 
   Widget wallpaper() {

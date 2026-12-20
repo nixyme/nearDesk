@@ -17,9 +17,15 @@ MouseCursor buildCursorOfCache(
   if (cache == null) {
     return MouseCursor.defer;
   } else {
-    final key = cache.updateGetKey(scale);
+    final key = cache.keyForScale(scale);
+    // Flutter compares cursor identity before activating. The plugin's
+    // cursor does not implement equality, so reuse it across canvas rebuilds.
+    final active = cursor.activeNativeCursor;
+    if (active is FlutterCustomMemoryImageCursor && active.key == key) {
+      return active;
+    }
     if (!cursor.cachedKeys.contains(key)) {
-      // data should be checked here, because it may be changed after `updateGetKey()`
+      cache.updateGetKey(scale);
       final data = cache.data;
       if (data == null) {
         return MouseCursor.defer;
@@ -40,6 +46,6 @@ MouseCursor buildCursorOfCache(
             ..hotY = cache.hoty);
       cursor.addKey(key);
     }
-    return FlutterCustomMemoryImageCursor(key: key);
+    return cursor.activeNativeCursor = FlutterCustomMemoryImageCursor(key: key);
   }
 }

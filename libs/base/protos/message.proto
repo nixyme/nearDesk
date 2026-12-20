@@ -22,13 +22,16 @@ enum Chroma {
   I444 = 1;
 }
 
-// Independently decodable, native-resolution RGBA blocks. No inter-frame references.
+// Native-resolution RGBA blocks. Literals decode independently.
 // A batch is applied atomically; generation changes require a complete initial surface.
 message DesktopBlock {
   uint32 index = 1;
   uint64 version = 2;
   bytes data = 3;
   bool compressed = 4;
+  // (literal_transaction << 10) | literal_tile_index within this display and generation.
+  // Only previously acknowledged literals or earlier literals in this transaction.
+  uint64 cache_ref = 5;
 }
 message DesktopBlockRequest {
   int32 display = 1;
@@ -46,6 +49,7 @@ message DesktopBlocks {
   bool region_stream = 6;
   uint64 transaction = 7;
   repeated DesktopRegionCopy copies = 8;
+  bool cache_tiles = 9; // Negotiated region transactions only.
 }
 
 // Every source and destination must match before committing the entire transaction.
@@ -80,6 +84,10 @@ message VideoFrame {
   int32 display = 14;
   // Negotiated live desktop update. No application-level VideoReceived is expected.
   bool latest_desktop = 16;
+  // Ordered H.26x on a negotiated desktop. A prefix carries one RGBA block
+  // with no video payload. The following coded frame is always authoritative.
+  uint64 feedback_generation = 17;
+  DesktopBlocks interaction = 18;
 }
 
 message DisplayInfo {
@@ -141,6 +149,7 @@ message LoginRequest {
   bool ssh_pair = 23;
   bool ssh_login = 24;
   string my_hostname = 25; // Display metadata for incoming sessions.
+  bool desktop_multipath = 26; // Can bind additional direct paths after desktop authorization.
 }
 
 message Terminal {
@@ -166,6 +175,7 @@ message Features {
   bool terminal_profiles = 4; // Explicit Windows SSH and WSL launch targets.
   bool quick_resume = 5; // Verified quick uploads can resume from a matching partial.
   bool chat_receipts = 6; // Authenticated file sessions can acknowledge persisted text.
+  bool desktop_path_probe = 7; // Responds to TestDelay.from_client on secure desktop sessions.
 }
 
 message CodecAbility {
@@ -797,6 +807,8 @@ message SupportedDecoding {
   // Maximum outstanding region transaction bytes per display. Zero selects the legacy format.
   uint32 desktop_region_credit = 10;
   bool desktop_region_copy = 11;
+  bool interaction_feedback = 12;
+  bool desktop_tile_cache = 13;
 }
 
 message OptionMessage {
@@ -849,11 +861,16 @@ message PublicKey {
   bytes asymmetric_value = 1;
   bytes symmetric_value = 2;
   bytes standby_proof = 3;
+  bool standby_native = 4; // Can take over a parked nearLink directly after explicit acceptance.
+  bool standby_preflight = 5; // Accept a single-use greeting while parked, confirm activation after the key reply.
+  uint32 device_relay = 6; // Signed role: 1 requests a single hop, 2 delivers to the final endpoint.
 }
 
 message SignedId {
   bytes id = 1;
   uint32 standby_version = 2;
+  uint32 device_relay_version = 3;
+  bool device_relay_allowed = 4; // Per-contact hint inside a paired standby greeting only.
 }
 
 message AudioFormat {

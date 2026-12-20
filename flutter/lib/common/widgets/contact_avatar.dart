@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import '../desk_tokens.dart';
 import '../../desktop/pages/workspace_data.dart';
 
-/// Refined monogram avatar with subtle neutral/architectural tones so each
-/// computer in the list is immediately distinguishable at a glance.
+import '../../desktop/pages/connection_art.dart';
+
 class ContactAvatar extends StatelessWidget {
   final WorkspaceHost host;
   final double size;
@@ -17,23 +17,13 @@ class ContactAvatar extends StatelessWidget {
     super.key,
   });
 
-  String _initial() {
-    final trimmed = host.name.trim();
-    if (trimmed.isEmpty) return 'N';
-    return trimmed.characters.first.toUpperCase();
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = DeskPalette.of(context);
-    final bg = p.dark ? const Color(0xFF26262E) : const Color(0xFFE9E9EE);
-    final fg = p.dark ? const Color(0xFFF4F4F6) : const Color(0xFF18181B);
-    final borderColor =
-        p.dark ? const Color(0xFF34343F) : const Color(0xFFDDDDE4);
     final statusColor = host.online == true
         ? p.success
         : host.online == false
-            ? (p.dark ? const Color(0xFF52525B) : const Color(0xFFB4B4BE))
+            ? p.muted
             : p.amber;
     final linux = host.platform.toLowerCase().contains('linux');
     return Semantics(
@@ -42,27 +32,12 @@ class ContactAvatar extends StatelessWidget {
         width: size + 2,
         height: size + 2,
         child: Stack(clipBehavior: Clip.none, children: [
-          Container(
-            width: size,
-            height: size,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(size * .28),
-              border: Border.all(color: borderColor),
-            ),
-            child: linux
-                ? Icon(Icons.terminal_rounded, size: size * .46, color: fg)
-                : Text(
-                    _initial(),
-                    style: TextStyle(
-                      color: fg,
-                      fontSize: size * .41,
-                      fontWeight: FontWeight.w600,
-                      height: 1.0,
-                    ),
-                  ),
-          ),
+          Center(
+              child: ConnectionIcon(
+                  deviceGlyph(host.name,
+                      platform: host.platform, server: linux),
+                  size: size,
+                  color: p.text)),
           Positioned(
             right: -1,
             bottom: -1,
@@ -81,8 +56,7 @@ class ContactAvatar extends StatelessWidget {
               right: -5,
               top: -5,
               child: Container(
-                constraints:
-                    const BoxConstraints(minWidth: 18, minHeight: 18),
+                constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
                 alignment: Alignment.center,
                 padding: const EdgeInsets.symmetric(horizontal: 5),
                 decoration: BoxDecoration(

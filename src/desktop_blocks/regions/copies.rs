@@ -102,7 +102,8 @@ pub(crate) fn apply_copies(decoder: &mut Decoder, update: &DesktopBlocks) -> Res
         return Ok(false);
     }
     let (w, h) = (decoder.image.w, decoder.image.h);
-    if decoder.generation != update.generation
+    if decoder.assembling
+        || decoder.generation != update.generation
         || (w, h) != (update.width as usize, update.height as usize)
     {
         bail!("desktop copy surface is unavailable");

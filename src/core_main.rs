@@ -250,6 +250,17 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::agent_bridge::start_user_host(hbb_common::config::Config::path("agent-host.json"));
     }
 
+    // The Windows tray launches the main window with --background. Only the
+    // process that owns the desktop sessions can take an authenticated native
+    // link directly, without turning it back into a local TCP byte stream.
+    #[cfg(windows)]
+    if !_is_run_as_system && !_is_elevate {
+        let owner = if cfg!(feature = "flutter") { "--background" } else { "--tray" };
+        if args.is_empty() || args.first().is_some_and(|arg| arg == owner) {
+            crate::agent_bridge::standby::start();
+        }
+    }
+
     #[cfg(windows)]
     if args.is_empty() || matches!(args.first().map(String::as_str),
         Some("--server" | "--tray" | "--connect" | "--file-transfer"

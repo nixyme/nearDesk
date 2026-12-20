@@ -1,36 +1,26 @@
 import 'package:flutter/material.dart';
 
-/// Single-source monochrome neutral design system for NearDesk desktop windows.
-///
-/// Strict 2-layer neutral architecture:
-/// - Layer 1 (Chrome): unified `#F5F5F7` (light) / `#121215` (dark) across
-///   titlebar, rail, contacts sidebar, footer, and settings navigation
-/// - Layer 2 (Content): pure `#FFFFFF` (light) / `#1A1A1F` (dark) for active
-///   conversation canvas, elevated cards, inputs, and dialogs
-/// - Single monochrome interactive ink (`#18181B` light / `#F4F4F6` dark) for
-///   all buttons, switches, checkboxes, radios, focus rings, and active tabs
-/// - Color reserved strictly for semantic status (online/warning/error) and the
-///   official NearDesk dual-tile brand mark (`#1B2A4A` + `#00C2D1`)
+/// Shared desktop canvas, surfaces, typography and controls.
 class DeskTokens {
   DeskTokens._();
 
-  /// Locked official brand mark colors (used exclusively in NearDeskBrandMark).
-  static const navy = Color(0xFF1B2A4A);
-  static const cyan = Color(0xFF00C2D1);
+  static const navy = Color(0xFF203653);
+  static const cyan = Color(0xFF45DCE6);
 
   /// Compatibility aliases retained for upstream-derived call sites.
-  static const rail = Color(0xFF121215);
-  static const railActive = Color(0xFF26262E);
-  static const railMuted = Color(0xFF666670);
+  static const rail = Color(0xFF111A28);
+  static const railActive = Color(0xFF203653);
+  static const railMuted = Color(0xFF576D84);
   static const mint = cyan;
 
-  /// Unified monochrome interactive ink for light surfaces.
-  static const accent = Color(0xFF18181B);
+  static const accent = Color(0xFF1C3048);
 
   /// Primary sans-serif family and CJK fallback chain shared across all text and
   /// button styles so Chinese glyphs never fall back to missing-glyph boxes.
-  static const fontFamily = 'Barlow';
+  static const fontFamily = 'Segoe UI Variable Text';
   static const fontFamilyFallback = [
+    'Microsoft YaHei UI',
+    'Segoe UI',
     'Microsoft YaHei',
     'PingFang SC',
     'Noto Sans CJK SC',
@@ -247,13 +237,15 @@ class DeskTokens {
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
-        backgroundColor: p.dark ? const Color(0xFF2A2A32) : const Color(0xFF18181B),
-        contentTextStyle: text.bodySmall?.copyWith(color: Colors.white, fontSize: 13),
+        backgroundColor:
+            p.dark ? const Color(0xFF2B425D) : const Color(0xFF1C3048),
+        contentTextStyle:
+            text.bodySmall?.copyWith(color: Colors.white, fontSize: 13),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
       radioTheme: RadioThemeData(
-        fillColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.disabled)
+        fillColor: WidgetStateProperty.resolveWith(
+            (s) => s.contains(WidgetState.disabled)
                 ? null
                 : s.contains(WidgetState.selected)
                     ? p.ctaBg
@@ -262,8 +254,8 @@ class DeskTokens {
       checkboxTheme: CheckboxThemeData(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
         side: BorderSide(color: p.outline, width: 1.4),
-        fillColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.disabled)
+        fillColor: WidgetStateProperty.resolveWith(
+            (s) => s.contains(WidgetState.disabled)
                 ? null
                 : s.contains(WidgetState.selected)
                     ? p.ctaBg
@@ -271,18 +263,18 @@ class DeskTokens {
         checkColor: WidgetStatePropertyAll(p.ctaFg),
       ),
       switchTheme: SwitchThemeData(
-        thumbColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.disabled)
+        thumbColor: WidgetStateProperty.resolveWith(
+            (s) => s.contains(WidgetState.disabled)
                 ? null
                 : s.contains(WidgetState.selected)
                     ? p.ctaFg
                     : (p.dark ? const Color(0xFF8B8B96) : Colors.white)),
-        trackColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.disabled)
-                ? null
-                : s.contains(WidgetState.selected)
-                    ? p.ctaBg
-                    : (p.dark ? const Color(0xFF2C2C35) : const Color(0xFFD8D8E0))),
+        trackColor: WidgetStateProperty.resolveWith((s) => s
+                .contains(WidgetState.disabled)
+            ? null
+            : s.contains(WidgetState.selected)
+                ? p.ctaBg
+                : (p.dark ? const Color(0xFF2C2C35) : const Color(0xFFD8D8E0))),
         trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
       ),
       sliderTheme: base.sliderTheme.copyWith(
@@ -303,7 +295,7 @@ class DeskTokens {
       tooltipTheme: base.tooltipTheme.copyWith(
         waitDuration: const Duration(milliseconds: 380),
         decoration: BoxDecoration(
-          color: p.dark ? const Color(0xFF2A2A32) : const Color(0xFF18181B),
+          color: p.dark ? const Color(0xFF2B425D) : const Color(0xFF1C3048),
           borderRadius: BorderRadius.circular(7),
           border: p.dark ? Border.all(color: p.border) : null,
         ),
@@ -327,71 +319,60 @@ class DeskPalette extends ThemeExtension<DeskPalette> {
   }
 
   // Layer 1: unified chrome canvas (titlebar, rail, sidebar, footer, settings nav)
-  Color get railBg => dark ? const Color(0xFF121215) : const Color(0xFFF5F5F7);
+  Color get railBg => dark ? const Color(0xFF111A28) : const Color(0xFFEFF5FB);
   Color get railActive =>
-      dark ? const Color(0xFF26262E) : const Color(0xFFE6E6EB);
+      dark ? const Color(0xFF203653) : const Color(0xFFD6E8F7);
   Color get railHover =>
-      dark ? const Color(0xFF202027) : const Color(0xFFECECF1);
+      dark ? const Color(0xFF25374B) : const Color(0xFFE1EDF8);
   Color get railIconActive =>
-      dark ? const Color(0xFFF4F4F6) : const Color(0xFF141417);
+      dark ? const Color(0xFFE6EFFC) : const Color(0xFF182B42);
   Color get railMuted =>
-      dark ? const Color(0xFF9494A0) : const Color(0xFF666670);
+      dark ? const Color(0xFFA3B6CD) : const Color(0xFF576D84);
   Color get railDivider =>
-      dark ? const Color(0xFF27272F) : const Color(0xFFE5E5EA);
+      dark ? const Color(0xFF303F52) : const Color(0xFFD6E3EE);
 
-  // Official brand mark tones (reserved for NearDeskBrandMark)
   Color get navy => DeskTokens.navy;
   Color get cyan => DeskTokens.cyan;
 
-  // Layer 1 & Layer 2 surfaces (strictly 2 tiers — zero patchy multi-gray seams)
   Color get background => railBg;
-  Color get surface => dark ? const Color(0xFF1A1A1F) : Colors.white;
-  Color get surfaceElevated =>
-      dark ? const Color(0xFF212128) : Colors.white;
+  Color get surface => dark ? const Color(0xFF1C2637) : Colors.white;
+  Color get surfaceElevated => dark ? const Color(0xFF24344A) : Colors.white;
   Color get surfaceAlt =>
-      dark ? const Color(0xFF1F1F25) : const Color(0xFFF5F5F7);
-  Color get inset =>
-      dark ? const Color(0xFF23232A) : const Color(0xFFECECF0);
-  Color get field => dark ? const Color(0xFF16161A) : Colors.white;
+      dark ? const Color(0xFF1F2D40) : const Color(0xFFEFF5FB);
+  Color get inset => dark ? const Color(0xFF26374D) : const Color(0xFFE4EFF8);
+  Color get field => dark ? const Color(0xFF152131) : Colors.white;
   Color get border => railDivider;
-  Color get outline =>
-      dark ? const Color(0xFF383842) : const Color(0xFFD4D4DC);
+  Color get outline => dark ? const Color(0xFF405064) : const Color(0xFFB8CADB);
 
-  // Selection & hover (single neutral zinc scale)
   Color get selected => railActive;
   Color get selectedBorder =>
-      dark ? const Color(0xFF34343F) : const Color(0xFFDCDCE3);
+      dark ? const Color(0xFF466281) : const Color(0xFFB1CEDF);
   Color get hover => railHover;
 
-  // Typography (strictly 2 neutral inks, WCAG AA >= 5.2:1 everywhere)
   Color get text => railIconActive;
   Color get muted => railMuted;
 
-  // Unified monochrome interactive primary/accent (buttons, switches, focus, tabs)
-  Color get ctaBg => dark ? const Color(0xFFF4F4F6) : const Color(0xFF18181B);
-  Color get ctaFg => dark ? const Color(0xFF121215) : Colors.white;
-  Color get ctaHover =>
-      dark ? Colors.white : const Color(0xFF2B2B31);
+  Color get ctaBg => dark ? const Color(0xFFE6EFFC) : const Color(0xFF1C3048);
+  Color get ctaFg => dark ? const Color(0xFF111A28) : Colors.white;
+  Color get ctaHover => dark ? Colors.white : const Color(0xFF254462);
 
-  Color get accent => ctaBg;
-  Color get onAccent => ctaFg;
+  Color get body => dark ? const Color(0xFFCEDBEC) : text;
+  Color get wire => dark ? const Color(0xFF34CFDB) : const Color(0xFF008C99);
+  Color get accent => success;
+  Color get onAccent => dark ? navy : Colors.white;
   Color get accentSoft =>
-      dark ? const Color(0xFF282831) : const Color(0xFFEAEAEF);
+      dark ? const Color(0xFF1A3946) : const Color(0xFFDBF3F6);
   Color get accentBorder =>
-      dark ? const Color(0xFF383844) : const Color(0xFFDCDCE3);
+      dark ? const Color(0xFF31616F) : const Color(0xFFB1CEDF);
   Color get navySoft => inset;
 
-  // Semantic status tones ONLY (online/ready, warning/connecting, error/unread)
-  Color get success =>
-      dark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
+  Color get success => dark ? const Color(0xFF60E2E8) : const Color(0xFF006F78);
   Color get successSoft =>
-      dark ? const Color(0xFF142A1D) : const Color(0xFFECFDF3);
-  Color get amber =>
-      dark ? const Color(0xFFF59E0B) : const Color(0xFFB45309);
+      dark ? const Color(0xFF1A3946) : const Color(0xFFDBF3F6);
+  Color get amber => dark ? const Color(0xFFF59E0B) : const Color(0xFFB45309);
   Color get warningSurface =>
       dark ? const Color(0xFF2C2213) : const Color(0xFFFEF7EC);
-  Color get danger =>
-      dark ? const Color(0xFFF87171) : const Color(0xFFDC2626);
+  Color get danger => dark ? const Color(0xFFF87171) : const Color(0xFFDC2626);
   Color get dangerSoft =>
       dark ? const Color(0xFF31181C) : const Color(0xFFFEF2F2);
 
@@ -439,110 +420,72 @@ class DeskPalette extends ThemeExtension<DeskPalette> {
       t < .5 ? this : other ?? this;
 }
 
-/// Official NearDesk vector dual-tile icon (`icon.svg` geometry: wide left tile
-/// + crisp transparent optical seam + narrow right tile).
-///
-/// Defaults to borderless surface-integrated monochrome (`framed: false`,
-/// `monochrome: true`) so the mark blends cleanly into both light alabaster and
-/// dark obsidian chrome without a glaring sticker box.
 class NearDeskBrandMark extends StatelessWidget {
   final double size;
   final bool framed;
-  final bool monochrome;
-  const NearDeskBrandMark({
-    this.size = 24,
-    this.framed = false,
-    this.monochrome = true,
-    super.key,
-  });
+  const NearDeskBrandMark({this.size = 24, this.framed = false, super.key});
 
   @override
   Widget build(BuildContext context) {
     final p = DeskPalette.of(context);
-    final leftColor = monochrome ? p.text : DeskTokens.navy;
-    final rightColor = monochrome
-        ? (p.dark ? const Color(0xFF686874) : const Color(0xFF9696A2))
-        : DeskTokens.cyan;
-    return SizedBox(
-      width: size,
-      height: size,
-      child: CustomPaint(
-        painter: _NearDeskMarkPainter(
-          framed: framed,
-          dark: p.dark,
-          borderColor: p.border,
-          leftColor: leftColor,
-          rightColor: rightColor,
-        ),
-      ),
-    );
+    final mark = CustomPaint(
+        size: Size(size, size * 27 / 34),
+        painter: _BrandPainter(p.text, p.surface));
+    return framed
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+                color: p.surface,
+                border: Border.all(color: p.border),
+                borderRadius: BorderRadius.circular(9)),
+            child: Padding(padding: const EdgeInsets.all(6), child: mark))
+        : mark;
+  }
+
+  static void paintMark(Canvas canvas, Color ink, Color surface) {
+    final paint = Paint()..color = ink;
+    const r = Radius.circular(4);
+    canvas.drawRRect(
+        RRect.fromRectAndCorners(const Rect.fromLTWH(0, 1, 15, 25),
+            topLeft: r, bottomLeft: r),
+        paint);
+    canvas.drawRRect(
+        RRect.fromRectAndCorners(const Rect.fromLTWH(19, 1, 15, 25),
+            topRight: r, bottomRight: r),
+        paint..color = DeskTokens.cyan);
+    paint
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..strokeWidth = 2.4;
+    canvas.drawPath(
+        Path()
+          ..moveTo(7, 9)
+          ..lineTo(11.5, 13.5)
+          ..lineTo(7, 18),
+        paint..color = surface);
+    canvas.drawPath(
+        Path()
+          ..moveTo(27, 9)
+          ..lineTo(22.5, 13.5)
+          ..lineTo(27, 18),
+        paint..color = DeskTokens.navy);
   }
 }
 
-class _NearDeskMarkPainter extends CustomPainter {
-  final bool framed;
-  final bool dark;
-  final Color borderColor;
-  final Color leftColor;
-  final Color rightColor;
-  const _NearDeskMarkPainter({
-    required this.framed,
-    required this.dark,
-    required this.borderColor,
-    required this.leftColor,
-    required this.rightColor,
-  });
-
+class _BrandPainter extends CustomPainter {
+  final Color ink, surface;
+  const _BrandPainter(this.ink, this.surface);
   @override
   void paint(Canvas canvas, Size size) {
-    final side = size.shortestSide;
-    if (framed) {
-      final cardRect = Offset.zero & size;
-      final cardRRect =
-          RRect.fromRectAndRadius(cardRect, Radius.circular(side * 0.24));
-      canvas.drawRRect(
-          cardRRect, Paint()..color = dark ? const Color(0xFF1F1F25) : Colors.white);
-      canvas.drawRRect(
-        cardRRect.deflate(0.5),
-        Paint()
-          ..color = borderColor
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1,
-      );
-    }
-
-    // Faithful `icon.svg` proportions: square bounding box, left:right = 2.07:1,
-    // real transparent optical seam (>= 1.4px at small sizes so 16px stays crisp).
-    final inset = framed ? side * 0.17 : side * 0.08;
-    final inner = side - inset * 2;
-    final gap = (inner * 0.095).clamp(1.4, inner * 0.16);
-    final usableWidth = inner - gap;
-    final leftWidth = usableWidth * (418.0 / (418.0 + 202.0));
-    final rightWidth = usableWidth - leftWidth;
-    final tileRadius = Radius.circular(inner * 0.15);
-
-    // Left tile (local desk)
-    final leftRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(inset, inset, leftWidth, inner),
-      tileRadius,
-    );
-    canvas.drawRRect(leftRect, Paint()..color = leftColor);
-
-    // Right tile (remote desk)
-    final rightRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(inset + leftWidth + gap, inset, rightWidth, inner),
-      tileRadius,
-    );
-    canvas.drawRRect(rightRect, Paint()..color = rightColor);
+    canvas.save();
+    canvas.scale(size.width / 34, size.height / 27);
+    NearDeskBrandMark.paintMark(canvas, ink, surface);
+    canvas.restore();
   }
 
   @override
-  bool shouldRepaint(covariant _NearDeskMarkPainter old) =>
-      old.framed != framed ||
-      old.dark != dark ||
-      old.borderColor != borderColor ||
-      old.leftColor != leftColor ||
-      old.rightColor != rightColor;
+  bool shouldRepaint(_BrandPainter old) =>
+      ink != old.ink || surface != old.surface;
 }
 
 /// Restrained neutral icon container for objects (folders, files, devices).

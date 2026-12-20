@@ -83,7 +83,7 @@ void main() {
     });
   }
 
-  for (final ptr in <int?>[null, 0]) {
+  for (final ptr in <int?>[null, 0, -1]) {
     test('output result $ptr releases allocation and triggers fallback',
         () async {
       final native = NativeTexture();

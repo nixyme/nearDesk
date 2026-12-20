@@ -6,35 +6,11 @@ fn main() {
     use hbb_common::config::{Config, APP_NAME};
     use neardesk::{flutter_ffi::main_update_apply, ipc};
     use neardesk_update::{atomic_write, ActivityGate, HostRequest};
-    use std::{env, fs, net::UdpSocket, process::Command, time::Duration};
+    use std::{env, fs, process::Command, time::Duration};
 
     let exe = env::current_exe().unwrap();
     let root = exe.parent().unwrap();
     let mode = env::args().nth(1);
-    if mode.as_deref() == Some("--run") {
-        // Only the isolated fixture helper is enrolled at this executable path.
-        let gate = ActivityGate::open(root).unwrap();
-        let error = gate
-            .quiesce()
-            .err()
-            .expect("the client still holds its session");
-        assert!(matches!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .and_then(|e| e.raw_os_error()),
-            Some(32 | 33)
-        ));
-        let request = fs::read(root.join("request.json")).unwrap();
-        let port: u16 = fs::read_to_string(root.join("fixture-port"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        UdpSocket::bind(("127.0.0.1", 0))
-            .unwrap()
-            .send_to(&request, ("127.0.0.1", port))
-            .unwrap();
-        return;
-    }
     if matches!(mode.as_deref(), Some("--server" | "--click")) {
         *APP_NAME.write().unwrap() = exe.file_stem().unwrap().to_str().unwrap().to_owned();
         Config::set_test_config_dir(root.join(if mode.as_deref() == Some("--server") {
@@ -61,12 +37,12 @@ fn main() {
             .expect("isolated update service must be listening");
         });
         assert_eq!(
-            main_update_apply("invalid".into()).unwrap_err().to_string(),
+            main_update_apply("invalid".into(), false).unwrap_err().to_string(),
             "invalid requested version identity"
         );
         let digest = "a".repeat(64);
         assert_eq!(
-            main_update_apply(digest.clone()).unwrap_err().to_string(),
+            main_update_apply(digest.clone(), false).unwrap_err().to_string(),
             "no downloaded update is ready"
         );
 
@@ -88,37 +64,17 @@ fn main() {
             .unwrap(),
         )
         .unwrap();
-        let error = main_update_apply(digest.clone()).unwrap_err().to_string();
-        assert_eq!(
-            error,
-            std::io::Error::from_raw_os_error(2).to_string(),
-            "a missing recovery executable must reach the caller despite the queued request"
-        );
-        let started = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        started
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        fs::write(
-            state.join("fixture-port"),
-            started.local_addr().unwrap().port().to_string(),
-        )
-        .unwrap();
-        let helper = state.join("host-helper.exe");
-        if fs::hard_link(&exe, &helper).is_err() {
-            fs::copy(&exe, &helper).unwrap();
+        // A stale request alone must never suffice to launch a helper or to
+        // accept a disconnect after the staged files disappear.
+        let pending = fs::read(state.join("request.json")).unwrap();
+        let receipt = fs::read(state.join("result.json")).unwrap();
+        for disconnect in [false, true, false] {
+            let error = main_update_apply(digest.clone(), disconnect).unwrap_err().to_string();
+            assert_eq!(error, "no downloaded update is ready");
+            assert_eq!(fs::read(state.join("request.json")).unwrap(), pending);
+            assert_eq!(fs::read(state.join("result.json")).unwrap(), receipt);
         }
-        assert_eq!(main_update_apply(digest.clone()).unwrap(), "waiting-idle");
-        let mut received = [0; 512];
-        let (len, _) = started
-            .recv_from(&mut received)
-            .expect("the queued request must wake the enrolled fixture helper");
-        assert_eq!(
-            &received[..len],
-            fs::read(state.join("request.json")).unwrap()
-        );
-        let pending: HostRequest = serde_json::from_slice(&received[..len]).unwrap();
-        assert!(matches!(pending, HostRequest::Apply { digest: selected } if selected == digest));
-        println!("Authenticated update IPC returned the waiting receipt and service errors to the Flutter entry point; the fixture helper received the selected request while the session remained active.");
+        println!("Authenticated Flutter update IPC rejected missing and stale downloads without changing the pending transaction.");
         return;
     }
 

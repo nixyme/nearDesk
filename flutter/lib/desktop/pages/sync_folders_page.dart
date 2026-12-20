@@ -203,54 +203,17 @@ class SyncFoldersPage extends StatelessWidget {
                 : synced
                     ? p.successSoft
                     : p.inset;
-    final cardBorder =
-        p.dark ? const Color(0xFF3C3C48) : const Color(0xFFCCCCD6);
-    final headerBg =
-        p.dark ? const Color(0xFF23232C) : const Color(0xFFECECF1);
-    final headerDivider =
-        p.dark ? const Color(0xFF343440) : const Color(0xFFDBDCE4);
-    final iconTileBg = folder.paused
-        ? p.surface
-        : p.dark
-            ? const Color(0xFF32323E)
-            : p.ctaBg;
-    final iconTileFg = folder.paused
-        ? p.muted
-        : p.dark
-            ? p.text
-            : p.ctaFg;
-    final iconTileBorder = folder.paused
-        ? Border.all(color: p.outline)
-        : p.dark
-            ? Border.all(color: const Color(0xFF4A4A58))
-            : null;
-    final innerSurface =
-        p.dark ? const Color(0xFF151519) : const Color(0xFFF8F8FA);
-    final innerBorder = p.border.withOpacity(p.dark ? 0.55 : 0.65);
-    final footerBg =
-        p.dark ? const Color(0xFF16161B) : const Color(0xFFFAFAFC);
-    final headerActionHover =
-        p.dark ? const Color(0xFF2F2F3A) : const Color(0xFFE0E0E8);
-    final cardShadows = p.dark
-        ? const [
-            BoxShadow(
-              color: Color(0x48000000),
-              blurRadius: 16,
-              offset: Offset(0, 4),
-            ),
-          ]
-        : const [
-            BoxShadow(
-              color: Color(0x14000000),
-              blurRadius: 16,
-              offset: Offset(0, 4),
-            ),
-            BoxShadow(
-              color: Color(0x0B000000),
-              blurRadius: 3,
-              offset: Offset(0, 1),
-            ),
-          ];
+    final cardBorder = p.outline;
+    final headerBg = p.surfaceAlt;
+    final headerDivider = p.border;
+    final iconTileBg = folder.paused ? p.surface : p.navy;
+    final iconTileFg = folder.paused ? p.muted : p.cyan;
+    final iconTileBorder = Border.all(color: p.outline);
+    final innerSurface = p.background;
+    final innerBorder = p.border;
+    final footerBg = p.field;
+    final headerActionHover = p.hover;
+    final cardShadows = p.cardShadow;
     final headerStatusBg =
         (statusBg == p.inset || statusBg == p.accentSoft) ? p.surface : statusBg;
     final remoteTargets = [
@@ -710,7 +673,7 @@ class SyncFoldersPage extends StatelessWidget {
         margin: const EdgeInsets.only(top: 6),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-            color: p.dark ? const Color(0xFF151519) : const Color(0xFFF8F8FA),
+            color: p.background,
             border: Border.all(
                 color: p.border.withOpacity(p.dark ? 0.55 : 0.65)),
             borderRadius: BorderRadius.circular(9)),

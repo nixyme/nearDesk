@@ -86,7 +86,7 @@ fn still_4k_repair() {
     let (mut encode, mut decode) = (Vec::new(), Vec::new());
     for pts in 0..15 {
         let start = Instant::now();
-        let update = Encoder::new(w, h).unwrap().snapshot_bgra(&bgra, pitch, pts).unwrap().unwrap();
+        let update = Encoder::new(w, h).unwrap().snapshot_bgra(&bgra, pitch, pts, MAX_BATCH_BYTES).unwrap().unwrap();
         encode.push(start.elapsed().as_micros());
         let mut viewer = Decoder::default();
         let start = Instant::now();

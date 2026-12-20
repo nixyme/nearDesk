@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/services.dart';
@@ -5,6 +7,7 @@ import '../../common/desk_tokens.dart';
 import '../../common/app_branding.dart';
 import '../../common/widgets/contact_avatar.dart';
 import '../../models/contact_model.dart';
+import '../../models/connection_path.dart';
 import 'workspace_data.dart';
 import '../widgets/copyable_contact_name.dart';
 import '../../models/contact_groups.dart';
@@ -13,18 +16,25 @@ import 'workspace_file_drop.dart';
 
 /// The selected contact shares the conversation UI with detached windows.
 class WorkspaceView extends StatefulWidget {
+  static VoidCallback? openSessionsAction(BuildContext context) {
+    final view = context.findAncestorStateOfType<_WorkspaceViewState>();
+    return view == null || view._section == 2 ? null : view._openSessions;
+  }
+
   final List<WorkspaceHost> hosts;
   final Map<String, ContactSummary> summaries;
   final String localId;
+  final Future<String>? localVersion;
   final bool localReady, refreshing;
   final String? error;
   final VoidCallback onRefresh, onSettings, onLocalAccess, onOpenReceived;
   final Widget Function(WorkspaceHost) conversationBuilder;
   final ValueChanged<String> onConnect;
+  final ValueChanged<String>? onPrepareDesktop;
   final ValueChanged<WorkspaceHost> onConversation, onFavorite;
   final String? Function(String id)? syncAccessReason;
   final ValueChanged<String>? onVerifySyncAccess;
-  final void Function(WorkspaceHost, List<String>)? onDropFiles;
+  final FutureOr<void> Function(WorkspaceHost, List<String>)? onDropFiles;
   final ContactGroups groups;
   final ValueChanged<bool>? onGrouped;
   final VoidCallback? onManageGroups;
@@ -32,14 +42,17 @@ class WorkspaceView extends StatefulWidget {
   final Future<void> Function(WorkspaceHost, String)? onAssignGroup;
   final Widget syncPage;
   final Widget sessionsPage;
+  final bool startOnOverview;
   final int sessionCount;
   final Widget statusFooter;
   const WorkspaceView(
       {required this.hosts,
       required this.localId,
+      this.localVersion,
       required this.localReady,
       required this.onRefresh,
       required this.onConnect,
+      this.onPrepareDesktop,
       required this.onConversation,
       required this.onFavorite,
       required this.onSettings,
@@ -48,6 +61,7 @@ class WorkspaceView extends StatefulWidget {
       required this.conversationBuilder,
       required this.syncPage,
       required this.sessionsPage,
+      this.startOnOverview = false,
       this.sessionCount = 0,
       this.syncAccessReason,
       this.onVerifySyncAccess,
@@ -72,9 +86,9 @@ class _WorkspaceViewState extends State<WorkspaceView> {
   String? _selected;
   bool _showCompactDetail = false;
   int _filter = 0;
-  // 0 = the computer list, 1 = the sync page, 2 = incoming sessions.
-  int _section = 0;
-  final _visited = {0};
+  // Contacts and sync retain their state. The live map only listens while visible.
+  late int _section = widget.startOnOverview ? 2 : 0;
+  late final _visited = {_section};
   final _collapsedGroups = <String>{};
 
   ContactSummary summary(String id) =>
@@ -170,7 +184,9 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                             enabled: _section == i,
                                             child: ExcludeFocus(
                                                 excluding: _section != i,
-                                                child: !_visited.contains(i)
+                                                child: !_visited.contains(i) ||
+                                                        (i == 2 &&
+                                                            _section != 2)
                                                     ? const SizedBox.shrink()
                                                     : i == 0
                                                         ? _contacts(context)
@@ -184,17 +200,18 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                         ]))));
       }));
 
+  void _openSessions() => setState(() => _visited.add(_section = 2));
+
   void _focusSearch() {
     setState(() {
       _showCompactDetail = false;
-      _section = 0;
+      _visited.add(_section = 0);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _searchFocus.requestFocus();
     });
   }
 
-  /// Minimal translucent-tone navigation rail aligned to the sidebar tone.
   Widget _rail(BuildContext context) {
     final p = DeskPalette.of(context);
     final unread = widget.summaries.values.fold(0, (n, s) => n + s.badge);
@@ -214,41 +231,12 @@ class _WorkspaceViewState extends State<WorkspaceView> {
             ),
           ),
           const SizedBox(height: 8),
-          _railButton(
-              context,
-              key: const ValueKey('nav-hosts'),
-              tooltip: '电脑',
-              icon: Icons.people_alt_outlined,
-              active: _section == 0,
-              onTap: () => setState(() {
-                _section = 0;
-                _showCompactDetail = false;
-              }),
-              badge: unread > 0
-                  ? Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                          color: p.danger,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: p.railBg, width: 1.5)))
-                  : null),
-          const SizedBox(height: 8),
-          _railButton(
-              context,
-              key: const ValueKey('nav-sync'),
-              tooltip: '同步盘',
-              icon: Icons.sync_alt,
-              active: _section == 1,
-              onTap: () => setState(() => _visited.add(_section = 1))),
-          const SizedBox(height: 8),
-          _railButton(
-              context,
+          _railButton(context,
               key: const ValueKey('nav-sessions'),
-              tooltip: '访问本机的会话',
-              icon: Icons.sensors_outlined,
+              tooltip: '连接概览',
+              icon: Icons.hub_outlined,
               active: _section == 2,
-              onTap: () => setState(() => _visited.add(_section = 2)),
+              onTap: _openSessions,
               badge: widget.sessionCount > 0
                   ? Container(
                       constraints: const BoxConstraints(minWidth: 15),
@@ -264,28 +252,51 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                               fontSize: 9,
                               fontWeight: FontWeight.w700)))
                   : null),
+          const SizedBox(height: 8),
+          _railButton(context,
+              key: const ValueKey('nav-hosts'),
+              tooltip: '电脑',
+              icon: Icons.people_alt_outlined,
+              active: _section == 0,
+              onTap: () => setState(() {
+                    _visited.add(_section = 0);
+                    _showCompactDetail = false;
+                  }),
+              badge: unread > 0
+                  ? Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                          color: p.danger,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: p.railBg, width: 1.5)))
+                  : null),
+          const SizedBox(height: 8),
+          _railButton(context,
+              key: const ValueKey('nav-sync'),
+              tooltip: '同步盘',
+              icon: Icons.sync_alt,
+              active: _section == 1,
+              onTap: () => setState(() => _visited.add(_section = 1))),
           const Spacer(),
           Container(
               width: 28,
               height: 1,
               margin: const EdgeInsets.only(bottom: 12),
               color: p.railDivider),
-          _railUtilityButton(
-              context,
+          _railUtilityButton(context,
               key: const ValueKey('workspace-received'),
               tooltip: '打开接收目录',
               onPressed: widget.onOpenReceived,
               icon: Icons.folder_special_outlined),
           const SizedBox(height: 4),
-          _railUtilityButton(
-              context,
+          _railUtilityButton(context,
               tooltip: '本机访问',
               onPressed: widget.onLocalAccess,
               icon: Icons.laptop_outlined,
               liveDot: widget.localReady),
           const SizedBox(height: 4),
-          _railUtilityButton(
-              context,
+          _railUtilityButton(context,
               tooltip: '设置',
               onPressed: widget.onSettings,
               icon: Icons.settings_outlined),
@@ -370,8 +381,7 @@ class _WorkspaceViewState extends State<WorkspaceView> {
               width: 38,
               height: 38,
               child: Stack(alignment: Alignment.center, children: [
-                Icon(icon,
-                    color: active ? p.railIconActive : p.railMuted, size: 20),
+                Icon(icon, color: active ? p.success : p.railMuted, size: 20),
                 if (badge != null) Positioned(right: 6, top: 6, child: badge),
               ]),
             ),
@@ -389,8 +399,7 @@ class _WorkspaceViewState extends State<WorkspaceView> {
         constraints: const BoxConstraints(minHeight: 34),
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-            color: p.railBg,
-            border: Border(top: BorderSide(color: p.border))),
+            color: p.railBg, border: Border(top: BorderSide(color: p.border))),
         child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
           Expanded(
               child: SingleChildScrollView(
@@ -422,9 +431,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                               height: 6,
                               decoration: BoxDecoration(
                                   shape: BoxShape.circle,
-                                  color: widget.localReady
-                                      ? p.success
-                                      : p.amber)),
+                                  color:
+                                      widget.localReady ? p.success : p.amber)),
                           const SizedBox(width: 6),
                           Text('本机',
                               style: TextStyle(
@@ -442,6 +450,17 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                               size: 11.5, color: p.muted),
                         ])))),
           ],
+          FutureBuilder<String>(
+              future: widget.localVersion,
+              builder: (context, snapshot) {
+                final version = snapshot.data?.trim() ?? '';
+                if (version.isEmpty) return const SizedBox.shrink();
+                return Padding(
+                    padding: const EdgeInsets.only(left: 12),
+                    child: Text('v$version',
+                        style: DeskTokens.mono
+                            .copyWith(color: p.muted, fontSize: 11.5)));
+              }),
         ]));
   }
 
@@ -532,13 +551,14 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                       letterSpacing: -.2)),
                               const SizedBox(width: 7),
                               Text('${widget.hosts.length}',
-                                  style: DeskTokens.mono.copyWith(
-                                      color: p.muted, fontSize: 12)),
+                                  style: DeskTokens.mono
+                                      .copyWith(color: p.muted, fontSize: 12)),
                               const Spacer(),
                               IconButton(
                                   tooltip: '刷新联系人',
-                                  onPressed:
-                                      widget.refreshing ? null : widget.onRefresh,
+                                  onPressed: widget.refreshing
+                                      ? null
+                                      : widget.onRefresh,
                                   style: IconButton.styleFrom(
                                     fixedSize: const Size(30, 30),
                                     padding: EdgeInsets.zero,
@@ -607,9 +627,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                         color: p.muted, fontSize: 12.5),
                                     prefixIcon: Icon(Icons.search_rounded,
                                         size: 16, color: p.muted),
-                                    prefixIconConstraints:
-                                        const BoxConstraints(
-                                            minWidth: 34, minHeight: 34),
+                                    prefixIconConstraints: const BoxConstraints(
+                                        minWidth: 34, minHeight: 34),
                                     suffixIcon: _search.text.isEmpty
                                         ? null
                                         : IconButton(
@@ -662,20 +681,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                                         ? p.selected
                                                         : Colors.transparent,
                                                     borderRadius:
-                                                        BorderRadius.circular(
-                                                            7)),
-                                                child: Text(item.$2,
-                                                    style: TextStyle(
-                                                        fontSize: 12,
-                                                        color: _filter ==
-                                                                item.$1
-                                                            ? p.text
-                                                            : p.muted,
-                                                        fontWeight: _filter ==
-                                                                item.$1
-                                                            ? FontWeight.w600
-                                                            : FontWeight
-                                                                .w400)))))),
+                                                        BorderRadius.circular(7)),
+                                                child: Text(item.$2, style: TextStyle(fontSize: 12, color: _filter == item.$1 ? p.text : p.muted, fontWeight: _filter == item.$1 ? FontWeight.w600 : FontWeight.w400)))))),
                             ])),
                         Expanded(
                             child: hosts.isEmpty
@@ -713,10 +720,22 @@ class _WorkspaceViewState extends State<WorkspaceView> {
         ]);
       });
 
-  void _selectHost(WorkspaceHost host) => setState(() {
-        _selected = host.id;
-        _showCompactDetail = true;
-      });
+  void _prepareDesktop(WorkspaceHost host) {
+    if (!host.requiresVerification &&
+        host.id != widget.localId &&
+        host.platform == 'Windows' &&
+        host.standbyTransport.isEmpty) {
+      widget.onPrepareDesktop?.call(host.id);
+    }
+  }
+
+  void _selectHost(WorkspaceHost host) {
+    if (_selected != host.id) _prepareDesktop(host);
+    setState(() {
+      _selected = host.id;
+      _showCompactDetail = true;
+    });
+  }
 
   Widget _drop(WorkspaceHost host, Widget child) => widget.onDropFiles == null
       ? child
@@ -724,9 +743,9 @@ class _WorkspaceViewState extends State<WorkspaceView> {
           key: ValueKey('drop-${host.id}'),
           name: host.name,
           verificationRequired: !host.canExchange,
-          onPaths: (paths) {
+          onPaths: (paths) async {
             if (host.canExchange) {
-              widget.onDropFiles!(host, paths);
+              await widget.onDropFiles!(host, paths);
             } else {
               widget.onContactAction?.call(host, ContactListAction.verify);
             }
@@ -818,8 +837,9 @@ class _WorkspaceViewState extends State<WorkspaceView> {
         Listener(
           onPointerDown: (event) {
             // Select immediately while InkWell distinguishes a click from a double click.
-            if (event.buttons == kPrimaryButton && _selected != host.id) {
-              setState(() => _selected = host.id);
+            if (event.buttons == kPrimaryButton) {
+              _prepareDesktop(host);
+              if (_selected != host.id) setState(() => _selected = host.id);
             }
           },
           child: Padding(
@@ -905,8 +925,8 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                         minWidth: 24, minHeight: 24),
                                     onPressed: widget.onVerifySyncAccess == null
                                         ? null
-                                        : () => widget
-                                            .onVerifySyncAccess!(host.id),
+                                        : () =>
+                                            widget.onVerifySyncAccess!(host.id),
                                   ),
                                 if (host.favorite)
                                   Padding(
@@ -929,11 +949,11 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                               if (host.standbyTransport.isNotEmpty) ...[
                                 const SizedBox(height: 2),
                                 Text(
-                                  '连接就绪 · ${host.standbyTransport}',
+                                  '连接就绪 · ${ConnectionPath(host.standbyTransport, direct: null).label}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: DeskTokens.mono.copyWith(
-                                      fontSize: 11, color: p.accent),
+                                  style: DeskTokens.mono
+                                      .copyWith(fontSize: 11, color: p.accent),
                                 ),
                               ],
                               const SizedBox(height: 2),

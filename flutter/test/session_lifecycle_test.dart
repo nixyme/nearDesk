@@ -222,6 +222,24 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftRight);
   });
 
+  test('changing ICE family drops old measurements and disconnect clears the route', () async {
+    final session = FFI(null);
+    final listener = session.ffiModel.startEventListener(session.sessionId, 'viewer');
+    listener({'name': 'connection_ready', 'secure': 'true', 'direct': 'true', 'stream_type': 'WebRTC/IPv4'});
+    listener({'name': 'update_quality_status', 'delay': '40'});
+    final data = session.qualityMonitorModel.data;
+    expect(data.path!.label, 'IPv4 直连 · WebRTC');
+    expect(data.delay, '40');
+    listener({'name': 'connection_path', 'stream_type': 'WebRTC/IPv6'});
+    expect(data.path!.label, 'IPv6 直连 · WebRTC');
+    expect(data.delay, isNull);
+    listener({'name': 'connection_ended'});
+    listener({'name': 'connection_path', 'stream_type': 'WebRTC/IPv4'});
+    expect(data.path, isNull);
+    expect(session.ffiModel.cachedPeerData.streamType, isEmpty);
+    await session.close(closeSession: false);
+  });
+
   testWidgets('native shortcuts reach the owning session listener', (tester) async {
     final session = FFI(null);
     final actions = <String>[];

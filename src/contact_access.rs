@@ -54,6 +54,9 @@ pub struct Rule {
     key: String,
     allowed: bool,
     permissions: BTreeMap<String, bool>,
+    // Forwarding consumes this computer's bandwidth and is a separate opt-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    device_relay: bool,
 }
 impl Rule {
     fn validate(&self) -> Result<(), String> {
@@ -69,6 +72,53 @@ impl Rule {
     }
 }
 type Rules = BTreeMap<String, Rule>;
+
+#[cfg(windows)]
+pub(crate) fn relay_member(id: &str, key: &[u8]) -> bool {
+    read_rules().and_then(|raw| parse(&raw)).is_ok_and(|rules| {
+        relay_allowed(&rules, id, key)
+    })
+}
+
+/// Only the helper can resolve a route hint against its own explicitly enrolled contacts.
+#[cfg(windows)]
+pub(crate) fn relay_target(hint: &[u8]) -> Option<String> {
+    let rules = parse(&read_rules().ok()?).ok()?;
+    match_target(&rules, hint)
+}
+
+#[cfg(windows)]
+fn match_target(rules: &Rules, hint: &[u8]) -> Option<String> {
+    if hint.len() != 64 { return None; }
+    let (salt, tag) = hint.split_at(32);
+    rules.iter().find_map(|(id, rule)| {
+        if !rule.device_relay || !rule.allowed { return None; }
+        let key = hex::decode(&rule.key).ok()?;
+        let expected = relay_tag(salt, id, &key);
+        (expected == tag && relay_allowed(rules, id, &key)).then(|| id.clone())
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn relay_tag(salt: &[u8], id: &str, key: &[u8]) -> [u8;32] {
+    Sha256::new().chain_update(b"NearDesk relay target v1\0").chain_update(salt)
+        .chain_update(key).chain_update(id.as_bytes()).finalize().into()
+}
+
+#[cfg(windows)]
+fn relay_allowed(rules: &Rules, id: &str, key: &[u8]) -> bool {
+    let encoded = hex::encode(key);
+    rules.get(id).is_some_and(|r| r.allowed && r.device_relay && r.key == encoded
+        && r.permissions.get("tunnel") == Some(&true))
+        && rules.iter().all(|(other, r)| other == id || r.key != encoded)
+}
+
+#[cfg(windows)]
+pub(crate) fn relay_login(lr: &LoginRequest, challenge: &Hash, id: &str, key: &[u8]) -> bool {
+    lr.my_id == id && !lr.ssh_login && lr.ssh_login_key.is_empty()
+        && matches!(lr.union, None | Some(login_request::Union::FileTransfer(_)))
+        && verified_key(lr, challenge).as_deref() == Some(hex::encode(key).as_str())
+}
 
 pub(super) fn allow_lan_chat(peer: &str, device_key: &[u8]) -> Result<(), String> {
     lan_chat_policy(&read_rules()?, peer, device_key)
@@ -419,8 +469,16 @@ pub fn service_request(name: &str) -> Option<String> {
             } else {
                 let mut rule: Rule =
                     serde_json::from_value(request["rule"].clone()).map_err(|_| "权限配置无效")?;
+                if rule.device_relay && rule.key != key {
+                    return Err("设备身份已变更，请重新加载后确认借道权限".into());
+                }
                 rule.key = key.into();
                 rule.validate()?;
+                #[cfg(windows)]
+                if rule.device_relay && !rules.get(peer).is_some_and(|r| r.device_relay)
+                    && !crate::agent_bridge::peer_relay::paired(peer, key) {
+                    return Err("请先从本机连接这台设备，验证身份并记住密码，配对后再开启借道。".into());
+                }
                 if let Some(current) = rules.get(peer) {
                     if current.key != rule.key {
                         return Err("设备身份已变更，请先恢复默认权限并重新核实设备".into());
@@ -445,7 +503,7 @@ pub fn service_request(name: &str) -> Option<String> {
         }
         Ok(
             serde_json::json!({"rule": rules.get(peer), "revision": revision(&raw), "verified_key": key,
-            "managed": !rules.is_empty(), "capabilities": CAPABILITIES}),
+            "managed": !rules.is_empty(), "capabilities": CAPABILITIES, "device_relay_supported": cfg!(windows)}),
         )
     })();
     Some(match result {
@@ -506,9 +564,42 @@ mod tests {
         let rule = Rule {
             key: hex::encode(pk.0),
             allowed: true,
+            device_relay: false,
             permissions: CAPABILITIES.iter().map(|k| ((*k).into(), true)).collect(),
         };
         (lr, hash, sk, rule)
+    }
+    #[cfg(windows)]
+    #[test]
+    fn relay_requires_explicit_device_consent_and_the_original_login_identity() {
+        let (mut lr, hash, sk, mut rule) = fixture();
+        let old = serde_json::to_string(&rule).unwrap();
+        assert!(!old.contains("device_relay"));
+        assert!(!serde_json::from_str::<Rule>(&old).unwrap().device_relay);
+        let allowed = |r: &Rule| relay_allowed(&Rules::from([("peer".into(), r.clone())]), "peer", &lr.contact_key);
+        assert!(!allowed(&rule));
+        rule.device_relay = true;
+        assert!(allowed(&rule));
+        let salt = [7u8;32];
+        let tag = relay_tag(&salt, "peer", &lr.contact_key);
+        let mut hint = [salt,tag].concat();
+        let contacts = Rules::from([("peer".into(),rule.clone())]);
+        assert_eq!(match_target(&contacts, &hint).as_deref(), Some("peer"));
+        assert_eq!(match_target(&contacts, b"peer"), None);
+        hint[0] ^= 1;
+        assert_eq!(match_target(&contacts, &hint), None);
+        assert!(!relay_allowed(&Rules::from([("other".into(), rule.clone())]), "peer", &lr.contact_key));
+        rule.allowed = false;
+        assert!(!allowed(&rule));
+        rule.allowed = true;
+        rule.permissions.insert("tunnel".into(), false);
+        assert!(!allowed(&rule));
+        assert!(relay_login(&lr, &hash, "peer", &lr.contact_key));
+        assert!(!relay_login(&lr, &hash, "other", &lr.contact_key));
+        assert!(!relay_login(&lr, &hash, "peer", &[7; 32]));
+        lr.set_port_forward(Default::default());
+        lr.contact_proof = sign::sign(&proof_message(&lr, &hash), &sk).into();
+        assert!(!relay_login(&lr, &hash, "peer", &lr.contact_key));
     }
     #[test]
     fn chat_obeys_named_rules_and_restrictions_follow_the_device_key() {

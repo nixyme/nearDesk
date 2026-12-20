@@ -55,6 +55,11 @@ impl Decoder {
         self.ctx.driver == NV && unsafe { nv::nv_decoder_output_i444(self.codec) }
     }
 
+    /// Output of the most recent submit, valid until the next submit or drop.
+    pub fn frames(&self) -> &[DecodeFrame] {
+        unsafe { (&*self.frames).as_slice() }
+    }
+
     pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
         self.decode_packet(packet, true)
     }
@@ -72,6 +77,7 @@ impl Decoder {
             (&mut *self.frames).clear();
             let ret = match (&self.ctx.driver, output) {
                 (NV, false) => nv::nv_decode_no_output(self.codec, data, len),
+                (MFX, false) => mfx::mfx_decode_no_output(self.codec, data, len),
                 (FFMPEG, false) => ffmpeg::ffmpeg_vram_decode_no_output(self.codec, data, len),
                 _ => (self.calls.decode)(
                     self.codec,
@@ -245,7 +251,9 @@ pub fn available() -> Vec<DecodeContext> {
                             continue;
                         }
                         input.hevc_i444 = true;
-                    } else {
+                    } else if !(input.driver == FFMPEG && input.vendor == MFX && input.data_format == H265) {
+                        // Keep both proven Intel HEVC paths available for recovery.
+                        // The preferred decoder remains D3D11VA.
                         exclude_luid_formats.push((luids[i], input.data_format as i32));
                     }
                     outputs.push(input);

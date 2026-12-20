@@ -1,11 +1,11 @@
-//! Product constraint: signaling introduces peers; all session traffic uses direct paths.
-//! Transport preferences cannot override proxy/privacy intent or enable a relay fallback.
+//! Each transport must be direct, including both legs of an opted-in personal route.
+//! Transport preferences cannot override proxy/privacy intent or enable server relays.
 
 use hbb_common::{bail, ResultType};
 use std::net::IpAddr;
 
 pub(crate) const DIRECT_UNAVAILABLE: &str =
-    "No direct connection could be established; nearDesk does not use relays";
+    "No direct connection could be established";
 
 /// Applies to addresses learned from signaling on either end. TUN adapters can
 /// use the RFC 2544 benchmarking block as their own interface or fake DNS range.
@@ -32,7 +32,7 @@ pub(crate) fn require_direct(proxy: bool, relay_requested: bool) -> ResultType<(
         bail!("nearDesk direct connections are unavailable while a proxy is configured");
     }
     if relay_requested {
-        bail!("This connection requires a relay, which nearDesk does not support");
+        bail!("This connection requires a server relay, which nearDesk does not support");
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ void main() {
     await tester.pumpWidget(page([client], hosts: const [
       WorkspaceHost(id: '123456', name: '办公室别名', hostname: 'previous-host'),
     ]));
-    expect(find.text('访问本机的会话'), findsOneWidget);
+    expect(find.text('谁在访问我'), findsOneWidget);
     expect(find.text('desktop-9950x'), findsOneWidget);
     expect(find.text('设备 ID  123456'), findsOneWidget);
     expect(find.text('对方名称  Admin'), findsOneWidget);

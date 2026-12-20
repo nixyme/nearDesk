@@ -7,7 +7,7 @@ pub enum Command {
     Status,
     Check,
     Import { request: neardesk_update::IpcPush },
-    Apply { digest: String },
+    Apply { digest: String, #[serde(default)] disconnect: bool },
     Cancel { digest: String },
     Rollback { digest: String },
     Reject { sequence: u64, reason: String },
@@ -39,7 +39,7 @@ pub fn accept(command: Command) -> std::result::Result<String, String> {
         }
         Command::Check => super::Message::Check,
         Command::Import { request } => return super::forwarded::accept(request),
-        Command::Apply { digest } => return super::apply_now(validate_digest(digest)?)
+        Command::Apply { digest, disconnect } => return super::apply_now(validate_digest(digest)?, disconnect)
             .map_err(|error| error.to_string()),
         Command::Rollback { digest } => super::Message::Rollback(validate_digest(digest)?),
         Command::Reject { sequence, reason } => {
@@ -69,16 +69,24 @@ fn validate_digest(digest: String) -> std::result::Result<String, String> {
 }
 
 pub async fn request(command: Command) -> Result<String> {
-    let response_timeout = if matches!(&command, Command::Apply { .. }) {
-        super::APPLY_ACK_TIMEOUT.as_millis() as u64
-    } else {
-        2000
-    };
     let mut stream = crate::ipc::connect(1000, "")
         .await
         .map_err(|error| error.to_string())?;
+    exchange(&mut stream, &crate::ipc::Data::UpdateCommand(command)).await
+}
+
+pub(super) async fn exchange(
+    stream: &mut crate::ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>,
+    message: &crate::ipc::Data,
+) -> Result<String> {
+    use crate::ipc::Data::UpdateCommand;
+    let response_timeout = match message {
+        UpdateCommand(Command::Apply { .. }) => super::APPLY_ACK_TIMEOUT.as_millis() as u64,
+        UpdateCommand(Command::Import { request: neardesk_update::IpcPush::Finish { .. } }) => 15_000,
+        _ => 2000,
+    };
     stream
-        .send(&crate::ipc::Data::UpdateCommand(command))
+        .send(message)
         .await
         .map_err(|error| error.to_string())?;
     match stream
@@ -89,4 +97,12 @@ pub async fn request(command: Command) -> Result<String> {
         Some(crate::ipc::Data::UpdateResponse(result)) => result.map_err(Into::into),
         _ => Err("update service did not acknowledge the request".into()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn old_manual_requests_never_authorize_disconnect() {
+    let command = serde_json::from_str::<Command>(r#"{"action":"apply","digest":"selected"}"#).unwrap();
+    assert!(matches!(command, Command::Apply { disconnect: false, .. }));
+    assert!(serde_json::from_str::<Command>(r#"{"action":"rollback","digest":"selected","disconnect":true}"#).is_err());
 }

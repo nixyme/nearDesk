@@ -12,11 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufStream};
 use tokio_native_tls::{native_tls, TlsConnector, TlsStream};
 use tokio_rustls::{client::TlsStream as RustlsTlsStream, TlsConnector as RustlsTlsConnector};
 use tokio_socks::{tcp::Socks5Stream, IntoTargetAddr, TargetAddr};
-use tokio_util::codec::Framed;
 use url::Url;
 
 use crate::{
-    bytes_codec::BytesCodec,
     config::Socks5Server,
     tcp::{DynTcpStream, FramedStream},
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
@@ -399,12 +397,7 @@ impl Proxy {
                 let stream =
                     super::timeout(self.ms_timeout, self.http_connect(stream, &target_addr))
                         .await??;
-                Ok(FramedStream(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                    addr,
-                    None,
-                    0,
-                ))
+                Ok(FramedStream::from(stream, addr))
             }
             ProxyScheme::Https { .. } => {
                 log::trace!("Connect to remote https proxy server: {}", proxy);
@@ -440,12 +433,7 @@ impl Proxy {
                         crate::bail!("Unreachable, TlsType::Plain in HTTPS proxy");
                     }
                 };
-                Ok(FramedStream(
-                    Framed::new(stream, BytesCodec::new()),
-                    addr,
-                    None,
-                    0,
-                ))
+                Ok(FramedStream::from_dyn(stream, addr))
             }
             ProxyScheme::Socks5 { .. } => {
                 log::trace!("Connect to remote socket5 proxy server: {}", proxy);
@@ -467,12 +455,7 @@ impl Proxy {
                     )
                     .await??
                 };
-                Ok(FramedStream(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                    addr,
-                    None,
-                    0,
-                ))
+                Ok(FramedStream::from(stream, addr))
             }
         };
     }

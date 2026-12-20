@@ -2,6 +2,8 @@ use std::{io, mem, ptr, slice};
 pub mod gdi;
 mod changed_tiles;
 #[cfg(feature = "vram")]
+pub(crate) use changed_tiles::{prepare_comparison, same_picture};
+#[cfg(feature = "vram")]
 pub mod desktop_canvas;
 #[cfg(feature = "vram")]
 pub mod cached_texture;
@@ -139,11 +141,11 @@ pub struct Capturer {
     width: usize,
     height: usize,
     rotated: Vec<u8>,
-    gdi_capturer: Option<CapturerGDI>,
-    gdi_buffer: Vec<u8>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
+    gdi_capturer: Option<gdi::Stream>,
     output_texture: bool,
     adapter_desc1: DXGI_ADAPTER_DESC1,
+    #[cfg(feature = "vram")]
+    failed_capture_adapter: Option<i64>,
     rotate: Rotate,
     frame_state: FrameState,
     diag: AcquireDiag,
@@ -161,6 +163,8 @@ impl Capturer {
         let mut desc = unsafe { mem::zeroed() };
         let mut adapter_desc1 = unsafe { mem::zeroed() };
         let mut gdi_capturer = None;
+        #[cfg(feature = "vram")]
+        let mut failed_capture_adapter = None;
 
         let mut res = if display.gdi {
             wrap_hresult(1)
@@ -182,6 +186,8 @@ impl Capturer {
             if res.is_ok() {
                 wrap_hresult(unsafe { (*display.adapter.0).GetDesc1(&mut adapter_desc1) })
             } else {
+                #[cfg(feature = "vram")]
+                { failed_capture_adapter = display.adapter_luid(); }
                 res
             }
         };
@@ -293,10 +299,10 @@ impl Capturer {
             display,
             rotated: Vec::new(),
             gdi_capturer,
-            gdi_buffer: Vec::new(),
-            saved_raw_data: Vec::new(),
             output_texture: false,
             adapter_desc1,
+            #[cfg(feature = "vram")]
+            failed_capture_adapter,
             rotate,
             frame_state: FrameState::Idle,
             diag: AcquireDiag::default(),
@@ -448,9 +454,13 @@ impl Capturer {
         self.gdi_capturer.is_some()
     }
 
+    #[cfg(feature = "vram")]
+    pub(crate) fn failed_capture_adapter(&self) -> Option<i64> {
+        self.failed_capture_adapter
+    }
+
     pub fn set_gdi(&mut self) -> bool {
         self.staged_sequence = None;
-        self.saved_raw_data.clear();
         self.gdi_capturer = self.display.create_gdi();
         self.is_gdi()
     }
@@ -463,8 +473,6 @@ impl Capturer {
         if self.duplication.is_null() {
             return;
         }
-        self.gdi_buffer = Vec::new();
-        self.saved_raw_data = Vec::new();
         self.gdi_capturer.take();
     }
 
@@ -601,12 +609,8 @@ impl Capturer {
         if self.output_texture {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        if self.is_gdi() {
-            // The equality check keeps the last successful capture, even on a timeout.
-            if self.saved_raw_data.is_empty() {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            read(&self.saved_raw_data, self.width * 4);
+        if let Some(capture) = &self.gdi_capturer {
+            read(capture.last()?, self.width * 4);
             return Ok(());
         }
         if self.staged_sequence != Some(self.capture_sequence) || self.frame_state == FrameState::Mapped {
@@ -669,63 +673,46 @@ impl Capturer {
     }
 
     fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
+        if self.gdi_capturer.is_some() {
+            return self.gdi_capturer.as_mut().ok_or(io::ErrorKind::NotConnected)?.next();
+        }
         unsafe {
-            // Release last frame.
-            // No error checking needed because we don't care.
-            // None of the errors crash anyway.
-            let result = {
-                if let Some(gdi_capturer) = &self.gdi_capturer {
-                    match gdi_capturer.frame(&mut self.gdi_buffer) {
-                        Ok(_) => {
-                            crate::would_block_if_equal(
-                                &mut self.saved_raw_data,
-                                &self.gdi_buffer,
-                            )?;
-                            &self.gdi_buffer
-                        }
-                        Err(err) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
-                        }
-                    }
-                } else {
-                    self.release_frame()?;
-                    let r = self.load_frame(timeout, None)?;
-                    let rotate = match self.display.rotation() {
-                        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
-                        DXGI_MODE_ROTATION_ROTATE90 => kRotate90,
-                        DXGI_MODE_ROTATION_ROTATE180 => kRotate180,
-                        DXGI_MODE_ROTATION_ROTATE270 => kRotate270,
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Other,
-                                "Unknown rotation".to_string(),
-                            ));
-                        }
-                    };
-                    if rotate == kRotate0 {
-                        slice::from_raw_parts(r.0, r.1 as usize * self.height)
-                    } else {
-                        self.rotated.resize(self.width * self.height * 4, 0);
-                        crate::common::ARGBRotate(
-                            r.0,
-                            r.1,
-                            self.rotated.as_mut_ptr(),
-                            4 * self.width as i32,
-                            if rotate == kRotate180 {
-                                self.width
-                            } else {
-                                self.height
-                            } as _,
-                            if rotate != kRotate180 {
-                                self.width
-                            } else {
-                                self.height
-                            } as _,
-                            rotate,
-                        );
-                        &self.rotated[..]
-                    }
+            self.release_frame()?;
+            let r = self.load_frame(timeout, None)?;
+            let rotate = match self.display.rotation() {
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
+                DXGI_MODE_ROTATION_ROTATE90 => kRotate90,
+                DXGI_MODE_ROTATION_ROTATE180 => kRotate180,
+                DXGI_MODE_ROTATION_ROTATE270 => kRotate270,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "Unknown rotation".to_string(),
+                    ));
                 }
+            };
+            let result = if rotate == kRotate0 {
+                slice::from_raw_parts(r.0, r.1 as usize * self.height)
+            } else {
+                self.rotated.resize(self.width * self.height * 4, 0);
+                crate::common::ARGBRotate(
+                    r.0,
+                    r.1,
+                    self.rotated.as_mut_ptr(),
+                    4 * self.width as i32,
+                    if rotate == kRotate180 {
+                        self.width
+                    } else {
+                        self.height
+                    } as _,
+                    if rotate != kRotate180 {
+                        self.width
+                    } else {
+                        self.height
+                    } as _,
+                    rotate,
+                );
+                &self.rotated[..]
             };
             Ok(result)
         }
@@ -891,6 +878,31 @@ pub struct Displays {
     nadapter: UINT,
     /// Index of the NEXT display to fetch.
     ndisplay: UINT,
+}
+
+/// Called on a worker with only a LUID. Never opens an output or a desktop.
+#[cfg(feature = "vram")]
+pub fn probe_capture_device(luid: i64) -> bool {
+    let Ok(mut adapters) = Displays::new() else { return false };
+    unsafe {
+        while !adapters.adapter.is_null() {
+            let mut desc = mem::zeroed();
+            if (*adapters.adapter.0).GetDesc1(&mut desc) == S_OK
+                && ((desc.AdapterLuid.HighPart as i64) << 32 | desc.AdapterLuid.LowPart as i64) == luid
+            {
+                let mut device = ComPtr(ptr::null_mut());
+                let mut context = ComPtr(ptr::null_mut());
+                return D3D11CreateDevice(adapters.adapter.0.cast(), D3D_DRIVER_TYPE_UNKNOWN,
+                    ptr::null_mut(), 0, ptr::null(), 0, D3D11_SDK_VERSION,
+                    &mut device.0, ptr::null_mut(), &mut context.0) == S_OK && !device.is_null();
+            }
+            adapters.nadapter += 1;
+            let mut next = ptr::null_mut();
+            (*adapters.factory.0).EnumAdapters1(adapters.nadapter, &mut next);
+            adapters.adapter = ComPtr(next);
+        }
+    }
+    false
 }
 
 impl Displays {
@@ -1085,12 +1097,8 @@ impl Display {
         self.desc.Rotation
     }
 
-    fn create_gdi(&self) -> Option<CapturerGDI> {
-        if let Ok(res) = CapturerGDI::new(self.name(), self.width(), self.height()) {
-            Some(res)
-        } else {
-            None
-        }
+    fn create_gdi(&self) -> Option<gdi::Stream> {
+        CapturerGDI::new(self.name(), self.width(), self.height()).ok().map(gdi::Stream::new)
     }
 
     pub fn hmonitor(&self) -> HMONITOR {

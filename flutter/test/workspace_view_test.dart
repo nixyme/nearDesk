@@ -97,7 +97,9 @@ Widget app(
         Map<String, ContactSummary>? summaries,
         ContactGroups groups = const ContactGroups(),
         Brightness brightness = Brightness.light,
+        String localVersion = '1.2.345',
         ValueChanged<String>? connect,
+        ValueChanged<String>? prepareDesktop,
         ValueChanged<WorkspaceHost>? conversation,
         VoidCallback? received,
         ValueChanged<WorkspaceHost>? openSsh,
@@ -107,6 +109,7 @@ Widget app(
         Map<String, dynamic>? sshProfiles,
         void Function(WorkspaceHost, ContactListAction)? action,
         void Function(WorkspaceHost, List<String>)? drop,
+        bool overview = false,
         Key? boundary}) =>
     MaterialApp(
         theme: ThemeData(brightness: brightness, useMaterial3: false),
@@ -119,9 +122,11 @@ Widget app(
               onVerifySyncAccess: verifySync,
               groups: groups,
               localId: '104829536',
+              localVersion: Future.value(localVersion),
               localReady: true,
               onRefresh: () {},
               onConnect: connect ?? (_) {},
+              onPrepareDesktop: prepareDesktop,
               onConversation: conversation ?? (_) {},
               onContactAction: action ?? (_, __) {},
               onFavorite: (_) {},
@@ -153,7 +158,8 @@ Widget app(
                   connectionBuilder: (_) => const SizedBox(),
                   settingsBuilder: (_) => const SizedBox()),
               syncPage: const SizedBox(),
-              sessionsPage: const SizedBox(),
+              startOnOverview: overview,
+              sessionsPage: const Text('overview'),
               onDropFiles: drop ?? (_, __) {},
               statusFooter: const Padding(
                   padding: EdgeInsets.all(10),
@@ -167,6 +173,39 @@ Future<void> size(WidgetTester tester, Size value) async {
 }
 
 void main() {
+  testWidgets('overview, computers and sync keep the same left navigation', (tester) async {
+    await size(tester, const Size(720, 540));
+    await tester.pumpWidget(app(overview: true, brightness: Brightness.dark));
+    final buttons = [
+      for (final key in ['nav-sessions', 'nav-hosts', 'nav-sync', 'workspace-received'])
+        find.byKey(ValueKey(key)),
+      find.byTooltip('本机访问'),
+      find.byTooltip('设置'),
+    ];
+    List<Rect> positions() => buttons.map(tester.getRect).toList();
+    final rail = positions();
+    for (var i = 0; i < rail.length; i++) {
+      expect(rail[i].center.dx, rail.first.center.dx);
+      expect(rail[i].right, lessThanOrEqualTo(66));
+      if (i > 0) expect(rail[i].top, greaterThan(rail[i - 1].bottom));
+    }
+    expect(find.text('overview'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-search')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('nav-hosts')));
+    await tester.pumpAndSettle();
+    expect(positions(), rail);
+    expect(find.byKey(const ValueKey('host-search')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('nav-sessions')));
+    await tester.pumpAndSettle();
+    expect(find.text('overview'), findsOneWidget);
+    expect(positions(), rail);
+    await tester.tap(find.byKey(const ValueKey('nav-sync')));
+    await tester.pumpAndSettle();
+    expect(positions(), rail);
+    expect(find.byTooltip('连接概览'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('explicit add and IP search reuse the authentication action', (tester) async {
     await size(tester, const Size(1100, 800));
     final requests = <String>[];
@@ -233,11 +272,13 @@ void main() {
     await tester.pumpWidget(app(data: [
       const WorkspaceHost(id:'ready-1',name:'First',platform:'Windows',standbyTransport:'TCP'),
       const WorkspaceHost(id:'cold-2',name:'Second',platform:'Windows',online:true),
+      const WorkspaceHost(id:'ready-3',name:'Third',platform:'Windows',standbyTransport:'Nearlink/IPv6'),
     ]));
     final ready = find.descendant(of:find.byKey(const ValueKey('host-ready-1')), matching:find.text('连接就绪 · TCP'));
     final cold = find.descendant(of:find.byKey(const ValueKey('host-cold-2')), matching:find.text('连接就绪 · TCP'));
     expect(ready, findsOneWidget);
     expect(cold, findsNothing);
+    expect(find.text('连接就绪 · IPv6 · nearLink'), findsOneWidget);
   });
   testWidgets('contact menu opens SSH for the clicked computer', (tester) async {
     await size(tester, const Size(1100, 800));
@@ -439,6 +480,22 @@ void main() {
       expect(Material.of(tester.element(other)), paints..rect(color: p.hover));
     });
   }
+  testWidgets('selection prepares a paired Windows route without opening a session', (tester) async {
+    await size(tester, const Size(1100, 850));
+    final prepared = <String>[];
+    final opened = <String>[];
+    final data = [hosts[0], hosts[1], hosts[2],
+      const WorkspaceHost(id: 'unverified', name: 'Pending', platform: 'Windows', requiresVerification: true),
+      const WorkspaceHost(id: 'warm', name: 'Ready', platform: 'Windows', standbyTransport: 'Nearlink')];
+    await tester.pumpWidget(app(data: data, prepareDesktop: prepared.add, connect: opened.add));
+    expect(prepared, isEmpty);
+    for (final host in data.skip(1)) {
+      await tester.tap(find.byKey(ValueKey('host-${host.id}')));
+      await tester.pumpAndSettle();
+    }
+    expect(prepared, [hosts[1].id]);
+    expect(opened, isEmpty);
+  });
   testWidgets(
       'single click selects; double click opens the host conversation without remote control',
       (tester) async {
@@ -698,11 +755,18 @@ void main() {
       for (final brightness in Brightness.values) {
         await tester.pumpWidget(app(brightness: brightness));
         await tester.pumpAndSettle();
+        final version = tester.getRect(find.text('v1.2.345'));
+        final copy = tester.getRect(find.byIcon(Icons.content_copy_rounded).last);
+        expect(version.left, greaterThan(copy.right));
+        expect(version.right, closeTo(width - 12, 1));
+        expect(version.center.dy, closeTo(copy.center.dy, 1));
         expect(tester.takeException(), isNull, reason: '$width $brightness');
       }
     }
-    await tester.pumpWidget(app(data: const []));
+    await tester.pumpWidget(app(data: const [], localVersion: ''));
     await tester.pumpAndSettle();
+    expect(find.text('v'), findsNothing);
+    expect(find.text('v1.2.345'), findsNothing);
     expect(find.textContaining('正在查找局域网电脑'), findsOneWidget);
   });
   testWidgets('render contact and conversation previews when requested',

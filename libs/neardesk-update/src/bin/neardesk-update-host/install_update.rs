@@ -1,4 +1,7 @@
 use super::{bootstrap, installation, now};
+use neardesk_update::host_download::{read_signed, requested_release, strictly_newer};
+#[cfg(test)]
+use neardesk_update::host_download::select_downloaded_host;
 use neardesk_update::{atomic_write, checked_path, Activation, HostInstallation, HostPhase, HostRequest, Lease, ManagedHost, Result, Store, VerifiedRelease};
 use std::{fs, path::Path, thread::sleep, time::{Duration, Instant}};
 
@@ -34,15 +37,6 @@ fn acquire_request_lease(state: &Path) -> Result<Lease> {
     Lease::acquire(&checked_path(state, "request.lock")?)
 }
 
-fn check_version(current: &str, current_sequence: u64, current_digest: &str,
-    next: &str, next_sequence: u64, next_digest: &str) -> Result<bool> {
-    if current_digest == next_digest { return Ok(false); }
-    if next_sequence <= current_sequence || semver::Version::parse(next)? <= semver::Version::parse(current)? {
-        return Err("installer cannot replace NearDesk with an older or conflicting release".into());
-    }
-    Ok(true)
-}
-
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Replacement {
@@ -50,58 +44,6 @@ struct Replacement {
     obsolete: String,
     previous_stage: Activation,
     incoming: String,
-}
-
-fn read_signed(store: &Store, candidate: &Activation, key: &[u8; 32], now: u64) -> Result<VerifiedRelease> {
-    let signed = VerifiedRelease::verify_with_key(&store.read_manifest(candidate)?, key, "windows-x86_64", now)?;
-    if signed.digest() != candidate.digest || signed.manifest().sequence != candidate.sequence
-        || signed.manifest().components.len() != 1
-        || signed.manifest().components[0].kind != neardesk_update::ComponentKind::Host
-        || signed.manifest().components[0].id != "host" {
-        return Err("stored host candidate disagrees with its signed manifest".into());
-    }
-    Ok(signed)
-}
-
-pub(super) fn requested_release(store: &Store, digest: &str, key: &[u8; 32], now: u64) -> Result<VerifiedRelease> {
-    if let Some(current) = store.staged()?.filter(|current| current.digest == digest) {
-        return read_signed(store, &current, key, now);
-    }
-    for entry in fs::read_dir(checked_path(store.root(), "releases")?)? {
-        let entry = entry?;
-        let directory = entry.file_name().to_string_lossy().into_owned();
-        let Some((sequence, found)) = directory.split_once('-') else { continue };
-        if found == digest {
-            return read_signed(store, &Activation { sequence: sequence.parse()?, digest: digest.into(), directory }, key, now);
-        }
-    }
-    Err("requested signed host release is missing from the download store".into())
-}
-
-fn strictly_newer(old: &VerifiedRelease, new: &VerifiedRelease) -> Result<bool> {
-    check_version(&old.manifest().components[0].version, old.manifest().sequence, old.digest(),
-        &new.manifest().components[0].version, new.manifest().sequence, new.digest())
-}
-
-/// A newer download may have finished before the queued request got its turn.
-/// Once preparation starts the journal pins that transaction to its original digest.
-pub(super) fn select_downloaded_host(
-    store: &Store, digest: &str, key: &[u8; 32], now: u64, allow_newer: bool, host_version: &str,
-) -> Result<VerifiedRelease> {
-    if allow_newer {
-        if let Some(staged) = store.staged()?.filter(|staged| staged.digest != digest) {
-            let queued = requested_release(store, digest, key, 0)?;
-            if store.automatic_candidate(true, queued.manifest().sequence)?.is_some() {
-                if let Ok(latest) = read_signed(store, &staged, key, now) {
-                    if strictly_newer(&queued, &latest).unwrap_or(false)
-                        && latest.compatible_with(host_version, 1).is_ok() {
-                        return Ok(latest);
-                    }
-                }
-            }
-        }
-    }
-    requested_release(store, digest, key, now)
 }
 
 fn replacement_for(
@@ -260,18 +202,22 @@ fn wait_for_completion(state: &Path, expected: &str, timeout: Duration) -> Resul
                 Err(error) => return Err(error),
             }
         }
-        if Instant::now() >= deadline {
+        // Return as soon as the worker confirms that this exact request needs
+        // the session to end. The installer itself may be running over it.
+        let receipt = matching_result(state, expected)?;
+        let timed_out = Instant::now() >= deadline;
+        if receipt.as_deref() == Some("waiting-idle") || timed_out {
             let queued = read_request(&request)?;
-            // The worker publishes its outcome before consuming request.json.
-            let receipt = matching_result(state, expected)?;
             if let Some(queued) = queued {
                 if matches!(queued, HostRequest::Apply { digest } if digest == expected) {
                     return Ok(Completion::Pending);
                 }
                 return Err("a different installation request is queued".into());
             }
-            if receipt.as_deref() == Some("applied") { return Ok(Completion::WorkerFinishing); }
-            return Err("installation request disappeared without a matching completion receipt".into());
+            if timed_out {
+                if receipt.as_deref() == Some("applied") { return Ok(Completion::WorkerFinishing); }
+                return Err("installation request disappeared without a matching completion receipt".into());
+            }
         }
         sleep(Duration::from_millis(200));
     }
@@ -346,6 +292,11 @@ mod tests {
         assert!(matches!(wait_for_completion(&state, "test", Duration::ZERO).unwrap(), Completion::Pending));
         assert!(wait_for_completion(&state, "other", Duration::ZERO).is_err());
         let owner = Lease::acquire(&state.join("request.lock")).unwrap();
+        fs::write(state.join("result.json"), br#"{"digest":"test","state":"waiting-idle"}"#).unwrap();
+        let start = Instant::now();
+        assert!(matches!(wait_for_completion(&state, "test", Duration::from_secs(5)).unwrap(), Completion::Pending));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(wait_for_completion(&state, "other", Duration::ZERO).is_err());
         fs::remove_file(&request).unwrap();
         assert!(wait_for_completion(&state, "test", Duration::ZERO).is_err());
         fs::write(state.join("result.json"), br#"{"digest":"test","state":"failed","error":"signature rejected"}"#).unwrap();
@@ -426,14 +377,5 @@ mod tests {
         drop(store);
         drop(owner);
         fs::remove_dir_all(state).unwrap();
-    }
-
-    #[test]
-    fn installer_preserves_newer_version_and_rejects_equivocation() {
-        assert!(check_version("1.5.23",25,"a","1.5.24",26,"b").unwrap());
-        assert!(!check_version("1.5.23",25,"a","1.5.23",25,"a").unwrap());
-        assert!(check_version("1.5.23",25,"a","1.5.11",26,"b").is_err());
-        assert!(check_version("1.5.23",25,"a","1.5.24",24,"b").is_err());
-        assert!(check_version("1.5.23",25,"a","1.5.23",26,"b").is_err());
     }
 }

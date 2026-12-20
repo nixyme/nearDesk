@@ -106,6 +106,7 @@ class ContactAccessPanel extends StatefulWidget {
 
 class _ContactAccessPanelState extends State<ContactAccessPanel> {
   bool _loading = true, _busy = false, _allowed = true, _configured = false;
+  bool _relaySupported = false, _relay = false;
   String _revision = '', _key = '';
   String? _error, _notice;
   Map<String, bool> _permissions = {
@@ -136,6 +137,8 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
     final rule = value['rule'] as Map?;
     _configured = rule != null;
     _allowed = rule?['allowed'] != false;
+    _relaySupported = value['device_relay_supported'] == true;
+    _relay = _relaySupported && rule?['device_relay'] == true;
     _permissions = {
       for (final group in _groups)
         for (final item in group.permissions)
@@ -169,7 +172,12 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
       final value = await _request({
         'op': reset ? 'reset' : 'save',
         'revision': _revision,
-        'rule': {'key': _key, 'allowed': _allowed, 'permissions': _permissions}
+        'rule': {
+          'key': _key,
+          'allowed': _allowed,
+          'permissions': _permissions,
+          if (_relaySupported) 'device_relay': _relay,
+        }
       });
       if (mounted) {
         setState(() {
@@ -338,6 +346,22 @@ class _ContactAccessPanelState extends State<ContactAccessPanel> {
               icon: const Icon(Icons.done_all, size: 18),
               label: const Text('全部允许'))),
       for (final group in _groups) _group(context, group),
+      if (_relaySupported)
+        SwitchListTile(
+          key: const ValueKey('contact-device-relay'),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14),
+          title: Text('允许这台设备借道本机',
+              style: TextStyle(color: p.text, fontSize: 14, fontWeight: FontWeight.w600)),
+          subtitle: Text(
+              _permissions['tunnel'] == true
+                  ? '仅为自己的设备开启。先从本机分别连接两台设备并记住密码。两台都获准后，本机会协助直连，必要时用本机带宽转发加密数据。'
+                  : '已暂停借道。需先允许使用网络与 AI 通道。',
+              style: TextStyle(color: p.muted, fontSize: 12, height: 1.5)),
+          value: _relay,
+          onChanged: _editable && (_relay || _permissions['tunnel'] == true)
+              ? (v) => setState(() => _relay = v)
+              : null,
+        ),
       Text('连接方式沿用本机设置，AI 工具和外接设备沿用已有工具授权。',
           style: TextStyle(color: p.muted, fontSize: 12, height: 1.7)),
       if (_error != null)

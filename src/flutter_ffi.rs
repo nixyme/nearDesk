@@ -983,12 +983,12 @@ pub fn main_update_check_now() {
     crate::auto_update::check_now();
 }
 
-pub fn main_update_apply(digest: String) -> anyhow::Result<String> {
+pub fn main_update_apply(digest: String, disconnect: bool) -> anyhow::Result<String> {
     #[cfg(windows)]
-    return crate::auto_update::apply_now(digest).map_err(|error| anyhow::anyhow!("{error}"));
+    return crate::auto_update::apply_now(digest, disconnect).map_err(|error| anyhow::anyhow!("{error}"));
     #[cfg(not(windows))]
     {
-        let _ = digest;
+        let _ = (digest, disconnect);
         Err(anyhow::anyhow!("host updates are only available on Windows"))
     }
 }
@@ -1444,14 +1444,15 @@ pub fn main_set_local_option(key: String, value: String) {
     let is_render_target =
         |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
-        let session_event = [("v", &value)];
+        let enabled = use_texture_render();
+        let session_event = [("v", if enabled { "Y" } else { "N" })];
         for session in sessions::get_sessions() {
             if !is_render_target(&session) {
                 continue;
             }
+            session.ui_handler.update_use_texture_render(enabled);
             session.push_event("use_texture_render", &session_event, &[]);
             session.use_texture_render_changed();
-            session.ui_handler.update_use_texture_render();
         }
     }
     if is_d3d_render_key {
@@ -2933,6 +2934,17 @@ pub fn main_get_common(key: String) -> String {
     if let Some(reply) = crate::agent_bridge::diagnostics::query(&key) { return reply; }
     if let Some(reply) = crate::conversation::lan_chat::query(&key) { return reply; }
     if let Some(reply) = crate::contact_access::ui_request(&key) { return reply; }
+    if let Some(raw) = key.strip_prefix("conversation-attachment-folder:") {
+        let args = serde_json::from_str::<Vec<String>>(raw);
+        return match args {
+            Ok(args) if args.len() == 2 && !args[0].is_empty() && !args[1].is_empty() =>
+                match crate::conversation::agent::received_attachment_folder(&args[0], &args[1]) {
+                    Ok(path) => serde_json::json!({"ok": true, "path": path}).to_string(),
+                    Err(error) => serde_json::json!({"ok": false, "error": error}).to_string(),
+                },
+            _ => serde_json::json!({"ok": false, "error": "无效的接收文件引用"}).to_string(),
+        };
+    }
     if let Some(reply) = crate::conversation::contacts::query(&key) { return reply; }
     if key == "quick-inbox-directory" {
         let configured = get_option(base::config::keys::OPTION_QUICK_RECEIVE_DIRECTORY);
@@ -3034,6 +3046,21 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if _key == "neardesk-standby-focus" {
+        crate::agent_bridge::standby::focus(&_value);
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if _key == "neardesk-standby-online" {
+        crate::agent_bridge::standby::returned_online(&_value);
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if _key == "desktop-view-only" {
+        let (id, peer, approve): (i32, String, bool) = serde_json::from_str(&_value)?;
+        return crate::ui_cm_interface::desktop_view_only(id, &peer, approve);
+    }
     if let Some(edit) = _key.strip_prefix("workspace-sync-edit:") {
         let (revision, id) = edit.split_once(':').ok_or_else(|| anyhow::anyhow!("invalid folder edit"))?;
         return crate::sync::workspace::write_sync_folder_edit(id, revision.parse()?, &_value);

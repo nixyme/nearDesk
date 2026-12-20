@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct InstalledHost {
@@ -158,71 +159,134 @@ pub fn failed_digest() -> Result<Option<String>> {
     }))
 }
 
-pub fn queue(request: HostRequest) -> Result<()> {
+// A receipt alone must never authorize a disconnect. Only the authenticated
+// service holds the short-lived consent for this exact launch in memory.
+struct Consent {
+    digest: String,
+    attempt: String,
+    started: std::time::Instant,
+}
+
+static CONSENT: std::sync::Mutex<Option<Consent>> = std::sync::Mutex::new(None);
+
+impl Consent {
+    fn matches(&self, pending: Option<&HostRequest>, result: Option<&serde_json::Value>) -> bool {
+        self.started.elapsed() < std::time::Duration::from_secs(10)
+            && matches!(pending, Some(HostRequest::Apply { digest }) if *digest == self.digest)
+            && result.is_some_and(|r| r["state"] == "queued" && r["digest"] == self.digest
+                && r["attempt"] == self.attempt && r["manual"] == true)
+    }
+}
+
+pub(super) fn disconnect_attempt() -> Option<String> {
+    let mut consent = CONSENT.lock().unwrap();
+    let current = consent.as_ref()?;
+    if current.matches(pending_request().ok()?.as_ref(), action_result().ok()?.as_ref()) {
+        return Some(current.attempt.clone());
+    }
+    *consent = None;
+    None
+}
+
+pub(super) fn queue(request: HostRequest, mode: super::InstallMode) -> Result<()> {
+    use super::InstallMode;
     if !crate::is_server() {
         return Err("only the managed service can request host replacement".into());
     }
     let (host, config, root) = installation()?.ok_or("host update support is not installed")?;
     let state = host.activity_directory();
-    let helper = checked_path(state, "host-helper.exe")?;
-    if !helper.is_file() {
+    if !checked_path(state, "host-helper.exe")?.is_file() {
         return Err("independent host recovery program is missing".into());
     }
     let request_path = checked_path(state, "request.json")?;
-    let owner = Lease::acquire(&checked_path(state, "request.lock")?)?;
-    if let Some(pending) = read_record::<HostRequest>(&request_path)? {
-        if matches!(&request, HostRequest::Apply { .. }) && request == pending {
-            return host.launch_request(owner, &request, || start_worker(&root, state, &config));
+    let Some(owner) = host.try_request_lease()? else {
+        if mode != InstallMode::Confirmed && matches!(request, HostRequest::Apply { .. })
+            && read_record::<HostRequest>(&request_path)?.as_ref() == Some(&request) {
+            return Ok(());
         }
-        return Err("a different host update request is already pending".into());
-    }
+        return Err("installation worker is active; retry shortly".into());
+    };
     #[cfg(windows)]
     if config.service == "NearDesk" { neardesk_update::check_recovery_task()?; }
-    // The selection UI releases the store before requesting the installation lease.
-    // Pin the selected candidate again until the accepted request is on disk.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let pending = read_record::<HostRequest>(&request_path)?;
+    if let Some(previous) = &pending {
+        if !matches!((previous, &request), (HostRequest::Apply { .. }, HostRequest::Apply { .. })) {
+            return Err("a different host update request is already pending".into());
+        }
+        if previous != &request {
+            host.retarget_waiting_apply(&owner, Some(request.digest()), now)?
+                .ok_or("the pending installation cannot switch to this download")?;
+        }
+    }
+    // Pin the reviewed candidate again under both leases before admitting a
+    // manual restart. Verify the files before asking any session to close.
     let downloads = Store::open(&checked_path(state, "downloads")?)?;
     if let HostRequest::Apply { digest } = &request {
         let staged = downloads.staged()?.filter(|item| item.digest == *digest)
             .ok_or("downloaded version changed; review the new update before applying")?;
-        if host.quarantines_candidate(&super::local_release(&downloads, &staged)?)? {
-            return Err("this host release was rolled back; a newer signed publication is required".into());
+        let release = neardesk_update::host_download::read_signed(&downloads, &staged, &neardesk_update::PUBLIC_KEY, now)?;
+        let installed = host.installed_release()?.ok_or("host update has no installed baseline")?;
+        if !neardesk_update::host_download::strictly_newer(&installed, &release)? || host.quarantines_candidate(&release)? {
+            return Err("a newer signed publication is required".into());
+        }
+        release.compatible_with(&installed.manifest().components[0].version, 1)?;
+        if mode == InstallMode::Confirmed {
+            HostInstallation::validate_payload(&release)?;
+            downloads.verify_staged(&release)?;
         }
     }
-    atomic_write(
-        &checked_path(state, "result.json")?,
-        &serde_json::to_vec(&serde_json::json!({"state":"queued","error":null,
-            "digest": match &request { HostRequest::Apply { digest } | HostRequest::Rollback { digest } => digest }}))?,
-    )?;
-    atomic_write(
-        &request_path,
-        &serde_json::to_vec(&request)?,
-    )?;
+    if pending.is_none() {
+        atomic_write(&checked_path(state, "result.json")?,
+            &serde_json::to_vec(&serde_json::json!({"state":"queued","error":null,"digest":request.digest()}))?)?;
+        atomic_write(&request_path, &serde_json::to_vec(&request)?)?;
+    }
     drop(downloads);
-    host.launch_request(owner, &request, || start_worker(&root, state, &config))
+    if mode == InstallMode::Automatic {
+        return host.launch_request(owner, &request, || start_worker(&root, state, &config));
+    }
+    host.launch_manual_apply(owner, &request, |attempt| {
+        start_worker(&root, state, &config)?;
+        if mode == InstallMode::Confirmed {
+            *CONSENT.lock().unwrap() = Some(Consent {
+                digest: request.digest().into(), attempt: attempt.into(), started: std::time::Instant::now(),
+            });
+            if let Some(id) = disconnect_attempt() { super::activity::close_sessions(&id); }
+        }
+        Ok(())
+    })
 }
 
-/// A running worker owns its receipt. Only an idle installation accepts another launch.
-pub(super) fn wake_pending_apply(digest: &str) -> Result<bool> {
-    let Some((host, config, root)) = installation()? else { return Ok(false) };
-    if !crate::is_server() { return Ok(false); }
-    let state = host.activity_directory();
-    let request_path = checked_path(state, "request.json")?;
-    if !request_path.try_exists()? { return Ok(false); }
-    let Some(owner) = host.try_request_lease()? else {
-        return Ok(matches!(read_record::<HostRequest>(&request_path)?, Some(HostRequest::Apply { digest: ref d }) if d == digest));
-    };
-    let Some(request @ HostRequest::Apply { .. }) = read_record(&request_path)? else {
-        return Ok(false);
-    };
-    if request.digest() != digest {
-        let downloads = Store::view(&checked_path(state, "downloads")?)?;
-        if !matches!(host.phase()?, Some(HostPhase::Committed | HostPhase::RolledBack))
-            || !downloads.staged()?.is_some_and(|stage| stage.digest == digest) {
-            return Ok(false);
+#[cfg(test)]
+#[test]
+fn consent_never_follows_a_retry_retarget_rollback_or_timeout() {
+    let mut consent = Consent { digest: "chosen".into(), attempt: "once".into(), started: std::time::Instant::now() };
+    let apply = HostRequest::Apply { digest: "chosen".into() };
+    let mut result = serde_json::json!({"state":"queued","digest":"chosen","attempt":"once","manual":true});
+    assert!(consent.matches(Some(&apply), Some(&result)));
+    assert!(!consent.matches(None, Some(&result)));
+    assert!(!consent.matches(Some(&HostRequest::Rollback { digest: "chosen".into() }), Some(&result)));
+    assert!(!consent.matches(Some(&HostRequest::Apply { digest: "next".into() }), Some(&result)));
+    for (field, invalid) in [("state", "waiting-idle"), ("attempt", "retry"), ("digest", "other")] {
+        let old = result[field].take();
+        result[field] = invalid.into();
+        assert!(!consent.matches(Some(&apply), Some(&result)));
+        result[field] = old;
+    }
+    consent.started -= std::time::Duration::from_secs(11);
+    assert!(!consent.matches(Some(&apply), Some(&result)));
+}
+
+/// A download may complete while a session is holding the activity gate. Keep
+/// its queued target current without relaunching the worker on every idle check.
+pub(super) fn refresh_pending_target() -> Result<()> {
+    if !crate::is_server() { return Ok(()); }
+    if let Some((host, _, _)) = installation()? {
+        if let Some(owner) = host.try_request_lease()? {
+            host.retarget_waiting_apply(&owner, None, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         }
     }
-    host.launch_request(owner, &request, || start_worker(&root, state, &config))?;
-    Ok(true)
+    Ok(())
 }
 
 pub(super) fn resume_pending() -> Result<()> {

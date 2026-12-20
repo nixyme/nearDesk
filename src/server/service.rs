@@ -26,6 +26,7 @@ pub trait Subscriber: Default + Send + Sync + 'static {
 pub struct ServiceInner<T: Subscriber + From<ConnInner>> {
     name: String,
     handle: Option<JoinHandle<()>>,
+    idle_worker: Option<thread::Thread>,
     subscribes: HashMap<i32, T>,
     new_subscribes: HashMap<i32, T>,
     active: bool,
@@ -74,10 +75,38 @@ impl EmptyExtraFieldService {
 }
 
 impl ServiceTmpl<ConnInner> {
+    pub(super) fn supports_interaction_feedback(&self) -> bool {
+        let service = self.0.read().unwrap();
+        service.subscribes.len() + service.new_subscribes.len() == 1
+            && service.subscribes.values().chain(service.new_subscribes.values())
+                .all(|sub| sub.supports_interaction_feedback)
+    }
+
     pub(super) fn all_support_desktop_regions(&self) -> bool {
         let service = self.0.read().unwrap();
         service.has_subscribes() && service.subscribes.values()
             .chain(service.new_subscribes.values()).all(|sub| sub.region_credit > 0)
+    }
+
+    pub(super) fn all_support_desktop_cache(&self) -> bool {
+        let service = self.0.read().unwrap();
+        service.has_subscribes() && service.subscribes.values()
+            .chain(service.new_subscribes.values())
+            .all(|sub| sub.region_credit > 0 && sub.supports_desktop_cache)
+    }
+
+    pub(super) fn desktop_region_credit(&self) -> usize {
+        let service = self.0.read().unwrap();
+        service.subscribes.values().chain(service.new_subscribes.values())
+            .map(|sub| sub.region_credit).min().unwrap_or(0)
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    pub(super) fn send_idle_regions(&self, display: i32, update: &base::message_proto::DesktopBlocks, credit: usize) {
+        let service = self.0.read().unwrap();
+        for sub in service.subscribes.values() {
+            sub.enqueue_regions(display, update, Some(credit));
+        }
     }
 
     pub(super) fn all_support_latest_desktop(&self) -> bool {
@@ -89,6 +118,12 @@ impl ServiceTmpl<ConnInner> {
 }
 
 impl<T: Subscriber + From<ConnInner>> ServiceInner<T> {
+    fn wake_idle_worker(&mut self) {
+        if let Some(worker) = self.idle_worker.take() {
+            worker.unpark();
+        }
+    }
+
     fn send_new_subscribes(&mut self, msg: Arc<Message>) {
         for s in self.new_subscribes.values_mut() {
             s.send(msg.clone());
@@ -129,6 +164,7 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         } else {
             lock.subscribes.insert(sub.id(), sub.into());
         }
+        lock.wake_idle_worker();
     }
 
     fn on_unsubscribe(&self, id: i32) {
@@ -139,8 +175,12 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
     }
 
     fn join(&self) {
-        self.0.write().unwrap().active = false;
-        let handle = self.0.write().unwrap().handle.take();
+        let handle = {
+            let mut lock = self.0.write().unwrap();
+            lock.active = false;
+            lock.wake_idle_worker();
+            lock.handle.take()
+        };
         if let Some(handle) = handle {
             if let Err(e) = handle.join() {
                 log::error!("Failed to join thread for service {}, {:?}", self.name(), e);
@@ -311,6 +351,29 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         F: 'static + FnMut(Svc) -> ResultType<()> + Send,
         Svc: 'static + Clone + Send + DerefMut<Target = ServiceTmpl<T>>,
     {
+        Self::run_worker(svc, callback, false);
+    }
+
+    // Register under the same lock as subscription and shutdown, including
+    // when the worker runs before its JoinHandle is published. A wake between
+    // unlocking and parking is retained. Recheck after any spurious wake.
+    fn wait_while_idle(&self) {
+        loop {
+            let mut lock = self.0.write().unwrap();
+            if !lock.active || lock.has_subscribes() {
+                return;
+            }
+            lock.idle_worker = Some(thread::current());
+            drop(lock);
+            thread::park();
+        }
+    }
+
+    pub(super) fn run_worker<F, Svc>(svc: &Svc, callback: F, park_when_idle: bool)
+    where
+        F: 'static + FnMut(Svc) -> ResultType<()> + Send,
+        Svc: 'static + Clone + Send + DerefMut<Target = ServiceTmpl<T>>,
+    {
         let sp = svc.clone();
         let mut callback = callback;
         let thread = thread::spawn(move || {
@@ -335,6 +398,13 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
                     } else {
                         log::debug!("Exit {} service inner loop", sp.name());
                     }
+                    // Keep the delay for active restarts and error recovery.
+                    if park_when_idle && !sp.has_subscribes() {
+                        continue;
+                    }
+                } else if park_when_idle {
+                    sp.wait_while_idle();
+                    continue;
                 }
                 thread::sleep(time::Duration::from_millis(HIBERNATE_TIMEOUT));
             }
@@ -371,3 +441,6 @@ impl<T: Subscriber + From<ConnInner>> Drop for ServiceSwap<T> {
         (self.0).0.write().unwrap().swap_new_subscribes();
     }
 }
+
+#[cfg(test)]
+mod idle_tests;

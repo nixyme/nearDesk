@@ -1,18 +1,17 @@
 use hbb_common::{
     anyhow,
     bytes::{Bytes, BytesMut},
-    bytes_codec::BytesCodec,
     config, log,
-    tcp::{DynTcpStream, FramedStream},
+    tcp::FramedStream,
     tokio::{self, net::UdpSocket, sync::mpsc, sync::oneshot},
-    tokio_util, ResultType, Stream,
+    ResultType, Stream,
 };
 use kcp_sys::{
     endpoint::{ConnId, KcpEndpoint},
     packet_def::{KcpPacket, KcpPacketHeader},
     stream,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 #[cfg(windows)]
 mod socket_buffer;
@@ -53,13 +52,15 @@ impl KcpStream {
         self.endpoint.peer_silent_for(&self.conn_id)
     }
 
-    fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
-        Stream::Tcp(FramedStream(
-            tokio_util::codec::Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-            local_addr.unwrap_or(config::Config::get_any_listen_addr(true)),
-            None,
-            0,
-        ))
+    fn create_framed(stream: stream::KcpStream, socket: &UdpSocket) -> Stream {
+        let local = socket.local_addr()
+            .unwrap_or_else(|_| config::Config::get_any_listen_addr(true));
+        let path = match socket.peer_addr().map(hbb_common::try_into_v4) {
+            Ok(addr) if addr.is_ipv6() => "UDP/IPv6",
+            Ok(_) => "UDP/IPv4",
+            Err(_) => "UDP",
+        };
+        Stream::Tcp(FramedStream::from(stream, local).with_network_path(path))
     }
 
     pub async fn accept(
@@ -95,7 +96,7 @@ impl KcpStream {
                     conn_id,
                     stop_sender: Some(stop_sender),
                 },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
+                Self::create_framed(stream, &udp_socket),
             ))
         } else {
             Err(anyhow::anyhow!("Failed to create KcpStream"))
@@ -129,7 +130,7 @@ impl KcpStream {
                     conn_id,
                     stop_sender: Some(stop_sender),
                 },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
+                Self::create_framed(stream, &udp_socket),
             ))
         } else {
             Err(anyhow::anyhow!("Failed to create KcpStream"))
@@ -224,6 +225,28 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn test_kcp_stream_ipv6_path_at_both_ends() {
+        let a = match UdpSocket::bind("[::1]:0").await {
+            Ok(socket) => Arc::new(socket),
+            Err(_) => return, // IPv6 can be disabled on the test host.
+        };
+        let b = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let (server, client) = tokio::join!(
+            KcpStream::accept(b, Duration::from_secs(5), None),
+            KcpStream::connect(a, Duration::from_secs(5))
+        );
+        let (_server, mut incoming) = server.unwrap();
+        let (_client, mut outgoing) = client.unwrap();
+        for stream in [&incoming, &outgoing] {
+            assert_eq!(crate::client::connection_status::label(stream, "TCP").await, "UDP/IPv6");
+        }
+        outgoing.send_bytes(Bytes::from_static(b"v6")).await.unwrap();
+        assert_eq!(&incoming.next_timeout(5000).await.unwrap().unwrap()[..], b"v6");
+    }
+
     // The full client path over real loopback sockets: handshake through the kcp_io
     // pumps, framed data both ways, then a graceful close. The endpoint guard stays
     // alive across the stream drop so the FIN can go out, and the peer's framed
@@ -231,6 +254,9 @@ mod tests {
     #[tokio::test]
     async fn test_kcp_stream_loopback_roundtrip_and_close() {
         let ((_guard_a, mut stream_a), (_guard_b, mut stream_b)) = establish().await;
+        for stream in [&stream_a, &stream_b] {
+            assert_eq!(crate::client::connection_status::label(stream, "TCP").await, "UDP/IPv4");
+        }
 
         stream_a
             .send_bytes(Bytes::from_static(b"ping"))

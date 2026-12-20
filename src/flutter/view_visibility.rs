@@ -1,6 +1,7 @@
 use super::*;
 
 impl FlutterHandler {
+    #[cfg(test)]
     pub(super) fn has_visible_views(&self) -> bool {
         self.session_handlers
             .read()

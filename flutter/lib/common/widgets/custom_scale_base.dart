@@ -20,6 +20,7 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
 
   late int _scaleValue;
   late final Debouncer<int> _debouncerScale;
+  bool _edited = false;
   // Normalized slider position in [0, 1]. We map it nonlinearly to percent.
   double _scalePos = 0.0;
 
@@ -75,7 +76,8 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
   @override
   void initState() {
     super.initState();
-    _scaleValue = 100;
+    _scaleValue = ffi.canvasModel.pendingScalePercent ?? 100;
+    _scalePos = _mapPercentToPos(_scaleValue);
     _debouncerScale = Debouncer<int>(
       kDebounceCustomScaleDuration,
       onChanged: (v) async {
@@ -84,9 +86,11 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
       initialValue: _scaleValue,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || _edited) return;
       try {
-        final v = await getSessionCustomScalePercent(ffi.sessionId);
-        if (mounted) {
+        final v = ffi.canvasModel.pendingScalePercent ??
+            await getSessionCustomScalePercent(ffi.sessionId);
+        if (mounted && !_edited) {
           setState(() {
             _scaleValue = v;
             _scalePos = _mapPercentToPos(v);
@@ -127,30 +131,35 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
 
   void nudgeScale(int delta) {
     final next = _clampScale(_scaleValue + delta);
+    _select(next, _mapPercentToPos(next));
+  }
+
+  void _select(int next, double pos) {
+    if (next == _scaleValue && pos == _scalePos) return;
+    _edited = true;
     setState(() {
       _scaleValue = next;
-      _scalePos = _mapPercentToPos(next);
+      _scalePos = pos;
     });
     onScaleChanged?.call(next);
-    _debouncerScale.value = next;
+    if (isWindows) {
+      ffi.canvasModel.previewCustomScale(next);
+    } else {
+      _debouncerScale.value = next;
+    }
   }
 
   @override
   void dispose() {
     _debouncerScale.cancel();
+    if (isWindows && _edited) {
+      unawaited(ffi.canvasModel.flushCustomScale());
+    }
     super.dispose();
   }
 
   void onSliderChanged(double v) {
     final snapped = _snapNormalizedPos(v);
-    final next = _mapPosToPercent(snapped);
-    if (next != _scaleValue || snapped != _scalePos) {
-      setState(() {
-        _scalePos = snapped;
-        _scaleValue = next;
-      });
-      onScaleChanged?.call(next);
-      _debouncerScale.value = next;
-    }
+    _select(_mapPosToPercent(snapped), snapped);
   }
 }

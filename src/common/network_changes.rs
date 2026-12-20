@@ -11,6 +11,7 @@ pub(super) fn start() {
         let worker = std::thread::Builder::new().name("network-changes".into()).spawn(move || {
             while rx.recv().is_ok() {
                 super::ipv6_probe::invalidate();
+                crate::client::connection_status::network_changed();
                 // Windows and Netlink report one interface transition as several rows.
                 let deadline = std::time::Instant::now() + Duration::from_millis(250);
                 while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {

@@ -5,6 +5,48 @@ use winapi::um::{d3dcommon::ID3DBlob, d3dcompiler::D3DCompile};
 
 const EDGE: usize = 128;
 
+#[cfg(feature = "vram")]
+pub(crate) fn prepare_comparison() -> bool {
+    unsafe { shader_code().is_ok() }
+}
+
+/// Both decoder-owned textures are complete and live until the comparison
+/// returns. Use the candidate device so the original pipeline is untouched.
+#[cfg(feature = "vram")]
+pub(crate) unsafe fn same_picture(original: *mut c_void, candidate: *mut c_void) -> io::Result<bool> {
+    let original = original.cast::<ID3D11Texture2D>();
+    let candidate = candidate.cast::<ID3D11Texture2D>();
+    if original.is_null() || candidate.is_null() { return Ok(false); }
+    let (mut a, mut b) = (mem::zeroed(), mem::zeroed());
+    (*original).GetDesc(&mut a);
+    (*candidate).GetDesc(&mut b);
+    if a.Width != b.Width || a.Height != b.Height || a.Format != b.Format
+        || [a,b].iter().any(|d| d.SampleDesc.Count != 1 || d.MipLevels != 1 || d.ArraySize != 1)
+    { return Ok(false); }
+    let mut device = ptr::null_mut();
+    (*candidate).GetDevice(&mut device);
+    let device = ComPtr(device);
+    if device.is_null() { return Ok(false); }
+    let mut context = ptr::null_mut();
+    (*device.0).GetImmediateContext(&mut context);
+    let context = ComPtr(context);
+    if context.is_null() { return Ok(false); }
+    let mut resource: *mut IDXGIResource = ptr::null_mut();
+    wrap_hresult((*original).QueryInterface(&IID_IDXGIResource, &mut resource as *mut _ as _))?;
+    let resource = ComPtr(resource);
+    let mut handle = ptr::null_mut();
+    wrap_hresult((*resource.0).GetSharedHandle(&mut handle))?;
+    let mut shared: *mut ID3D11Texture2D = ptr::null_mut();
+    wrap_hresult((*device.0).OpenSharedResource(handle, &IID_ID3D11Texture2D, &mut shared as *mut _ as _))?;
+    let shared = ComPtr(shared);
+    let mut filter = ChangedTiles::new(device.0, candidate)?;
+    let mut regions = crate::CaptureRegions { sequence: 1, rects: None };
+    filter.filter(context.0, shared.0, &mut regions)?;
+    regions.sequence = 2;
+    filter.compare(context.0, candidate, &mut regions, true)?;
+    Ok(regions.rects.is_some_and(|v| v.is_empty()) && (*device.0).GetDeviceRemovedReason() >= 0)
+}
+
 pub(super) struct ChangedTiles {
     shader: ComPtr<ID3D11ComputeShader>,
     previous: ComPtr<ID3D11Texture2D>,
@@ -98,6 +140,10 @@ impl ChangedTiles {
     }
 
     pub(super) unsafe fn filter(&mut self, ctx: *mut ID3D11DeviceContext, texture: *mut ID3D11Texture2D, regions: &mut crate::CaptureRegions) -> io::Result<()> {
+        self.compare(ctx, texture, regions, false)
+    }
+
+    unsafe fn compare(&mut self, ctx: *mut ID3D11DeviceContext, texture: *mut ID3D11Texture2D, regions: &mut crate::CaptureRegions, bounded: bool) -> io::Result<()> {
         let previous = self.sequence;
         self.sequence = regions.sequence;
         if previous == 0 || previous != regions.sequence.wrapping_sub(1) {
@@ -118,7 +164,7 @@ impl ChangedTiles {
         self.indices.extend(self.mask.iter().enumerate().filter_map(|(i,&v)| v.then_some(i as u32)));
         // A handful of authoritative dirty tiles costs less to read directly than
         // synchronizing an additional GPU query. Keep the GPU comparison base current.
-        if self.indices.len() <= 4 {
+        if !bounded && self.indices.len() <= 4 {
             for &i in &self.indices { Self::copy(ctx, self.previous.0, texture, self.bounds(i)); }
             return Ok(());
         }
@@ -139,7 +185,20 @@ impl ChangedTiles {
         (*ctx).CSSetShader(ptr::null_mut(), ptr::null(), 0);
         (*ctx).CopySubresourceRegion(self.readback.0.cast(), 0, 0, 0, 0, self.flags.0.cast(), 0, &bytes);
         let mut mapped = mem::zeroed();
-        wrap_hresult((*ctx).Map(self.readback.0.cast(), 0, D3D11_MAP_READ, 0, &mut mapped))?;
+        if bounded {
+            let start = std::time::Instant::now();
+            (*ctx).Flush();
+            loop {
+                let hr = (*ctx).Map(self.readback.0.cast(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mut mapped);
+                if hr != DXGI_ERROR_WAS_STILL_DRAWING { wrap_hresult(hr)?; break; }
+                if start.elapsed() >= std::time::Duration::from_millis(4) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::yield_now();
+            }
+        } else {
+            wrap_hresult((*ctx).Map(self.readback.0.cast(), 0, D3D11_MAP_READ, 0, &mut mapped))?;
+        }
         let flags = slice::from_raw_parts(mapped.pData.cast::<u32>(), self.indices.len());
         let changed = regions.rects.get_or_insert_with(Vec::new);
         changed.clear();
@@ -155,9 +214,9 @@ mod tests {
     use super::*;
     use winapi::um::d3dcommon::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 
-    unsafe fn compare(driver: D3D_DRIVER_TYPE) {
+    unsafe fn compare(adapter: *mut IDXGIAdapter, driver: D3D_DRIVER_TYPE) {
         let (mut device, mut ctx) = (ptr::null_mut(), ptr::null_mut());
-        wrap_hresult(D3D11CreateDevice(ptr::null_mut(), driver, ptr::null_mut(), 0,
+        wrap_hresult(D3D11CreateDevice(adapter, driver, ptr::null_mut(), 0,
             ptr::null(), 0, D3D11_SDK_VERSION, &mut device, ptr::null_mut(), &mut ctx)).unwrap();
         let (device, ctx) = (ComPtr(device), ComPtr(ctx));
         let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
@@ -195,9 +254,61 @@ mod tests {
     }
 
     #[test]
-    fn exact_tiles_on_warp() { unsafe { compare(D3D_DRIVER_TYPE_WARP); } }
+    fn exact_tiles_on_warp() { unsafe { compare(ptr::null_mut(), D3D_DRIVER_TYPE_WARP); } }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn cross_device_decoder_handoff_compares_every_channel() {
+        unsafe fn picture(last: u32) -> ComPtr<ID3D11Texture2D> {
+            let mut device = ptr::null_mut();
+            wrap_hresult(D3D11CreateDevice(ptr::null_mut(), D3D_DRIVER_TYPE_WARP,
+                ptr::null_mut(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, ptr::null(), 0,
+                D3D11_SDK_VERSION, &mut device, ptr::null_mut(), ptr::null_mut())).unwrap();
+            let device = ComPtr(device);
+            let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            desc.Width = 2;
+            desc.Height = 1;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            let mut texture = ptr::null_mut();
+            let pixels = [0u32, last];
+            let initial = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: 8, SysMemSlicePitch: 0 };
+            wrap_hresult((*device.0).CreateTexture2D(&desc, &initial, &mut texture)).unwrap();
+            ComPtr(texture)
+        }
+        unsafe {
+            let (a, b, c) = (picture(0), picture(0), picture(1));
+            assert!(same_picture(a.0.cast(), b.0.cast()).unwrap());
+            assert!(!same_picture(a.0.cast(), c.0.cast()).unwrap());
+        }
+    }
 
     #[test]
     #[ignore = "requires a physical D3D11 compute adapter"]
-    fn exact_tiles_on_hardware() { unsafe { compare(D3D_DRIVER_TYPE_HARDWARE); } }
+    fn exact_tiles_on_hardware() { unsafe { compare(ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE); } }
+
+    // A hybrid laptop may capture on a different adapter than Windows' default.
+    // Keep the default-adapter test separate so a failure there remains visible.
+    #[test]
+    #[ignore = "requires the physical adapter selected by NEARDESK_TEST_DXGI_INDEX"]
+    fn exact_tiles_on_selected_adapter() {
+        let index: u32 = std::env::var("NEARDESK_TEST_DXGI_INDEX").unwrap().parse().unwrap();
+        unsafe {
+            let mut factory = ptr::null_mut();
+            wrap_hresult(CreateDXGIFactory1(&IID_IDXGIFactory1, &mut factory)).unwrap();
+            let factory = ComPtr(factory.cast::<IDXGIFactory1>());
+            let mut adapter = ptr::null_mut();
+            wrap_hresult((*factory.0).EnumAdapters1(index, &mut adapter)).unwrap();
+            let adapter = ComPtr(adapter);
+            let mut desc = mem::zeroed();
+            wrap_hresult((*adapter.0).GetDesc1(&mut desc)).unwrap();
+            assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE, 0);
+            eprintln!("adapter index={} vendor={:04x}", index, desc.VendorId);
+            compare(adapter.0.cast(), D3D_DRIVER_TYPE_UNKNOWN);
+        }
+    }
 }

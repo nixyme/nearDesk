@@ -85,6 +85,11 @@ impl TraitCapturer for Capturer {
     }
 
     #[cfg(feature = "vram")]
+    fn failed_capture_adapter(&self) -> Option<i64> {
+        self.inner.failed_capture_adapter()
+    }
+
+    #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice {
         self.inner.device()
     }

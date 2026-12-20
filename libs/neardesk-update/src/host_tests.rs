@@ -30,8 +30,16 @@ fn worker_start_failure_reopens_admission_and_retry_clears_the_old_receipt() {
     assert_eq!(receipt()["state"], "failed");
     assert_eq!(receipt()["error"], "worker unavailable");
     write_request();
+    host.launch_manual_apply(lock(), &request, |attempt| {
+        assert_eq!(receipt()["manual"], true);
+        assert_eq!(receipt()["attempt"], attempt);
+        Ok(())
+    }).unwrap();
+    let attempt = receipt()["attempt"].clone();
     host.launch_request(lock(), &request, || {
         assert_eq!(receipt()["state"], "queued");
+        assert_ne!(receipt()["attempt"], attempt);
+        assert_eq!(receipt()["manual"], false);
         assert!(receipt()["error"].is_null());
         Ok(())
     }).unwrap();
@@ -282,6 +290,54 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn waiting_apply_tracks_only_a_verified_newer_download_without_disturbing_the_session() {
+    use crate::HostRequest;
+    let fixture = Fixture::new();
+    drop(fixture.guard());
+    let host = &fixture.host;
+    let state = host.activity_directory();
+    let gate = ActivityGate::open(state).unwrap();
+    let session = host.enter_session().unwrap();
+    let files: &[(&str, &[u8])] = &[("NearDesk.exe", b"new"), ("neardesk.dll", b"dll")];
+    let (old, _) = fixture.release(1, files);
+    let (next, dir) = fixture.release(2, files);
+    fs::rename(fixture.root.join("downloads"), state.join("downloads")).unwrap();
+    let library = state.join("downloads/releases").join(dir.file_name().unwrap()).join("host/neardesk.dll");
+    fs::write(state.join("managed.json"), br#"{"service":"NearDesk","executable":"NearDesk.exe","library":"neardesk.dll","activity_api":1}"#).unwrap();
+    let request = state.join("request.json");
+    let receipt = state.join("result.json");
+    let apply = HostRequest::Apply { digest: old.digest().into() };
+    let save = |r: &HostRequest| fs::write(&request, serde_json::to_vec(r).unwrap()).unwrap();
+    let read = || serde_json::from_slice::<HostRequest>(&fs::read(&request).unwrap()).unwrap();
+    let report = |status: &str| fs::write(&receipt, serde_json::json!({"state":status,"digest":old.digest()}).to_string()).unwrap();
+    let owner = host.try_request_lease().unwrap().unwrap();
+    let refresh = |target| host.retarget_waiting_apply(&owner, target, 1);
+    report("waiting-idle");
+    save(&HostRequest::Rollback { digest: old.digest().into() });
+    assert!(refresh(None).unwrap().is_none());
+    save(&apply);
+    assert!(refresh(Some("stale choice")).unwrap().is_none());
+    for status in ["installing", "failed", "cancelled"] {
+        report(status);
+        assert!(refresh(None).unwrap().is_none());
+    }
+    report("waiting-idle");
+    fs::write(&library, b"bad").unwrap();
+    assert!(refresh(None).is_err());
+    assert_eq!(read(), apply);
+    fs::write(&library, b"dll").unwrap();
+    assert_eq!(refresh(Some(next.digest())).unwrap().unwrap().digest(), next.digest());
+    assert_eq!(read().digest(), next.digest());
+    let result: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(result["digest"], next.digest());
+    assert_eq!(result["state"], "waiting-idle");
+    assert!(refresh(None).unwrap().is_none());
+    assert!(gate.quiesce().is_err());
+    drop(session);
+    assert!(gate.quiesce().is_ok());
 }
 
 #[test]

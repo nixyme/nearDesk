@@ -41,9 +41,11 @@ import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'folder_sync_access.dart';
+import 'connection_path.dart';
 import 'contact_release.dart';
 import 'input_model.dart';
 import 'session_reconnect.dart';
+import 'workspace_connections.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 
@@ -274,6 +276,8 @@ class FfiModel with ChangeNotifier {
     cachedPeerData.streamType = streamType;
     _secure = secure;
     _direct = direct;
+    parent.target?.qualityMonitorModel.resetConnectionMetrics(
+        path: ConnectionPath(streamType, direct: direct));
     try {
       var connectionType = ConnectionTypeState.find(peerId);
       connectionType.setSecure(secure);
@@ -281,6 +285,17 @@ class FfiModel with ChangeNotifier {
       connectionType.setStreamType(streamType);
     } catch (e) {
       //
+    }
+  }
+
+  void _clearConnectionPath(String peerId) {
+    if (parent.target?.qualityMonitorModel.data.path == null) return;
+    parent.target?.qualityMonitorModel.resetConnectionMetrics();
+    cachedPeerData.streamType = '';
+    _secure = null;
+    _direct = null;
+    if (Get.isRegistered<ConnectionType>(tag: ConnectionTypeState.tag(peerId))) {
+      ConnectionTypeState.find(peerId).setStreamType(kInvalidValueStr);
     }
   }
 
@@ -361,14 +376,23 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        parent.target?._overview?.phase(SessionPhase.verifying);
         for (final model in parent.target?.terminalModels.values ?? <TerminalModel>[]) {
           model.finishContactFallback();
         }
         _reconnect.cancel();
-        parent.target?.qualityMonitorModel.resetConnectionMetrics();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
+      } else if (name == 'connection_path') {
+        final stream = evt['stream_type'];
+        if (stream is String && stream.isNotEmpty && secure != null && direct != null) {
+          setConnectionType(peerId, secure!, direct!, stream);
+          parent.target?._overview?.pathChanged(stream);
+        }
+      } else if (name == 'connection_ended') {
+        parent.target?._overview?.ended();
+        _clearConnectionPath(peerId);
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
@@ -423,6 +447,11 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'update_quality_status') {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
+        final owner = parent.target;
+        final quality = owner?.qualityMonitorModel.data;
+        owner?._overview?.latency(quality?.delay,
+            suggestIpv6: quality?.ipv4.suggestIpv6 == true,
+            comparison: quality?.ipv4.comparison);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
@@ -918,6 +947,23 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
 
+    final reporter = parent.target?._overview;
+    if (reporter != null) {
+      if (type == 'restarting' || type == 'restarting-show' ||
+          type == 'relay-hint' || type == 'relay-hint2') {
+        reporter.phase(SessionPhase.retrying);
+        _clearConnectionPath(peerId);
+      } else if (type == 'input-password' || type == 're-input-password' ||
+          type == 'input-2fa' || type == 'wait-remote-accept-nook' ||
+          type == 'terminal-admin-login' || type == 'terminal-admin-login-password') {
+        reporter.phase(SessionPhase.verifying);
+      } else if (title == 'Connection Error' || type == 'error' || type == 'error-nocancel') {
+        reporter.phase(evt['hasRetry'] == 'true'
+            ? SessionPhase.retrying : SessionPhase.interrupted);
+        _clearConnectionPath(peerId);
+      }
+    }
+
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
     // device reaches the same type from a path this change does not touch.
@@ -1140,6 +1186,8 @@ class FfiModel with ChangeNotifier {
       bool forceRelay) {
     _reconnect.cancel();
     if (parent.target?.closed != false) return;
+    parent.target?._overview?.phase(SessionPhase.retrying);
+    _clearConnectionPath(parent.target!.id);
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1314,6 +1362,9 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    final path = parent.target?.qualityMonitorModel.data.path;
+    parent.target?._overview?.phase(SessionPhase.connected,
+        direct: path?.direct == true, streamType: path?.streamType ?? '');
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1695,8 +1746,6 @@ class FfiModel with ChangeNotifier {
         }
       }
     }
-    parent.target!.canvasModel
-        .tryUpdateScrollStyle(Duration(milliseconds: 300), null);
     notifyListeners();
   }
 
@@ -2250,10 +2299,6 @@ class CanvasModel with ChangeNotifier {
   // remote id
   String id = '';
   late final SessionID sessionId;
-  // scroll offset x percent
-  double _scrollX = 0.0;
-  // scroll offset y percent
-  double _scrollY = 0.0;
   ScrollStyle _scrollStyle = ScrollStyle.scrollauto;
   // edge scroll mode: trigger scrolling when the cursor is close to the edge of the view
   int _edgeScrollEdgeThickness = 100;
@@ -2265,6 +2310,10 @@ class CanvasModel with ChangeNotifier {
   // to avoid hammering a non-functional Bump Mouse
   bool _bumpMouseIsWorking = true;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
+  int _viewRevision = 0;
+  int? _pendingScalePercent;
+  Timer? _scaleSaveTimer;
+  Future<void>? _savingScale;
 
   Timer? _timerMobileFocusCanvasCursor;
   Timer? _timerMobileRestoreCanvasOffset;
@@ -2280,6 +2329,8 @@ class CanvasModel with ChangeNotifier {
 
   @override
   void dispose() {
+    _scaleSaveTimer?.cancel();
+    ++_viewRevision;
     _horizontal.dispose();
     _vertical.dispose();
     super.dispose();
@@ -2309,13 +2360,6 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
-  _resetScroll() => setScrollPercent(0.0, 0.0);
-
-  void setScrollPercent(double x, double y) {
-    _scrollX = x.isFinite ? x : 0.0;
-    _scrollY = y.isFinite ? y : 0.0;
-  }
-
   void pushScrollPositionToUI(double scrollPixelX, double scrollPixelY) {
     if (_horizontal.hasClients) {
       _horizontal.jumpTo(scrollPixelX);
@@ -2327,8 +2371,40 @@ class CanvasModel with ChangeNotifier {
 
   ScrollController get scrollHorizontal => _horizontal;
   ScrollController get scrollVertical => _vertical;
-  double get scrollX => _scrollX;
-  double get scrollY => _scrollY;
+  late final Listenable scrollPosition =
+      Listenable.merge([_horizontal, _vertical]);
+
+  // The input protocol expresses scroll as a fraction of the entire image.
+  // Read the actual offset even between a resize and the next layout pass.
+  double _scrollFraction(
+      ScrollController controller, double content, double viewport) {
+    if (content <= viewport ||
+        viewport <= 0 ||
+        controller.positions.length != 1 ||
+        !controller.position.hasPixels) {
+      return 0;
+    }
+    return controller.offset.clamp(0.0, content - viewport) / content;
+  }
+
+  double get scrollX => _scrollStyle == ScrollStyle.scrollauto
+      ? 0
+      : _scrollFraction(_horizontal, getDisplayWidth() * scale, size.width);
+  double get scrollY => _scrollStyle == ScrollStyle.scrollauto
+      ? 0
+      : _scrollFraction(_vertical, getDisplayHeight() * scale, size.height);
+
+  // The scrollbar content moves independently of the canvas origin. Keep the
+  // cursor overlay on the same pixels as pointer hit testing in every mode.
+  Offset get imageOffset {
+    if (scrollStyle == ScrollStyle.scrollauto || !imageOverflow.value) {
+      return Offset(x, y);
+    }
+    return Offset(
+      x < 0 ? -getDisplayWidth() * scale * scrollX : x.floorToDouble(),
+      y < 0 ? -getDisplayHeight() * scale * scrollY : y.floorToDouble(),
+    );
+  }
 
   static double get leftToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.left : 0;
@@ -2341,7 +2417,8 @@ class CanvasModel with ChangeNotifier {
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
   Size getSize() {
-    final mediaData = MediaQueryData.fromView(ui.window);
+    final mediaData = MediaQueryData.fromView(
+        WidgetsBinding.instance.platformDispatcher.views.first);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
     double w = size.width - leftToEdge - rightToEdge;
@@ -2386,12 +2463,67 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
-    final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null) {
-      return;
-    }
+  int? get pendingScalePercent => _pendingScalePercent;
 
+  // The desktop slider is only shown in custom mode. Its geometry is entirely
+  // local. Debounce persistence, never the visible change or hit testing.
+  void previewCustomScale(int percent) {
+    if (parent.target?.closed != false) return;
+    final next = clampCustomScalePercent(percent);
+    if (next == _pendingScalePercent) return;
+    ++_viewRevision;
+    _pendingScalePercent = next;
+    _scaleSaveTimer?.cancel();
+    _scaleSaveTimer = Timer(kDebounceCustomScaleDuration, flushCustomScale);
+    _applyViewStyle(kRemoteViewStyleCustom, percentToScale(next),
+        refreshMousePos: false, notify: true);
+  }
+
+  Future<void> flushCustomScale() async {
+    _scaleSaveTimer?.cancel();
+    _scaleSaveTimer = null;
+    while (_savingScale != null) {
+      await _savingScale;
+    }
+    final next = _pendingScalePercent;
+    if (next == null) return;
+    await (_savingScale = _saveCustomScale(next));
+    _savingScale = null;
+  }
+
+  Future<void> _saveCustomScale(int percent) async {
+    try {
+      await bind.sessionSetFlutterOption(
+          sessionId: sessionId, k: kCustomScalePercentKey, v: '$percent');
+    } catch (e) {
+      debugPrint('[CustomScale] Save failed: $e');
+    } finally {
+      if (percent == _pendingScalePercent) _pendingScalePercent = null;
+    }
+  }
+
+  updateViewStyle({refreshMousePos = true, notify = true}) async {
+    final revision = ++_viewRevision;
+    final style = await bind.sessionGetViewStyle(sessionId: sessionId);
+    if (style == null || revision != _viewRevision) return;
+    double customScale = 1.0;
+    if (style == kRemoteViewStyleCustom) {
+      try {
+        final percent = _pendingScalePercent ??
+            await getSessionCustomScalePercent(sessionId);
+        customScale = percentToScale(percent);
+      } catch (e, stack) {
+        debugPrint('Error in getSessionCustomScale: $e');
+        debugPrintStack(stackTrace: stack);
+      }
+    }
+    if (revision != _viewRevision) return;
+    _applyViewStyle(style, customScale,
+        refreshMousePos: refreshMousePos, notify: notify);
+  }
+
+  void _applyViewStyle(String style, double customScale,
+      {required bool refreshMousePos, required bool notify}) {
     updateSize();
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
@@ -2411,24 +2543,11 @@ class CanvasModel with ChangeNotifier {
     if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom) {
       return;
     }
-    if (_lastViewStyle.style != viewStyle.style) {
-      _resetScroll();
-    }
     _lastViewStyle = viewStyle;
-    _scale = viewStyle.scale;
+    _scale = style == kRemoteViewStyleCustom ? customScale : viewStyle.scale;
 
-    // Apply custom scale percent when in Custom mode
-    if (style == kRemoteViewStyleCustom) {
-      try {
-        _scale = await getSessionCustomScale(sessionId);
-      } catch (e, stack) {
-        debugPrint('Error in getSessionCustomScale: $e');
-        debugPrintStack(stackTrace: stack);
-        _scale = 1.0;
-      }
-    }
-
-    _devicePixelRatio = ui.window.devicePixelRatio;
+    _devicePixelRatio =
+        WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio;
     if (kIgnoreDpi) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
@@ -2444,10 +2563,9 @@ class CanvasModel with ChangeNotifier {
     if (notify) {
       notifyListeners();
     }
-    if (!isMobile && refreshMousePos) {
+    if (!isMobile && refreshMousePos && parent.target?.ffiModel.viewOnly != true) {
       parent.target?.inputModel.refreshMousePos();
     }
-    tryUpdateScrollStyle(Duration.zero, style);
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
@@ -2458,29 +2576,11 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  tryUpdateScrollStyle(Duration duration, String? style) async {
-    if (_scrollStyle == ScrollStyle.scrollauto) return;
-    style ??= await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style != kRemoteViewStyleOriginal && style != kRemoteViewStyleCustom) {
-      return;
-    }
-
-    _resetScroll();
-
-    Future.delayed(duration, () async {
-      updateScrollPercent();
-    });
-  }
-
   Future<void> updateScrollStyle() async {
     final style = await bind.sessionGetScrollStyle(sessionId: sessionId);
 
     _scrollStyle =
         style != null ? ScrollStyle.fromString(style) : ScrollStyle.scrollauto;
-
-    if (_scrollStyle != ScrollStyle.scrollauto) {
-      _resetScroll();
-    }
 
     notifyListeners();
   }
@@ -2554,7 +2654,8 @@ class CanvasModel with ChangeNotifier {
   }
 
   void moveDesktopMouse(double x, double y) {
-    if (size.width == 0 || size.height == 0) {
+    if (_scrollStyle != ScrollStyle.scrollauto ||
+        size.width == 0 || size.height == 0) {
       return;
     }
 
@@ -2690,20 +2791,29 @@ class CanvasModel with ChangeNotifier {
   }
 
   void performEdgeScroll(Vector2 delta) {
-    var (scrollPixel, max) = getScrollInfo();
+    final (current, max) = getScrollInfo();
+    final next = current + delta;
+    next.clamp(Vector2.zero(), max);
+    if (next == current) return;
+    pushScrollPositionToUI(next.x, next.y);
+  }
 
-    scrollPixel += delta;
-
-    scrollPixel.clamp(Vector2.zero(), max);
-
-    var scrollPixelPercent = scrollPixel.clone();
-
-    scrollPixelPercent.divide(max);
-    scrollPixelPercent.scale(100.0);
-
-    setScrollPercent(scrollPixelPercent.x, scrollPixelPercent.y);
-    pushScrollPositionToUI(scrollPixel.x, scrollPixel.y);
-
+  void panViewOnly(Offset delta) {
+    if (!imageOverflow.value || size.isEmpty ||
+        !delta.isFinite || delta == Offset.zero) return;
+    if (_scrollStyle != ScrollStyle.scrollauto) {
+      performEdgeScroll(Vector2(delta.dx, delta.dy));
+      return;
+    }
+    double pan(double origin, double step, double viewport, double content) =>
+        viewport >= content
+            ? origin
+            : (origin - step).clamp(viewport - content, 0.0);
+    final dx = pan(_x, delta.dx, size.width, getDisplayWidth() * _scale);
+    final dy = pan(_y, delta.dy, size.height, getDisplayHeight() * _scale);
+    if (_x == dx && _y == dy) return;
+    _x = dx;
+    _y = dy;
     notifyListeners();
   }
 
@@ -2767,6 +2877,9 @@ class CanvasModel with ChangeNotifier {
   }
 
   clear() {
+    ++_viewRevision;
+    _scaleSaveTimer?.cancel();
+    _pendingScalePercent = null;
     _x = 0;
     _y = 0;
     _scale = 1.0;
@@ -2776,22 +2889,6 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
-  }
-
-  updateScrollPercent() {
-    final percentX = _horizontal.hasClients
-        ? _horizontal.position.extentBefore /
-            (_horizontal.position.extentBefore +
-                _horizontal.position.extentInside +
-                _horizontal.position.extentAfter)
-        : 0.0;
-    final percentY = _vertical.hasClients
-        ? _vertical.position.extentBefore /
-            (_vertical.position.extentBefore +
-                _vertical.position.extentInside +
-                _vertical.position.extentAfter)
-        : 0.0;
-    setScrollPercent(percentX, percentY);
   }
 
   void mobileFocusCanvasCursor() {
@@ -2964,9 +3061,16 @@ class CursorData {
     return scale;
   }
 
-  String updateGetKey(double scale) {
-    scale = _checkUpdateScale(scale);
+  // A native cursor registered at this scale can be re-used without resizing
+  // the source bitmap back and forth on the UI thread.
+  String keyForScale(double scale) {
+    scale = _targetScale(scale);
     return '${peerId}_${id}_${_doubleToInt(width * scale)}_${_doubleToInt(height * scale)}';
+  }
+
+  String updateGetKey(double scale) {
+    _checkUpdateScale(scale);
+    return keyForScale(scale);
   }
 }
 
@@ -3057,6 +3161,7 @@ class CursorModel with ChangeNotifier {
   CursorData? _cache;
   final _cacheMap = <String, CursorData>{};
   final _cacheKeys = <String>{};
+  MouseCursor? activeNativeCursor;
   double _x = -10000;
   double _y = -10000;
   // int.parse(evt['id']) may cause FormatException
@@ -3479,19 +3584,24 @@ class CursorModel with ChangeNotifier {
     _decoding[id] = ticket;
     final image = await img.decodeImageFromPixels(
         rgba, width, height, ui.PixelFormat.rgba8888);
-    if (image == null) {
+    if (image == null || _decoding[id] != ticket) {
+      if (_decoding[id] == ticket) _decoding.remove(id);
+      image?.dispose();
       return;
     }
     final cache = await _updateCache(rgba, image, id, hotx, hoty, width, height);
-    if (cache == null || _decoding[id] != ticket) { image.dispose(); return; }
-    _decoding.remove(id);
+    final current = _decoding[id] == ticket;
+    if (current) _decoding.remove(id);
+    if (cache == null || !current) {
+      image.dispose();
+      return;
+    }
     _cacheMap[id] = cache;
     _images[id]?.item1.dispose();
     _images[id] = Tuple3(image, hotx, hoty);
 
-    // Update last cursor data.
-    // Do not use the previous `image` and `id`, because `_id` may be changed.
-    _updateCurData();
+    // Late shapes stay cached. Only the current shape should repaint.
+    if (_id == id) _updateCurData();
   }
 
   Future<CursorData?> _updateCache(
@@ -3535,6 +3645,7 @@ class CursorModel with ChangeNotifier {
     _cache = _cacheMap[_id];
     final tmp = _images[_id];
     if (tmp != null) {
+      if (identical(_image, tmp.item1)) return true;
       _image = tmp.item1;
       _hotx = tmp.item2;
       _hoty = tmp.item3;
@@ -3611,6 +3722,7 @@ class CursorModel with ChangeNotifier {
   }
 
   _clearCache() {
+    activeNativeCursor = null;
     final keys = {...cachedKeys};
     _cacheKeys.clear();
     for (var k in keys) {
@@ -3634,6 +3746,8 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  ConnectionPath? path;
+  Ipv4Quality ipv4 = Ipv4Quality();
   String? receiveLoss;
   String? speed;
   String? fps;
@@ -3657,7 +3771,9 @@ class QualityMonitorModel with ChangeNotifier {
   bool get show => _show;
   QualityMonitorData get data => _data;
 
-  void resetConnectionMetrics() {
+  void resetConnectionMetrics({ConnectionPath? path}) {
+    _data.path = path;
+    _data.ipv4 = Ipv4Quality();
     _firstDelayProbe = true;
     _data.delay = null;
     _data.receiveLoss = null;
@@ -3720,11 +3836,11 @@ class QualityMonitorModel with ChangeNotifier {
   }
 
   String? get transport {
-    final ffiModel = parent.target?.ffiModel;
-    if (ffiModel == null || ffiModel.direct == null) return null;
-    final streamType = ffiModel.cachedPeerData.streamType;
+    final path = _data.path;
+    if (path == null) return null;
+    final streamType = path.streamType;
     if (streamType.isEmpty) return null;
-    final route = ffiModel.direct == true
+    final route = path.direct == true
         ? 'Direct'
         : streamType.startsWith('WebRTC') ? 'TURN' : 'Relay';
     return '$streamType ($route)';
@@ -3742,6 +3858,15 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      if (_data.path?.family == 'IPv4') {
+        _data.ipv4.update(
+            delay: _firstDelayProbe && evt['delay'] == '0' ? null : evt['delay'],
+            loss: evt['receive_loss'],
+            // Only the periodic stats event includes the current baseline.
+            recentIpv6: (evt['speed'] as String?)?.isNotEmpty == true
+                ? evt['recent_ipv6_ms']
+                : null);
+      }
       if (evt['receive_loss'] is String && evt['receive_loss'].isNotEmpty) {
         _data.receiveLoss = evt['receive_loss'];
       }
@@ -3898,6 +4023,7 @@ class FFI {
   Map<int, TerminalModel> get terminalModels => _terminalModels;
 
   final bool _isGlobal;
+  SessionReporter? _overview;
   Future<void>? _localTeardown;
 
   FFI(SessionID? sId, {bool isGlobal = false}) : _isGlobal = isGlobal {
@@ -4072,6 +4198,19 @@ class FFI {
       return;
     }
 
+    if (isDesktop && stateGlobal.windowId > 0 && !backgroundFileTask && !_isGlobal) {
+      final kind = switch (connType) {
+        ConnType.fileTransfer => SessionKind.files,
+        ConnType.viewCamera => SessionKind.camera,
+        ConnType.terminal => SessionKind.terminal,
+        ConnType.portForward when prepareSshForward != null => SessionKind.ssh,
+        ConnType.portForward when !isRdp => SessionKind.tunnel,
+        ConnType.portForward || ConnType.rdp => SessionKind.rdp,
+        ConnType.defaultConn => SessionKind.desktop,
+      };
+      _overview = SessionReporter(sessionId.toString(), id, kind,
+          jobs: isFileTransfer ? fileModel.jobController.jobTable.stream : null);
+    }
     final cb = ffiModel.startEventListener(sessionId, id);
 
     imageModel.updateUserTextureRender();
@@ -4108,6 +4247,7 @@ class FFI {
       () async {
         if (message is EventToUI_Event) {
           if (message.field0 == "close") {
+            _overview?.close();
             closed = true;
             debugPrint('Exit session event loop');
             return;
@@ -4132,6 +4272,13 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
+            // Registration can fail after the initial renderer choice. Follow
+            // the output actually delivered for this view, without changing
+            // the user's preference or the renderer of any other session.
+            if (isWindows && imageModel.useTextureRender &&
+                !ffiModel.pi.forceTextureRender) {
+              imageModel.setUseTextureRender(false);
+            }
             onEvent2UIRgba();
             await imageModel.onRgba(display, rgba);
           } else {
@@ -4147,6 +4294,10 @@ class FFI {
             return;
           }
           textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
+          if (isWindows && !imageModel.useTextureRender &&
+              !ffiModel.pi.forceTextureRender && bind.mainGetUseTextureRender()) {
+            imageModel.setUseTextureRender(true);
+          }
           onEvent2UIRgba();
         }
       }();
@@ -4221,8 +4372,13 @@ class FFI {
   }
 
   Future<void> _clearSessionModels() async {
+    _overview?.close();
+    _overview = null;
     closed = true;
     inputModel.waitLastFlingDone();
+    if (canvasModel.pendingScalePercent != null) {
+      await canvasModel.flushCustomScale();
+    }
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

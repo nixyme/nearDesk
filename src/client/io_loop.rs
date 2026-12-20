@@ -90,6 +90,7 @@ pub struct Remote<T: InvokeUiSession> {
     last_job_update: Instant,
     job_samples: HashMap<i32, super::transfer_rate::JobRate>,
     is_connected: bool,
+    path_latency: Option<super::connection_status::PathLatency>,
     first_frame: bool,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
@@ -98,9 +99,13 @@ pub struct Remote<T: InvokeUiSession> {
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
     video_threads: HashMap<usize, VideoThread>,
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    decoder_warmup: Option<super::decoder_warmup::Warmup>,
     pending_video_receipts: Option<super::video_receipts::Pending>,
     allow_latest_desktop: bool,
     allow_desktop_regions: bool,
+    desktop_paths: Option<hbb_common::nearlink_stream::DesktopPaths>,
+    allow_interaction: bool,
     host_capacity: Option<(std::time::Instant, HashMap<i32, u32>, HashMap<i32, VideoCapacityState>)>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
@@ -109,6 +114,7 @@ pub struct Remote<T: InvokeUiSession> {
 
 #[derive(Default)]
 struct ParsedPeerInfo {
+    desktop_path_probe: bool,
     platform: String,
     is_installed: bool,
     idd_impl: String,
@@ -146,6 +152,7 @@ impl<T: InvokeUiSession> Remote<T> {
             last_job_update: Instant::now(),
             job_samples: HashMap::new(),
             is_connected: false,
+            path_latency: None,
             first_frame: false,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
@@ -156,9 +163,13 @@ impl<T: InvokeUiSession> Remote<T> {
             elevation_requested: false,
             peer_info: Default::default(),
             video_threads: Default::default(),
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            decoder_warmup: None,
             pending_video_receipts: None,
             allow_latest_desktop: false,
             allow_desktop_regions: false,
+            desktop_paths: None,
+            allow_interaction: false,
             host_capacity: None,
             chroma: Default::default(),
             last_record_state: false,
@@ -200,21 +211,46 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
-            &self.handler.get_id(),
+        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+        if conn_type == ConnType::DEFAULT_CONN && self.video_threads.is_empty() {
+            self.decoder_warmup = super::decoder_warmup::Warmup::on_dial(&self.handler.lc.read().unwrap());
+        }
+        let peer_id = self.handler.get_id();
+        let dial = Client::start(
+            &peer_id,
             key,
             token,
             conn_type,
             self.handler.clone(),
-        )
-        .await
-        {
+        );
+        #[cfg(windows)]
+        let dial = async {
+            let eligible = matches!(conn_type, ConnType::DEFAULT_CONN | ConnType::FILE_TRANSFER)
+                && !self.handler.is_force_relay() && !self.handler.is_policy_relay() && {
+                    let lc = self.handler.lc.read().unwrap();
+                    lc.other_server.is_none() && lc.switch_uuid.is_none() && lc.recovery_key.is_none()
+                };
+            // The direct dial owns every transport candidate. The fallback race
+            // must not embed that large future again in the session task.
+            let dial = Box::pin(dial);
+            if !eligible { return dial.await; }
+            crate::agent_bridge::peer_relay::with_fallback(
+                &peer_id, Duration::from_millis(Client::relay_fallback_delay_ms()), dial,
+                |path, key| {
+                    let direct = path.kcp.is_some();
+                    let kind = if direct { client::TransportKind::Ipv6 } else { client::TransportKind::Relay };
+                    self.handler.lc.write().unwrap().ssh_verified_key = Some(key.clone());
+                    ((path.stream, direct, Some(key), path.kcp, kind), (0, String::new()))
+                },
+            ).await
+        };
+        match dial.await {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 if self.handler.is_file_transfer() {
                     self.chat_peer_key = pk.as_ref().map(hex::encode);
                 }
                 let video_ack_required = super::video_receipts::required(
-                    kcp.is_some() || peer.is_webrtc() || matches!(&peer, Stream::Nearlink(_)),
+                    !direct || kcp.is_some() || peer.is_webrtc() || matches!(&peer, Stream::Nearlink(_)),
                     stream_type,
                     conn_type,
                 );
@@ -223,18 +259,37 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.allow_latest_desktop = cfg!(all(windows, feature = "flutter"))
                     && matches!(&peer, Stream::Nearlink(_)) && conn_type == ConnType::DEFAULT_CONN;
                 self.allow_desktop_regions = cfg!(all(windows, feature = "flutter"))
-                    && matches!(&peer, Stream::Tcp(_) | Stream::WebSocket(_)) && conn_type == ConnType::DEFAULT_CONN;
+                    && peer.is_secured() && matches!(&peer, Stream::Tcp(_) | Stream::WebSocket(_) | Stream::Nearlink(_))
+                    && conn_type == ConnType::DEFAULT_CONN;
                 self.handler
                     .connection_round_state
                     .lock()
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
+                let monitor_path = cfg!(all(windows, feature = "flutter")) && is_secured
+                    && conn_type == ConnType::DEFAULT_CONN && direct && kcp.is_none()
+                    && matches!(&peer, Stream::Tcp(_) | Stream::Nearlink(_))
+                    && !self.handler.is_force_relay() && self.handler.lc.read().unwrap().other_server.is_none();
+                let path_key = pk.clone().filter(|p| monitor_path && p.len() == 32);
+                self.desktop_paths = match &peer {
+                    Stream::Nearlink(link) if path_key.as_deref() == Some(&link.link().peer_identity()[..]) => Some(link.desktop_paths()),
+                    _ => None,
+                };
+                self.allow_interaction = cfg!(all(windows, feature = "flutter", feature = "vram"))
+                    && video_ack_required
+                    && is_secured
+                    && conn_type == ConnType::DEFAULT_CONN
+                    && matches!(&peer, Stream::Tcp(_) | Stream::Nearlink(_));
                 // The boundary where the transport becomes text for the UI: `label()` is the single
                 // producer of the label, so the enum and the string cannot drift apart.
-                let stream_type = super::connection_status::label(&peer, stream_type.label()).await;
+                let mut path = super::connection_status::LivePath::new(&peer, stream_type.label()).await;
+                let latency_key: Option<[u8; 32]> = pk.as_deref()
+                    .filter(|_| is_secured && direct && conn_type == ConnType::DEFAULT_CONN)
+                    .and_then(|key| key.try_into().ok());
+                self.path_latency = super::connection_status::PathLatency::new(latency_key, path.label);
                 self.handler
-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                    .set_connection_type(is_secured, direct, path.label); // flutter -> connection_ready
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -291,8 +346,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 // Each send awaits transport backpressure and yields to UI and inbound traffic.
                 let extra_file_blocks: u8 = 15;
                 let mut remaining_file_blocks = 0;
-
-                loop {
+                let health = super::path_health::Health::default();
+                let id = self.handler.get_id();
+                let sender = self.sender.clone();
+                let mut partial = 0;
+                let session_io = async { loop {
                     let send_ready_block = remaining_file_blocks > 0
                         && self.read_jobs.iter().find(|job| !job.is_last_job && !job.paused)
                             .is_some_and(fs::TransferJob::read_block_ready);
@@ -315,6 +373,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
                                             break
                                         }
+                                        if path_key.is_some() && self.is_connected && self.peer_info.desktop_path_probe {
+                                            #[cfg(windows)]
+                                            if !health.armed() {
+                                                self.handler.lc.write().unwrap().recovery_key = path_key.clone();
+                                            }
+                                            health.progress();
+                                        }
                                     }
                                 }
                             } else {
@@ -330,6 +395,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                if matches!(d, Data::Close) { health.disarm(); }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -390,6 +456,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             // given one, so they are inert here.
                             let progressed = rx_progress != last_rx_progress;
                             last_rx_progress = rx_progress;
+                            // A large record can take several seconds to reassemble. Its
+                            // bytes prove progress even before next() returns a message.
+                            let bytes = match &peer { Stream::Tcp(tcp) => tcp.0.read_buffer().len(), _ => 0 };
+                            if self.handler.is_restarting_remote_device() {
+                                health.disarm();
+                            } else if path_key.is_some() && self.is_connected && self.peer_info.desktop_path_probe
+                                && (progressed || bytes > partial) {
+                                health.progress();
+                            }
+                            partial = bytes;
                             if peer.webrtc_disconnected() && !progressed {
                                 webrtc_suspect_since.get_or_insert_with(Instant::now);
                             } else {
@@ -461,7 +537,14 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if let Some(rate) = reading.fps { capacity_fps.insert(display, rate); }
                                 if let Some(age) = reading.idle_age_seconds { capacity_idle.insert(display, age); }
                             }
+                            let changed_path = path.changed(&peer);
+                            if let Some(label) = changed_path {
+                                self.path_latency = super::connection_status::PathLatency::new(latency_key, label);
+                            }
                             self.handler.update_quality_status(QualityStatus {
+                                changed_path,
+                                recent_ipv6_ms: self.path_latency.as_ref()
+                                    .and_then(|p| p.recent_ipv6_ms(std::time::Instant::now())),
                                 receive_loss_percent: match &peer {
                                     Stream::Nearlink(link) => link.receive_loss_percent(),
                                     _ => None,
@@ -476,6 +559,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             });
                         }
                     }
+                }};
+                if path_key.is_some() {
+                    if health.guard(session_io, &sender, &id, path_key.as_deref()).await {
+                        // A cancelled send can leave an incomplete record. Drop this
+                        // entire stream. Flutter starts a fresh round with fresh queues.
+                        log::info!("Secure desktop stopped responding to path probes");
+                        if !super::path_health::close_requested(&mut self.receiver)
+                            && !self.handler.connection_round_state.lock().unwrap().is_round_gt(round) {
+                            self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                        }
+                    }
+                } else {
+                    session_io.await;
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
@@ -1519,6 +1615,33 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(mut vf)) => {
+                    if let Some(block) = vf.interaction.take() {
+                        if vf.union.is_none() {
+                            if self.allow_interaction
+                                && self.is_connected
+                                && self.first_frame
+                                && !vf.latest_desktop
+                                && !self.last_record_state
+                                && self.video_threads.len() == 1
+                                && (vf.display as usize) < crate::desktop_blocks::MAX_DISPLAYS
+                                && crate::desktop_blocks::valid_interaction(
+                                    &block,
+                                    vf.feedback_generation,
+                                )
+                            {
+                                if let Some(thread) = self.video_threads.get(&(vf.display as usize))
+                                {
+                                    let _ = thread
+                                        .video_queue
+                                        .send(MediaData::Interaction(Box::new(block)));
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    if !self.allow_interaction {
+                        vf.feedback_generation = 0;
+                    }
                     vf.latest_desktop &= self.allow_latest_desktop;
                     if crate::desktop_blocks::regions::is_frame(&vf) && !self.allow_desktop_regions {
                         return true;
@@ -1615,6 +1738,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
+                        #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+                        if peer.is_secured()
+                            && self.handler.is_default()
+                            && self.video_threads.is_empty()
+                        {
+                            let pending = self.decoder_warmup.take();
+                            self.decoder_warmup = pi.encoding.as_ref().and_then(|encoding| {
+                                super::decoder_warmup::Warmup::on_login(
+                                    pending,
+                                    &self.handler.lc.read().unwrap(),
+                                    pi.current_display,
+                                    encoding,
+                                )
+                            });
+                        }
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
@@ -1672,6 +1810,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        if let Some(paths) = self.desktop_paths.take() {
+                            crate::nearlink_transport::desktop_paths::controller(paths);
+                        }
                     }
                     _ => {}
                 },
@@ -2289,6 +2430,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 },
                 Some(message::Union::TestDelay(t)) => {
                     if !t.from_client {
+                        if self.is_connected {
+                            if let Some(path) = self.path_latency.as_mut() {
+                                path.observe(t.last_delay, std::time::Instant::now());
+                            }
+                        }
                         self.host_capacity = Some((std::time::Instant::now(), t.video_capacity_fps.clone(), t.video_capacity_state.clone()));
                     }
                     self.handler.handle_test_delay(t, peer).await;
@@ -2411,6 +2557,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
+            self.peer_info.desktop_path_probe = features.desktop_path_probe;
         }
 
         if let Ok(platform_additions) =
@@ -2726,6 +2873,8 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             receipt_startup,
+            #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+            self.decoder_warmup.take(),
             move |display, output| {
                 frame_count.record();
                 match output {

@@ -81,12 +81,32 @@ fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
     }
 }
 
-fn get_error() -> String {
+fn check_send_input_count(inserted: DWORD, expected: UINT, operation: &str) -> crate::ResultType {
+    if inserted == expected as DWORD {
+        return Ok(());
+    }
+
+    let error_code = unsafe { GetLastError() };
+    let message = format_error(error_code);
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(", message={message}")
+    };
+    Err(format!(
+        "Windows SendInput rejected {operation}: inserted={inserted}/{expected}, error={error_code}{detail}"
+    )
+    .into())
+}
+
+fn keybd_event_checked(flags: u32, vk: u16, scan: u16, operation: &str) -> crate::ResultType {
+    check_send_input_count(keybd_event(flags, vk, scan), 1, operation)
+}
+
+fn format_error(errno: DWORD) -> String {
     unsafe {
         let buff_size = 256;
-        let mut buff: Vec<u16> = Vec::with_capacity(buff_size);
-        buff.resize(buff_size, 0);
-        let errno = GetLastError();
+        let mut buff = vec![0u16; buff_size];
         let chars_copied = FormatMessageW(
             FORMAT_MESSAGE_IGNORE_INSERTS
                 | FORMAT_MESSAGE_FROM_SYSTEM
@@ -95,25 +115,36 @@ fn get_error() -> String {
             errno,
             0,
             buff.as_mut_ptr(),
-            (buff_size + 1) as u32,
+            buff_size as u32,
             std::ptr::null_mut(),
         );
         if chars_copied == 0 {
-            return "".to_owned();
+            return String::new();
         }
-        let mut curr_char: usize = chars_copied as usize;
-        while curr_char > 0 {
-            let ch = buff[curr_char];
-
-            if ch >= ' ' as u16 {
-                break;
-            }
-            curr_char -= 1;
+        let mut end = chars_copied as usize;
+        while end > 0 && buff[end - 1] < ' ' as u16 {
+            end -= 1;
         }
-        let sl = std::slice::from_raw_parts(buff.as_ptr(), curr_char);
-        let err_msg = String::from_utf16(sl);
-        return err_msg.unwrap_or("".to_owned());
+        String::from_utf16_lossy(&buff[..end])
     }
+}
+
+fn get_error() -> String {
+    format_error(unsafe { GetLastError() })
+}
+
+fn send_unicode_sequence(
+    sequence: &str,
+    mut send: impl FnMut(u16, bool) -> crate::ResultType,
+) -> crate::ResultType {
+    let mut buffer = [0; 2];
+    for c in sequence.chars() {
+        for unit in c.encode_utf16(&mut buffer).iter().copied() {
+            send(unit, false)?;
+            send(unit, true)?;
+        }
+    }
+    Ok(())
 }
 
 impl MouseControllable for Enigo {
@@ -217,33 +248,23 @@ impl KeyboardControllable for Enigo {
     }
 
     fn key_sequence(&mut self, sequence: &str) {
-        let mut buffer = [0; 2];
-
-        for c in sequence.chars() {
-            // Windows uses uft-16 encoding. We need to check
-            // for variable length characters. As such some
-            // characters can be 32 bit long and those are
-            // encoded in so-called high and low surrogates
-            // each 16 bit wide that needs to be send after
-            // another to the SendInput function without
-            // being interrupted by "keyup"
-            let result = c.encode_utf16(&mut buffer);
-            if result.len() == 1 {
-                self.unicode_key_click(result[0]);
-            } else {
-                for utf16_surrogate in result {
-                    self.unicode_key_down(utf16_surrogate.clone());
-                }
-                // do i need to produce a keyup?
-                // self.unicode_key_up(0);
-            }
+        if let Err(error) = self.key_sequence_checked(sequence) {
+            log::error!(
+                "Windows key sequence injection failed (chars={}): {}",
+                sequence.chars().count(),
+                error
+            );
         }
     }
 
     fn key_click(&mut self, key: Key) {
         let vk = self.key_to_keycode(key);
-        keybd_event(0, vk, 0);
-        keybd_event(KEYEVENTF_KEYUP, vk, 0);
+        if let Err(error) = keybd_event_checked(0, vk, 0, "key_click down") {
+            log::error!("{error}");
+        }
+        if let Err(error) = keybd_event_checked(KEYEVENTF_KEYUP, vk, 0, "key_click up") {
+            log::error!("{error}");
+        }
     }
 
     fn key_down(&mut self, key: Key) -> crate::ResultType {
@@ -263,8 +284,7 @@ impl KeyboardControllable for Enigo {
                         }
                     }
 
-                    let res = keybd_event(0, vk, 0);
-                    let err = if res == 0 { get_error() } else { "".to_owned() };
+                    let result = keybd_event_checked(0, vk, 0, "layout key_down");
 
                     for pos in 0..mod_len {
                         let rpos = mod_len - 1 - pos;
@@ -273,9 +293,7 @@ impl KeyboardControllable for Enigo {
                         }
                     }
 
-                    if !err.is_empty() {
-                        return Err(err.into());
-                    }
+                    result?;
                 } else {
                     return Err(format!("Failed to get keycode of {}", c).into());
                 }
@@ -285,13 +303,7 @@ impl KeyboardControllable for Enigo {
                 if code == 0 || code == 65535 {
                     return Err("".into());
                 }
-                let res = keybd_event(0, code, 0);
-                if res == 0 {
-                    let err = get_error();
-                    if !err.is_empty() {
-                        return Err(err.into());
-                    }
-                }
+                keybd_event_checked(0, code, 0, "key_down")?;
             }
         }
         Ok(())
@@ -303,11 +315,20 @@ impl KeyboardControllable for Enigo {
                 let code = self.get_layoutdependent_keycode(c);
                 if code as u16 != 0xFFFF {
                     let vk = code & 0x00FF;
-                    keybd_event(KEYEVENTF_KEYUP, vk, 0);
+                    if let Err(error) = keybd_event_checked(KEYEVENTF_KEYUP, vk, 0, "layout key_up") {
+                        log::error!("{error}");
+                    }
                 }
             }
             _ => {
-                keybd_event(KEYEVENTF_KEYUP, self.key_to_keycode(key), 0);
+                if let Err(error) = keybd_event_checked(
+                    KEYEVENTF_KEYUP,
+                    self.key_to_keycode(key),
+                    0,
+                    "key_up",
+                ) {
+                    log::error!("{error}");
+                }
             }
         }
     }
@@ -323,6 +344,18 @@ impl KeyboardControllable for Enigo {
 }
 
 impl Enigo {
+    /// Send UTF-16 text through Windows Unicode keyboard events and verify
+    /// every key-down and key-up was accepted by SendInput.
+    pub fn key_sequence_checked(&mut self, sequence: &str) -> crate::ResultType {
+        send_unicode_sequence(sequence, |unicode_char, key_up| {
+            if key_up {
+                self.unicode_key_up(unicode_char)
+            } else {
+                self.unicode_key_down(unicode_char)
+            }
+        })
+    }
+
     /// Gets the (width, height) of the main display in screen coordinates
     /// (pixels).
     ///
@@ -356,17 +389,17 @@ impl Enigo {
         }
     }
 
-    fn unicode_key_click(&self, unicode_char: u16) {
-        self.unicode_key_down(unicode_char);
-        self.unicode_key_up(unicode_char);
+    fn unicode_key_down(&self, unicode_char: u16) -> crate::ResultType {
+        keybd_event_checked(KEYEVENTF_UNICODE, 0, unicode_char, "unicode key_down")
     }
 
-    fn unicode_key_down(&self, unicode_char: u16) {
-        keybd_event(KEYEVENTF_UNICODE, 0, unicode_char);
-    }
-
-    fn unicode_key_up(&self, unicode_char: u16) {
-        keybd_event(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, unicode_char);
+    fn unicode_key_up(&self, unicode_char: u16) -> crate::ResultType {
+        keybd_event_checked(
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+            0,
+            unicode_char,
+            "unicode key_up",
+        )
     }
 
     fn key_to_keycode(&self, key: Key) -> u16 {
@@ -474,5 +507,54 @@ impl Enigo {
             unsafe { GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()) };
         unsafe { LAYOUT = GetKeyboardLayout(current_window_thread_id) };
         unsafe { VkKeyScanExW(chr as _, LAYOUT) as _ }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_send_input_count, send_unicode_sequence};
+
+    #[test]
+    fn send_input_count_rejects_zero_or_partial_insertion() {
+        assert!(check_send_input_count(0, 1, "test").is_err());
+        assert!(check_send_input_count(1, 1, "test").is_ok());
+        assert!(check_send_input_count(2, 3, "test").is_err());
+    }
+
+    #[test]
+    fn unicode_sequence_pairs_every_utf16_unit() {
+        let mut events = Vec::new();
+        send_unicode_sequence("A🙂", |unit, key_up| {
+            events.push((unit, key_up));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                (0x0041, false),
+                (0x0041, true),
+                (0xD83D, false),
+                (0xD83D, true),
+                (0xDE42, false),
+                (0xDE42, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn unicode_sequence_stops_after_a_rejected_event() {
+        let mut calls = 0;
+        let result = send_unicode_sequence("AB", |_unit, _key_up| {
+            calls += 1;
+            if calls == 2 {
+                return Err("rejected".into());
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
     }
 }

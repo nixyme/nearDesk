@@ -30,7 +30,7 @@ impl VideoQoS {
         }
         let now = self.now();
         let feedback = self.resource_feedback_at();
-        let blocked = self.valve_steps > 0 || self.qf_latency_cap().is_some();
+        let blocked = self.guarded_desktop();
         let input = self.input_active();
         let gain = self.displays.get_mut(name).map_or(0.0, |d| {
             d.resource_budget
@@ -43,15 +43,25 @@ impl VideoQoS {
         if !self.quality_first {
             return Some(scrap::performance::STATIC_QUALITY.max(quality));
         }
-        if self.valve_steps > 0 || self.qf_latency_cap().is_some() || self.input_active() {
+        if self.input_active() {
             return None;
         }
         if !self.displays.get(name)?.support_changing_quality {
             return None;
         }
-        // A still screen cannot earn a higher motion rate. Repair once at the
-        // codec's static target, retaining a higher rate already proved on the path.
-        self.resource_feedback_at()?;
+        let feedback = self.resource_feedback_at()?;
+        if self.guarded_desktop() {
+            // A historical motion limit can persist for minutes. Three fresh
+            // clean replies confirm that the queue drained. Spend each new
+            // confirmation at most once, without raising the motion budget.
+            let now = self.now();
+            if self.users.values().any(|u| u.desktop_delivery.is_none())
+                || !self.displays.get_mut(name)?.resource_budget.admit_repair(now, feedback)
+            {
+                return None;
+            }
+            return Some(scrap::performance::STATIC_QUALITY);
+        }
         Some(self.ratio().max(quality).max(scrap::performance::STATIC_QUALITY))
     }
 

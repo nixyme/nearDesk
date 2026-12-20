@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
 import 'file_model.dart';
+import 'connection_path.dart';
 import 'conversation_outbox.dart';
 import '../common.dart' show readableFileSize;
 import 'workspace_file_dialogs.dart';
@@ -35,6 +36,7 @@ class QuickTransferItem {
   bool canceled = false;
   /// The Rust transfer job backing this item once it leaves the queue.
   int? jobId;
+  ConnectionPath? connectionPath;
   String? _imageDraft;
   QuickTransferItem(this.peer, this.name, this.id, this.folder);
 }
@@ -408,6 +410,7 @@ class _QuickSendSession {
           final jobId =
               _ffi.fileModel.jobController.addTransferJob(entry, false);
           drop.item.jobId = jobId;
+          drop.item.connectionPath = _ffi.qualityMonitorModel.data.path;
           _jobs[jobId] = drop;
           _lastProgress = DateTime.now();
           if (drop.agentOperation != null) {

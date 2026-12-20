@@ -30,7 +30,10 @@ class _PixelbufferTexture {
       release: (_) async {
         await textureRenderer.closeTexture(key);
       },
-      onFailure: (error) => debugPrint('Pixel texture creation failed: $error'),
+      onFailure: (error) {
+        debugPrint('Pixel texture creation failed: $error');
+        platformFFI.pixelTextureFailed(sessionId, display);
+      },
       onCleanupError: (error) =>
           debugPrint('Pixel texture cleanup failed: $error'),
     )..create();

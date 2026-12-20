@@ -401,10 +401,6 @@ int NativeDevice::next() {
   return index_;
 }
 
-void NativeDevice::BeginQuery() { context_->Begin(query_.Get()); }
-
-void NativeDevice::EndQuery() { context_->End(query_.Get()); }
-
 void NativeDevice::InitTextureWait() {
   if (SUCCEEDED(device_.As(&texture_device_)))
     texture_complete_.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -427,7 +423,7 @@ bool NativeDevice::WaitForTexture() {
     texture_complete_.Close();
   }
   // Older drivers still support D3D11_QUERY_EVENT, which only needs an End.
-  EndQuery();
+  context_->End(query_.Get());
   texture_wait_failed_ = !Query();
   return !texture_wait_failed_;
 }

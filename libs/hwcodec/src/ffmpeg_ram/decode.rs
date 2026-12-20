@@ -70,32 +70,62 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 unsafe impl Sync for Decoder {}
 
+enum OpenMode {
+    Probe,
+    Playback(bool),
+    #[cfg(windows)]
+    Adapter(i64),
+}
+
 impl Decoder {
     pub fn new(ctx: DecodeContext) -> Result<Self, ()> {
-        Self::open(ctx, false)
+        Self::open(ctx, OpenMode::Probe)
     }
 
-    pub fn new_for_playback(ctx: DecodeContext) -> Result<Self, ()> {
-        Self::open(ctx, true)
+    pub fn new_for_playback(ctx: DecodeContext, cuda_i444: bool) -> Result<Self, ()> {
+        Self::open(ctx, OpenMode::Playback(cuda_i444))
     }
 
-    fn open(ctx: DecodeContext, _playback: bool) -> Result<Self, ()> {
-        #[cfg(windows)]
-        let new_decoder = if _playback {
-            crate::ffmpeg_ram::ffmpeg_ram_new_playback_decoder
-        } else {
-            ffmpeg_ram_new_decoder
-        };
-        #[cfg(not(windows))]
-        let new_decoder = ffmpeg_ram_new_decoder;
+    /// Prepare only the device. The first real picture still selects its
+    /// chroma format, hardware backend and frame pool through get_format.
+    #[cfg(windows)]
+    pub fn new_prepared_playback(ctx: DecodeContext, cuda_i444: bool) -> Result<Self, ()> {
+        if ctx.device_type != AV_HWDEVICE_TYPE_D3D11VA {
+            return Err(());
+        }
+        Self::new_for_playback(ctx, cuda_i444)?.prepare_device()
+    }
+
+    /// Use the exact probed device or, for recovery without a probe, a different vendor.
+    #[cfg(windows)]
+    pub fn new_adapter_playback(ctx: DecodeContext, luid: Option<i64>) -> Result<Self, ()> {
+        Self::open(ctx, OpenMode::Adapter(luid.unwrap_or_default()))?.prepare_device()
+    }
+
+    #[cfg(windows)]
+    fn prepare_device(self) -> Result<Self, ()> {
+        // The decoder is exclusively owned here and has never accepted input.
+        let status = unsafe { super::ffmpeg_ram_prepare_playback_device(self.codec) };
+        (status == 0).then_some(self).ok_or(())
+    }
+
+    fn open(ctx: DecodeContext, _mode: OpenMode) -> Result<Self, ()> {
         init_av_log();
+        let name = CString::new(ctx.name.as_str()).map_err(|_| ())?;
+        let device = ctx.device_type as _;
+        let threads = ctx.thread_count;
         unsafe {
-            let codec = new_decoder(
-                CString::new(ctx.name.as_str()).map_err(|_| ())?.as_ptr(),
-                ctx.device_type as _,
-                ctx.thread_count,
-                Some(Decoder::callback),
-            );
+            let codec = match _mode {
+                #[cfg(windows)]
+                OpenMode::Adapter(luid) => super::ffmpeg_ram_new_adapter_decoder(
+                    name.as_ptr(), device, threads, Some(Decoder::callback), luid,
+                ),
+                #[cfg(windows)]
+                OpenMode::Playback(cuda_i444) => super::ffmpeg_ram_new_playback_decoder(
+                    name.as_ptr(), device, threads, Some(Decoder::callback), cuda_i444 as i32,
+                ),
+                _ => ffmpeg_ram_new_decoder(name.as_ptr(), device, threads, Some(Decoder::callback)),
+            };
 
             if codec.is_null() {
                 return Err(());
@@ -469,7 +499,7 @@ mod reference_decode_tests {
             name: "hevc".into(), device_type, thread_count: 1,
         };
         let mut software = Decoder::new(context(AV_HWDEVICE_TYPE_NONE)).unwrap();
-        let mut playback = Decoder::new_for_playback(context(AV_HWDEVICE_TYPE_D3D11VA)).unwrap();
+        let mut playback = Decoder::new_for_playback(context(AV_HWDEVICE_TYPE_D3D11VA), false).unwrap();
         let full = include_bytes!("../res/full-chroma-96x64.h265").as_slice();
         let main = include_bytes!("../res/720p.h265").as_slice();
         for (packet, full_chroma) in [(full, true), (main, false), (full, true)] {

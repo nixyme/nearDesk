@@ -420,7 +420,8 @@ pub fn encoded_video_bytes(msg: &base::message_proto::Message) -> usize {
         // miscount would drop video that did nothing wrong.
         _ => return 0,
     };
-    frames.iter().map(|f| f.data.len()).sum()
+    frames.iter().map(|f| f.data.len()).sum::<usize>()
+        + vf.interaction.as_ref().map_or(0, crate::desktop_blocks::bytes)
 }
 
 #[cfg(test)]

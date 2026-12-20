@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show GestureBinding, PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
@@ -1885,7 +1886,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         switchInCurve: Curves.easeOut,
         switchOutCurve: Curves.easeIn,
         child: isCustom
-            ? _CustomScaleMenuControls(ffi: ffi, onChanged: onChanged)
+            ? CustomScaleMenuControls(ffi: ffi, onChanged: onChanged)
             : SizedBox.shrink(),
       );
     });
@@ -2052,19 +2053,19 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   }
 }
 
-class _CustomScaleMenuControls extends StatefulWidget {
+class CustomScaleMenuControls extends StatefulWidget {
   final FFI ffi;
   final ValueChanged<int>? onChanged;
-  const _CustomScaleMenuControls({Key? key, required this.ffi, this.onChanged})
+  const CustomScaleMenuControls({Key? key, required this.ffi, this.onChanged})
       : super(key: key);
 
   @override
-  State<_CustomScaleMenuControls> createState() =>
+  State<CustomScaleMenuControls> createState() =>
       _CustomScaleMenuControlsState();
 }
 
 class _CustomScaleMenuControlsState
-    extends CustomScaleControls<_CustomScaleMenuControls> {
+    extends CustomScaleControls<CustomScaleMenuControls> {
   @override
   FFI get ffi => widget.ffi;
 
@@ -2122,7 +2123,22 @@ class _CustomScaleMenuControlsState
               onPressed: () => nudgeScale(-1),
             ),
           ),
-          Expanded(child: sliderControl),
+          Expanded(
+            child: isWindows
+                ? Listener(
+                    onPointerSignal: (event) {
+                      if (event is! PointerScrollEvent ||
+                          event.scrollDelta.dy == 0) return;
+                      // Reserve the wheel only over this local zoom control.
+                      GestureBinding.instance.pointerSignalResolver
+                          .register(event, (_) {
+                        if (mounted) nudgeScale(event.scrollDelta.dy < 0 ? 5 : -5);
+                      });
+                    },
+                    child: sliderControl,
+                  )
+                : sliderControl,
+          ),
           Tooltip(
             message: translate('Increase'),
             child: IconButton(

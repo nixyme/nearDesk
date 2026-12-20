@@ -24,6 +24,8 @@ void *mfx_new_decoder(void *device, int64_t luid,
 int mfx_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
                void *obj);
 
+int mfx_decode_no_output(void *decoder, uint8_t *data, int len);
+
 int mfx_destroy_decoder(void *decoder);
 
 int mfx_test_encode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum, int32_t *outDescNum,

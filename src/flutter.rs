@@ -218,6 +218,8 @@ struct SessionHandler {
     displays: Vec<usize>,
     renderer: VideoRenderer,
     render_suspended: bool,
+    #[cfg(all(windows, feature = "vram"))]
+    direct_pixels: texture_fallback::FailedDisplays,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -599,18 +601,19 @@ impl VideoRenderer {
                 return false;
             }
         }
-        if let Some(func) = &self.on_rgba_func {
-            unsafe {
-                func(
-                    info.texture_rgba_ptr as _,
-                    rgba.raw.as_ptr() as _,
-                    rgba.raw.len() as _,
-                    rgba.w as _,
-                    rgba.h as _,
-                    rgba.align() as _,
-                )
-            };
-        }
+        let Some(func) = &self.on_rgba_func else {
+            return false;
+        };
+        unsafe {
+            func(
+                info.texture_rgba_ptr as _,
+                rgba.raw.as_ptr() as _,
+                rgba.raw.len() as _,
+                rgba.w as _,
+                rgba.h as _,
+                rgba.align() as _,
+            )
+        };
         let last = info.notify_render_type.get_mut();
         std::mem::replace(last, RenderType::PixelBuffer as u8) != RenderType::PixelBuffer as u8
     }
@@ -649,6 +652,19 @@ impl VideoRenderer {
 }
 
 impl SessionHandler {
+    fn needs_direct_pixels(&self, display: usize, textures: bool) -> bool {
+        if self.render_suspended || self.displays.len() > 1 {
+            return false;
+        }
+        #[cfg(all(windows, feature = "vram"))]
+        if self.direct_pixels.contains(if self.renderer.is_support_multi_ui_session { display } else { 0 }) {
+            return true;
+        }
+        #[cfg(not(all(windows, feature = "vram")))]
+        let _ = display;
+        !textures
+    }
+
     pub fn on_waiting_for_image_dialog_show(&self) {
         self.renderer.reset_all_display_render_type();
         // rgba array render will notify every frame
@@ -767,9 +783,8 @@ impl FlutterHandler {
         serde_json::ser::to_string(&msg_vec).unwrap_or("".to_owned())
     }
 
-    pub fn update_use_texture_render(&self) {
-        self.use_texture_render
-            .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
+    pub fn update_use_texture_render(&self, enabled: bool) {
+        self.use_texture_render.store(enabled, Ordering::Relaxed);
         self.display_rgbas.write().unwrap().retain(|_, rgba| {
             rgba.discard_unread();
             rgba.valid
@@ -825,10 +840,14 @@ impl InvokeUiSession for FlutterHandler {
             "quality sessions={:?} actual_fps={:?} capacity_fps={:?} idle_age_s={:?} delay_ms={:?} target_bitrate_kbps={:?} speed={:?}",
             self.session_handlers.read().unwrap().keys(), status.fps, status.capacity_fps, status.capacity_idle, status.delay, status.target_bitrate, status.speed);
         const NULL: String = String::new();
+        if let Some(path) = status.changed_path {
+            self.push_event("connection_path", &[("stream_type", path)], &[]);
+        }
         self.push_event(
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
+                ("recent_ipv6_ms", &status.recent_ipv6_ms.map(|v| v.to_string()).unwrap_or_default()),
                 ("receive_loss", &status.receive_loss_percent.map(|v| format!("{v:.1}")).unwrap_or_default()),
                 (
                     "fps",
@@ -1019,6 +1038,7 @@ impl InvokeUiSession for FlutterHandler {
         let views = self.session_handlers.read().unwrap();
         let mut visible = false;
         for view in views.values().filter(|view| !view.render_suspended) {
+            if view.needs_direct_pixels(display, true) { return false; }
             let renderer = &view.renderer;
             let outputs = renderer.map_display_sessions.read().unwrap();
             let output = if renderer.is_support_multi_ui_session { outputs.get(&display) } else { outputs.values().next() };
@@ -1041,7 +1061,8 @@ impl InvokeUiSession for FlutterHandler {
             return;
         }
         for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if !session.render_suspended && session.renderer.on_texture(display, texture) {
+            if !session.render_suspended && !session.needs_direct_pixels(display, true)
+                && session.renderer.on_texture(display, texture) {
                 if let Some(stream) = &session.event_stream {
                     stream.add(EventToUI::Texture(display, true));
                 }
@@ -1150,6 +1171,7 @@ impl InvokeUiSession for FlutterHandler {
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn on_connection_ended(&self) {
+        self.push_event::<&str>("connection_ended", &[], &[]);
         let ids: Vec<_> = self.session_handlers.read().unwrap().keys().copied().collect();
         for id in ids {
             crate::agent_bridge::operations::event(&id.to_string(), "disconnected", &json!({}));
@@ -1382,12 +1404,9 @@ impl FlutterHandler {
     fn notify_soft_rgba(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
+        let textures = self.use_texture_render.load(Ordering::Relaxed);
         for h in self.session_handlers.read().unwrap().values() {
-            if h.render_suspended {
-                continue;
-            }
-            // The soft renderer does not support multi-displays session for now.
-            if h.displays.len() > 1 {
+            if !h.needs_direct_pixels(display, textures) {
                 continue;
             }
             // If there're multiple ui sessions, we only notify the ui session that has the display.
@@ -1419,12 +1438,13 @@ impl FlutterHandler {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     /// Returns whether a visible software view may also need these pixels.
     fn submit_rgba_to_textures(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
-        if !self.has_visible_views() {
-            return false;
-        }
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
-        for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if !session.render_suspended && (use_texture_render || session.displays.len() > 1) {
+        let mut direct_pixels = false;
+        let views = self.session_handlers.read().unwrap();
+        for session in views.values() {
+            if session.needs_direct_pixels(display, use_texture_render) {
+                direct_pixels |= views.len() == 1 || session.displays.contains(&display);
+            } else if !session.render_suspended {
                 if session.renderer.on_rgba(display, rgba) {
                     if let Some(stream) = &session.event_stream {
                         stream.add(EventToUI::Texture(display, false));
@@ -1432,7 +1452,7 @@ impl FlutterHandler {
                 }
             }
         }
-        !use_texture_render
+        direct_pixels
     }
 }
 
@@ -1940,6 +1960,8 @@ pub fn session_set_size(session_id: SessionID, display: usize, width: usize, hei
 
 #[inline]
 pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usize, ptr: usize) {
+    #[cfg(all(windows, feature = "vram"))]
+    let mut failed = false;
     for s in sessions::get_sessions() {
         if let Some(h) = s
             .ui_handler
@@ -1948,13 +1970,34 @@ pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usiz
             .unwrap()
             .get(&session_id)
         {
+            #[cfg(all(windows, feature = "vram"))]
+            if ptr != 0 && h.renderer.on_rgba_func.is_none() {
+                failed = true;
+                break;
+            }
             h.renderer.register_pixelbuffer_texture(display, ptr);
             break;
         }
     }
+    #[cfg(all(windows, feature = "vram"))]
+    if failed {
+        texture_fallback::pixel_texture_failed(session_id, display);
+        return;
+    }
     if ptr != 0 {
         first_frame::texture_ready(session_id, display, RenderType::PixelBuffer);
     }
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn session_pixel_texture_failed(session_uuid_str: *const char, display: usize) {
+    #[cfg(feature = "vram")]
+    if let Ok(session_id) = char_to_session_id(session_uuid_str) {
+        texture_fallback::pixel_texture_failed(session_id, display);
+    }
+    #[cfg(not(feature = "vram"))]
+    let _ = (session_uuid_str, display);
 }
 
 #[inline]
@@ -1991,9 +2034,14 @@ pub fn get_adapter_luid() -> Option<i64> {
 
 #[cfg(feature = "vram")]
 pub fn get_adapter_luid() -> Option<i64> {
-    if !crate::ui_interface::use_texture_render() {
+    if !crate::ui_interface::texture_render_requested() {
         return None;
     }
+    texture_adapter()
+}
+
+#[cfg(feature = "vram")]
+pub(crate) fn texture_adapter() -> Option<i64> {
     let get_adapter_luid_func = match &*TEXTURE_GPU_RENDERER_PLUGIN {
         Ok(lib) => {
             let find_sym_res = unsafe {
@@ -2014,11 +2062,9 @@ pub fn get_adapter_luid() -> Option<i64> {
             None
         }
     };
-    let adapter_luid = match get_adapter_luid_func {
-        Some(get_adapter_luid_func) => unsafe { Some(get_adapter_luid_func()) },
-        None => Default::default(),
-    };
-    return adapter_luid;
+    // A zero LUID is the Windows plugin's explicit unavailable marker. A valid
+    // LUID may have its sign bit set. Never cache a startup failure globally.
+    texture_fallback::usable_adapter(get_adapter_luid_func.map(|read| unsafe { read() }))
 }
 
 #[inline]

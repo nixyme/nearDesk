@@ -488,6 +488,8 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          _clients[index].isFolderSync = client.isFolderSync;
+          _clients[index].streamType = client.streamType;
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             notifyListeners();
@@ -607,6 +609,23 @@ class ServerModel with ChangeNotifier {
     });
   }
 
+  void permissionsChanged() => notifyListeners();
+
+  Future<void> viewOnly(Client client) async {
+    final approve = !client.authorized;
+    if (!_clients.contains(client) || client.disconnected ||
+        client.type_() != ClientType.remote || (approve && _approveMode == 'password')) {
+      throw StateError('访问请求已变化');
+    }
+    await bind.mainSetCommon(key: 'desktop-view-only',
+        value: jsonEncode([client.id, client.peerId, approve]));
+    if (_disposed || !_clients.contains(client) || client.disconnected) return;
+    client.keyboard = client.clipboard = client.file = client.audio = false;
+    client.restart = client.blockInput = client.recording = client.privacyMode = false;
+    client.authorized = true;
+    notifyListeners();
+  }
+
   void sendLoginResponse(Client client, bool res) async {
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
@@ -721,11 +740,13 @@ class Client {
   int id = 0; // client connections inner count id
   bool authorized = false;
   bool isFileTransfer = false;
+  bool isFolderSync = false;
   bool isViewCamera = false;
   bool isTerminal = false;
   String portForward = "";
   String name = "";
   String hostname = "";
+  String streamType = '';
   String avatar = "";
   String peerId = ""; // peer user's id,show at app
   bool keyboard = false;
@@ -750,12 +771,14 @@ class Client {
     id = json['id'];
     authorized = json['authorized'];
     isFileTransfer = json['is_file_transfer'];
+    isFolderSync = isFileTransfer && json['is_folder_sync'] == true;
     // TODO: no entry then default.
     isViewCamera = json['is_view_camera'];
     isTerminal = json['is_terminal'] ?? false;
     portForward = json['port_forward'];
     name = json['name'];
     hostname = json['hostname'] as String? ?? '';
+    streamType = json['stream_type'] as String? ?? '';
     avatar = json['avatar'] ?? '';
     peerId = json['peer_id'];
     keyboard = json['keyboard'];
@@ -777,11 +800,13 @@ class Client {
     data['id'] = id;
     data['authorized'] = authorized;
     data['is_file_transfer'] = isFileTransfer;
+    data['is_folder_sync'] = isFolderSync;
     data['is_view_camera'] = isViewCamera;
     data['is_terminal'] = isTerminal;
     data['port_forward'] = portForward;
     data['name'] = name;
     data['hostname'] = hostname;
+    data['stream_type'] = streamType;
     data['avatar'] = avatar;
     data['peer_id'] = peerId;
     data['keyboard'] = keyboard;

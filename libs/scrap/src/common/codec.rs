@@ -42,10 +42,24 @@ use hbb_common::{
 
 lazy_static::lazy_static! {
     static ref PEER_DECODINGS: Arc<Mutex<HashMap<i32, SupportedDecoding>>> = Default::default();
-    static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
+    static ref ENCODING: Mutex<NegotiatedEncoding> = Mutex::new(NegotiatedEncoding::plain(CodecFormat::VP9));
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
     static ref VP9_I444_PROBE: Mutex<OfficeProbe> = Default::default();
+}
+
+struct NegotiatedEncoding {
+    format: CodecFormat,
+    hevc_i444: bool,
+}
+
+impl NegotiatedEncoding {
+    fn plain(format: CodecFormat) -> Self {
+        Self {
+            format,
+            hevc_i444: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +169,8 @@ pub struct Decoder {
     valid: bool,
     #[cfg(feature = "hwcodec")]
     i420: Vec<u8>,
+    #[cfg(all(windows, feature = "hwcodec"))]
+    first_ram_batch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +229,7 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new hw encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(false, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    *ENCODING.lock().unwrap() = NegotiatedEncoding::plain(CodecFormat::VP9);
                     Err(e)
                 }
             },
@@ -225,7 +241,7 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new vram encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(true, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    *ENCODING.lock().unwrap() = NegotiatedEncoding::plain(CodecFormat::VP9);
                     Err(e)
                 }
             },
@@ -309,7 +325,6 @@ pub fn update(update: EncodingUpdate) {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
-        let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
         let preferences: Vec<_> = decodings
             .iter()
             .filter(|(_, s)| {
@@ -414,7 +429,7 @@ pub fn update(update: EncodingUpdate) {
             }
         }
 
-        *format = match preference {
+        let format = match preference {
             PreferCodec::VP8 => CodecFormat::VP8,
             PreferCodec::VP9 => CodecFormat::VP9,
             PreferCodec::AV1 => CodecFormat::AV1,
@@ -434,6 +449,12 @@ pub fn update(update: EncodingUpdate) {
             }
             PreferCodec::Auto => auto_codec,
         };
+        // Publish the source and viewer decision together. A viewer with a
+        // 4:4:4 decoder must not disqualify an Intel 4:2:0 encoder.
+        *ENCODING.lock().unwrap() = NegotiatedEncoding {
+            format,
+            hevc_i444: format == CodecFormat::H265 && h265vram_i444,
+        };
         if decodings.len() > 0 {
             log::info!(
                 "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
@@ -442,7 +463,7 @@ pub fn update(update: EncodingUpdate) {
                 "connection count: {}, used preference: {:?}, encoder: {:?}",
                 decodings.len(),
                 preference,
-                *format
+                format
             )
         }
     }
@@ -450,7 +471,7 @@ pub fn update(update: EncodingUpdate) {
     #[inline]
 
     pub fn negotiated_codec() -> CodecFormat {
-        ENCODE_CODEC_FORMAT.lock().unwrap().clone()
+        ENCODING.lock().unwrap().format
     }
 
     pub fn vp9_full_chroma_requested() -> bool {
@@ -458,15 +479,9 @@ pub fn update(update: EncodingUpdate) {
         !peers.is_empty() && peers.values().all(|d| d.i444.vp9 && d.prefer_chroma == Chroma::I444.into())
     }
 
-    /// 硬件 4:4:4 意图（任务07 A5）：已协商 H265 且所有观看端都能解
-    /// HEVC 4:4:4。编码组合层据此选择带 yuv444 旋钮的原生 NV 特征。
+    /// 编码组合层仅在两端都支持 HEVC 4:4:4 时要求原生 NV 特征。
     pub fn hw_hevc_i444_intent() -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        !decodings.is_empty()
-            && decodings
-                .values()
-                .all(|d| d.prefer_chroma == Chroma::I444.into() && d.i444.h265)
-            && *ENCODE_CODEC_FORMAT.lock().unwrap() == CodecFormat::H265
+        ENCODING.lock().unwrap().hevc_i444
     }
 
     pub fn supported_encoding() -> SupportedEncoding {
@@ -534,15 +549,15 @@ pub fn update(update: EncodingUpdate) {
                 }
             },
         };
-        let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
-        if current != format {
-            log::info!("codec fallback: {:?} -> {:?}", current, format);
-            *ENCODE_CODEC_FORMAT.lock().unwrap() = format;
+        let mut current = ENCODING.lock().unwrap();
+        if current.format != format {
+            log::info!("codec fallback: {:?} -> {:?}", current.format, format);
+            *current = NegotiatedEncoding::plain(format);
         }
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
+        let decodings = PEER_DECODINGS.lock().unwrap();
         let prefer_i444 = decodings
             .iter()
             .all(|d| d.1.prefer_chroma == Chroma::I444.into());
@@ -557,6 +572,7 @@ pub fn update(update: EncodingUpdate) {
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(vram) => {
                 vram.feature.data_format == hwcodec::common::DataFormat::H265
+                    && vram.feature.driver == hwcodec::common::Driver::NV
                     && decodings.iter().all(|d| d.1.i444.h265)
             }
         };
@@ -811,6 +827,19 @@ impl Decoder {
     }
 
     pub fn new(format: CodecFormat, _luid: Option<i64>) -> Decoder {
+        Self::with_prepared(
+            format,
+            _luid,
+            #[cfg(feature = "vram")]
+            None,
+        )
+    }
+
+    pub fn with_prepared(
+        format: CodecFormat,
+        _luid: Option<i64>,
+        #[cfg(feature = "vram")] prepared: Option<PreparedDecoder>,
+    ) -> Decoder {
         log::info!("try create new decoder, format: {format:?}, _luid: {_luid:?}");
         let (mut vp8, mut vp9, mut av1) = (None, None, None);
         #[cfg(feature = "hwcodec")]
@@ -849,9 +878,9 @@ impl Decoder {
             }
             CodecFormat::H264 => {
                 #[cfg(feature = "vram")]
-                if enable_vram_option(false) {
-                    h264_vram = VRamDecoder::try_get(format, _luid).and_then(VRamDecoder::open);
-                    valid = h264_vram.is_some();
+                {
+                    (h264_vram, h264_ram) = PreparedDecoder::open_or_reuse(format, _luid, prepared);
+                    valid = h264_vram.is_some() || h264_ram.is_some();
                 }
                 #[cfg(feature = "hwcodec")]
                 if !valid {
@@ -872,9 +901,9 @@ impl Decoder {
             }
             CodecFormat::H265 => {
                 #[cfg(feature = "vram")]
-                if enable_vram_option(false) {
-                    h265_vram = VRamDecoder::try_get(format, _luid).and_then(VRamDecoder::open);
-                    valid = h265_vram.is_some();
+                {
+                    (h265_vram, h265_ram) = PreparedDecoder::open_or_reuse(format, _luid, prepared);
+                    valid = h265_vram.is_some() || h265_ram.is_some();
                 }
                 #[cfg(feature = "hwcodec")]
                 if !valid {
@@ -924,6 +953,8 @@ impl Decoder {
             valid,
             #[cfg(feature = "hwcodec")]
             i420: vec![],
+            #[cfg(all(windows, feature = "hwcodec"))]
+            first_ram_batch: true,
         }
     }
 
@@ -1105,7 +1136,16 @@ impl Decoder {
                                 return Err(error);
                             };
                             log::warn!("texture decode failed, retrying from keyframe with RAM output: {error}");
-                            *ram = Some(HwRamDecoder::new(format)?);
+                            *ram = match HwRamDecoder::new(format) {
+                                Ok(decoder) => Some(decoder),
+                                #[cfg(windows)]
+                                Err(error) => {
+                                    log::warn!("RAM decoder unavailable: {error}");
+                                    None
+                                }
+                                #[cfg(not(windows))]
+                                Err(error) => return Err(error),
+                            };
                             *vram = None;
                             packets = &packets[start..];
                         }
@@ -1113,25 +1153,45 @@ impl Decoder {
                 }
             }
         }
-        #[cfg(feature = "hwcodec")]
+        #[cfg(all(windows, feature = "hwcodec"))]
+        {
+            *pixelbuffer = true;
+            let first = !packets.is_empty() && std::mem::take(&mut self.first_ram_batch);
+            let result = match ram.as_mut() {
+                Some(decoder) => decoder.decode_batch_to_rgb(packets, rgb, &mut self.i420, chroma),
+                None => Err(anyhow!("no decoder for {format:?}")),
+            };
+            // A failed conversion can return Ok(false) after decoding. On a
+            // static desktop this keyframe may be the only picture we get.
+            if !first || matches!(result, Ok(true)) { return result; }
+            let Some(start) = packets.iter().rposition(|packet| packet.key) else { return result };
+            let hardware = match ram {
+                Some(decoder) => Some(decoder.info.clone()),
+                None => HwRamDecoder::hardware(format).map(|(_, info)| info),
+            };
+            let Some(info) = hardware else { return result };
+            let Some(replacement) = HwRamDecoder::recover_first(
+                format, info, &packets[start..], rgb, &mut self.i420, chroma,
+            ) else { return result };
+            *ram = Some(replacement);
+            self.valid = true;
+            return Ok(true);
+        }
+        #[cfg(all(not(windows), feature = "hwcodec"))]
         if let Some(decoder) = ram {
             *pixelbuffer = true;
-            #[cfg(windows)]
-            return decoder.decode_batch_to_rgb(packets, rgb, &mut self.i420, chroma);
-            #[cfg(not(windows))]
-            {
-                let mut drawn = false;
-                for packet in packets {
-                    for image in decoder.decode(&packet.data)? {
-                        if image.to_fmt(rgb, &mut self.i420).is_ok() {
-                            *chroma = Some(image.chroma());
-                            drawn = true;
-                        }
+            let mut drawn = false;
+            for packet in packets {
+                for image in decoder.decode(&packet.data)? {
+                    if image.to_fmt(rgb, &mut self.i420).is_ok() {
+                        *chroma = Some(image.chroma());
+                        drawn = true;
                     }
                 }
-                return Ok(drawn);
             }
+            return Ok(drawn);
         }
+        #[cfg(not(all(windows, feature = "hwcodec")))]
         Err(anyhow!("no decoder for {format:?}"))
     }
 
@@ -1333,6 +1393,34 @@ fn bitrate_for(width: u32, height: u32, high_budget: bool) -> u32 {
 }
 
 pub fn codec_thread_num(limit: usize) -> usize {
+    codec_threads(limit, 0)
+}
+
+#[cfg(windows)]
+pub(crate) fn software_playback_threads() -> usize {
+    // The service load sample expires between sessions. Reserve at most a
+    // quarter of the CPUs for slice decoding until we have a fresh sample.
+    codec_threads(16, (num_cpus::get() / 4).min(8))
+}
+
+#[cfg(windows)]
+fn windows_thread_budget(cpus: usize, load: Option<f64>, fallback: usize) -> usize {
+    match load {
+        Some(usage) => ((100.0 - usage) * cpus as f64 / 200.0).round() as usize,
+        None => fallback,
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_thread_budget_respects_fresh_load() {
+    assert_eq!(windows_thread_budget(32, None, 8), 8);
+    assert_eq!(windows_thread_budget(32, None, 0), 0);
+    assert_eq!(windows_thread_budget(32, Some(100.0), 8), 0);
+    assert_eq!(windows_thread_budget(32, Some(50.0), 8), 8);
+}
+
+fn codec_threads(limit: usize, _fallback: usize) -> usize {
     #[cfg(test)]
     if let Some(threads) = super::codec_benchmark::thread_override() {
         return threads.min(limit).max(1);
@@ -1345,14 +1433,9 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let memory = s.available_memory() / 1024 / 1024 / 1024;
     #[cfg(windows)]
     {
-        res = 0;
         let percent = base::platform::windows::cpu_uage_one_minute();
         info = format!("cpu usage: {:?}", percent);
-        if let Some(pecent) = percent {
-            if pecent < 100.0 {
-                res = ((100.0 - pecent) * (max as f64) / 200.0).round() as usize;
-            }
-        }
+        res = windows_thread_budget(max, percent, _fallback);
     }
     #[cfg(not(windows))]
     {
@@ -1674,6 +1757,38 @@ mod negotiation_tests {
         ));
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
 
+        // A 4:4:4-capable viewer on a QSV-only host must retain HEVC 4:2:0.
+        Encoder::update(EncodingUpdate::Update(
+            1,
+            decoding_h265_i444(1, 1, supported_decoding::PreferCodec::Auto),
+        ));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+        assert!(!Encoder::hw_hevc_i444_intent());
+        #[cfg(feature = "vram")]
+        let texture = |driver: ::hwcodec::common::Driver| {
+            EncoderCfg::VRAM(VRamEncoderConfig {
+                device: Default::default(),
+                width: 3200,
+                height: 2000,
+                quality: BR_BEST,
+                feature: ::hwcodec::vram::FeatureContext {
+                    vendor: if driver == ::hwcodec::common::Driver::NV {
+                        driver.clone()
+                    } else {
+                        ::hwcodec::common::Driver::MFX
+                    },
+                    driver,
+                    luid: 1,
+                    data_format: ::hwcodec::common::DataFormat::H265,
+                },
+                keyframe_interval: None,
+            })
+        };
+        #[cfg(feature = "vram")]
+        assert!(!Encoder::use_i444(&texture(
+            ::hwcodec::common::Driver::FFMPEG
+        )));
+
         // h264-only devices
         Encoder::update(EncodingUpdate::Update(
             1,
@@ -1727,12 +1842,18 @@ mod negotiation_tests {
             decoding_h265_i444(1, 1, supported_decoding::PreferCodec::Auto),
         ));
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::H265);
+        #[cfg(feature = "vram")]
+        {
+            assert!(Encoder::hw_hevc_i444_intent());
+            assert!(Encoder::use_i444(&texture(::hwcodec::common::Driver::NV)));
+        }
         // ...but not when the viewer cannot decode HEVC 4:4:4
         Encoder::update(EncodingUpdate::Update(
             1,
             decoding(1, 1, supported_decoding::PreferCodec::Auto),
         ));
         assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+        assert!(!Encoder::hw_hevc_i444_intent());
         TEST_VP9_I444_PROBE.store(0, std::sync::atomic::Ordering::SeqCst);
         TEST_NV_NATIVE_H265.store(false, std::sync::atomic::Ordering::SeqCst);
 

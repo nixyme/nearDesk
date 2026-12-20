@@ -67,6 +67,19 @@ class PlatformFFI {
       Bool Function(Bool), bool Function(bool)>('neardesk_sync_scheduler_claim');
   late final releaseSyncScheduler = _schedulerLibrary.lookupFunction<
       Void Function(), void Function()>('neardesk_sync_scheduler_release');
+  late final _pixelTextureFailed = _schedulerLibrary.lookupFunction<
+      Void Function(Pointer<Utf8>, UintPtr),
+      void Function(Pointer<Utf8>, int)>('session_pixel_texture_failed');
+
+  void pixelTextureFailed(SessionID sessionId, int display) {
+    if (!Platform.isWindows) return;
+    final id = sessionId.toString().toNativeUtf8();
+    try {
+      _pixelTextureFailed(id, display);
+    } finally {
+      malloc.free(id);
+    }
+  }
 
   static get localeName => Platform.localeName;
 

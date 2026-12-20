@@ -53,6 +53,7 @@
 mod device_identity;
 mod fixed_port;
 pub(crate) mod mapped_udp;
+pub(crate) mod desktop_paths;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -466,6 +467,9 @@ pub async fn accept_for_session(
         link.metrics()
     );
     let stream = open_stream(link).await?;
+    for addr in [caller_v4, caller_v6] {
+        desktop_paths::remember_alternate(&stream, addr);
+    }
     // `secure` is true, and not only because the link is already AEAD: the session layer's own
     // handshake is what binds the RustDesk id to this connection, and skipping it here would make
     // the transport switch a way around authentication rather than a way to carry it.

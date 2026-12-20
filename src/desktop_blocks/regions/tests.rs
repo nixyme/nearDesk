@@ -30,6 +30,253 @@ fn ack(batch: &DesktopBlocks) -> DesktopRegionReceipt {
 }
 
 #[test]
+fn cached_tab_switches_are_pixel_exact_with_lost_receipts_and_unmodified_legacy_peers() {
+    let now = Instant::now();
+    let mut senders = [
+        Sender::default(),
+        Sender {
+            allow_cache: true,
+            ..Default::default()
+        },
+    ];
+    let mut decoders = [Decoder::default(), Decoder::default()];
+    let mut volume = [0; 2];
+    let mut encoder = super::super::Encoder::new(4 * EDGE, EDGE).unwrap();
+    encoder.region_stream = true;
+    let mut source = vec![255; 4 * EDGE * EDGE * 4];
+    for frame in 0..=61 {
+        // Revisit two sheets with different column contents and one repeated column.
+        for (i, px) in source.chunks_exact_mut(4).enumerate() {
+            let x = i % (4 * EDGE);
+            let y = i / (4 * EDGE);
+            let column = (x / EDGE).min(2);
+            let ink = (x % EDGE * 7 + (y * 37) + column * 19 + frame % 2 * 83) % 251;
+            px.copy_from_slice(&[ink as u8, 27, 170, 255]);
+        }
+        let update = encoder
+            .encode_pixels(&source, 4 * EDGE * 4, false, None, frame as _)
+            .unwrap()
+            .unwrap();
+        for (i, sender) in senders.iter_mut().enumerate() {
+            assert!(sender.push(0, &update, MAX_CREDIT).unwrap());
+            while let Some(batch) = sender.take(0, update.generation, now) {
+                assert!(batch.compute_size() <= MAX_CREDIT as u64);
+                assert_eq!(batch.cache_tiles, i == 1);
+                if frame > 1 {
+                    volume[i] += batch.compute_size();
+                    assert!(batch.blocks.iter().all(|t| (t.cache_ref != 0) == (i == 1)));
+                } else if i == 1 {
+                    assert_eq!(batch.blocks.iter().filter(|t| t.cache_ref != 0).count(), 1);
+                }
+                let wire = batch.write_to_bytes().unwrap();
+                let receive = DesktopBlocks::parse_from_bytes(&wire).unwrap();
+                assert!(decoders[i].apply(&receive).unwrap());
+                assert_eq!(sender.retry_due(now + RETRY), vec![(0, update.generation)]);
+                let retry = sender.take(0, update.generation, now + RETRY).unwrap();
+                assert_eq!(retry, batch);
+                assert!(!decoders[i].apply(&retry).unwrap());
+                assert!(!sender.acknowledge(&ack(&retry)));
+                assert!(!sender.acknowledge(&ack(&batch)));
+            }
+            assert_eq!(decoders[i].image().raw, source);
+        }
+    }
+    println!(
+        "60 tab switches, absolute={} bytes, cached={} bytes, differing pixels=0",
+        volume[0], volume[1]
+    );
+    assert!(volume[1] * 4 < volume[0]);
+}
+
+#[test]
+fn cache_miss_is_atomic_and_repairs_with_absolute_payloads() {
+    let mut sender = Sender {
+        allow_cache: true,
+        ..Default::default()
+    };
+    let mut decoder = Decoder::default();
+    let now = Instant::now();
+    let base = capture(5, 1, &[0, 1, 2, 3]);
+    sender.push(0, &base, MAX_CREDIT).unwrap();
+    let first = sender.take(0, 5, now).unwrap();
+    assert!(!decoder.apply(&first).unwrap()); // no incomplete surface on screen
+    assert!(decoder.initialized_for(5)); // eligible for ACK
+    assert!(sender.acknowledge(&ack(&first)));
+    let last = sender.take(0, 5, now).unwrap();
+    assert!(decoder.apply(&last).unwrap());
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    assert_eq!(decoder.canvas_update().1, &[[0, 0, 4 * EDGE, EDGE]]);
+    assert!(!sender.acknowledge(&ack(&last)));
+    let mut mixed = capture(5, 9, &[0, 1]);
+    mixed.blocks[1].data = base.blocks[3].data.clone();
+    sender.push(0, &mixed, MAX_CREDIT).unwrap();
+    let batch = sender.take(0, 5, now).unwrap();
+    assert_eq!(batch.blocks[0].cache_ref, 0);
+    assert_ne!(batch.blocks[1].cache_ref, 0);
+    let old = decoder.image().raw.clone();
+    decoder.history = History::default(); // independent eviction on the receiving side
+    assert!(decoder.apply(&batch).is_err());
+    assert_eq!(decoder.image().raw, old);
+    let mut miss = ack(&batch);
+    miss.repair = true;
+    assert!(sender.acknowledge(&miss));
+    let repair = sender.take(0, 5, now).unwrap();
+    assert_eq!(repair.blocks, mixed.blocks);
+    assert!(decoder.apply(&repair).unwrap());
+    assert_eq!(decoder.image().raw[0], mixed.blocks[0].data[0]);
+    assert_eq!(decoder.image().raw[EDGE * 4], mixed.blocks[1].data[0]);
+    assert!(!decoder.apply(&batch).unwrap());
+    let mut stale = batch.clone();
+    stale.generation += 1;
+    assert!(decoder.apply(&stale).is_err());
+    assert!(decoder.initialized_for(5));
+}
+
+#[test]
+fn references_require_literal_sources_of_the_same_shape_and_generation() {
+    let mut decoder = Decoder::default();
+    let mut batch = capture(1, 1, &[0, 1, 2, 3]);
+    batch.transaction = 1;
+    batch.cache_tiles = true;
+    batch.blocks[1].data = Default::default();
+    batch.blocks[1].cache_ref = 1024 + 2; // forward reference
+    assert!(decoder.apply(&batch).is_err());
+    batch.blocks[1].cache_ref = 1024;
+    batch.blocks[2].data = Default::default();
+    batch.blocks[2].cache_ref = 1024 + 1; // recursive reference
+    assert!(decoder.apply(&batch).is_err());
+    batch.blocks[2].cache_ref = 1024;
+    batch.blocks[3].data = Default::default();
+    batch.blocks[3].cache_ref = 1024;
+    batch.width -= 1;
+    assert!(decoder.apply(&batch).is_err());
+    batch.width += 1;
+    batch.cache_tiles = false;
+    assert!(decoder.apply(&batch).is_err());
+    batch.cache_tiles = true;
+    batch.region_stream = false;
+    assert!(decoder.apply(&batch).is_err());
+    batch.region_stream = true;
+    assert!(decoder.image().raw.is_empty());
+    assert!(decoder.apply(&batch).unwrap());
+    assert!(decoder
+        .image()
+        .raw
+        .iter()
+        .all(|&b| b == batch.blocks[0].data[0]));
+    decoder.clear();
+    batch.blocks[1].cache_ref = 1024;
+    batch.transaction = 2;
+    assert!(decoder.apply(&batch).is_err());
+}
+
+#[test]
+fn cache_eviction_respects_both_credit_and_history_limits() {
+    let mut sender = Sender {
+        allow_cache: true,
+        ..Default::default()
+    };
+    let mut decoder = Decoder::default();
+    let credit = MIN_CREDIT + 64;
+    for version in 1..=42 {
+        let update = if version == 1 {
+            capture(1, version, &[0, 1, 2, 3])
+        } else {
+            capture(1, version, &[0])
+        };
+        sender.push(0, &update, credit).unwrap();
+        while let Some(batch) = sender.take(0, 1, Instant::now()) {
+            assert!(batch.compute_size() <= credit as u64);
+            decoder.apply(&batch).unwrap();
+            sender.acknowledge(&ack(&batch));
+        }
+    }
+    let mut revisited = capture(1, 43, &[0, 1]);
+    revisited.blocks[0].data = capture(1, 1, &[0]).blocks[0].data.clone();
+    revisited.blocks[1].data = capture(1, 41, &[0]).blocks[0].data.clone();
+    sender.push(0, &revisited, credit).unwrap();
+    let batch = sender.take(0, 1, Instant::now()).unwrap();
+    assert_eq!(batch.blocks[0].cache_ref, 0);
+    assert_ne!(batch.blocks[1].cache_ref, 0);
+    assert!(decoder.apply(&batch).unwrap());
+}
+
+#[test]
+fn negotiated_first_frame_uses_one_credit_or_yields_to_video_without_a_partial_baseline() {
+    let width = EDGE * 4;
+    let mut encoder = super::super::Encoder::new(width, EDGE).unwrap();
+    encoder.first_region_credit = Some(MIN_CREDIT);
+    let frame = encoder
+        .encode(vec![234; width * EDGE * 4], 1)
+        .unwrap()
+        .unwrap();
+    assert!(frame.region_stream);
+    let mut sender = Sender {
+        allow_cache: true,
+        ..Default::default()
+    };
+    sender.push(0, &frame, MIN_CREDIT).unwrap();
+    let single = sender.take(0, frame.generation, Instant::now()).unwrap();
+    assert!(single.compute_size() < MIN_CREDIT as u64);
+    assert!(!sender.acknowledge(&ack(&single)));
+
+    let mut encoder = super::super::Encoder::new(width, EDGE).unwrap();
+    encoder.first_region_credit = Some(MIN_CREDIT);
+    let mut rng = 41u32;
+    let input = (0..width * EDGE * 4)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as u8
+        })
+        .collect::<Vec<_>>();
+    assert!(encoder.encode(input.clone(), 1).unwrap().is_none());
+    assert!(!encoder.has_baseline());
+    assert_eq!(encoder.first_region_credit, Some(MIN_CREDIT));
+    let retry = encoder.encode(vec![234; width * EDGE * 4], 2).unwrap().unwrap();
+    assert!(retry.region_stream && encoder.has_baseline());
+    assert_eq!(retry.blocks.len(), 4);
+    assert_eq!(encoder.first_region_credit, None);
+
+    // An older viewer that did not negotiate regions keeps the original wire format.
+    let mut encoder = super::super::Encoder::new(width, EDGE).unwrap();
+    let frame = encoder.encode(input.clone(), 1).unwrap().unwrap();
+    assert!(!frame.region_stream);
+    assert!(!encoder.region_stream);
+    let mut decoder = Decoder::default();
+    assert!(decoder.apply(&frame).unwrap());
+    assert_eq!(decoder.image().raw, input);
+}
+
+#[test]
+fn new_input_pauses_idle_repair_and_real_motion_cancels_pending_retries() {
+    let mut sender = Sender {
+        allow_cache: true,
+        ..Default::default()
+    };
+    let base = capture(5, 1, &[0, 1, 2, 3]);
+    let now = Instant::now();
+    sender.push(0, &base, MAX_CREDIT).unwrap();
+    sender.limit_idle(0, MIN_CREDIT);
+    assert!(sender.take_ready(0, 5, now, 0).is_none());
+    assert_eq!(sender.retry_due(now + RETRY), [(0, 5)]);
+    let batch = sender.take_ready(0, 5, now + RETRY, MIN_CREDIT).unwrap();
+    assert_eq!(batch.blocks.len(), 1);
+    assert!(sender.acknowledge(&ack(&batch)));
+    assert!(sender.take_ready(0, 5, now + RETRY, 0).is_none());
+    sender.forget(0);
+    assert!(sender.retry_due(now + RETRY * 3).is_empty());
+    assert!(sender
+        .take_ready(0, 5, now + RETRY * 3, MIN_CREDIT)
+        .is_none());
+    sender
+        .push(0, &capture(6, 1, &[0, 1, 2, 3]), MAX_CREDIT)
+        .unwrap();
+    assert!(sender.take_ready(0, 6, now + RETRY * 3, 0).is_some());
+}
+
+#[test]
 fn partial_initialization_is_bounded_and_last_loss_recovers_while_idle() {
     let mut sender = Sender::default();
     let mut decoder = Decoder::default();

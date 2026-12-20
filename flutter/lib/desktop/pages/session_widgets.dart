@@ -21,7 +21,7 @@ import 'package:percent_indicator/linear_percent_indicator.dart';
 
 /// A permission change is dropped while the person at the controlled desktop is
 /// physically using the keyboard/mouse, so a local user cannot be overridden.
-void _checkClickTime(int id, Function() callback) async {
+void checkSessionClick(int id, VoidCallback callback) async {
   if (_allowRemoteCMModification()) {
     callback();
     return;
@@ -42,15 +42,16 @@ bool _allowRemoteCMModification() {
 /// Switches for what an incoming session may use.
 class PrivilegeBoard extends StatefulWidget {
   final Client client;
+  final VoidCallback? onChanged;
 
-  const PrivilegeBoard({Key? key, required this.client}) : super(key: key);
+  const PrivilegeBoard({Key? key, required this.client, this.onChanged}) : super(key: key);
 
   @override
   State<StatefulWidget> createState() => _PrivilegeBoardState();
 }
 
 class _PrivilegeBoardState extends State<PrivilegeBoard> {
-  late final client = widget.client;
+  Client get client => widget.client;
 
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
@@ -70,8 +71,11 @@ class _PrivilegeBoardState extends State<PrivilegeBoard> {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: canModify
-              ? () =>
-                  _checkClickTime(widget.client.id, () => onTap?.call(!enabled))
+              ? () => checkSessionClick(widget.client.id, () {
+                  if (!mounted || client.disconnected) return;
+                  onTap?.call(!enabled);
+                  widget.onChanged?.call();
+                })
               : null,
           child: Padding(
             padding: const EdgeInsets.all(8.0),
@@ -118,11 +122,14 @@ class _PrivilegeBoardState extends State<PrivilegeBoard> {
                 color: p.text, fontSize: 13, fontWeight: FontWeight.w600),
           ).marginOnly(left: 4.0, bottom: 10.0),
           Expanded(
-            child: GridView.count(
-              crossAxisCount: crossAxisCount,
-              padding: EdgeInsets.symmetric(horizontal: spacing),
-              mainAxisSpacing: spacing,
-              crossAxisSpacing: spacing,
+            child: GridView(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: crossAxisCount,
+                mainAxisExtent: 40,
+                mainAxisSpacing: spacing,
+                crossAxisSpacing: spacing,
+              ),
+              padding: EdgeInsets.zero,
               children: client.type_() == ClientType.camera
                   ? [
                       buildPermissionIcon(

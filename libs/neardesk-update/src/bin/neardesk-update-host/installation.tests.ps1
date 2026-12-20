@@ -14,8 +14,10 @@ function Get-CimInstance($ClassName, $Filter) {
 }
 function Test-Path($LiteralPath) { if ($LiteralPath -ine $key) { throw 'foreign path'; }; return $true }
 function Get-Item($LiteralPath) { if ($LiteralPath -ine $key) { throw 'foreign registry access' }; $record }
+$script:registrationWrites = 0
 function Set-ItemProperty($LiteralPath, $Name, $Value) {
     if ($LiteralPath -ine $key) { throw 'foreign registry write' }
+    $script:registrationWrites++
     $record[$Name] = $Value
 }
 function Get-ChildItem { throw 'maintenance enumerated directories' }
@@ -31,6 +33,12 @@ if ($record.UninstallWorker -cne 'fixture worker' -or $record.DisplayVersion -ne
 $inner = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
 if (!$inner.Contains("GetValue('UninstallWorker')") -or !$inner.Contains("'NearDesk' Remove 0") -or
     $inner.Contains('NearDeskTest') -or !$other.Running -or $other.Shortcut -ne 'untouched') { throw 'uninstaller identity changed' }
+$script:registrationWrites = 0
+& $script
+if ($script:registrationWrites -ne 0) { throw 'matching registration was rewritten' }
+$record.Remove('VersionBuild')
+& $script
+if ($script:registrationWrites -ne 1 -or $record.VersionBuild -ne 120) { throw 'selective repair failed' }
 $record.InstallLocation = $root + '-other'
 $record.UninstallString = 'protected'
 try { & $script; throw 'foreign registration accepted' } catch { if ($_.Exception.Message -notlike '*belongs to a different installation*') { throw } }

@@ -56,6 +56,9 @@ fn interrupt_download() {
     DOWNLOAD_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
+// Only the IPC importer runs concurrently with the scheduler. Serialize its
+// short writer sections with installation, never with a network download.
+static HANDOFF: Mutex<()> = Mutex::new(());
 static CONTROL: Mutex<Option<Sender<Message>>> = Mutex::new(None);
 static HOT: OnceLock<HotSlot> = OnceLock::new();
 static PREVIOUS: Mutex<Option<Arc<HotGeneration>>> = Mutex::new(None);
@@ -63,7 +66,7 @@ static STATUS: OnceLock<Mutex<UpdateStatus>> = OnceLock::new();
 
 enum Message {
     Check,
-    Apply(String, mpsc::SyncSender<Result<String>>),
+    Apply(String, bool, mpsc::SyncSender<Result<String>>),
     Cancel(String, mpsc::SyncSender<Result<()>>),
     Rollback(String),
     Rejected(u64, String),
@@ -79,9 +82,15 @@ pub struct UpdateStatus {
     downloaded_version: Option<String>,
     downloaded_digest: Option<String>,
     #[serde(default)]
+    downloaded_bytes: u64,
+    #[serde(default)]
+    download_total: u64,
+    #[serde(default)]
     queued_digest: Option<String>,
     #[serde(default)]
     waiting_for_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disconnect_attempt: Option<String>,
     running_digest: Option<String>,
     running_sequence: u64,
     previous_version: Option<String>,
@@ -103,8 +112,11 @@ fn status() -> &'static Mutex<UpdateStatus> {
             target_version: None,
             downloaded_version: None,
             downloaded_digest: None,
+            downloaded_bytes: 0,
+            download_total: 0,
             queued_digest: None,
             waiting_for_session: None,
+            disconnect_attempt: None,
             running_digest: None,
             running_sequence: 0,
             previous_version: None,
@@ -184,6 +196,7 @@ pub fn status_json() -> String {
     }
     let mut current = status().lock().unwrap().clone();
     current.enabled = enabled();
+    if crate::is_server() { current.disconnect_attempt = host::disconnect_attempt(); }
     if let Some(active) = HOT.get_or_init(HotSlot::default).snapshot() {
         if active.sequence >= current.running_sequence {
             current.running_version = Some(active.version.clone());
@@ -199,6 +212,20 @@ fn report(state: &str, target: Option<String>, error: Option<String>) {
         current.state = state.into();
         current.target_version = target;
         current.error = error;
+        if state != "downloading" {
+            current.downloaded_bytes = 0;
+            current.download_total = 0;
+        }
+    }
+    #[cfg(feature = "flutter")]
+    publish_status();
+}
+
+fn report_download_progress(downloaded_bytes: u64, download_total: u64) {
+    {
+        let mut current = status().lock().unwrap();
+        current.downloaded_bytes = downloaded_bytes.min(download_total);
+        current.download_total = download_total;
     }
     #[cfg(feature = "flutter")]
     publish_status();
@@ -272,8 +299,8 @@ pub fn start_scheduler() {
                         local_due = Instant::now();
                         continue;
                     },
-                    Ok(Message::Apply(digest, reply)) => {
-                        let result = dispatch_apply(digest, &rpc);
+                    Ok(Message::Apply(digest, disconnect, reply)) => {
+                        let result = dispatch_apply(digest, disconnect, &rpc);
                         if let Err(error) = &result {
                             let target = status().lock().unwrap().target_version.clone();
                             report("action-error", target, Some(error.to_string()));
@@ -384,12 +411,12 @@ pub fn check_now() {
     }
 }
 
-pub fn apply_now(digest: String) -> Result<String> {
+pub fn apply_now(digest: String, disconnect: bool) -> Result<String> {
     interrupt_download();
     start_scheduler();
     let (reply, receipt) = mpsc::sync_channel(1);
     CONTROL.lock().unwrap().as_ref().ok_or("update worker is unavailable")?
-        .send(Message::Apply(digest, reply)).map_err(|_| "update worker stopped")?;
+        .send(Message::Apply(digest, disconnect, reply)).map_err(|_| "update worker stopped")?;
     receipt.recv_timeout(APPLY_ACK_TIMEOUT).map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => "installation request has not been confirmed; check the update status",
         mpsc::RecvTimeoutError::Disconnected => "update worker stopped before acknowledging installation",
@@ -442,17 +469,22 @@ fn dispatch(command: coordinator::Command, rpc: &Runtime) -> Result<()> {
     }
 }
 
-fn dispatch_apply(digest: String, rpc: &Runtime) -> Result<String> {
+fn dispatch_apply(digest: String, disconnect: bool, rpc: &Runtime) -> Result<String> {
     if coordinator::is_follower()? {
-        return rpc.block_on(coordinator::request(coordinator::Command::Apply { digest }));
+        return rpc.block_on(coordinator::request(coordinator::Command::Apply { digest, disconnect }));
     }
-    Ok(apply_downloaded(&digest)?.to_owned())
+    let _handoff = HANDOFF.lock().unwrap();
+    let mode = if disconnect { InstallMode::Confirmed } else { InstallMode::Manual };
+    Ok(apply_downloaded(&digest, mode)?.to_owned())
 }
 
 fn refresh_service_status(rpc: &Runtime) -> Result<()> {
     if coordinator::is_follower()? {
         let serialized = rpc.block_on(coordinator::request(coordinator::Command::Status))?;
-        let remote: UpdateStatus = serde_json::from_str(&serialized)?;
+        let mut remote: UpdateStatus = serde_json::from_str(&serialized)?;
+        if let Some(attempt) = remote.disconnect_attempt.take() {
+            activity::close_sessions(&attempt);
+        }
         *status().lock().unwrap() = remote;
         // Managed installations download in --server. Only the follower
         // in the main process can notify the workspace's Flutter stream.
@@ -603,6 +635,9 @@ fn run_automatic_update(retry: &mut Instant, fresh_download: bool) {
     if Instant::now() < *retry {
         return;
     }
+    // A transfer in progress will wake us on durable staging. A busy chunk
+    // must not turn a normal installation into a minute-long error backoff.
+    let Ok(_handoff) = HANDOFF.try_lock() else { return };
     if let Err(error) = apply_automatically(fresh_download, retry) {
         *retry = Instant::now() + RETRY_INTERVAL;
         log::warn!("automatic update deferred: {error}");
@@ -617,6 +652,7 @@ fn apply_automatically(fresh_download: bool, retry: &mut Instant) -> Result<()> 
     }
     if host::pending_request()?.is_some() {
         if host::recover_abandoned()? { return Ok(()); }
+        if fresh_download { host::refresh_pending_target()?; }
         let outcome = host::action_result()?;
         if host::switching_files()? || should_resume_request(fresh_download, outcome.as_ref(), has_activity)? {
             host::resume_pending()?;
@@ -658,7 +694,7 @@ fn apply_automatically(fresh_download: bool, retry: &mut Instant) -> Result<()> 
     // opens the same store. It takes the exclusive activity gate again, closing the idle race.
     drop(store);
     log::info!("automatically applying verified update {}", release.manifest().version);
-    apply_downloaded(&candidate.digest).map(|_| ())
+    apply_downloaded(&candidate.digest, InstallMode::Automatic).map(|_| ())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -769,10 +805,14 @@ mod scheduling_tests {
 
 }
 
-fn apply_downloaded(digest: &str) -> Result<&'static str> {
-    if host::wake_pending_apply(digest)? {
-        return install_receipt(digest, host::action_result()?.as_ref());
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallMode {
+    Automatic,
+    Manual,
+    Confirmed,
+}
+
+fn apply_downloaded(digest: &str, mode: InstallMode) -> Result<&'static str> {
     let store = open_store()?;
     let staged = store.staged()?.ok_or("no downloaded update is ready")?;
     if staged.digest != digest {
@@ -791,11 +831,12 @@ fn apply_downloaded(digest: &str) -> Result<&'static str> {
         if !host::supports(&release)? {
             return Err("this installation does not yet support host replacement".into());
         }
+        if mode == InstallMode::Manual && activity::interactive_session_active()? {
+            return Ok("confirm-disconnect");
+        }
         let target = Some(release.manifest().version.clone());
         drop(store);
-        host::queue(HostRequest::Apply {
-            digest: digest.to_owned(),
-        })?;
+        host::queue(HostRequest::Apply { digest: digest.to_owned() }, mode)?;
         report("queued", target, None);
         return install_receipt(digest, host::action_result()?.as_ref());
     }
@@ -818,9 +859,7 @@ fn rollback_running(digest: &str) -> Result<()> {
             }
             store.hold_automatic_updates_through(installed.sequence)?;
             drop(store);
-            host::queue(HostRequest::Rollback {
-                digest: digest.to_owned(),
-            })?;
+            host::queue(HostRequest::Rollback { digest: digest.to_owned() }, InstallMode::Automatic)?;
             report("waiting-idle", installed.previous_version, None);
             return Ok(());
         }
@@ -980,7 +1019,9 @@ fn fetch_and_download(
     }
     let client = network.client()?;
     report("downloading", target.clone(), None);
-    store.stage_resumable(&release, |file, offset| {
+    let mut last_progress = Instant::now() - Duration::from_secs(1);
+    let mut last_bytes = 0u64;
+    store.stage_resumable_with_progress(&release, |file, offset| {
         ensure_enabled(manual)?;
         Ok(Box::new(network::ObjectDownload::new(
             client.clone(),
@@ -990,6 +1031,15 @@ fn fetch_and_download(
             move || DOWNLOAD_EPOCH.load(Ordering::Acquire) == epoch && (manual || enabled()),
             || has_activity().unwrap_or(true),
         )))
+    }, |downloaded, total| {
+        if downloaded == total
+            || downloaded.saturating_sub(last_bytes) >= 256 * 1024
+            || last_progress.elapsed() >= Duration::from_millis(250)
+        {
+            report_download_progress(downloaded, total);
+            last_progress = Instant::now();
+            last_bytes = downloaded;
+        }
     })?;
     record_download(&release);
     notify_staged();

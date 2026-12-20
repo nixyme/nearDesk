@@ -41,6 +41,127 @@ fn input(down: bool) -> Message {
     message
 }
 
+fn feedback_frame(pts: i64) -> Arc<Message> {
+    use base::message_proto::{DesktopBlock, DesktopBlocks};
+    let mut message = video(false, 42);
+    let vf = Arc::make_mut(&mut message).mut_video_frame();
+    vf.feedback_generation = 12;
+    vf.interaction = Some(DesktopBlocks {
+        generation: 12, width: 3840, height: 2160, pts,
+        blocks: vec![DesktopBlock { version: pts as u64 + 1, compressed: true,
+            data: hbb_common::compress::compress(&[17; 128*128*4]).into(), ..Default::default() }],
+        ..Default::default()
+    }).into();
+    message
+}
+
+#[tokio::test]
+async fn interaction_feedback_precedes_intact_encrypted_frame_and_consumes_no_receipt() {
+    ordered_feedback(tcp_pair(true)).await;
+}
+
+#[tokio::test]
+async fn legacy_nearlink_interaction_and_full_frame_stay_ordered() {
+    time::timeout(Duration::from_secs(5), ordered_feedback(nearlink_pair())).await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "wire timing only, optional raw HEVC access unit in NEARDESK_TEST_HEVC"]
+async fn constrained_encrypted_interaction_arrival() {
+    use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::time::Instant;
+    let raw = std::env::var_os("NEARDESK_TEST_HEVC").map(|path| std::fs::read(path).unwrap())
+        .unwrap_or_else(|| vec![42;512 * 1024]);
+    let block = std::env::var_os("NEARDESK_TEST_TILE").map(|path| std::fs::read(path).unwrap())
+        .unwrap_or_else(|| hbb_common::compress::compress(&[17;128*128*4]));
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for trial in 0..20 {
+        for preview in [trial % 2 == 0, trial % 2 != 0] {
+            let mut frame = feedback_frame(42);
+            let vf = Arc::make_mut(&mut frame).mut_video_frame();
+            vf.set_h265s(EncodedVideoFrames { frames: vec![EncodedVideoFrame {
+                pts:42, data:raw.clone().into(), ..Default::default()
+            }], ..Default::default() });
+            vf.interaction.as_mut().unwrap().blocks[0].data = block.clone().into();
+            let mut plain = frame.clone();
+            let expected = take_interaction(&mut plain, true).unwrap().write_to_bytes().unwrap();
+            let complete = plain.write_to_bytes().unwrap();
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let (source,mut uplink) = tokio::io::duplex(1024*1024);
+            let (mut downlink,sink) = tokio::io::duplex(1024*1024);
+            let mut host = Stream::Tcp(FramedStream::from(source,addr));
+            let mut viewer = Stream::Tcp(FramedStream::from(sink,addr));
+            let key = secretbox::gen_key();
+            host.set_key(key.clone());
+            viewer.set_key(key);
+            let mut sender = VideoSender::default();
+            let start = Instant::now();
+            sender.start(&mut host, if preview {frame} else {plain}).await.unwrap();
+            assert!(matches!(sender.next(&mut host).await, Event::Sent(Ok(()))));
+            drop(host);
+            let pipe = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let mut timer = hbb_common::windows_timer::SessionTimer::new();
+                    let mut buf = [0;4096];
+                    let mut due = Instant::now() + Duration::from_millis(15);
+                    loop {
+                        let n = uplink.read(&mut buf).await.unwrap();
+                        if n == 0 { break; }
+                        due += Duration::from_nanos(n as u64 * 200); // 40 Mbit/s
+                        timer.sleep(due.saturating_duration_since(Instant::now()));
+                        downlink.write_all(&buf[..n]).await.unwrap();
+                    }
+                });
+            });
+            if preview {
+                let bytes = viewer.next().await.unwrap().unwrap();
+                samples[1].push(start.elapsed().as_micros());
+                assert_eq!(bytes.as_ref(),expected);
+            }
+            let bytes = viewer.next().await.unwrap().unwrap();
+            samples[if preview {2} else {0}].push(start.elapsed().as_micros());
+            assert_eq!(bytes.as_ref(),complete);
+            pipe.await.unwrap();
+        }
+    }
+    for (label, mut values) in ["baseline", "tile", "intact_frame"].into_iter().zip(samples) {
+        values.sort_unstable();
+        eprintln!("{label} frame={} tile={} n=20 arrival_us p50={} p95={}",raw.len(),block.len(),values[9],values[18]);
+    }
+}
+
+async fn ordered_feedback((mut host, mut viewer): (Stream, Stream)) {
+    let mut sender = VideoSender::default();
+    let mut full = feedback_frame(42);
+    sender.start(&mut host, full.clone()).await.unwrap();
+    let expected = Arc::make_mut(&mut full).mut_video_frame().interaction.take().unwrap();
+    let (sent, ()) = tokio::join!(sender.next(&mut host), async {
+        let prefix = Message::parse_from_bytes(&viewer.next().await.unwrap().unwrap()).unwrap();
+        assert!(prefix.video_frame().union.is_none());
+        assert_eq!(prefix.video_frame().interaction.as_ref(), Some(&expected));
+        assert_eq!(viewer.next().await.unwrap().unwrap().as_ref(), full.write_to_bytes().unwrap());
+    });
+    assert!(matches!(sent, Event::Sent(Ok(()))));
+    assert!(sender.is_idle());
+    sender.start(&mut host, full.clone()).await.unwrap();
+    if sender.is_idle() {
+        assert_eq!(viewer.next().await.unwrap().unwrap().as_ref(), full.write_to_bytes().unwrap());
+    } else {
+        flush_video(&mut sender, &mut host, &mut viewer, &full).await;
+    }
+}
+
+#[test]
+fn interaction_feedback_stale_or_unsecured_never_changes_video() {
+    for (pts, secured) in [(41, true), (42, false)] {
+        let mut frame = feedback_frame(pts);
+        assert!(take_interaction(&mut frame, secured).is_none());
+        assert!(frame.video_frame().interaction.is_none());
+        assert_eq!(frame.video_frame().union, video(false, 42).video_frame().union);
+    }
+}
+
 async fn receive_input(sender: &mut VideoSender, host: &mut Stream, expected: &Message) {
     let Event::Received(Some(Ok(bytes))) = time::timeout(Duration::from_secs(1), sender.next(host))
         .await
@@ -68,6 +189,23 @@ async fn flush_video(
         expected.write_to_bytes().unwrap()
     );
     assert!(sender.is_idle());
+}
+
+#[tokio::test]
+async fn device_session_receives_encrypted_input_during_and_after_a_video_write() {
+    let (mut host, mut viewer) = tcp_pair(false);
+    let (Stream::Tcp(h), Stream::Tcp(v)) = (&mut host, &mut viewer) else { unreachable!() };
+    let (keys, frames) = (secretbox::gen_key(), secretbox::gen_key());
+    h.set_session_keys(keys.clone(), frames.clone());
+    v.set_session_keys(frames, keys);
+    let mut sender = VideoSender::default();
+    let frame = video(true, 1);
+    sender.start(&mut host, frame.clone()).await.unwrap();
+    viewer.send(&input(true)).await.unwrap();
+    receive_input(&mut sender, &mut host, &input(true)).await;
+    flush_video(&mut sender, &mut host, &mut viewer, &frame).await;
+    viewer.send(&input(false)).await.unwrap();
+    receive_input(&mut sender, &mut host, &input(false)).await;
 }
 
 #[tokio::test]
@@ -412,7 +550,64 @@ async fn webrtc_flush_cannot_release_receipt_credit_or_block_incoming_input() {
 }
 
 #[tokio::test]
+async fn paced_ordered_video_distinguishes_first_send_from_parallel_control() {
+    let (mut host, mut viewer) = nearlink_pair();
+    let mut sender = VideoSender::default();
+    let mut picture = video(false, 37);
+    Arc::make_mut(&mut picture).mut_video_frame().mut_h264s().frames[0].data =
+        vec![37; 20000].into();
+    let control = Arc::new(input(true));
+    sender.start_ordered(&mut host, picture.clone(), true).await.unwrap();
+    sender.start(&mut host, control.clone()).await.unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        let mut sent = (0, 0);
+        for _ in 0..2 {
+            match sender.next(&mut host).await {
+                Event::Sent(Ok(())) => sent.0 += 1,
+                Event::PictureTransmitted => sent.1 += 1,
+                _ => panic!("unexpected send result"),
+            }
+        }
+        assert_eq!(sent, (1, 1));
+        assert!(sender.is_idle());
+        let mut expected = vec![control.write_to_bytes().unwrap(), picture.write_to_bytes().unwrap()];
+        for _ in 0..2 {
+            let actual = viewer.next().await.unwrap().unwrap();
+            let index = expected.iter().position(|bytes| bytes.as_slice() == actual.as_ref()).unwrap();
+            expected.remove(index);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nearlink_ordered_video_keeps_receiving_while_waiting_for_admission() {
+    let (mut host, mut viewer) = nearlink_pair();
+    let mut sender = VideoSender::default();
+    let picture = video(false, 37);
+    sender.start(&mut host, picture.clone()).await.unwrap();
+    let Some(Pending::Nearlink(write)) = sender.pending.take() else {
+        panic!("ordered video must not wait inside start");
+    };
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    sender.pending = Some(Pending::Nearlink(Box::pin(async move {
+        blocked.await?;
+        write.await
+    })));
+    assert!(!sender.can_start_video(false));
+    for down in [true, false] {
+        viewer.send(&input(down)).await.unwrap();
+        receive_input(&mut sender, &mut host, &input(down)).await;
+    }
+    release.send(()).unwrap();
+    flush_video(&mut sender, &mut host, &mut viewer, &picture).await;
+}
+
+#[tokio::test]
 async fn nearlink_buffered_write_cannot_release_receipt_credit_or_block_incoming_input() {
+    buffered_write_preserves_receipt_credit(nearlink_pair()).await;
+}
+
+fn nearlink_pair() -> (Stream, Stream) {
     use hbb_common::{nearlink_engine::{Identity, Link, SessionId}, nearlink_stream::NearlinkStream};
     let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -424,11 +619,10 @@ async fn nearlink_buffered_write_cannot_release_receipt_credit_or_block_incoming
     });
     let link_a = Link::handshake(a, address, &identity_a, Duration::from_secs(5), SessionId::random()).unwrap();
     let link_b = accepting.join().unwrap();
-    let pair = (
+    (
         Stream::Nearlink(NearlinkStream::open(link_a).unwrap()),
         Stream::Nearlink(NearlinkStream::open(link_b).unwrap()),
-    );
-    buffered_write_preserves_receipt_credit(pair).await;
+    )
 }
 
 async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream, Stream)) {
@@ -440,13 +634,10 @@ async fn buffered_write_preserves_receipt_credit((mut host, mut viewer): (Stream
             vec![pts as u8; 1024].into();
         assert!(window.try_send(0, 1024, std::time::Instant::now()));
         time::timeout(Duration::from_secs(5), sender.start(&mut host, message)).await.unwrap().unwrap();
-        // Nearlink accepts the buffered write inside start. TCP and WebRTC complete via Sent.
-        if !sender.is_idle() {
-            assert!(matches!(
-                time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
-                Event::Sent(Ok(()))
-            ));
-        }
+        assert!(matches!(
+            time::timeout(Duration::from_secs(5), sender.next(&mut host)).await.unwrap(),
+            Event::Sent(Ok(()))
+        ));
     }
     // The app has read neither picture even though both writes completed.
     assert!(sender.is_idle());

@@ -35,9 +35,6 @@ public:
   HANDLE GetSharedHandle();
   ID3D11Texture2D *GetCurrentTexture();
   int next();
-  void BeginQuery();
-  void EndQuery();
-  bool Query();
   void InitTextureWait();
   bool WaitForTexture();
   bool Process(ID3D11Texture2D *in, ID3D11Texture2D *out, int width, int height,
@@ -58,6 +55,7 @@ private:
   bool InitFromDevice(ID3D11Device *device);
   bool SetMultithreadProtected();
   bool InitQuery();
+  bool Query();
   bool InitVideoDevice();
   bool isFormatHybridDecodedByHardware(DataFormat format, unsigned int vendorId,
                                        unsigned int deviceId);

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import struct
@@ -26,7 +27,9 @@ def package():
     if worker[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", worker, pe + 24 + 68)[0] != 2:
         raise ValueError("Rebuild the desktop worker with build.cmd (/target:winexe required)")
     sky = opensky.runtime(output / "opensky")
-    target = dict(peer=args.peer, computer=args.computer, sha256=hashlib.sha256(worker).hexdigest(),
+    with ZipFile(io.BytesIO(sky)) as runtime:
+        version = json.loads(runtime.read("package.json"))["version"]
+    target = dict(opensky_version=version, peer=args.peer, computer=args.computer, sha256=hashlib.sha256(worker).hexdigest(),
                   opensky=opensky.REVISION, runtime=hashlib.sha256(sky).hexdigest())
     archive = output / ("NearDesk-Desktop-" + args.computer + ".pyz")
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:

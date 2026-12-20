@@ -21,6 +21,23 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    // A receipt-paced desktop has stronger evidence than delay probes alone.
+    // Only follow a step earned at the cap, never free a second step with it.
+    pub(super) fn proven_delivery(&mut self, now: Instant, applied: f32, next: f32) {
+        let Some(limit) = self.limit else { return };
+        if applied < limit || next <= limit || self.clean < VALVE_GOOD_RECOVERY as u8
+            || self.changed_at.is_some_and(|at| now.saturating_duration_since(at) < super::RECOVERY_WINDOW)
+        {
+            return;
+        }
+        let raised = next.min(limit * super::RECOVERY_STEP);
+        self.limit = (raised < BR_BEST).then_some(raised);
+        self.changed_at = self.limit.map(|_| now);
+        self.clean = 0;
+        self.clean_since = None;
+        self.history = 0;
+    }
+
     pub(super) fn observe(&mut self, now: Instant, delay: u32, excess: u32) {
         if self
             .observed_at

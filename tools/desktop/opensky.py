@@ -36,7 +36,7 @@ def source(cache):
 
 
 def windows_controls(cache):
-    # Compile the original Add-Type body once, without spawning PowerShell at runtime.
+    # Compile the pinned Add-Type body once, without spawning PowerShell at runtime.
     with source(cache) as repo:
         prefix = f"opensky-{REVISION}/"
         script = repo.read(prefix + "app/controls/windows.js")
@@ -44,6 +44,13 @@ def windows_controls(cache):
         csharp, end, _ = body.partition(b"\n'@")
         if not start or not end or b"public sealed class ActiveWindow" not in csharp:
             raise ValueError("Unexpected Opensky Windows adapter format")
+        # Use the same owner lifetime check for upstream hit tests and our UIA
+        # paths. The Framework process snapshot can miss a visible Edge owner.
+        lookup = (b"    using (var app = Process.GetProcessById(owner))\n"
+                  b'      window = Identity(root, owner + ":" + app.StartTime.Ticks + ":" + handle);')
+        if csharp.count(lookup) != 1:
+            raise ValueError("Unexpected Opensky window identity lookup")
+        csharp = csharp.replace(lookup, b'    window = Identity(root, owner + ":" + Desktop.RequireOwnerStart(owner) + ":" + handle);')
         (cache / "OpenSkyWindows.cs").write_bytes(csharp)
         (cache / "LICENSE").write_bytes(repo.read(prefix + "LICENSE"))
 

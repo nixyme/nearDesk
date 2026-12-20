@@ -869,7 +869,7 @@ class RustdeskImpl {
     throw UnsupportedError('Installing updates requires the Windows app');
   }
 
-  Future<String> mainUpdateApply({required String digest, dynamic hint}) async =>
+  Future<String> mainUpdateApply({required String digest, required bool disconnect, dynamic hint}) async =>
       throw UnsupportedError('Host updates are only available on Windows');
 
   Future<void> mainUpdateRollback({required String digest, dynamic hint}) async {}

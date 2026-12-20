@@ -180,6 +180,10 @@ pub trait TraitCapturer {
     /// Leave a forced GDI fallback and return to DXGI capture.
     fn cancel_gdi(&mut self) {}
 
+    /// The adapter whose capture device could not be created at startup.
+    #[cfg(all(windows, feature = "vram"))]
+    fn failed_capture_adapter(&self) -> Option<i64> { None }
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice;
 

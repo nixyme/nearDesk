@@ -23,8 +23,6 @@
     }                                                                          \
   }
 
-#define USE_SHADER
-
 namespace {
 
 class VplDecoder {
@@ -71,6 +69,7 @@ public:
       LOG_ERROR(std::string("Failed to initialize native device"));
       return MFX_ERR_DEVICE_FAILED;
     }
+    native_->InitTextureWait();
     sts = InitializeMFX();
     CHECK_STATUS(sts, "InitializeMFX");
 
@@ -111,7 +110,8 @@ public:
     return MFX_ERR_NONE;
   }
 
-  int decode(uint8_t *data, int len, DecodeCallback callback, void *obj) {
+  int decode(uint8_t *data, int len, DecodeCallback callback, void *obj,
+             bool output) {
     mfxStatus sts = MFX_ERR_NONE;
     mfxSyncPoint syncp;
     mfxFrameSurface1 *pmfxOutSurface = NULL;
@@ -159,11 +159,13 @@ public:
           LOG_ERROR(std::string("pmfxOutSurface is null"));
           break;
         }
-        if (!convert(pmfxOutSurface)) {
+        // Reference pictures must still complete before the surface is reused.
+        // Only the last picture in a batch needs a display texture.
+        if (output && !convert(pmfxOutSurface)) {
           LOG_ERROR(std::string("Failed to convert"));
           break;
         }
-        if (callback)
+        if (output && callback)
           callback(native_->GetCurrentTexture(), obj);
         decoded = true;
         break;
@@ -334,72 +336,23 @@ private:
       return false;
     }
     ID3D11Texture2D *texture = (ID3D11Texture2D *)pair.first;
-    D3D11_TEXTURE2D_DESC desc2D;
-    texture->GetDesc(&desc2D);
     if (!native_->EnsureTexture(pmfxOutSurface->Info.CropW,
                                 pmfxOutSurface->Info.CropH)) {
       LOG_ERROR(std::string("Failed to EnsureTexture"));
       return false;
     }
     native_->next(); // comment out to remove picture shaking
-#ifdef USE_SHADER
-    native_->BeginQuery();
     if (!native_->Nv12ToBgra(pmfxOutSurface->Info.CropW,
                              pmfxOutSurface->Info.CropH, texture,
                              native_->GetCurrentTexture(), 0,
                              bt709_ ? 1 : 6, full_range_)) {
       LOG_ERROR(std::string("Failed to Nv12ToBgra"));
-      native_->EndQuery();
       return false;
     }
-    native_->EndQuery();
-    native_->Query();
-#else
-    native_->BeginQuery();
-
-    // nv12 -> bgra
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc;
-    ZeroMemory(&contentDesc, sizeof(contentDesc));
-    contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    contentDesc.InputFrameRate.Numerator = 60;
-    contentDesc.InputFrameRate.Denominator = 1;
-    // TODO: aligned width, height or crop width, height
-    contentDesc.InputWidth = pmfxOutSurface->Info.CropW;
-    contentDesc.InputHeight = pmfxOutSurface->Info.CropH;
-    contentDesc.OutputWidth = pmfxOutSurface->Info.CropW;
-    contentDesc.OutputHeight = pmfxOutSurface->Info.CropH;
-    contentDesc.OutputFrameRate.Numerator = 60;
-    contentDesc.OutputFrameRate.Denominator = 1;
-    DXGI_COLOR_SPACE_TYPE colorSpace_out =
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    DXGI_COLOR_SPACE_TYPE colorSpace_in;
-    if (bt709_) {
-      if (full_range_) {
-        colorSpace_in = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
-      } else {
-        colorSpace_in = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
-      }
-    } else {
-      if (full_range_) {
-        colorSpace_in = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601;
-      } else {
-        colorSpace_in = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
-      }
-    }
-    if (!native_->Process(texture, native_->GetCurrentTexture(), contentDesc,
-                          colorSpace_in, colorSpace_out, 0)) {
-      LOG_ERROR(std::string("Failed to process"));
-      native_->EndQuery();
+    if (!native_->WaitForTexture()) {
+      LOG_ERROR(std::string("Failed to finish output texture"));
       return false;
     }
-
-    native_->context_->Flush();
-    native_->EndQuery();
-    if (!native_->Query()) {
-      LOG_ERROR(std::string("Failed to query"));
-      return false;
-    }
-#endif
     return true;
   }
 };
@@ -441,11 +394,11 @@ void *mfx_new_decoder(void *device, int64_t luid, DataFormat codecID) {
   return NULL;
 }
 
-int mfx_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
-               void *obj) {
+static int mfx_decode_packet(void *decoder, uint8_t *data, int len,
+                             DecodeCallback callback, void *obj, bool output) {
   try {
     VplDecoder *p = (VplDecoder *)decoder;
-    if (p->decode(data, len, callback, obj) == 0) {
+    if (p->decode(data, len, callback, obj, output) == 0) {
       return HWCODEC_SUCCESS;
     }
   } catch (const std::exception &e) {
@@ -454,6 +407,15 @@ int mfx_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
     LOG_ERROR(std::string("decode failed: unknown exception"));
   }
   return HWCODEC_ERR_COMMON;
+}
+
+int mfx_decode(void *decoder, uint8_t *data, int len, DecodeCallback callback,
+               void *obj) {
+  return mfx_decode_packet(decoder, data, len, callback, obj, true);
+}
+
+int mfx_decode_no_output(void *decoder, uint8_t *data, int len) {
+  return mfx_decode_packet(decoder, data, len, nullptr, nullptr, false);
 }
 
 int mfx_test_decode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum,

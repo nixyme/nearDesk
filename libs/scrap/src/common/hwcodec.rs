@@ -343,7 +343,7 @@ impl HwRamDecoder {
             name: info.name.clone(),
             device_type: info.hwdevice,
             thread_count: codec_thread_num(16) as _,
-        })
+        }, false)
         .unwrap();
         Self {
             decoder,
@@ -352,39 +352,110 @@ impl HwRamDecoder {
         }
     }
 
+    pub(crate) fn hardware(format: CodecFormat) -> Option<(u64, CodecInfo)> {
+        if !enable_hwcodec_option() {
+            return None;
+        }
+        let selected = Self::select_hardware(format, HwCodecConfig::get())?;
+        #[cfg(all(windows, feature = "vram"))]
+        if Self::prefer_software_readback(&selected.1, crate::codec::software_playback_threads) {
+            return None;
+        }
+        Some(selected)
+    }
+
+    // A texture probe proves decoding, not the cost of downloading every frame.
+    // For desktop HEVC, eight available slice workers beat that round trip on
+    // a secondary adapter. Keep native textures and proven RAM devices first.
+    #[cfg(all(windows, feature = "vram"))]
+    fn prefer_software_readback(info: &CodecInfo, threads: impl FnOnce() -> usize) -> bool {
+        info.adapter_luid.is_some() && info.format == DataFormat::H265 && threads() >= 8
+    }
+
+    fn select_hardware(format: CodecFormat, config: HwCodecConfig) -> Option<(u64, CodecInfo)> {
+        let best = CodecInfo::prioritized(config.ram_decode);
+        let info = match format {
+            CodecFormat::H264 => best.h264?,
+            CodecFormat::H265 => best.h265?,
+            _ => return None,
+        };
+        // The RAM probe checks only the default GPU. The texture probe tests
+        // actual pictures on each adapter, even when we present CPU pixels.
+        #[cfg(windows)]
+        let info = if info.hwdevice == hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+            #[cfg(not(feature = "vram"))]
+            return None;
+            #[cfg(feature = "vram")]
+            {
+                let device = config.vram_decode.iter().find(|ctx| {
+                    ctx.luid != 0 && ctx.driver == hwcodec::common::Driver::FFMPEG
+                        && ctx.data_format == info.format
+                })?;
+                CodecInfo {
+                    hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                    adapter_luid: Some(device.luid),
+                    ..info
+                }
+            }
+        } else {
+            info
+        };
+        #[cfg(all(windows, feature = "vram"))]
+        let info = CodecInfo {
+            cuda_i444: info.adapter_luid.is_none() && info.format == DataFormat::H265
+                && config.vram_decode.iter().any(|d| d.driver == hwcodec::common::Driver::NV
+                    && d.luid != 0 && d.data_format == DataFormat::H265 && d.hevc_i444),
+            ..info
+        };
+        Some((config.signature, info))
+    }
+
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
-        let soft = CodecInfo::soft();
-        match format {
-            CodecFormat::H264 => {
-                if let Some(v) = soft.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = soft.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
+        Self::hardware(format).map(|(_, info)| info).or_else(|| match format {
+            CodecFormat::H264 => CodecInfo::soft().h264,
+            CodecFormat::H265 => CodecInfo::soft().h265,
+            _ => None,
+        })
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    pub(crate) fn prepare(info: CodecInfo) -> Option<Self> {
+        if info.adapter_luid.is_some() {
+            return Self::alternate(info);
         }
-        if enable_hwcodec_option() {
-            let best = CodecInfo::prioritized(HwCodecConfig::get().ram_decode);
-            match format {
-                CodecFormat::H264 => {
-                    if let Some(v) = best.h264 {
-                        info = Some(v);
-                    }
-                }
-                CodecFormat::H265 => {
-                    if let Some(v) = best.h265 {
-                        info = Some(v);
-                    }
-                }
-                _ => {}
-            }
-        }
-        info
+        // FFmpeg uses a single thread with hardware devices. Do not clear the
+        // capability cache on an unsuccessful speculative allocation.
+        let decoder = Decoder::new_prepared_playback(DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice,
+            thread_count: 1,
+        }, info.cuda_i444).ok()?;
+        Some(Self { decoder, info, nv12: Default::default() })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn alternate(info: CodecInfo) -> Option<Self> {
+        let decoder = Decoder::new_adapter_playback(DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice,
+            thread_count: 1,
+        }, info.adapter_luid).ok()?;
+        Some(Self { decoder, info, nv12: Default::default() })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn software(format: CodecFormat) -> Option<Self> {
+        let info = match format {
+            CodecFormat::H264 => CodecInfo::soft().h264?,
+            CodecFormat::H265 => CodecInfo::soft().h265?,
+            _ => return None,
+        };
+        let decoder = Decoder::new_for_playback(DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice,
+            thread_count: crate::codec::software_playback_threads() as _,
+        }, false).ok()?;
+        Some(Self { decoder, info, nv12: Default::default() })
     }
 
     pub fn new(format: CodecFormat) -> ResultType<Self> {
@@ -393,12 +464,27 @@ impl HwRamDecoder {
         let Some(info) = info else {
             bail!("unsupported format: {:?}", format);
         };
+        #[cfg(windows)]
+        if info.hwdevice == hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+            return Self::software(format).context("failed to create software decoder");
+        } else if info.adapter_luid.is_some() {
+            // A GPU may have been unplugged since probing or warmup.
+            return Self::alternate(info).or_else(|| Self::software(format))
+                .context("failed to create playback decoder");
+        }
         let ctx = DecodeContext {
             name: info.name.clone(),
             device_type: info.hwdevice.clone(),
+            #[cfg(windows)]
+            thread_count: 1,
+            #[cfg(not(windows))]
             thread_count: codec_thread_num(16) as _,
         };
-        match Decoder::new_for_playback(ctx) {
+        #[cfg(windows)]
+        let cuda_i444 = info.cuda_i444;
+        #[cfg(not(windows))]
+        let cuda_i444 = false;
+        match Decoder::new_for_playback(ctx, cuda_i444) {
             Ok(decoder) => Ok(HwRamDecoder {
                 decoder,
                 info,
@@ -406,11 +492,48 @@ impl HwRamDecoder {
                 nv12: Default::default(),
             }),
             Err(_) => {
+                // A temporary device allocation failure must not disable
+                // playback in other sessions or invalidate the probe cache.
+                #[cfg(not(windows))]
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn recover_first(
+        format: CodecFormat,
+        info: CodecInfo,
+        packets: &[EncodedVideoFrame],
+        rgb: &mut ImageRgb,
+        i420: &mut Vec<u8>,
+        chroma: &mut Option<Chroma>,
+    ) -> Option<Self> {
+        if info.hwdevice != hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+            || !packets.first().is_some_and(|packet| packet.key) {
+            return None;
+        }
+        // Driver initialization can succeed while BeginFrame fails. Keep the
+        // original decoder and output until a candidate has produced pixels.
+        for hardware in [true, false] {
+            if hardware && info.adapter_luid.is_some() {
+                continue;
+            }
+            let attempt = if hardware { Self::alternate(info.clone()) } else { Self::software(format) };
+            let Some(mut candidate) = attempt else { continue };
+            let mut image = ImageRgb::new(rgb.fmt(), rgb.align());
+            let mut candidate_chroma = None;
+            if matches!(candidate.decode_batch_to_rgb(packets, &mut image, i420, &mut candidate_chroma), Ok(true))
+                && !image.raw.is_empty() {
+                log::warn!("{format:?} first picture recovered using {}", if hardware { "alternate adapter" } else { "software" });
+                *rgb = image;
+                *chroma = candidate_chroma;
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     #[cfg(windows)]
     pub(crate) fn decode_to_rgb(
         &mut self,
@@ -907,6 +1030,81 @@ pub fn start_check_process() {
 #[cfg(test)]
 mod i444_tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "vram"))]
+    #[test]
+    fn readback_preference_only_applies_to_secondary_hevc_with_spare_threads() {
+        let mut info = CodecInfo::soft().h265.unwrap();
+        info.hwdevice = hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
+        assert!(!HwRamDecoder::prefer_software_readback(&info, || unreachable!()));
+        info.adapter_luid = Some(29);
+        assert!(!HwRamDecoder::prefer_software_readback(&info, || 4));
+        assert!(HwRamDecoder::prefer_software_readback(&info, || 8));
+        info.format = DataFormat::H264;
+        assert!(!HwRamDecoder::prefer_software_readback(&info, || unreachable!()));
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    #[test]
+    fn ram_playback_uses_only_a_matching_verified_adapter() {
+        use hwcodec::common::Driver;
+        use hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
+        let soft = CodecInfo::soft().h265.unwrap();
+        let mut config = HwCodecConfig {
+            ram_decode: vec![soft.clone()],
+            signature: 15,
+            ..Default::default()
+        };
+        let select = |c| HwRamDecoder::select_hardware(CodecFormat::H265, c);
+        assert!(select(config.clone()).is_none());
+        config.vram_decode.push(hwcodec::vram::DecodeContext {
+            hevc_i444: false, device: None, driver: Driver::FFMPEG, vendor: Driver::AMF,
+            luid: 17, data_format: DataFormat::H264,
+        });
+        assert!(select(config.clone()).is_none());
+        config.vram_decode[0].data_format = DataFormat::H265;
+        config.vram_decode[0].luid = 0;
+        assert!(select(config.clone()).is_none());
+        config.vram_decode[0].luid = 29;
+        let (signature, info) = select(config.clone()).unwrap();
+        assert_eq!((signature, info.adapter_luid, info.hwdevice), (15, Some(29), AV_HWDEVICE_TYPE_D3D11VA));
+        config.ram_decode[0].hwdevice = AV_HWDEVICE_TYPE_D3D11VA;
+        assert!(!select(config.clone()).unwrap().1.cuda_i444);
+        config.vram_decode[0].driver = Driver::NV;
+        config.vram_decode[0].hevc_i444 = true;
+        assert!(select(config.clone()).unwrap().1.cuda_i444);
+        assert_eq!(select(config).unwrap().1.adapter_luid, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_picture_recovery_requires_a_keyframe_and_real_pixels() {
+        use hwcodec::ffmpeg::AVHWDeviceType::{AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_NONE};
+        let mut image = ImageRgb::new(ImageFormat::ABGR, 1);
+        let mut chroma = None;
+        // An invalid device codec forces the same software retry on single-
+        // and multi-GPU machines, without consulting or changing their cache.
+        let mut info = CodecInfo::soft().h265.unwrap();
+        info.name = "missing-decoder".into();
+        info.hwdevice = AV_HWDEVICE_TYPE_D3D11VA;
+        let mut packet = EncodedVideoFrame {
+            data: include_bytes!("../../../hwcodec/src/res/720p.h265").as_slice().into(),
+            ..Default::default()
+        };
+        let mut recover = |info: &CodecInfo, packet: &EncodedVideoFrame| {
+            HwRamDecoder::recover_first(CodecFormat::H265, info.clone(), std::slice::from_ref(packet),
+                &mut image, &mut Vec::new(), &mut chroma)
+        };
+        assert!(recover(&info, &packet).is_none());
+        packet.key = true;
+        assert!(recover(&CodecInfo::soft().h265.unwrap(), &packet).is_none());
+        let broken = EncodedVideoFrame { key: true, data: vec![1, 2, 3].into(), ..Default::default() };
+        assert!(recover(&info, &broken).is_none());
+        let decoder = recover(&info, &packet).unwrap();
+        assert_eq!(decoder.info.hwdevice, AV_HWDEVICE_TYPE_NONE);
+        assert_eq!((image.w, image.h, chroma), (1280, 720, Some(Chroma::I420)));
+        assert!(!image.raw.is_empty());
+    }
 
     #[test]
     fn full_chroma_survives_odd_sizes_padding_and_rgb_channel_order() {

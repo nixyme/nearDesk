@@ -81,10 +81,17 @@ $arguments = @'
 -NoLogo -NoProfile -Command "try{$p=Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Verb RunAs -ArgumentList '-NoLogo -NoProfile -EncodedCommand ENCODED_WORKER' -PassThru -Wait -ErrorAction Stop;exit $p.ExitCode}catch{[Console]::Error.WriteLine($_);exit 1}"
 '@
 $command = '"' + $program + '" ' + $arguments.Replace('ENCODED_WORKER', $encoded)
-Set-ItemProperty -LiteralPath $key -Name UninstallWorker -Value $env:NEARDESK_UNINSTALL_WORKER
-Set-ItemProperty -LiteralPath $key -Name UninstallString -Value $command
-Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $versionText
-Set-ItemProperty -LiteralPath $key -Name Version -Value $versionText
-Set-ItemProperty -LiteralPath $key -Name VersionMajor -Value $version.Major
-Set-ItemProperty -LiteralPath $key -Name VersionMinor -Value $version.Minor
-Set-ItemProperty -LiteralPath $key -Name VersionBuild -Value $version.Build
+$registration = [ordered]@{
+    UninstallWorker = $env:NEARDESK_UNINSTALL_WORKER
+    UninstallString = $command
+    DisplayVersion = $versionText
+    Version = $versionText
+    VersionMajor = $version.Major
+    VersionMinor = $version.Minor
+    VersionBuild = $version.Build
+}
+foreach ($field in $registration.GetEnumerator()) {
+    if (![object]::Equals($entry.GetValue($field.Key), $field.Value)) {
+        Set-ItemProperty -LiteralPath $key -Name $field.Key -Value $field.Value
+    }
+}

@@ -67,6 +67,11 @@ fn run_watch(mut next: impl FnMut() -> io::Result<()> + Send + 'static, root: &P
 
 #[cfg(windows)]
 fn watch(root: &Path) -> io::Result<()> {
+    run_watch(directory_events(root)?, root)
+}
+
+#[cfg(windows)]
+pub(crate) fn directory_events(root: &Path) -> io::Result<impl FnMut() -> io::Result<()> + Send + 'static> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
     use winapi::um::{fileapi::*, handleapi::INVALID_HANDLE_VALUE, synchapi::WaitForSingleObject,
         winbase::{INFINITE, WAIT_OBJECT_0}, winnt::*};
@@ -84,7 +89,7 @@ fn watch(root: &Path) -> io::Result<()> {
         }
     }
     let subscription = Notification(handle as usize);
-    run_watch(move || subscription.next(), root)
+    Ok(move || subscription.next())
 }
 
 #[cfg(target_os = "linux")]

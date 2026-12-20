@@ -61,6 +61,8 @@ void main() {
     bool canRetry(String reason, {String title = 'Connection Error'}) =>
         isTransientDirectConnectionError('error', title, prefix + reason);
     expect(canRetry('No direct transport available'), isTrue);
+    expect(isTransientDirectConnectionError('error', 'Connection Error',
+        'No direct connection could be established: No direct transport available'), isTrue);
     expect(canRetry('Failed to connect to 192.0.2.104:21520'), isTrue);
     expect(
         canRetry('no nearLink path to [192.0.2.1:21520] within 18s'), isTrue);

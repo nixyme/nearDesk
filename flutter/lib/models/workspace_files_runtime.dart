@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter_hbb/common.dart' show gFFI;
+import 'package:flutter_hbb/common.dart' show gFFI, isFolderSyncWorker;
 import 'package:get/get.dart';
 import 'folder_sync_model.dart';
 import 'folder_sync_access.dart';
@@ -10,6 +10,7 @@ import 'model.dart';
 import 'platform_model.dart';
 import 'session_reconnect.dart';
 import 'contact_release.dart';
+import 'workspace_connections.dart';
 
 Future<String> readFolderSyncRecords({
   required Future<String> Function() deviceId,
@@ -145,10 +146,15 @@ class NativeFolderSyncRun extends FolderSyncRun {
       if (pair == null) {
         return await contactReleaseChecks.check(_peer, _ffi.ffiModel.pi.contactRelease, _ffi.sessionId);
       }
-      final reply = await bind.sessionGetCommon(
+      Future<String?> sync() => bind.sessionGetCommon(
           sessionId: _ffi.sessionId,
           key: 'workspace-sync',
           param: jsonEncode(pair.request));
+      final reply = isFolderSyncWorker
+          ? await sync()
+          : await WorkspaceConnections.instance.trackFolderSync(
+              _ffi.sessionId.toString(), _peer, sync,
+              path: _ffi.qualityMonitorModel.data.path);
       if (_failure != null) throw StateError(_failure!);
       if (reply == null || reply.isEmpty) throw StateError('同步连接已关闭');
       if (Platform.isWindows && !_closed) {

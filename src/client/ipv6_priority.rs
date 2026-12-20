@@ -12,6 +12,11 @@ use hbb_common::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const DIRECT_IPV6_GRACE: Duration = Duration::from_millis(100);
+// A background dial has no click waiting on it. The peer accepts a single
+// standby reservation, so give the multi-path request a bounded lead *before*
+// the TCP-only request can complete its own authenticated reservation.
+#[cfg(any(windows, test))]
+const STANDBY_HEAD_START: Duration = Duration::from_millis(200);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,13 +53,33 @@ pub(super) async fn race<'a, T: 'a>(
     race_inner(attempts, relay_wait_ms, transport, None).await
 }
 
-pub(super) async fn race_session<'a, T: 'a>(
+pub(super) async fn race_session<'a, T: Send + 'a>(
     attempts: Vec<BoxFuture<'a, ResultType<T>>>,
     relay_wait_ms: u64,
     peer_ipv6_candidate: &AtomicBool,
     transport: impl Fn(&T) -> Priority,
 ) -> ResultType<T> {
+    #[cfg(windows)]
+    let attempts = if crate::agent_bridge::standby::PARKING.try_with(|_| ()).is_ok()
+        && crate::nearlink_transport::mode() != crate::nearlink_transport::Mode::Off
+    {
+        start_standby_primary(attempts).await
+    } else { attempts };
     race_inner(attempts, relay_wait_ms, transport, Some(peer_ipv6_candidate)).await
+}
+
+#[cfg(any(windows, test))]
+async fn start_standby_primary<'a, T: Send + 'a>(
+    mut attempts: Vec<BoxFuture<'a, ResultType<T>>>,
+) -> Vec<BoxFuture<'a, ResultType<T>>> {
+    if attempts.len() > 1 {
+        // A timeout drops only the borrow. The original dial continues in
+        // the race. On early failure, start the other branch immediately.
+        if let Ok(result) = time::timeout(STANDBY_HEAD_START, attempts[0].as_mut()).await {
+            attempts[0] = Box::pin(std::future::ready(result));
+        }
+    }
+    attempts
 }
 
 async fn race_inner<'a, T: 'a>(
@@ -178,6 +203,22 @@ mod tests {
     }
     async fn choose(attempts: Vec<BoxFuture<'static, ResultType<Result>>>) -> ResultType<Result> {
         race(attempts, 2500, priority).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_lead_preserves_the_primary_and_releases_tcp_on_failure_or_timeout() {
+        for (primary, expected, elapsed) in [
+            (ok(170, TransportKind::Nearlink, true), TransportKind::Nearlink, 170),
+            (fail(20), TransportKind::Tcp, 30),
+            (ok(205, TransportKind::Ipv6, true), TransportKind::Ipv6, 205),
+            (ok(900, TransportKind::Ipv6, true), TransportKind::Tcp, 210),
+        ] {
+            let start = Instant::now();
+            let attempts = start_standby_primary(vec![primary, ok(10, TransportKind::Tcp, true)]).await;
+            let winner = race_inner(attempts, 2500, priority, Some(&AtomicBool::new(false))).await.unwrap();
+            assert_eq!(winner.0, expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(elapsed));
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn a_ready_nearlink_ipv6_wins_both_races_with_its_original_transport_label() {

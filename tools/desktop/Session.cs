@@ -1,5 +1,4 @@
-// One JSON line in, one reply out over NearDesk SSH.
-// The remote shell and the interactive desktop are different Windows sessions.
+// One JSON line in, one reply out. Only the remote build needs an SSH bridge.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -12,9 +11,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
-internal static class Session
+internal static partial class Session
 {
-    static readonly string Exe = Process.GetCurrentProcess().MainModule.FileName;
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 2097152, RecursionLimit = 12 };
     const int DefaultMs = 15000;
@@ -30,8 +28,21 @@ internal static class Session
         foreach (var step in request.steps)
         {
             if (step == null) continue;
-            bool read = step.op == "rows" || (step.op == "read" && step.row != null);
-            if (read ? !previousRead && step.snapshot == null : step.op == "inspect" || step.row != null)
+            if (step.op == "refreshRows" || step.op == "draft" || step.op == "focusDraft" || step.op == "draftPrefix" || step.op == "continueDraft" ||
+                step.op == "editorInfo" || step.op == "hitInfo" ||
+                step.op == "verifyFile" || request.sha256 != null || step.op == "confirmFile" ||
+                step.op == "imageInfo" || step.op == "clickImage" ||
+                step.op == "regionText" || step.op == "clickRegionText" || step.op == "waitNotice") return 90000;
+            if (step.op == "crop" || step.op == "cropVisible" || step.op == "preview") return 45000; // two protection scans and OCR
+            if (step.op == "hover") return 93000; // two scans and bounded menu animation
+            if (step.op == "waitChanges")
+                return 90000 + Math.Min(Rows.MaxWaitMs, Math.Max(0, step.waitMs ?? Rows.DefaultWaitMs));
+            if (step.op == "status" && request.steps.Length == 1)
+                return DefaultMs + Math.Min(Rows.MaxWaitMs, Math.Max(0, step.waitMs ?? 0));
+            if ((step.op == "viewRows" || step.op == "observeRows") && request.steps.Length == 1)
+                return 45000 + Math.Min(Rows.MaxWaitMs, Math.Max(0, step.waitMs ?? 0));
+            bool read = step.op == "rows" || step.op == "viewRows" || (step.op == "read" && step.row != null);
+            if (read ? !previousRead && step.snapshot == null : step.op == "inspect" || step.op == "focus" || step.op == "fileRows" || step.row != null)
                 scans++;
             previousRead = read;
         }
@@ -39,6 +50,9 @@ internal static class Session
     }
 
     [DllImport("kernel32.dll")] internal static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int stream);
+#if !LOCAL_DESKTOP
+    static readonly string Exe = Process.GetCurrentProcess().MainModule.FileName;
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint pid);
 
@@ -85,7 +99,6 @@ internal static class Session
         finally { folder.DeleteTask(name, 0); }
     }
 
-    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int stream);
     static int Bridge(string host, string digest, string runtime)
     {
         if (!String.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase) || digest != Digest() ||
@@ -120,8 +133,10 @@ internal static class Session
                 if (!result.Wait(budget) || result.Result == null)
                 {
                     bool readOnly = request != null && request.open == null && request.steps != null &&
-                        Array.TrueForAll(request.steps, s => s != null && (s.op == "rows" || s.op == "inspect" ||
-                            s.op == "read" || s.op == "status" || s.op == "controls" || s.op == "findText"));
+                        Array.TrueForAll(request.steps, s => s != null && (s.op == "rows" || s.op == "viewRows" || s.op == "observeRows" || s.op == "fileRows" || s.op == "refreshRows" || s.op == "waitChanges" || s.op == "inspect" ||
+                            s.op == "read" || s.op == "focusInfo" || s.op == "draftPrefix" || s.op == "regionText" || s.op == "waitNotice" || s.op == "verifyFile" || s.op == "editorInfo" || s.op == "hitInfo" ||
+                            s.op == "fileDialog" || s.op == "fileDialogInfo" || s.op == "status" || s.op == "crop" || s.op == "cropInfo" ||
+                            s.op == "imageInfo" || s.op == "cropVisible" || s.op == "preview" || s.op == "controls" || s.op == "findText"));
                     Console.WriteLine(Json.Serialize(new Reply { error = readOnly
                         ? "UIA read incomplete (timeout or worker closed, budget " + budget / 1000 + "s). No input requested."
                         : "Desktop operation incomplete. Outcome unknown. Do not replay." }));
@@ -135,7 +150,21 @@ internal static class Session
         }
     }
 
-    internal static string Execute(Request request, OpenSky sky, ref Rows snapshot)
+#endif
+
+    internal static string EncodeReply(Reply reply)
+    {
+        // Preserve the failure exit and empty results. Never claim no input
+        // after the first delivery attempt, even on a timeout or lost reply.
+        var progress = reply.Draft;
+        if (!reply.ok && progress != null && !progress.Sent)
+            return Json.Serialize(new { reply.host, reply.ok, reply.error, reply.results,
+                draftRecovery = new { phase=progress.Phase, expanded=progress.Expanded,
+                    needsFreshRows=true, written=false, submitted=false } });
+        return Json.Serialize(reply);
+    }
+
+    internal static string Execute(Request request, OpenSky sky, ref Rows snapshot, out bool ok)
     {
         var reply = new Reply();
         using (var deadline = new System.Threading.Timer(_ => Environment.Exit(3), null, BudgetMs(request) - 500, -1))
@@ -146,10 +175,18 @@ internal static class Session
                 reply.ok = true;
             }
             catch (Exception e) { reply.error = e.Message; }
-            return Json.Serialize(reply);
+            ok = reply.ok;
+            return EncodeReply(reply);
         }
     }
 
+    internal static string Execute(Request request, OpenSky sky, ref Rows snapshot)
+    {
+        bool ok;
+        return Execute(request, sky, ref snapshot, out ok);
+    }
+
+#if !LOCAL_DESKTOP
     static void Worker(string name, string runtime)
     {
         if (!Regex.IsMatch(name, @"\ANearDesk-Desktop-[a-f0-9]{32}\z")) throw new ArgumentException("Invalid session.");
@@ -185,4 +222,5 @@ internal static class Session
         }
         catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
     }
+#endif
 }

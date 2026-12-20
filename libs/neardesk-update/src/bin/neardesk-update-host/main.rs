@@ -167,10 +167,25 @@ fn restart(
 }
 
 #[cfg(windows)]
-fn admit_host_update(gate: &ActivityGate, state: &Path, digest: Option<&str>) -> Result<Option<QuiescenceGuard>> {
-    match gate.quiesce() {
+fn manual_launch(state: &Path, request: Option<&HostRequest>) -> bool {
+    let Some(HostRequest::Apply { digest }) = request else { return false };
+    checked_path(state, "result.json").and_then(|path| read(&path, 8192)).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|r| r["state"] == "queued" && r["manual"] == true && r["digest"] == *digest)
+}
+
+#[cfg(windows)]
+fn admit_host_update(gate: &ActivityGate, state: &Path, digest: Option<&str>, manual: bool) -> Result<Option<QuiescenceGuard>> {
+    // Let cooperative closes and in-flight writes finish in this worker, without
+    // waiting for another scheduled run. Never stop processes under a shared guard.
+    let admission = if manual {
+        install_update::wait_for_lease("host activity", Duration::from_secs(10), || gate.quiesce())
+    } else {
+        gate.quiesce()
+    };
+    match admission {
         Ok(guard) => Ok(Some(guard)),
-        Err(error) if install_update::share_conflict(&error) => {
+        Err(error) if install_update::share_conflict(&error) || error.is::<neardesk_update::InstallUpdateBusy>() => {
             if let Some(digest) = digest {
                 let receipt = serde_json::json!({"state":"waiting-idle","digest":digest,"error":null});
                 atomic_write(&checked_path(state, "result.json")?, &serde_json::to_vec(&receipt)?)?;
@@ -305,7 +320,8 @@ fn run() -> Result<()> {
     });
     let applying = matches!(pending_request, Some(HostRequest::Apply { .. })) && !recovering;
     let gate = ActivityGate::open(state)?;
-    let Some(guard) = admit_host_update(&gate, state, request_digest.as_deref())? else {
+    let manual = applying && manual_launch(state, pending_request.as_ref());
+    let Some(guard) = admit_host_update(&gate, state, request_digest.as_deref(), manual)? else {
         return Ok(());
     };
     let mut prepared_store =
@@ -350,8 +366,8 @@ fn run() -> Result<()> {
                     return Ok("applied");
                 }
                 let installed_version = &installed.manifest().components[0].version;
-                let release = install_update::select_downloaded_host(&store, &digest, &neardesk_update::PUBLIC_KEY,
-                    now()?, matches!(phase, Some(HostPhase::Committed | HostPhase::RolledBack)), installed_version)?;
+                let release = neardesk_update::host_download::select_downloaded_host(&store, &digest, &neardesk_update::PUBLIC_KEY,
+                    now()?, !manual && matches!(phase, Some(HostPhase::Committed | HostPhase::RolledBack)), installed_version)?;
                 if installed.digest() == release.digest() { return Ok("applied"); }
                 verified_digest = Some(release.digest().to_owned());
                 let root_staged = store.verify_release_files(&release)
@@ -519,13 +535,35 @@ mod failure_tests {
         let path = state.join("request.json");
         atomic_write(&path, &request).unwrap();
         let session = gate.enter().unwrap();
-        assert!(admit_host_update(&gate, &state, Some(&digest)).unwrap().is_none());
+        assert!(admit_host_update(&gate, &state, Some(&digest), false).unwrap().is_none());
         let receipt: serde_json::Value = serde_json::from_slice(&fs::read(state.join("result.json")).unwrap()).unwrap();
         assert_eq!(receipt["state"], "waiting-idle");
         assert_eq!(receipt["digest"], digest);
         assert_eq!(fs::read(path).unwrap(), request);
         drop(session);
-        let exclusive = admit_host_update(&gate, &state, Some(&digest)).unwrap().unwrap();
+        let exclusive = admit_host_update(&gate, &state, Some(&digest), false).unwrap().unwrap();
+        assert!(gate.enter().is_err());
+        drop(exclusive);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn manual_apply_takes_the_gate_as_soon_as_the_last_writer_finishes() {
+        let state = std::env::temp_dir().join(format!("nd-manual-host-{}", std::process::id()));
+        let gate = ActivityGate::open(&state).unwrap();
+        let digest = sha256(b"manual host");
+        let receipt = serde_json::json!({"digest":digest,"state":"queued","manual":true});
+        atomic_write(&state.join("result.json"), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(manual_launch(&state, Some(&HostRequest::Apply { digest: digest.clone() })));
+        assert!(!manual_launch(&state, Some(&HostRequest::Rollback { digest: digest.clone() })));
+        assert!(!manual_launch(&state, Some(&HostRequest::Apply { digest: sha256(b"other") })));
+        let writer = gate.enter().unwrap();
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(writer);
+        });
+        let exclusive = admit_host_update(&gate, &state, Some(&digest), true).unwrap().unwrap();
+        finish.join().unwrap();
         assert!(gate.enter().is_err());
         drop(exclusive);
         fs::remove_dir_all(state).unwrap();

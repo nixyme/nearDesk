@@ -42,7 +42,8 @@ class TextureLifecycle {
       if (_disposed) return;
       final ptr = await output(id);
       if (_disposed) return;
-      if (ptr == null || ptr == 0) {
+      // Windows getTexturePtr returns -1 if the texture key is missing.
+      if (ptr == null || ptr <= 0) {
         throw StateError('Native texture has no output');
       }
       // Registration may fail after the native side has stored this pointer.

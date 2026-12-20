@@ -59,15 +59,33 @@ enum SessionUse {
     ManualTransfer,
 }
 
+// Each managed process receives the live service's attempt through its existing
+// status IPC. Signal only rounds admitted before that attempt, once per process.
+static CLOSE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OUTGOING: Mutex<Vec<hbb_common::tokio::sync::mpsc::WeakUnboundedSender<crate::client::Data>>> = Mutex::new(Vec::new());
+
+pub(super) fn close_sessions(attempt: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap();
+    if attempt.is_empty() || *last == attempt { return; }
+    *last = attempt.to_owned();
+    CLOSE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    for sender in OUTGOING.lock().unwrap().drain(..).filter_map(|s| s.upgrade()) {
+        let _ = sender.send(crate::client::Data::Close);
+    }
+}
+
 pub(crate) struct SessionGuard {
     activity: ActivityGuard,
     usage: SessionUse,
+    generation: u64,
 }
 
 impl SessionGuard {
     fn new(activity: ActivityGuard) -> ResultType<Self> {
         FileExt::lock_shared(activity.as_ref())?;
-        Ok(Self { activity, usage: SessionUse::Interactive })
+        let generation = CLOSE_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        Ok(Self { activity, usage: SessionUse::Interactive, generation })
     }
 
     fn classify(&mut self, usage: SessionUse) {
@@ -97,7 +115,8 @@ impl SessionGuard {
     }
 
     pub(crate) fn should_yield(&self) -> bool {
-        self.usage == SessionUse::FolderSync && defer_folder_sync()
+        self.generation != CLOSE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+            || self.usage == SessionUse::FolderSync && defer_folder_sync()
     }
 }
 
@@ -187,23 +206,30 @@ fn enter(admit: fn(&HostInstallation) -> neardesk_update::Result<ActivityGuard>)
         .transpose()
 }
 
-/// Session clones retain the admission across reconnects and until their workers are gone.
+/// Only the I/O round and its workers own the guard. A cached UI session can
+/// outlive many rounds, including failed connections and overlapping reconnects.
 #[derive(Clone, Default)]
-pub struct SessionActivity(Arc<Mutex<Option<SessionGuard>>>);
+pub struct SessionActivity(Option<Arc<Mutex<SessionGuard>>>);
 
 impl SessionActivity {
     pub(crate) fn folder_sync(&self) {
-        if let Some(session) = self.0.lock().unwrap().as_mut() {
-            session.classify(SessionUse::FolderSync);
+        if let Some(session) = &self.0 {
+            session.lock().unwrap().classify(SessionUse::FolderSync);
         }
     }
 
-    pub fn enter(&self) -> ResultType<()> {
-        let mut guard = self.0.lock().unwrap();
-        if guard.is_none() {
-            *guard = enter_session()?;
+    pub fn enter(&mut self, sender: &hbb_common::tokio::sync::mpsc::UnboundedSender<crate::client::Data>) -> ResultType<()> {
+        let mut outgoing = OUTGOING.lock().unwrap();
+        self.bind(enter_session()?);
+        if self.0.is_some() {
+            outgoing.retain(|s| s.strong_count() > 0);
+            outgoing.push(sender.downgrade());
         }
         Ok(())
+    }
+
+    fn bind(&mut self, guard: Option<SessionGuard>) {
+        self.0 = guard.map(|session| Arc::new(Mutex::new(session)));
     }
 }
 
@@ -222,6 +248,54 @@ mod tests {
     }
 
     #[test]
+    fn cached_view_never_holds_a_finished_round_open() {
+        let dir = std::env::temp_dir().join(format!("NearDesk-round-{}", uuid::Uuid::new_v4()));
+        let gate = ActivityGate::open(&dir).unwrap();
+        let view = SessionActivity::default();
+        let connect = || {
+            let mut round = view.clone();
+            round.bind(Some(SessionGuard::new(gate.enter().unwrap()).unwrap()));
+            round
+        };
+        let first = connect();
+        let worker = first.clone();
+        drop(first);
+        assert!(gate.quiesce().is_err());
+        let retry = connect();
+        drop(worker);
+        assert!(gate.quiesce().is_err());
+        drop(retry);
+        assert!(gate.quiesce().is_ok());
+        drop(connect());
+        assert!(gate.quiesce().is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmed_close_is_once_per_live_round_and_never_releases_the_worker_lease() {
+        let dir = std::env::temp_dir().join(format!("NearDesk-confirm-{}", uuid::Uuid::new_v4()));
+        let gate = ActivityGate::open(&dir).unwrap();
+        let incoming = SessionGuard::new(gate.enter().unwrap()).unwrap();
+        let worker = gate.enter().unwrap();
+        let (sender, mut receiver) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        OUTGOING.lock().unwrap().push(sender.downgrade());
+        let attempt = uuid::Uuid::new_v4().to_string();
+        close_sessions(&attempt);
+        assert!(incoming.should_yield());
+        assert!(matches!(receiver.try_recv(), Ok(crate::client::Data::Close)));
+        drop(incoming);
+        let next = SessionGuard::new(gate.enter().unwrap()).unwrap();
+        close_sessions(&attempt);
+        assert!(!next.should_yield());
+        assert!(receiver.try_recv().is_err());
+        drop(next);
+        assert!(gate.quiesce().is_err());
+        drop(worker);
+        assert!(gate.quiesce().is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn background_sync_can_yield_without_losing_the_installation_guard() {
         let dir = std::env::temp_dir().join(format!("NearDesk-drain-{}", uuid::Uuid::new_v4()));
         let gate = ActivityGate::open(&dir).unwrap();
@@ -231,7 +305,8 @@ mod tests {
         let index = file_action::Union::SyncIndexRequest(Default::default());
         incoming.observe_file_action(&index);
         incoming.observe_file_action(&index);
-        let outgoing = SessionActivity(Arc::new(Mutex::new(Some(SessionGuard::new(gate.enter().unwrap()).unwrap()))));
+        let mut outgoing = SessionActivity::default();
+        outgoing.bind(Some(SessionGuard::new(gate.enter().unwrap()).unwrap()));
         assert!(busy());
         outgoing.folder_sync();
         assert!(!busy());

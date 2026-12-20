@@ -74,7 +74,7 @@ impl State {
 
     fn discard_frames(&mut self) {
         self.items
-            .retain(|q| !matches!(q.data, MediaData::VideoFrame(_)));
+            .retain(|q| !matches!(q.data, MediaData::VideoFrame(_) | MediaData::Interaction(_)));
         self.frames = 0;
         self.ordered_retired = self.ordered_enqueued;
         self.bytes = 0;
@@ -157,6 +157,14 @@ impl VideoQueue {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return false;
+        }
+        // Once the full frame is available, spending a GPU copy on its prefix
+        // would only delay the authoritative decode.
+        if matches!(
+            state.items.front().map(|q| &q.data),
+            Some(MediaData::Interaction(_))
+        ) {
+            state.items.pop_front();
         }
         let preserve_blocks = state.recording;
         let codec = vf.union.as_ref().map(std::mem::discriminant);
@@ -262,6 +270,16 @@ impl VideoQueue {
         // Frame admission must go through push_frame so every encoded payload is accounted for.
         if matches!(data, MediaData::VideoFrame(_)) {
             return Err(SendError(data));
+        }
+        if matches!(data, MediaData::Interaction(_)) {
+            if state.recording || state.awaiting_key || !state.items.is_empty() {
+                return Ok(());
+            }
+        } else if matches!(
+            state.items.front().map(|q| &q.data),
+            Some(MediaData::Interaction(_))
+        ) {
+            state.items.pop_front();
         }
         if matches!(data, MediaData::Reset) {
             state.transit = Default::default();
@@ -402,9 +420,9 @@ impl VideoQueue {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         // Drain recording work and commands, but stop presenting queued live pictures on exit.
-        state
-            .items
-            .retain(|q| q.preserve || !matches!(q.data, MediaData::VideoFrame(_)));
+        state.items.retain(|q| {
+            q.preserve || !matches!(q.data, MediaData::VideoFrame(_) | MediaData::Interaction(_))
+        });
         state.frames = state.protected;
         state.bytes = state.items.iter().map(|q| q.bytes).sum();
         state.notify(&self.ready);
@@ -442,7 +460,9 @@ fn restart_from_keyframe(vf: &mut VideoFrame) -> bool {
 
 fn can_batch(a: &VideoFrame, b: &VideoFrame) -> bool {
     use video_frame::Union::*;
-    if a.latest_desktop || b.latest_desktop { return false; }
+    if a.latest_desktop || b.latest_desktop || a.feedback_generation != b.feedback_generation {
+        return false;
+    }
     // Android's MediaCodec path consumes only the first packet in a message.
     // Keep this extension on the Windows native path, which decodes them all.
     #[cfg(all(windows, feature = "hwcodec"))]

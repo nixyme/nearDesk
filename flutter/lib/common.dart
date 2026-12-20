@@ -591,7 +591,9 @@ class MyTheme {
   ), ColorThemeExtension.dark, TabbarTheme.dark);
 
   static ThemeMode getThemeModePreference() {
-    return themeModeFromString(bind.mainGetLocalOption(key: kCommConfKeyTheme));
+    final value = bind.mainGetLocalOption(key: kCommConfKeyTheme);
+    if (isDesktop && value.isEmpty) return ThemeMode.dark;
+    return themeModeFromString(value);
   }
 
   static Future<void> changeDarkMode(ThemeMode mode) async {
@@ -599,7 +601,7 @@ class MyTheme {
     if (desktopType == DesktopType.main || isAndroid || isIOS || isWeb) {
       if (mode == ThemeMode.system) {
         await bind.mainSetLocalOption(
-            key: kCommConfKeyTheme, value: defaultOptionTheme);
+            key: kCommConfKeyTheme, value: isDesktop ? 'system' : defaultOptionTheme);
       } else {
         await bind.mainSetLocalOption(
             key: kCommConfKeyTheme, value: mode.toShortString());

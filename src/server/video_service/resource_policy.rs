@@ -47,7 +47,9 @@ impl WindowMotion {
     }
 
     pub(super) fn quality(&self, now: Instant, requested: f32) -> f32 {
-        if self.active(now) { requested.min(scrap::codec::BR_SPEED) } else { requested }
+        // Motion cancels optional detail boosts. The delivery controller
+        // already accounts for real backlog and the slowest viewer.
+        if self.active(now) { requested.min(scrap::codec::BR_BEST) } else { requested }
     }
 }
 
@@ -117,6 +119,7 @@ pub(super) fn apply_live_quality(
     if setting.apply(encoder, target) {
         *quality = target;
         let bitrate = encoder.bitrate();
+        log::info!("live quality: {target:?}, encoder target {bitrate} kbps");
         VIDEO_QOS.lock().unwrap().report_encoder_bitrate(bitrate, target);
     }
 }
@@ -125,19 +128,34 @@ pub(super) fn apply_live_quality(
 pub(super) enum IdleDetail {
     Disabled,
     Waiting(Instant),
+    Retry { after: Instant, remaining: u8 },
     Complete,
 }
 
 #[cfg(all(windows, feature = "vram"))]
 impl IdleDetail {
     pub(super) fn due(&self, now: Instant) -> bool {
-        matches!(self, Self::Waiting(since) if now.saturating_duration_since(*since) >= Duration::from_millis(600))
+        match self {
+            Self::Waiting(since) => now.saturating_duration_since(*since) >= Duration::from_millis(600),
+            Self::Retry { after, .. } => now >= *after,
+            _ => false,
+        }
+    }
+
+    pub(super) fn defer_readback(&mut self, now: Instant) {
+        *self = match self {
+            Self::Waiting(_) => Self::Retry { after: now + Duration::from_millis(80), remaining: 1 },
+            Self::Retry { remaining, .. } if *remaining > 0 => Self::Retry {
+                after: now + Duration::from_millis(160), remaining: *remaining - 1,
+            },
+            _ => Self::Disabled,
+        };
     }
 }
 
 pub(super) enum StaticEncode {
     #[cfg(all(windows, feature = "vram"))]
-    Repair,
+    Repair(usize),
     Skip,
     Plain,
     Enhance(f32),
@@ -192,7 +210,15 @@ pub(super) fn plan_static_encode(
     Ok(plan_idle_work(state, action, required, Instant::now(), || {
         // The receipt cap controls continuous motion. A still desktop cannot
         // earn a higher rate, but input and every viewer's feedback still gate it.
-        VIDEO_QOS.lock().unwrap().qf_static_quality(&sp.name(), quality)
+        let mut qos = VIDEO_QOS.lock().unwrap();
+        let guarded = qos.guarded_desktop();
+        if guarded && (!state.live_desktop || state.latest_desktop.is_some()
+            || !matches!(action, StaticAction::Refresh)) {
+            return None;
+        }
+        let target = qos.qf_static_quality(&sp.name(), quality)?;
+        let snapshot = if guarded { 0 } else { qos.desktop_snapshot_budget() };
+        Some((target, snapshot))
     }))
 }
 
@@ -201,7 +227,7 @@ fn plan_idle_work(
     action: &StaticAction,
     required: bool,
     now: Instant,
-    target: impl FnOnce() -> Option<f32>,
+    target: impl FnOnce() -> Option<(f32, usize)>,
 ) -> StaticEncode {
     #[cfg(all(windows, feature = "vram"))]
     if !required && matches!(state.detail, IdleDetail::Complete) {
@@ -223,8 +249,22 @@ fn plan_idle_work(
         None
     };
     #[cfg(all(windows, feature = "vram"))]
-    if repair && target.is_some() {
-        return StaticEncode::Repair;
+    // Keep large lossless snapshots off a recovering path. One predictive
+    // repair can still use the cached GPU texture without reading it back.
+    if repair {
+        if let Some((_, limit)) = target.filter(|(_, limit)| *limit > 0) {
+            return StaticEncode::Repair(limit);
+        }
+    }
+    let elapsed = now.saturating_duration_since(state.last_refresh);
+    if !required && state.live_desktop && state.latest_desktop.is_none()
+        && matches!(action, StaticAction::Refresh) && state.episode_refreshes > 0
+        && elapsed < state.interval && target.is_some_and(|(_, budget)| {
+            elapsed < VideoQoS::refinement_spacing(state.last_refresh_bytes, budget)
+        }) {
+        // Keep every quality step eligible. A real capture resets this episode,
+        // and the first refinement, repair pass and watchdog never wait here.
+        return StaticEncode::Skip;
     }
     if converged {
         return StaticEncode::Skip;
@@ -232,8 +272,8 @@ fn plan_idle_work(
     static_encode_plan(
         action,
         required,
-        target,
-        !state.interval.is_zero() && now.saturating_duration_since(state.last_refresh) >= state.interval,
+        target.map(|(quality, _)| quality),
+        !state.interval.is_zero() && elapsed >= state.interval,
     )
 }
 

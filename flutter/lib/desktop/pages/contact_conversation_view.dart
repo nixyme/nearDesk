@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../../common/desk_tokens.dart';
 import '../../common/widgets/contact_avatar.dart';
@@ -44,9 +46,7 @@ const _fileActions = <SplitButtonAction<_SendFileAction>>[
       icon: Icons.folder_special_outlined,
       label: '打开本机接收目录'),
   SplitButtonAction(
-      value: _SendFileAction.transfer,
-      icon: Icons.swap_horiz,
-      label: '文件传输…'),
+      value: _SendFileAction.transfer, icon: Icons.swap_horiz, label: '文件传输…'),
 ];
 
 const _optionActions = <SplitButtonAction<_ConversationOption>>[
@@ -81,6 +81,7 @@ class ContactConversationView extends StatefulWidget {
   final String? error;
   final bool loading, sending, embedded;
   final VoidCallback onOpenReceived, onAccess;
+  final Future<void> Function(String entryId)? onOpenAttachmentFolder;
   final VoidCallback? onOpenSsh, onVerify;
   final ValueChanged<String>? onOpenTerminal;
   final Map<String, dynamic>? sshProfiles;
@@ -94,7 +95,7 @@ class ContactConversationView extends StatefulWidget {
       onMinimize,
       onMaximize;
   final void Function(WorkspaceAction) onOpen;
-  final void Function(List<String>) onDrop;
+  final WorkspaceDropHandler onDrop;
   final void Function(String action, String entry)? onTransferControl;
   final GestureDragStartCallback? onDrag;
   final WidgetBuilder sharedBuilder,
@@ -110,6 +111,7 @@ class ContactConversationView extends StatefulWidget {
       required this.onAttachFiles,
       required this.onAttachFolder,
       required this.onOpenReceived,
+      this.onOpenAttachmentFolder,
       required this.onAccess,
       required this.onOpen,
       this.onOpenSsh,
@@ -180,7 +182,8 @@ class _ContactConversationViewState extends State<ContactConversationView> {
         !_text.value.composing.isCollapsed) return;
     final original = _text.text;
     try {
-      final send = _markdown ? widget.onSendMarkdown ?? widget.onSend : widget.onSend;
+      final send =
+          _markdown ? widget.onSendMarkdown ?? widget.onSend : widget.onSend;
       await send(original.trim());
       if (mounted && _text.text == original) _text.clear();
     } catch (_) {
@@ -194,58 +197,59 @@ class _ContactConversationViewState extends State<ContactConversationView> {
       child: Builder(builder: (context) {
         final p = DeskPalette.of(context);
         final content = Material(
-                color: p.surface,
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _header(context),
-                      _hints(context),
-                      if (widget.host.requiresVerification)
-                        Container(
-                            decoration: BoxDecoration(
-                                color: p.warningSurface,
-                                border: Border(
-                                    bottom: BorderSide(
-                                        color: p.amber.withOpacity(.26)))),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 20, vertical: 7),
-                            child: Row(children: [
-                              Icon(Icons.verified_user_outlined,
-                                  size: 15, color: p.amber),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                  child: Text('局域网文字可直接发送；文件与远控需验证。',
-                                      style: TextStyle(
-                                          color: p.text, fontSize: 12.5))),
-                              TextButton(
-                                  key: const ValueKey('verify-contact'),
-                                  onPressed: _verify,
-                                  child: const Text('验证并添加联系人')),
-                            ])),
-                      if (widget.error != null)
-                        Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 20, vertical: 9),
-                            decoration: BoxDecoration(
-                                color: p.warningSurface,
-                                border: Border(
-                                    bottom: BorderSide(
-                                        color: p.amber.withOpacity(.26)))),
-                            child: Row(children: [
-                              Icon(Icons.error_outline_rounded,
-                                  size: 15, color: p.amber),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                  child: SelectableText(widget.error!,
-                                      style: TextStyle(
-                                          color: p.amber, fontSize: 12.5))),
-                            ])),
-                      if (widget.loading)
-                        const LinearProgressIndicator(minHeight: 2),
-                      Expanded(child: _history(context)),
-                      _composer(context),
-                    ]));
-        return WorkspaceFileDrop(name: widget.host.name,
+            color: p.surface,
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _header(context),
+                  _hints(context),
+                  if (widget.host.requiresVerification)
+                    Container(
+                        decoration: BoxDecoration(
+                            color: p.warningSurface,
+                            border: Border(
+                                bottom: BorderSide(
+                                    color: p.amber.withOpacity(.26)))),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 20, vertical: 7),
+                        child: Row(children: [
+                          Icon(Icons.verified_user_outlined,
+                              size: 15, color: p.amber),
+                          const SizedBox(width: 8),
+                          Expanded(
+                              child: Text('局域网文字可直接发送；文件与远控需验证。',
+                                  style: TextStyle(
+                                      color: p.text, fontSize: 12.5))),
+                          TextButton(
+                              key: const ValueKey('verify-contact'),
+                              onPressed: _verify,
+                              child: const Text('验证并添加联系人')),
+                        ])),
+                  if (widget.error != null)
+                    Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 20, vertical: 9),
+                        decoration: BoxDecoration(
+                            color: p.warningSurface,
+                            border: Border(
+                                bottom: BorderSide(
+                                    color: p.amber.withOpacity(.26)))),
+                        child: Row(children: [
+                          Icon(Icons.error_outline_rounded,
+                              size: 15, color: p.amber),
+                          const SizedBox(width: 8),
+                          Expanded(
+                              child: SelectableText(widget.error!,
+                                  style: TextStyle(
+                                      color: p.amber, fontSize: 12.5))),
+                        ])),
+                  if (widget.loading)
+                    const LinearProgressIndicator(minHeight: 2),
+                  Expanded(child: _history(context)),
+                  _composer(context),
+                ]));
+        return WorkspaceFileDrop(
+            name: widget.host.name,
             verificationRequired: !widget.host.canExchange,
             onPaths: widget.host.canExchange ? widget.onDrop : (_) => _verify(),
             child: content);
@@ -283,8 +287,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                         style: DeskTokens.mono
                             .copyWith(color: p.muted, fontSize: 11)),
                   ])),
-              _headerAction(
-                  context,
+              _headerAction(context,
                   key: const ValueKey('conversation-desktop'),
                   icon: Icons.desktop_windows_outlined,
                   tooltip: '打开远程桌面',
@@ -315,8 +318,7 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                   onSelected: _selectTerminalAction,
                   actions: _terminalActions()),
               const SizedBox(width: 2),
-              _headerAction(
-                  context,
+              _headerAction(context,
                   key: const ValueKey('conversation-agent'),
                   icon: Icons.smart_toy_outlined,
                   tooltip: '用本机 AI 操作',
@@ -348,12 +350,11 @@ class _ContactConversationViewState extends State<ContactConversationView> {
             ])));
   }
 
-  Widget _headerAction(
-          BuildContext context,
-          {required Key key,
-          required IconData icon,
-          required String tooltip,
-          required VoidCallback? onPressed}) {
+  Widget _headerAction(BuildContext context,
+      {required Key key,
+      required IconData icon,
+      required String tooltip,
+      required VoidCallback? onPressed}) {
     final p = DeskPalette.of(context);
     return IconButton(
         key: key,
@@ -395,7 +396,11 @@ class _ContactConversationViewState extends State<ContactConversationView> {
 
   void _verify() {
     final verify = widget.onVerify;
-    if (verify != null) { verify(); } else { widget.onOpen(WorkspaceAction.files); }
+    if (verify != null) {
+      verify();
+    } else {
+      widget.onOpen(WorkspaceAction.files);
+    }
   }
 
   /// Centered overlay for the auxiliary panels that previously occupied their
@@ -406,16 +411,16 @@ class _ContactConversationViewState extends State<ContactConversationView> {
       showDialog<void>(
           context: context,
           builder: (dialog) => AlertDialog(
-              scrollable: true,
-              title: Text(title),
-              content: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 560),
-                  child: builder(dialog)),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(dialog),
-                    child: const Text('关闭'))
-              ]));
+                  scrollable: true,
+                  title: Text(title),
+                  content: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 560),
+                      child: builder(dialog)),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(dialog),
+                        child: const Text('关闭'))
+                  ]));
 
   void _selectFileAction(_SendFileAction action, {required bool allowed}) {
     switch (action) {
@@ -742,7 +747,11 @@ class _ContactConversationViewState extends State<ContactConversationView> {
   Widget _attachment(BuildContext context, ContactMessage e) {
     final p = DeskPalette.of(context);
     final active = e.status == 'sending' || e.status == 'receiving';
-    final destination = e.outgoing ? '发往对方接收目录' : '本机接收';
+    final destination = e.outgoing
+        ? '发往对方接收目录'
+        : e.status == 'received'
+            ? '已保存到本机接收目录'
+            : '本机接收';
     return Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -766,9 +775,12 @@ class _ContactConversationViewState extends State<ContactConversationView> {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                if (e.items.length == 1 && (e.status == 'received' || e.status == 'sent') &&
-                    RegExp(r'\.(png|jpe?g|webp|gif)$', caseSensitive: false).hasMatch(e.items.first))
-                  ConversationThumbnail(widget.host.id, e.id, key: ValueKey((widget.host.id, e.id))),
+                if (e.items.length == 1 &&
+                    (e.status == 'received' || e.status == 'sent') &&
+                    RegExp(r'\.(png|jpe?g|webp|gif)$', caseSensitive: false)
+                        .hasMatch(e.items.first))
+                  ConversationThumbnail(widget.host.id, e.id,
+                      key: ValueKey((widget.host.id, e.id))),
                 Text(e.items.isEmpty ? '文件' : e.items.join('、'),
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
@@ -780,20 +792,46 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                 const SizedBox(height: 3),
                 Text(
                     active || (e.kind == 'folder' && e.size <= 0)
-                        ? destination : '${contactSize(e.size)} · $destination',
+                        ? destination
+                        : '${contactSize(e.size)} · $destination',
                     style: TextStyle(color: p.muted, fontSize: 11)),
                 if (active)
-                  Padding(padding: const EdgeInsets.only(top: 7),
-                      child: TransferProgressBar(finished: e.finishedBytes, total: e.size)),
-                if (active && e.outgoing &&
-                    e.transferStatus != null && widget.onTransferControl != null)
-                  Padding(padding: const EdgeInsets.only(top: 6),
+                  Padding(
+                      padding: const EdgeInsets.only(top: 7),
+                      child: TransferProgressBar(
+                          finished: e.finishedBytes, total: e.size)),
+                if (active &&
+                    e.outgoing &&
+                    e.transferStatus != null &&
+                    widget.onTransferControl != null)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 6),
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        _transferButton(e.paused ? '继续' : '暂停',
-                            e.paused ? 'resume-transfer' : 'pause-transfer', e.id),
+                        _transferButton(
+                            e.paused ? '继续' : '暂停',
+                            e.paused ? 'resume-transfer' : 'pause-transfer',
+                            e.id),
                         const SizedBox(width: 6),
                         _transferButton('取消', 'cancel-transfer', e.id),
                       ])),
+                if (!e.outgoing &&
+                    e.status == 'received' &&
+                    widget.onOpenAttachmentFolder != null)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 7),
+                      child: OutlinedButton.icon(
+                          key: ValueKey('open-attachment-folder-${e.id}'),
+                          style: OutlinedButton.styleFrom(
+                              minimumSize: Size.zero,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 5),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                          onPressed: () =>
+                              widget.onOpenAttachmentFolder!.call(e.id),
+                          icon:
+                              const Icon(Icons.folder_open_outlined, size: 15),
+                          label: const Text('打开所在文件夹',
+                              style: TextStyle(fontSize: 11.5)))),
               ])),
         ]);
   }
@@ -854,11 +892,19 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
                               contentPadding: EdgeInsets.zero))),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 7),
+                  Row(children: [
+                    Icon(Icons.file_upload_outlined, size: 14, color: p.muted),
+                    const SizedBox(width: 6),
+                    Text('可拖入文件到会话区域，也可点击“发送文件”',
+                        style: TextStyle(color: p.muted, fontSize: 11)),
+                  ]),
+                  const SizedBox(height: 6),
                   Row(children: [
                     SplitButton<_SendFileAction>(
                         icon: Icons.folder_outlined,
-                        tooltip: '添加文件',
+                        label: '发送文件',
+                        tooltip: '发送文件',
                         menuTooltip: '更多发送方式',
                         variant: SplitButtonVariant.plain,
                         onPressed: widget.host.canExchange
@@ -871,15 +917,12 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                       Padding(
                           padding: const EdgeInsets.only(left: 4),
                           child: IconButton(
-                              tooltip:
-                                  _markdown ? '切换为纯文本' : '使用 Markdown 格式',
+                              tooltip: _markdown ? '切换为纯文本' : '使用 Markdown 格式',
                               isSelected: _markdown,
                               style: IconButton.styleFrom(
-                                backgroundColor: _markdown
-                                    ? p.selected
-                                    : Colors.transparent,
-                                foregroundColor:
-                                    _markdown ? p.text : p.muted,
+                                backgroundColor:
+                                    _markdown ? p.selected : Colors.transparent,
+                                foregroundColor: _markdown ? p.text : p.muted,
                                 fixedSize: const Size(32, 32),
                                 shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(8)),
@@ -894,30 +937,30 @@ class _ContactConversationViewState extends State<ContactConversationView> {
                     ValueListenableBuilder<TextEditingValue>(
                         valueListenable: _text,
                         builder: (_, value, __) => SplitButton<_SendAction>(
-                            key: const ValueKey('conversation-send'),
-                            label: widget.sending ? '发送中…' : '发送',
-                            menuTooltip: '发送选项',
-                            variant: SplitButtonVariant.filled,
-                            onPressed: !widget.sending &&
-                                    value.text.trim().isNotEmpty &&
-                                    value.composing.isCollapsed
-                                ? _send
-                                : null,
-                            menuEnabled: !widget.sending,
-                            onSelected: _selectSendAction,
-                            actions: [
-                              ..._sendActions,
-                              if (widget.onImage != null) ...[
-                                const SplitButtonAction(
-                                    value: _SendAction.screenshot,
-                                    icon: Icons.screenshot_monitor,
-                                    label: '截取本机屏幕…'),
-                                const SplitButtonAction(
-                                    value: _SendAction.clipboard,
-                                    icon: Icons.paste,
-                                    label: '粘贴剪贴板图片…'),
-                              ]
-                            ])),
+                                key: const ValueKey('conversation-send'),
+                                label: widget.sending ? '发送中…' : '发送',
+                                menuTooltip: '发送选项',
+                                variant: SplitButtonVariant.filled,
+                                onPressed: !widget.sending &&
+                                        value.text.trim().isNotEmpty &&
+                                        value.composing.isCollapsed
+                                    ? _send
+                                    : null,
+                                menuEnabled: !widget.sending,
+                                onSelected: _selectSendAction,
+                                actions: [
+                                  ..._sendActions,
+                                  if (widget.onImage != null) ...[
+                                    const SplitButtonAction(
+                                        value: _SendAction.screenshot,
+                                        icon: Icons.screenshot_monitor,
+                                        label: '截取本机屏幕…'),
+                                    const SplitButtonAction(
+                                        value: _SendAction.clipboard,
+                                        icon: Icons.paste,
+                                        label: '粘贴剪贴板图片…'),
+                                  ]
+                                ])),
                   ]),
                 ])));
   }

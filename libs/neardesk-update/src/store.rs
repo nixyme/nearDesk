@@ -225,7 +225,7 @@ impl Store {
     where
         F: FnMut(&FileEntry) -> Result<Box<dyn Read>>,
     {
-        self.stage_inner(release, false, |entry, _| fetch(entry))
+        self.stage_inner(release, false, |entry, _| fetch(entry), None)
     }
 
     /// Retain interrupted objects and request only their remaining bytes. A partial prefix
@@ -234,7 +234,24 @@ impl Store {
     where
         F: FnMut(&FileEntry, u64) -> Result<Box<dyn Read>>,
     {
-        self.stage_inner(release, true, fetch)
+        self.stage_inner(release, true, fetch, None)
+    }
+
+    /// Resumable staging with byte progress reporting. The callback receives the verified
+    /// release bytes written so far and the signed total. Existing complete objects and partial
+    /// prefixes are included before network reads begin so a resumed update starts at its real
+    /// position.
+    pub fn stage_resumable_with_progress<F, P>(
+        &self,
+        release: &VerifiedRelease,
+        fetch: F,
+        mut progress: P,
+    ) -> Result<PathBuf>
+    where
+        F: FnMut(&FileEntry, u64) -> Result<Box<dyn Read>>,
+        P: FnMut(u64, u64),
+    {
+        self.stage_inner(release, true, fetch, Some(&mut progress))
     }
 
     fn stage_inner<F>(
@@ -242,12 +259,24 @@ impl Store {
         release: &VerifiedRelease,
         resume: bool,
         mut fetch: F,
+        mut progress: Option<&mut dyn FnMut(u64, u64)>,
     ) -> Result<PathBuf>
     where
         F: FnMut(&FileEntry, u64) -> Result<Box<dyn Read>>,
     {
         self.require_writer()?;
         self.observe(release)?;
+        let total_size: u64 = release
+            .manifest()
+            .components
+            .iter()
+            .flat_map(|component| component.files.iter())
+            .map(|entry| entry.size)
+            .sum();
+        let mut completed_size = 0u64;
+        if let Some(callback) = progress.as_deref_mut() {
+            callback(0, total_size);
+        }
         let destination = checked_path(
             &self.root,
             &format!("releases/{}", release.directory_name()),
@@ -265,6 +294,10 @@ impl Store {
                     } else {
                         0
                     };
+                    completed_size += offset;
+                    if let Some(callback) = progress.as_deref_mut() {
+                        callback(completed_size, total_size);
+                    }
                     let mut writer = fs::OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -292,6 +325,10 @@ impl Store {
                             return Err("artifact exceeds signed size".into());
                         }
                         writer.write_all(&buffer[..n])?;
+                        completed_size += n as u64;
+                        if let Some(callback) = progress.as_deref_mut() {
+                            callback(completed_size, total_size);
+                        }
                     }
                     writer.sync_all()?;
                     drop(writer);
@@ -309,6 +346,11 @@ impl Store {
                         fs::remove_file(&object)?;
                     }
                     fs::rename(&part, &object)?;
+                } else {
+                    completed_size += entry.size;
+                    if let Some(callback) = progress.as_deref_mut() {
+                        callback(completed_size, total_size);
+                    }
                 }
                 let target = checked_path(&component_dir, &entry.path)?;
                 if !matches_file(&target, entry)? {
@@ -567,7 +609,7 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn matches_file(path: &Path, entry: &FileEntry) -> Result<bool> {
+pub(crate) fn matches_file(path: &Path, entry: &FileEntry) -> Result<bool> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

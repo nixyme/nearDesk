@@ -801,6 +801,7 @@ mod tests {
             hostname: String::new(),
             peer_platform: "Windows".into(),
             peer_ip: "192.0.2.1".into(),
+            stream_type: "TCP/IPv4".into(),
             avatar: String::new(),
             is_file_transfer: true,
             is_view_camera: false,

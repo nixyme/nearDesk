@@ -986,7 +986,7 @@ impl RendezvousMediator {
         };
         if ph.udp_port > 0 {
             peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, pending_udp)
+            self.punch_udp_hole(peer_addr, peer_addr_v6, server, msg_punch, meta, pending_udp)
                 .await?;
             return Ok(());
         }
@@ -1009,6 +1009,7 @@ impl RendezvousMediator {
     async fn punch_udp_hole(
         &self,
         peer_addr: SocketAddr,
+        alternate: SocketAddr,
         server: ServerPtr,
         msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
@@ -1021,7 +1022,7 @@ impl RendezvousMediator {
         socket.send_to(&data, addr).await?;
         if let Some(pending) = pending {
             let replies = pending.repeat_answers(Arc::downgrade(&socket), addr, data);
-            let listen = udp_nat_listen(socket, peer_addr, peer_addr, server, meta);
+            let listen = udp_nat_listen(socket, peer_addr, peer_addr, alternate, server, meta);
             tokio::pin!(listen);
             return tokio::select! {
                 result = &mut listen => result,
@@ -1036,7 +1037,7 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(socket_cloned, peer_addr, peer_addr, server, meta).await?;
+        udp_nat_listen(socket_cloned, peer_addr, peer_addr, alternate, server, meta).await?;
         Ok(())
     }
 
@@ -1276,7 +1277,7 @@ async fn start_ipv6(
         let server = server.clone();
         tokio::spawn(async move {
             allow_err!(
-                udp_nat_listen(socket, peer_addr_v6, peer_addr_v4, server, meta).await
+                udp_nat_listen(socket, peer_addr_v6, peer_addr_v4, peer_addr_v4, server, meta).await
             );
         });
         return local_addr_v6;
@@ -1288,6 +1289,7 @@ async fn udp_nat_listen(
     socket: Arc<tokio::net::UdpSocket>,
     peer_addr: SocketAddr,
     peer_addr_v4: SocketAddr,
+    alternate: SocketAddr,
     server: ServerPtr,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
@@ -1301,6 +1303,9 @@ async fn udp_nat_listen(
                 udp_candidates::Transport::Kcp(packet) => packet,
                 udp_candidates::Transport::Nearlink(confirmed) => {
                     let stream = nearlink_transport::mapped_udp::accept(socket, confirmed).await?;
+                    if let hbb_common::Stream::Nearlink(link) = &stream {
+                        nearlink_transport::desktop_paths::remember_alternate(link, alternate);
+                    }
                     crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
                     return Ok(());
                 }

@@ -219,6 +219,45 @@ fn a_moving_screen_lets_the_static_repair_spend_its_proven_rate() {
 }
 
 #[test]
+fn a_drained_desktop_repairs_between_probes_without_reopening_motion() {
+    let mut qos = session();
+    qos.enable_desktop_receipts(1);
+    qos.start_desktop_budget(7680, 2160, scrap::CodecFormat::H265);
+    for delay in [20, 489, 348] {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, delay);
+    }
+    let cap = qos.ratio();
+    let motion = qos.live_desktop_quality(cap);
+    assert!(cap < BR_BEST);
+    for second in 1..=3 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        let target = qos.qf_static_quality("fast", motion);
+        assert_eq!(target, (second == 3).then_some(scrap::performance::STATIC_QUALITY));
+        assert_eq!(qos.qf_static_quality("fast", motion), None);
+    }
+    assert_eq!(qos.ratio(), cap);
+    assert_eq!(qos.live_desktop_quality(cap), motion);
+    qos.on_connection_open(2);
+    qos.enable_desktop_receipts(2);
+    qos.advance_ms(1000);
+    qos.user_network_delay(1, 20);
+    assert_eq!(qos.qf_static_quality("fast", motion), None);
+    feed(&mut qos, 2, 40);
+    assert!(qos.qf_static_quality("fast", motion).is_some());
+    qos.advance_ms(1000);
+    qos.user_network_delay(1, 20);
+    assert_eq!(qos.qf_static_quality("fast", motion), None);
+    qos.user_network_delay(2, 40);
+    qos.desktop_backlog(1);
+    assert_eq!(qos.qf_static_quality("fast", motion), None);
+    feed(&mut qos, 1, 20);
+    qos.advance_ms(4000);
+    assert_eq!(qos.qf_static_quality("fast", motion), None);
+}
+
+#[test]
 fn still_desktop_reaches_full_quality_without_raising_the_motion_rate() {
     let mut qos = session();
     qos.enable_desktop_receipts(1);

@@ -4,6 +4,34 @@ import 'package:flutter_hbb/desktop/pages/contact_access_panel.dart';
 import 'package:flutter_hbb/desktop/pages/workspace_data.dart';
 
 void main() {
+  testWidgets('bandwidth sharing needs a separate opt-in even with all access', (tester) async {
+    Map? saved;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
+      child: ContactAccessPanel(
+        host: const WorkspaceHost(id: 'peer', name: '我的电脑'),
+        request: (request) async {
+          if (request['op'] == 'save') saved = request['rule'];
+          if (request['op'] == 'reset') saved = null;
+          return {'revision': '1', 'verified_key': 'verified',
+            'device_relay_supported': true, 'rule': saved};
+        },
+      ),
+    ))));
+    await tester.pumpAndSettle();
+    final relay = find.byKey(const ValueKey('contact-device-relay'));
+    Future<void> tap(Finder item) async {
+      await tester.ensureVisible(item);
+      await tester.tap(item);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.byKey(const ValueKey('contact-access-allow-all')));
+    expect(tester.widget<SwitchListTile>(relay).value, isFalse);
+    await tap(relay);
+    await tap(find.byKey(const ValueKey('contact-access-save')));
+    expect(saved!['device_relay'], isTrue);
+    await tap(find.text('恢复默认权限'));
+    expect(tester.widget<SwitchListTile>(relay).value, isFalse);
+  });
   testWidgets('unverified contacts cannot publish permissions', (tester) async {
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(

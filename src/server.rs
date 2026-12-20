@@ -252,7 +252,7 @@ pub async fn create_tcp_connection(
     // Keep the actual sender when standby activation replaces this Stream with
     // its local TCP endpoint. Only the accepted desktop login turns pacing on.
     let desktop_pacing = match &stream {
-        Stream::Nearlink(link) => Some(link.desktop_pacing()),
+        Stream::Nearlink(link) => Some((link.desktop_pacing(), link.desktop_paths())),
         _ => None,
     };
     // The address the connection layer keys on, whitelist and admission alike.
@@ -270,23 +270,47 @@ pub async fn create_tcp_connection(
         }
     };
     #[cfg(windows)]
-    let (id, unauthorized) = if let Some((contact, key)) = standby {
+    let (id, unauthorized) = if let Some((contact, key, native, preflight, role)) = standby {
         if crate::agent_bridge::standby::CERTIFICATE_ONLY.try_with(|_| ()).is_ok() { bail!("expected SSH certificate login"); }
         if meta.controlled_context.is_some() || meta.control_permissions.is_some() {
             bail!("scoped connections cannot be used for standby");
         }
-        // The paired handshake above proved the controller holds the enrolled key, so the
-        // standby stream and the login over it are one trusted connection. Keep the already
-        // admitted slot instead of releasing it and admitting a second one: the old
-        // release/re-admit let a burst of rapid standby reconnects (and every background
-        // agent poll) exhaust the per-address unauthenticated cap, after which the host
-        // refused every retry from that address for minutes.
-        stream = crate::agent_bridge::standby::accept(stream, contact, key).await?;
-        tokio::select! {
-            handshake = identity_handshake(&mut stream, true) => {
-                if handshake?.is_some() { bail!("nested standby request"); }
+        let role = if role == 0 {
+            // Keep the same admission slot through both the parked and login handshakes.
+            let (activated, prepared) = crate::agent_bridge::standby::accept(stream, &contact, &key, native, preflight).await?;
+            stream = activated;
+            tokio::select! {
+                handshake = async {
+                    if let Some(greeting) = prepared {
+                        return greeting.finish(&mut stream, &contact, &key).await;
+                    }
+                    if identity_handshake(&mut stream, true).await?.is_some() {
+                        bail!("nested standby request");
+                    }
+                    Ok(0)
+                } => handshake?,
+                _ = unauthorized.evicted() => bail!("standby login evicted"),
             }
-            _ = unauthorized.evicted() => bail!("standby login evicted"),
+        } else { role };
+        if role != 0 {
+            use crate::agent_bridge::peer_relay;
+            let route = tokio::select! {
+                result = peer_relay::accept(stream, contact, key, role) => result?,
+                _ = unauthorized.evicted() => bail!("device relay setup evicted"),
+            };
+            match route {
+                peer_relay::Route::Forward(forward) => {
+                    drop(unauthorized);
+                    return forward.run().await;
+                }
+                peer_relay::Route::Incoming(inner, origin) => {
+                    let _kcp = inner.kcp;
+                    let login = Connection::start(addr, inner.stream, id, Arc::downgrade(&server),
+                        meta, unauthorized, None);
+                    peer_relay::ORIGIN.scope(origin, login).await;
+                    return Ok(());
+                }
+            }
         }
         (id, unauthorized)
     } else { (id, unauthorized) };
@@ -318,16 +342,33 @@ pub async fn create_tcp_connection(
     Ok(())
 }
 
+pub(crate) fn signed_greeting(id: String, sk: &sign::SecretKey, dtls_fingerprint: String) -> ResultType<(Message, box_::SecretKey)> {
+    let (public, secret) = box_::gen_keypair();
+    let mut greeting = Message::new();
+    greeting.set_signed_id(SignedId {
+        #[cfg(windows)]
+        standby_version: 1,
+        #[cfg(windows)]
+        device_relay_version: 1,
+        id: sign::sign(&IdPk {
+            id,
+            pk: Bytes::from(public.0.to_vec()),
+            dtls_fingerprint,
+            ..Default::default()
+        }.write_to_bytes()?, sk).into(),
+        ..Default::default()
+    });
+    Ok((greeting, secret))
+}
+
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<Option<(String,Vec<u8>)>> {
+async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<Option<(String, Vec<u8>, bool, bool, u32)>> {
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
         sk_[..].copy_from_slice(&sk);
         let sk = sign::SecretKey(sk_);
-        let mut msg_out = Message::new();
-        let (our_pk_b, our_sk_b) = box_::gen_keypair();
         // On a WebRTC transport, bind our DTLS certificate fingerprint to our signed identity so
         // the controller can verify the DTLS channel it negotiated actually terminates at us
         // (not a rendezvous/relay that swapped the SDP fingerprint). Empty on other transports.
@@ -337,29 +378,17 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<Opt
         if stream.is_webrtc() && dtls_fingerprint.is_empty() {
             bail!("WebRTC local DTLS fingerprint unavailable");
         }
-        msg_out.set_signed_id(SignedId {
-            #[cfg(windows)]
-            standby_version: 1,
-            id: sign::sign(
-                &IdPk {
-                    id: Config::get_id(),
-                    pk: Bytes::from(our_pk_b.0.to_vec()),
-                    dtls_fingerprint,
-                    ..Default::default()
-                }
-                .write_to_bytes()
-                .unwrap_or_default(),
-                &sk,
-            )
-            .into(),
-            ..Default::default()
-        });
+        let (msg_out, our_sk_b) = signed_greeting(Config::get_id(), &sk, dtls_fingerprint)?;
         timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
         match timeout(CONNECT_TIMEOUT, stream.next()).await? {
             Some(res) => {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::PublicKey(pk)) = msg_in.union {
+                        if pk.device_relay != 0 && (!cfg!(windows) || pk.standby_proof.is_empty()
+                            || pk.standby_native || pk.standby_preflight || pk.asymmetric_value.len() != box_::PUBLICKEYBYTES) {
+                            bail!("invalid device relay handshake");
+                        }
                         if pk.asymmetric_value.len() == box_::PUBLICKEYBYTES {
                             stream.set_key(tcp::Encrypt::decode(
                                 &pk.symmetric_value,
@@ -372,7 +401,8 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<Opt
                                     Some(message::Union::SignedId(si)) => &si.id,
                                     _ => bail!("missing standby challenge"),
                                 };
-                                return Ok(Some(crate::agent_bridge::standby::accept_proof(challenge, &pk)?));
+                                let (contact, key) = crate::agent_bridge::standby::accept_proof(challenge, &pk)?;
+                                return Ok(Some((contact, key, pk.standby_native, pk.standby_preflight, pk.device_relay)));
                             }
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);

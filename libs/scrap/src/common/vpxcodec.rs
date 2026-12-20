@@ -32,6 +32,21 @@ impl Default for VpxVideoCodecId {
     }
 }
 
+/// libvpx accepted an inter frame but CBR chose not to transmit it.
+#[derive(Debug)]
+pub struct VpxFrameDropped;
+
+impl std::fmt::Display for VpxFrameDropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VP9 frame dropped by rate control")
+    }
+}
+
+impl std::error::Error for VpxFrameDropped {}
+
+// Bound extended CBR silence without turning normal frame drops into a queue.
+const VP9_RECOVERY_INTERVAL_MS: i64 = 80;
+
 pub struct VpxEncoder {
     ctx: vpx_codec_ctx_t,
     width: usize,
@@ -39,6 +54,8 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     force_keyframe: bool,
+    vp9_dropped: bool,
+    vp9_recover_after: Option<i64>,
     yuvfmt: EncodeYuvFormat,
 }
 
@@ -68,6 +85,11 @@ impl EncoderApi for VpxEncoder {
                 c.g_h = config.height;
                 c.g_timebase.num = 1;
                 c.g_timebase.den = 1000; // Output timestamp precision
+                if config.codec == VpxVideoCodecId::VP9 {
+                    // Realtime capture never uses the default 25-frame lookahead.
+                    // Avoid allocating those surfaces, especially for 4K I444.
+                    c.g_lag_in_frames = 0;
+                }
                 c.rc_undershoot_pct = 95;
                 // When the data buffer falls below this percentage of fullness, a dropped frame is indicated. Set the threshold to zero (0) to disable this feature.
                 // In dynamic scenes, low bitrate gets low fps while high bitrate gets high fps.
@@ -187,6 +209,8 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     force_keyframe: false,
+                    vp9_dropped: false,
+                    vp9_recover_after: None,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                 })
             }
@@ -195,23 +219,48 @@ impl EncoderApi for VpxEncoder {
     }
 
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
-        let mut frames = Vec::new();
-        for ref frame in self
-            .encode(ms, input.yuv()?, STRIDE_ALIGN)
-            .with_context(|| "Failed to encode")?
-        {
-            frames.push(VpxEncoder::create_frame(frame));
-        }
-        for ref frame in self.flush().with_context(|| "Failed to flush")? {
-            frames.push(VpxEncoder::create_frame(frame));
-        }
-
-        // to-do: flush periodically, e.g. 1 second
-        if frames.len() > 0 {
-            Ok(VpxEncoder::create_video_frame(self.id, frames))
+        let pixels = input.yuv()?;
+        let can_drop = self.id == VpxVideoCodecId::VP9
+            && !self.force_keyframe
+            && self.vp9_recover_after.is_some()
+            && unsafe { (*self.ctx.config.enc).rc_dropframe_thresh != 0 };
+        let recover = can_drop
+            && self.vp9_dropped
+            && self.vp9_recover_after.is_some_and(|t| ms >= t);
+        let frames = if recover {
+            // A large repaint can make libvpx suppress every inter frame for seconds.
+            // Admit just the current picture, retaining CBR and its quantizer limits.
+            let original = unsafe { *self.ctx.config.enc };
+            let mut current = original;
+            current.rc_dropframe_thresh = 0;
+            call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &current));
+            let result = self.encode_frames(ms, pixels);
+            call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &original));
+            result?
         } else {
-            Err(anyhow!("no valid frame"))
+            self.encode_frames(ms, pixels)?
+        };
+        if frames.is_empty() {
+            if can_drop && !recover {
+                self.vp9_dropped = true;
+                return Err(VpxFrameDropped.into());
+            }
+            return Err(anyhow!("no valid frame"));
         }
+        if self.id == VpxVideoCodecId::VP9 {
+            self.vp9_dropped = false;
+            // Charge a recovery picture against the next exception at the actual
+            // target rate. Regular CBR output is always free to arrive earlier.
+            let cost_ms = if recover {
+                let bits = frames.iter().map(|f| f.data.len() as u64 * 8).sum::<u64>();
+                bits.div_ceil(u64::from(self.bitrate().max(1))) as i64
+            } else {
+                0
+            };
+            let next = ms.saturating_add(VP9_RECOVERY_INTERVAL_MS.max(cost_ms));
+            self.vp9_recover_after = self.vp9_recover_after.max(Some(next));
+        }
+        Ok(Self::create_video_frame(self.id, frames))
     }
 
     fn request_keyframe(&mut self) -> bool {
@@ -280,6 +329,22 @@ impl EncoderApi for VpxEncoder {
 }
 
 impl VpxEncoder {
+    fn encode_frames(&mut self, ms: i64, pixels: &[u8]) -> ResultType<Vec<EncodedVideoFrame>> {
+        let mut frames = Vec::new();
+        for ref frame in self
+            .encode(ms, pixels, STRIDE_ALIGN)
+            .with_context(|| "Failed to encode")?
+        {
+            frames.push(Self::create_frame(frame));
+        }
+        if self.id == VpxVideoCodecId::VP8 {
+            for ref frame in self.flush().with_context(|| "Failed to flush")? {
+                frames.push(Self::create_frame(frame));
+            }
+        }
+        Ok(frames)
+    }
+
     pub fn encode<'a>(&'a mut self, pts: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
         let bpp = if self.i444 { 24 } else { 12 };
         if data.len() < self.width * self.height * bpp / 8 {
@@ -674,3 +739,75 @@ impl Drop for Image {
 }
 
 unsafe impl Send for vpx_codec_ctx_t {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{EncoderCfg, BR_BEST};
+    use base::message_proto::video_frame;
+
+    fn packet(frame: VideoFrame) -> EncodedVideoFrame {
+        let Some(video_frame::Union::Vp9s(mut packets)) = frame.union else {
+            panic!("expected VP9");
+        };
+        assert_eq!(packets.frames.len(), 1);
+        packets.frames.pop().unwrap()
+    }
+
+    #[test]
+    fn vp9_cbr_recovers_latest_picture_without_keyframe_or_quality_change() {
+        let config = VpxEncoderConfig {
+            width: 320,
+            height: 180,
+            quality: 0.1,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        };
+        let mut encoder = VpxEncoder::new(EncoderCfg::VPX(config), true).unwrap();
+        let mut decoder = VpxDecoder::new(VpxDecoderConfig { codec: config.codec }).unwrap();
+        let fmt = encoder.yuvfmt();
+        let mut pixels = vec![0; fmt.v + fmt.stride[2] * fmt.h];
+        // A noisy first keyframe consumes much more than the initial CBR buffer.
+        let mut seed = 13u32;
+        for pixel in &mut pixels {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *pixel = seed as u8;
+        }
+        let first = packet(encoder.encode_to_message(EncodeInput::YUV(&pixels), 0).unwrap());
+        assert!(first.key);
+        assert_eq!(decoder.decode(&first.data).unwrap().count(), 1);
+        let before = unsafe { *encoder.ctx.config.enc };
+        assert_eq!(before.g_lag_in_frames, 0);
+        for ms in [10, VP9_RECOVERY_INTERVAL_MS - 1] {
+            let err = encoder.encode_to_message(EncodeInput::YUV(&pixels), ms).unwrap_err();
+            assert!(err.is::<VpxFrameDropped>(), "{}", err);
+        }
+        let ms = VP9_RECOVERY_INTERVAL_MS;
+        let err = encoder.encode_to_message(EncodeInput::YUV(&[]), ms).unwrap_err();
+        assert!(!err.is::<VpxFrameDropped>());
+        assert_eq!(unsafe { (*encoder.ctx.config.enc).rc_dropframe_thresh }, 25);
+        pixels[..fmt.stride[0] * 16].fill(200);
+        let current = packet(encoder.encode_to_message(EncodeInput::YUV(&pixels), ms).unwrap());
+        assert_eq!(current.pts, ms);
+        assert!(!current.key);
+        let mut decoded = decoder.decode(&current.data).unwrap();
+        let image = decoded.next().unwrap();
+        assert_eq!(image.chroma(), Chroma::I444);
+        assert!(unsafe { *image.planes()[0] }.abs_diff(200) < 20);
+        let after = unsafe { *encoder.ctx.config.enc };
+        assert_eq!(after.rc_target_bitrate, before.rc_target_bitrate);
+        assert_eq!(after.rc_dropframe_thresh, before.rc_dropframe_thresh);
+        assert_eq!(after.rc_min_quantizer, before.rc_min_quantizer);
+        assert_eq!(after.rc_max_quantizer, before.rc_max_quantizer);
+        let cost_ms = (current.data.len() as u64 * 8).div_ceil(encoder.bitrate() as u64);
+        assert_eq!(encoder.vp9_recover_after, Some(ms + (cost_ms as i64).max(ms)));
+
+        encoder.set_quality(BR_BEST).unwrap();
+        for pts in [ms + 1, ms + 2] {
+            let frame = packet(encoder.encode_to_message(EncodeInput::YUV(&pixels), pts).unwrap());
+            assert_eq!(frame.pts, pts);
+        }
+    }
+}

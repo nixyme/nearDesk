@@ -115,7 +115,7 @@ pub(crate) async fn standby_dial(id: &str, pin: &[u8]) -> hbb_common::ResultType
         ssh_peer_pin: None, login_detail: Default::default(), cancelled: Default::default() };
     let key = crate::get_key(false).await;
     let token = LocalConfig::get_option("access_token");
-    let dial = Client::start(id, &key, &token, ConnType::PORT_FORWARD, ui);
+    let dial = Box::pin(Client::start(id, &key, &token, ConnType::PORT_FORWARD, ui));
     // The park's dial uses the same punch path, whose retry ladder now covers a
     // measured 30-60 s peer silent window; the outer timeout must not cut it short.
     let ((stream, direct, identity, kcp, kind), (feedback, server)) = tokio::time::timeout(
@@ -164,7 +164,7 @@ async fn open_tunnel(
         // Background work must not take the parked interactive transport; see
         // agent_bridge::standby::BACKGROUND.
         crate::agent_bridge::standby::BACKGROUND
-            .scope((), Client::start(id, key, token, ConnType::PORT_FORWARD, interface.clone()))
+            .scope((), Box::pin(Client::start(id, key, token, ConnType::PORT_FORWARD, interface.clone())))
             .await
             .map_err(|error| error.to_string())
     });
@@ -422,10 +422,23 @@ async fn forward_tunnel(
     result.map(|_| ())
 }
 
+#[cfg(all(test, windows))]
+#[path = "agent_native/desktop_measurement.rs"]
+mod desktop_measurement;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hbb_common::futures::FutureExt;
+
+    #[cfg(windows)]
+    #[test]
+    fn background_dial_fits_default_windows_thread_stack() {
+        // Construct only. No device, saved identity or network access needed.
+        let standby = standby_dial("test", &[]);
+        let bytes = std::mem::size_of_val(&standby);
+        assert!(bytes < 64 * 1024, "standby dial future occupies {} bytes", bytes);
+    }
 
     #[tokio::test]
     #[ignore = "measures three consecutive transports to one explicitly selected saved test contact"]

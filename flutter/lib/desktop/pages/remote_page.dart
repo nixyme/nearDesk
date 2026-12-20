@@ -1042,9 +1042,12 @@ class _RemotePageState extends State<RemotePage>
       paints
           .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
               ? Offstage()
-              : RepaintBoundary(child: CursorPaint(
-                  id: widget.id,
-                  zoomCursor: _zoomCursor,
+              : RepaintBoundary(child: ListenableBuilder(
+                  listenable: _ffi.canvasModel.scrollPosition,
+                  builder: (_, __) => CursorPaint(
+                    id: widget.id,
+                    zoomCursor: _zoomCursor,
+                  ),
                 ))));
     }
     paints.add(
@@ -1056,8 +1059,13 @@ class _RemotePageState extends State<RemotePage>
             : AbsorbPointer(child: QualityMonitor(_ffi.qualityMonitorModel)),
       ),
     );
-    paints.add(Positioned(bottom: 6, right: 8,
-      child: SessionStatusLine(model: _ffi.qualityMonitorModel)));
+    paints.add(Positioned(
+      bottom: 6, left: 8, right: 8,
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: SessionStatusLine(model: _ffi.qualityMonitorModel),
+      ),
+    ));
     return Stack(
       children: paints,
     );
@@ -1217,21 +1225,16 @@ class _ImagePaintState extends State<ImagePaint> {
               ? _BuildPaintTextureRender(
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
-      return NotificationListener<ScrollNotification>(
-          onNotification: (notification) {
-            c.updateScrollPercent();
-            return false;
-          },
-          child: mouseRegion(
-            child: Obx(() => _buildCrossScrollbarFromLayout(
-                  context,
-                  _buildListener(paintWidget),
-                  c.size,
-                  paintSize,
-                  c.scrollHorizontal,
-                  c.scrollVertical,
-                )),
-          ));
+      return mouseRegion(
+        child: Obx(() => _buildCrossScrollbarFromLayout(
+              context,
+              _buildListener(paintWidget),
+              c.size,
+              paintSize,
+              c.scrollHorizontal,
+              c.scrollVertical,
+            )),
+      );
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
         final paintWidget =
@@ -1442,35 +1445,12 @@ class CursorPaint extends StatelessWidget {
       }
     }
 
-    double cx = c.x;
-    double cy = c.y;
-    if (c.viewStyle.style == kRemoteViewStyleOriginal &&
-        c.scrollStyle == ScrollStyle.scrollbar) {
-      final rect = c.parent.target!.ffiModel.rect;
-      if (rect == null) {
-        // unreachable!
-        debugPrint('unreachable! The displays rect is null.');
-        return Container();
-      }
-      if (cx < 0) {
-        final imageWidth = rect.width * c.scale;
-        cx = -imageWidth * c.scrollX;
-      }
-      if (cy < 0) {
-        final imageHeight = rect.height * c.scale;
-        cy = -imageHeight * c.scrollY;
-      }
-    }
-
-    double x = (m.x - hotx) * c.scale + cx;
-    double y = (m.y - hoty) * c.scale + cy;
-    double scale = 1.0;
+    final origin = c.imageOffset;
     final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
-    if (zoomCursor.value || isViewOriginal) {
-      x = m.x - hotx + cx / c.scale;
-      y = m.y - hoty + cy / c.scale;
-      scale = c.scale;
-    }
+    final scale = zoomCursor.value || isViewOriginal ? c.scale : 1.0;
+    if (scale <= 0) return const SizedBox.shrink();
+    final x = (origin.dx + m.x * c.scale) / scale - hotx;
+    final y = (origin.dy + m.y * c.scale) / scale - hoty;
 
     return CustomPaint(
       painter: ImagePainter(

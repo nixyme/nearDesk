@@ -12,8 +12,11 @@ String? directErrorMessage(Object? category) => const {
 
 /// A fresh rendezvous can return a different public endpoint after a network change.
 bool isTransientDirectConnectionError(String type, String title, String text) {
-  const prefix =
+  const oldPrefix =
       'No direct connection could be established; nearDesk does not use relays: ';
+  final prefix = text.startsWith(oldPrefix)
+      ? oldPrefix
+      : 'No direct connection could be established: ';
   if (type != 'error' || title != 'Connection Error') {
     return false;
   }

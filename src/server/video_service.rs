@@ -63,6 +63,26 @@ use std::{
 mod restart;
 #[cfg(windows)]
 mod capture_fallback;
+#[cfg(all(windows, feature = "vram"))]
+mod interaction;
+
+pub(super) fn note_interaction() {
+    #[cfg(all(windows, feature = "vram"))]
+    interaction::note(interaction::Target::Pointer);
+}
+
+pub(super) fn note_key_interaction() {
+    #[cfg(all(windows, feature = "vram"))]
+    interaction::note(interaction::Target::Caret);
+}
+
+pub(super) fn idle_region_credit() -> usize {
+    if INPUT_ACTIVITY.active() {
+        return 0;
+    }
+    let qos = VIDEO_QOS.lock().unwrap();
+    if qos.guarded_desktop() { 0 } else { qos.desktop_snapshot_budget() }
+}
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 #[cfg(test)]
@@ -314,7 +334,7 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
     };
-    GenericService::run(&vs, restart::run);
+    GenericService::run_worker(&vs, restart::run, source.is_monitor());
     vs.sp
 }
 
@@ -626,15 +646,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     let display_idx = vs.idx;
     #[cfg(windows)]
-    let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
-    let sp = vs.sp;
+    let dxgi_recovery_state = &vs.dxgi_recovery_state;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
-    #[cfg(windows)]
-    let mut timer = hbb_common::windows_timer::SessionTimer::new();
-    #[cfg(windows)]
-    let mut sleep = |duration| timer.sleep(duration);
-    #[cfg(not(windows))]
-    let sleep = std::thread::sleep;
     #[cfg(windows)]
     if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
         c.set_gdi();
@@ -645,6 +658,50 @@ fn run(vs: VideoService) -> ResultType<()> {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
     }
+    // A recovered duplicator has already delivered a real frame. Keep it and
+    // the presentation clock on this thread across the one encoder promotion.
+    let start = Instant::now();
+    #[cfg(windows)]
+    let mut fallback = capture_fallback::CaptureFallback::new(start, c.is_gdi());
+    loop {
+        match run_encoder_cycle(
+            &vs, &mut c, last_portable_service_running, &mut _raii, start,
+            #[cfg(windows)]
+            &mut fallback,
+        )? {
+            EncoderCycle::Finished => return Ok(()),
+            #[cfg(all(windows, feature = "vram"))]
+            EncoderCycle::ReuseCapture => continue,
+        }
+    }
+}
+
+enum EncoderCycle {
+    Finished,
+    #[cfg(all(windows, feature = "vram"))]
+    ReuseCapture,
+}
+
+fn run_encoder_cycle(
+    vs: &VideoService,
+    c: &mut CapturerInfo,
+    last_portable_service_running: bool,
+    _raii: &mut Raii,
+    start: Instant,
+    #[cfg(windows)] capture_fallback: &mut capture_fallback::CaptureFallback,
+) -> ResultType<EncoderCycle> {
+    let display_idx = vs.idx;
+    let sp = &vs.sp;
+    #[cfg(windows)]
+    let dxgi_recovery_state = &vs.dxgi_recovery_state;
+    #[cfg(windows)]
+    let mut timer = hbb_common::windows_timer::SessionTimer::new();
+    #[cfg(windows)]
+    let mut sleep = |duration| timer.sleep(duration);
+    #[cfg(not(windows))]
+    let sleep = std::thread::sleep;
+    #[cfg(all(windows, feature = "vram"))]
+    let mut recover_gdi_encoder = false;
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
@@ -663,16 +720,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         && !(negotiated == CodecFormat::VP9 && Encoder::vp9_full_chroma_requested())
         && sp.get_option(OPTION_PREDICTIVE_CODEC) != Some(format!("{negotiated:?}"));
     let latest_desktop = can_use_latest && sp.all_support_latest_desktop();
-    let mut delivery_budget = false;
-    if live_desktop && !latest_desktop {
-        let mut qos = VIDEO_QOS.lock().unwrap();
-        if matches!(negotiated, CodecFormat::H264 | CodecFormat::H265) {
-            delivery_budget = qos.start_desktop_budget(scrap::codec::base_bitrate_hw(
-                c.width as u32, c.height as u32,
-            ));
-        }
-        quality = qos.live_desktop_quality(quality);
-    }
+    let ordered_desktop = live_desktop && !latest_desktop;
     let keyframe_interval = if latest_desktop {
         Some(1)
     } else if client_record || record_incoming {
@@ -681,9 +729,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         None
     };
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
-        &c,
+        c,
         sp.name(),
-        quality,
+        &mut quality,
+        ordered_desktop,
         keyframe_interval,
         record_incoming,
         last_portable_service_running,
@@ -701,9 +750,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                 keyframe_interval: None,
             }));
             setup_encoder(
-                &c,
+                c,
                 sp.name(),
-                quality,
+                &mut quality,
+                ordered_desktop,
                 keyframe_interval,
                 record_incoming,
                 last_portable_service_running,
@@ -717,16 +767,18 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
-            try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
+            try_broadcast_display_changed(sp, display_idx, c, true).ok();
             bail!(e);
         }
     }
     let initial_kbps = encoder.bitrate();
-    VIDEO_QOS.lock().unwrap().report_encoder_bitrate(initial_kbps, quality);
-    VIDEO_QOS
-        .lock()
-        .unwrap()
-        .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+    let delivery_budget = {
+        let mut qos = VIDEO_QOS.lock().unwrap();
+        let active = ordered_desktop && qos.start_desktop_budget(c.width as _, c.height as _, codec_format);
+        qos.report_encoder_bitrate(initial_kbps, quality);
+        qos.set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+        active
+    };
     log::info!("initial quality: {quality:?}, encoder target {initial_kbps} kbps, delivery budget {delivery_budget}");
 
     if sp.is_option_true(OPTION_REFRESH) {
@@ -736,19 +788,37 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut frame_controller = VideoFrameController::new(display_idx);
     let lossless_desktop = cfg!(all(windows, feature = "flutter")) && live_desktop
         && display_idx < crate::desktop_blocks::MAX_DISPLAYS
+        && c.width.saturating_mul(c.height) <= crate::desktop_blocks::MAX_PIXELS
         && Encoder::all_support_desktop_blocks()
         && Config::get_option("disable-desktop-blocks") != "Y";
     let blocks_eligible = lossless_desktop && !encoder.is_hardware();
-    let mut block_encoder = blocks_eligible.then(|| crate::desktop_blocks::Encoder::new(c.width, c.height)).flatten();
-    let regions_enabled = blocks_eligible && Config::get_option("enable-desktop-regions") == "Y";
-    let region_stream = regions_enabled && sp.all_support_desktop_regions();
-    if let Some(blocks) = block_encoder.as_mut() { blocks.region_stream = region_stream; }
+    let region_option = Config::get_option("enable-desktop-regions");
+    let negotiated_regions = || blocks_eligible && match region_option.as_str() {
+        "N" => false,
+        "Y" => sp.all_support_desktop_regions(),
+        _ => sp.all_support_desktop_cache(),
+    };
+    let region_stream = negotiated_regions();
+    let make_blocks = |width, height| {
+        let mut blocks = crate::desktop_blocks::Encoder::new(width, height)?;
+        if region_stream && region_option != "Y" {
+            let credit = sp.desktop_region_credit();
+            // A negotiated receive buffer is not a bandwidth measurement. Keep
+            // at most one tile's worth of headroom for highly compressible 4K
+            // screens, including all the small tile headers. Idle refinement
+            // can use many acknowledged transactions after motion stops.
+            let budget = VIDEO_QOS.lock().unwrap().desktop_snapshot_budget();
+            let tile = crate::desktop_blocks::EDGE.pow(2) * 4;
+            blocks.first_region_credit = Some(credit.min(budget.max(tile)));
+        } else {
+            blocks.region_stream = region_stream;
+        }
+        Some(blocks)
+    };
+    let mut block_encoder = blocks_eligible.then(|| make_blocks(c.width, c.height)).flatten();
     let mut block_retry = None;
 
-    let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
-    #[cfg(windows)]
-    let mut capture_fallback = capture_fallback::CaptureFallback::new(start, c.is_gdi());
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -771,6 +841,14 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut static_state = StaticRefreshState {
         #[cfg(all(windows, feature = "vram"))]
         detail: resource_policy::IdleDetail::Disabled,
+        #[cfg(all(windows, feature = "vram"))]
+        feedback: (cfg!(feature = "flutter") && live_desktop && !latest_desktop
+            && c.ndisplay == 1 && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+            && matches!(codec_format, CodecFormat::H264 | CodecFormat::H265)
+            && sp.supports_interaction_feedback()
+            && Config::get_option("disable-desktop-blocks") != "Y")
+            .then(|| interaction::Feedback::new(c.origin, (capture_width, capture_height)))
+            .flatten(),
         live_desktop,
         encoder_quality: resource_policy::EncoderQuality::new(quality),
         window_motion: Default::default(),
@@ -779,6 +857,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_refresh: Instant::now(),
         interval: read_static_refresh_interval(),
         pending_frame: false,
+        vpx_retry_at: None,
         latest_desktop: latest_desktop.then(crate::latest_desktop::CodecHeaders::default),
     };
     // Keep the deferral permission across the intervening encode; otherwise
@@ -824,7 +903,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         if sp.is_option_true(OPTION_REFRESH) {
             sp.set_option_bool(OPTION_REFRESH, false);
             if vs.source.is_monitor() {
-                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                try_broadcast_display_changed(sp, display_idx, c, true)?;
             }
             #[cfg(all(windows, feature = "vram"))]
             let cached_pixels = !yuv.is_empty()
@@ -847,7 +926,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         if block_encoder.is_some() && !Encoder::all_support_desktop_blocks() {
             bail!("SWITCH");
         }
-        if regions_enabled && region_stream != sp.all_support_desktop_regions() { bail!("SWITCH"); }
+        if region_stream != negotiated_regions() { bail!("SWITCH"); }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
                 "switch due to codec changed, {:?} -> {:?}",
@@ -872,7 +951,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!("SWITCH");
         }
         if vs.source.is_monitor() {
-            check_privacy_mode_changed(&sp, display_idx, &c)?;
+            check_privacy_mode_changed(sp, display_idx, c)?;
         }
         #[cfg(windows)]
         {
@@ -887,7 +966,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             last_check_displays = now;
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-            try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            try_broadcast_display_changed(sp, display_idx, c, false)?;
         }
 
         frame_controller.reset();
@@ -897,6 +976,13 @@ fn run(vs: VideoService) -> ResultType<()> {
             && c.is_gdi()
             && capture_fallback.retry_due(now)
             && scrap::codec::enable_directx_capture()
+            && {
+                #[cfg(feature = "vram")]
+                { last_portable_service_running || c.privacy_mode_id != INVALID_PRIVACY_MODE_CONN_ID
+                    || capture_fallback.device_ready(now, c.failed_capture_adapter()) }
+                #[cfg(not(feature = "vram"))]
+                { true }
+            }
         {
             // Resume the retained duplicator without resetting the encoder, timestamps,
             // or rate control. This also runs when the GDI screen is completely static.
@@ -911,7 +997,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                         #[cfg(feature = "vram")]
                         next.set_output_texture(encoder.input_texture());
-                        c = next;
+                        *c = next;
                     }
                     Ok(_) => {}
                     Err(err) => log::warn!("DXGI capture retry failed: {err}"),
@@ -930,7 +1016,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         // A capture timeout bounds idle waiting; a new DXGI frame wakes it
         // immediately. It must never be reused as an active-frame sleep.
         let capture_timeout = if static_state.pending_frame && block_encoder.is_none() {
-            Duration::ZERO
+            static_state.retry_wait(now)
         } else if spf.is_zero() {
             Duration::from_millis(50)
         } else {
@@ -940,7 +1026,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         let capacity_start = Instant::now();
         crate::video_instrument::tap(crate::video_instrument::Stage::CaptureStarted, ms, display_idx as i32);
         let retry_blocks = block_retry.is_some_and(|deadline| now >= deadline)
-            && Encoder::all_support_desktop_blocks();
+            && Encoder::all_support_desktop_blocks()
+            && (!region_stream || !VIDEO_QOS.lock().unwrap().guarded_desktop());
         let captured = if block_encoder.is_some() || retry_blocks {
             c.frame_for_blocks(capture_timeout).map(|(f, r)| (f, scrap::DesktopDamage::Other, r))
         } else if watch_damage {
@@ -1028,8 +1115,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                     if retry_blocks {
                         if let scrap::Frame::PixelBuffer(pixels) = &frame {
-                            block_encoder = crate::desktop_blocks::Encoder::new(pixels.width(), pixels.height());
-                            if let Some(blocks) = block_encoder.as_mut() { blocks.region_stream = region_stream; }
+                            block_encoder = make_blocks(pixels.width(), pixels.height());
                         }
                         block_retry = None;
                     }
@@ -1040,6 +1126,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             Ok(())
                         })?;
                         let update = match pixels.pixfmt() {
+                            _ if region_stream && VIDEO_QOS.lock().unwrap().guarded_desktop() => None,
                             fmt @ (scrap::Pixfmt::BGRA | scrap::Pixfmt::RGBA) => {
                                 let pitch = pixels.stride().first().copied().ok_or_else(|| anyhow!("Missing desktop stride"))?;
                                 blocks.encode_pixels(pixels.data(), pitch, fmt == scrap::Pixfmt::BGRA, regions.as_ref(), ms)?
@@ -1063,10 +1150,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 true
                             }
                             None => {
-                                // Re-establish with a full new generation after a large repaint.
-                                // Motion fallback must not permanently turn off office updates.
+                                // Only leaving a published block stream invalidates prediction.
+                                // A rejected trial did not put pixels on the wire. Forcing an
+                                // IDR on every retry would cause a full 4K burst each second.
                                 block_retry = Some(now + Duration::from_secs(1));
-                                encoder.request_keyframe();
+                                if blocks.has_baseline() {
+                                    encoder.request_keyframe();
+                                }
                                 false
                             }
                         }
@@ -1075,8 +1165,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         // A successful block update also supersedes any deferred motion frame.
                         static_state.pending_frame = false;
                     } else {
-                        // This encoder has not consumed any frames while blocks were active, so
-                        // motion/size fallback starts with a valid codec keyframe.
+                        // Failed trials continue the existing motion stream.
                         block_encoder = None;
                         // Rate hints use the encoder's current quality to calculate bitrate.
                         let live_quality = static_state.encoder_quality.apply(&mut encoder, quality);
@@ -1099,11 +1188,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                         let encode_start = Instant::now();
                         #[cfg(all(windows, feature = "vram"))]
-                        if let scrap::Frame::Texture((texture, rotation)) = &frame {
+                        if let scrap::Frame::PixelBuffer(pixels) = &frame {
+                            if let Some(feedback) = &mut static_state.feedback {
+                                feedback.queue_pixels(pixels, ms, at);
+                            }
+                        } else if let scrap::Frame::Texture((texture, rotation)) = &frame {
                             if let Some(cache) = texture_cache.as_mut() {
+                                if let Some(feedback) = &mut static_state.feedback {
+                                    // The acquired texture and the previous cached desktop coexist
+                                    // only until update(). Submit both crops before the full copy.
+                                    unsafe { feedback.queue(cache, *texture, *rotation, ms, at) };
+                                }
                                 if let Err(err) = unsafe { cache.update(*texture, *rotation) } {
                                     log::warn!("GPU idle refinement unavailable: {err}");
                                     texture_cache = None;
+                                    if let Some(feedback) = &mut static_state.feedback {
+                                        feedback.cancel();
+                                    }
                                 }
                             }
                         }
@@ -1128,9 +1229,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         if skip_engaged && !static_state.pending_frame {
                             static_state.pending_frame = true;
                         } else {
-                            let (send_conn_ids, encoded_bytes) = handle_one_frame(
+                            let encoded = handle_one_frame(
                                 display_idx,
-                                &sp,
+                                sp,
                                 frame,
                                 ms,
                                 &mut encoder,
@@ -1140,15 +1241,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 capture_width,
                                 capture_height,
                                 static_state.latest_desktop.as_mut(),
+                                #[cfg(all(windows, feature = "vram"))]
+                                static_state.feedback.as_mut(),
                             )?;
-                            VIDEO_QOS.lock().unwrap().qf_report_encode(
-                                &sp.name(), encode_start.elapsed(), frame_budget,
-                            );
+                            let sent = static_state.record_capture(encoded, Instant::now());
+                            let sent_picture = sent.is_some();
+                            if let Some(ids) = sent {
+                                frame_controller.set_send(now, ids);
+                                send_counter += 1;
+                                VIDEO_QOS.lock().unwrap().qf_report_encode(
+                                    &sp.name(), encode_start.elapsed(), frame_budget,
+                                );
+                            }
                             // CPU headroom -> quality: track the per-frame pipeline load
                             // against the frame budget and adapt the software encoder
                             // speed every CPU_ADAPT_FRAMES frames. Hardware encoders
                             // ignore set_speed.
-                            if codec_format == CodecFormat::VP9 && !yuv.is_empty() {
+                            if sent_picture && codec_format == CodecFormat::VP9 && !yuv.is_empty() {
                                 let frame_ms = encode_start.elapsed().as_secs_f32() * 1000.0;
                                 encode_load_ema = if encoded_frames == 0 {
                                     frame_ms
@@ -1184,19 +1293,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     }
                                 }
                             }
-                            static_state.pending_frame &= encoded_bytes == 0;
-                            frame_controller.set_send(now, send_conn_ids);
-                            send_counter += 1;
                         }
                     }
-                }
-                #[cfg(windows)]
-                {
+                    #[cfg(windows)]
                     if !c.is_gdi() {
-                        if capture_fallback.on_dxgi_frame() {
+                        if let Some(_start) = capture_fallback.on_dxgi_frame() {
                             log::info!("dxgi capture delivered its first frame");
                             #[cfg(feature = "vram")]
-                            VRamEncoder::set_fallback_gdi(sp.name(), false);
+                            {
+                                VRamEncoder::set_fallback_gdi(sp.name(), false);
+                                recover_gdi_encoder |= _start == capture_fallback::DxgiStart::RecoverGdiEncoder
+                                    && vs.source.is_monitor()
+                                    && !last_portable_service_running
+                                    && !c.device().device.is_null();
+                            }
                         }
                     }
                 }
@@ -1241,7 +1351,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     let input = input.or_else(|| texture_cache.as_ref()?.input());
                     if let Some(input) = input {
                         if let Some(conn_ids) = on_static_frame(
-                            &mut encoder, quality, input, ms, display_idx, &sp, recorder.clone(),
+                            &mut encoder, quality, input, ms, display_idx, sp, recorder.clone(),
                             &mut encode_fail_counter, &mut first_frame, capture_width, capture_height,
                             &mut repeat_encode_counter, repeat_encode_max, &mut static_state,
                             #[cfg(all(windows, feature = "vram"))]
@@ -1276,7 +1386,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 // This check may be redundant, but it is better to be safe.
                 // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
                 if vs.source.is_monitor() {
-                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                    try_broadcast_display_changed(sp, display_idx, c, true)?;
                 }
 
                 #[cfg(windows)]
@@ -1319,11 +1429,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         let wait_begin = Instant::now();
         while wait_for_viewer && wait_begin.elapsed().as_millis() < timeout_millis as _ {
             if vs.source.is_monitor() {
-                check_privacy_mode_changed(&sp, display_idx, &c)?;
+                check_privacy_mode_changed(sp, display_idx, c)?;
             }
             // Credit from any current viewer is enough to advance the shared capture.
             // Each slow viewer retains its own bounded queue and receipt window.
-            if frame_controller.wait_for_receipt_or_refresh(&mut fetched_conn_ids, &sp, 300) {
+            if frame_controller.wait_for_receipt_or_refresh(&mut fetched_conn_ids, sp, 300) {
                 break;
             }
         }
@@ -1358,6 +1468,23 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
+        #[cfg(all(windows, feature = "vram"))]
+        if recover_gdi_encoder && !static_state.pending_frame && !c.is_gdi() {
+            // Finish the last cached software update and its receipt first. A
+            // static desktop may not have another frame for the new encoder.
+            recover_gdi_encoder = false;
+            VRamEncoder::set_not_use(sp.name(), false);
+            Encoder::update(scrap::codec::EncodingUpdate::Check);
+            let next = Encoder::negotiated_codec();
+            if live_desktop && codec_format != next
+                && matches!(next, CodecFormat::H264 | CodecFormat::H265)
+                && !sp.is_option_true(OPTION_REFRESH) && sp.ok()
+            {
+                log::info!("DXGI recovered, reusing capture for {codec_format:?} -> {next:?}");
+                return Ok(EncoderCycle::ReuseCapture);
+            }
+        }
+
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
@@ -1370,7 +1497,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
     }
 
-    Ok(())
+    Ok(EncoderCycle::Finished)
 }
 
 struct Raii {
@@ -1408,7 +1535,8 @@ impl Drop for Raii {
 fn setup_encoder(
     c: &CapturerInfo,
     name: String,
-    quality: f32,
+    quality: &mut f32,
+    ordered_desktop: bool,
     keyframe_interval: Option<usize>,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1421,19 +1549,38 @@ fn setup_encoder(
     bool,
     Arc<Mutex<Option<Recorder>>>,
 )> {
-    let encoder_cfg = get_encoder_config(
+    let mut encoder_cfg = get_encoder_config(
         &c,
         name.to_string(),
-        quality,
+        *quality,
         keyframe_interval,
         last_portable_service_running,
         source,
     );
     Encoder::set_fallback(&encoder_cfg);
     let codec_format = Encoder::negotiated_codec();
+    // The provider may have declined hardware, or this may be a retry after
+    // driver initialization failed. Only the selected encoder defines the rate.
+    let selected = if ordered_desktop {
+        let limit = VIDEO_QOS.lock().unwrap().desktop_start_quality(
+            c.width as _, c.height as _, codec_format, *quality,
+        );
+        match &mut encoder_cfg {
+            EncoderCfg::VPX(cfg) => cfg.quality = limit,
+            EncoderCfg::AOM(cfg) => cfg.quality = limit,
+            #[cfg(feature = "hwcodec")]
+            EncoderCfg::HWRAM(cfg) => cfg.quality = limit,
+            #[cfg(feature = "vram")]
+            EncoderCfg::VRAM(cfg) => cfg.quality = limit,
+        }
+        limit
+    } else {
+        *quality
+    };
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    *quality = selected;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
@@ -1588,6 +1735,14 @@ fn encoded_frame_bytes(vf: &VideoFrame) -> usize {
     }
 }
 
+// Rate control is allowed to skip a picture. It produced neither a frame
+// receipt to wait for nor a sample of the cost of a complete encode.
+enum EncodeOutcome {
+    Sent(HashSet<i32>, usize),
+    RateLimited,
+    Failed,
+}
+
 fn handle_one_frame(
     display: usize,
     sp: &GenericService,
@@ -1600,7 +1755,8 @@ fn handle_one_frame(
     width: usize,
     height: usize,
     headers: Option<&mut crate::latest_desktop::CodecHeaders>,
-) -> ResultType<(HashSet<i32>, usize)> {
+    #[cfg(all(windows, feature = "vram"))] feedback: Option<&mut interaction::Feedback>,
+) -> ResultType<EncodeOutcome> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
@@ -1610,8 +1766,6 @@ fn handle_one_frame(
         Ok(())
     })?;
 
-    let mut send_conn_ids: HashSet<i32> = Default::default();
-    let mut encoded_bytes = 0usize;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
@@ -1626,7 +1780,7 @@ fn handle_one_frame(
                 log::warn!("desktop encoder could not produce a standalone picture, switching to ordered video");
                 bail!("SWITCH");
             }
-            encoded_bytes = encoded_frame_bytes(&vf);
+            let encoded_bytes = encoded_frame_bytes(&vf);
             // T1: encoding finished. This is where the frame's identity becomes observable -- the
             // encoder writes `pts` into each encoded frame here, and it is the only stage on the
             // host side whose value is comparable with the client's.
@@ -1639,6 +1793,10 @@ fn handle_one_frame(
                     );
                 }
             }
+            #[cfg(all(windows, feature = "vram"))]
+            if let Some(feedback) = feedback {
+                feedback.attach(&mut vf, ms);
+            }
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder
@@ -1646,7 +1804,11 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
-            send_conn_ids = sp.send_video_frame(msg);
+            Ok(EncodeOutcome::Sent(sp.send_video_frame(msg), encoded_bytes))
+        }
+        Err(e) if e.is::<scrap::VpxFrameDropped>() => {
+            *encode_fail_counter = 0;
+            Ok(EncodeOutcome::RateLimited)
         }
         Err(e) => {
             if e.to_string() == scrap::codec::ENCODE_REFRESH_FAILED {
@@ -1681,9 +1843,9 @@ fn handle_one_frame(
                 }
                 _ => {}
             }
+            Ok(EncodeOutcome::Failed)
         }
     }
-    Ok((send_conn_ids, encoded_bytes))
 }
 
 #[inline]
@@ -1822,6 +1984,8 @@ struct StaticRefreshState {
     live_desktop: bool,
     #[cfg(all(windows, feature = "vram"))]
     detail: resource_policy::IdleDetail,
+    #[cfg(all(windows, feature = "vram"))]
+    feedback: Option<interaction::Feedback>,
     encoder_quality: resource_policy::EncoderQuality,
     window_motion: resource_policy::WindowMotion,
     episode_refreshes: u32,
@@ -1829,11 +1993,38 @@ struct StaticRefreshState {
     last_refresh: Instant,
     interval: Duration,
     pending_frame: bool,
+    vpx_retry_at: Option<Instant>,
     latest_desktop: Option<crate::latest_desktop::CodecHeaders>,
 }
 
 impl StaticRefreshState {
+    fn retry_wait(&self, now: Instant) -> Duration {
+        self.vpx_retry_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    fn defer_vpx_retry(&mut self, now: Instant) {
+        // A new capture can wake DXGI early. Only retrying the same cached
+        // picture needs a delay, especially on polling capture backends.
+        self.vpx_retry_at = Some(now + Duration::from_millis(16));
+    }
+
+    fn record_capture(&mut self, outcome: EncodeOutcome, now: Instant) -> Option<HashSet<i32>> {
+        match outcome {
+            EncodeOutcome::Sent(ids, _) => {
+                self.pending_frame = false;
+                Some(ids)
+            }
+            EncodeOutcome::RateLimited => {
+                self.pending_frame = true;
+                self.defer_vpx_retry(now);
+                None
+            }
+            EncodeOutcome::Failed => None,
+        }
+    }
+
     fn on_real_frame(&mut self) {
+        self.vpx_retry_at = None;
         #[cfg(all(windows, feature = "vram"))]
         { self.detail = resource_policy::IdleDetail::Disabled; }
         self.episode_refreshes = 0;
@@ -1991,6 +2182,9 @@ fn on_static_frame(
     #[cfg(all(windows, feature = "vram"))]
     read_bgra: impl FnOnce(&mut dyn FnMut(&[u8], usize)) -> std::io::Result<()>,
 ) -> ResultType<Option<HashSet<i32>>> {
+    if !state.retry_wait(Instant::now()).is_zero() {
+        return Ok(None);
+    }
     let pending = state.pending_frame;
     let required = pending || *first_frame;
     #[cfg(all(windows, feature = "vram"))]
@@ -2013,20 +2207,39 @@ fn on_static_frame(
     };
     let plan = plan_static_encode(sp, &action, required, quality, state)?;
     #[cfg(all(windows, feature = "vram"))]
-    if matches!(plan, StaticEncode::Repair) {
-        // Attempt at most once per still. Failure leaves the last video picture
-        // intact and normal convergence resumes on the next capture timeout.
-        state.detail = resource_policy::IdleDetail::Disabled;
+    if let StaticEncode::Repair(byte_limit) = plan {
+        // A new captured picture cancels any pending readback retry. Keep the
+        // last video image if the readback or the bounded encoding fails.
         if Encoder::all_support_desktop_blocks() && Config::get_option("disable-desktop-blocks") != "Y" {
-            match idle_snapshot(width, height, ms, display, state.latest_desktop.is_some(), read_bgra) {
+            let regions = sp.all_support_desktop_cache() && Config::get_option("enable-desktop-regions") != "N";
+            let credit = if regions { byte_limit.min(sp.desktop_region_credit()) } else { byte_limit };
+            match idle_snapshot(width, height, ms, display, state.latest_desktop.is_some(), credit, regions, read_bgra) {
+                _ if INPUT_ACTIVITY.active() => {
+                    state.detail = resource_policy::IdleDetail::Waiting(Instant::now());
+                    return Ok(None);
+                }
                 Ok(Some(msg)) => {
+                    if regions {
+                        let Some(message::Union::VideoFrame(frame)) = msg.union else { bail!("missing idle frame"); };
+                        let Some(update) = crate::desktop_blocks::blocks(&frame) else { bail!("missing idle pixels"); };
+                        // Region transactions use their own application receipts. The
+                        // capture thread is immediately available for the next input.
+                        sp.send_idle_regions(frame.display, update, credit);
+                        state.detail = resource_policy::IdleDetail::Complete;
+                        return Ok(None);
+                    }
                     state.detail = resource_policy::IdleDetail::Complete;
                     return Ok(Some(sp.send_video_frame(msg)));
                 }
                 Ok(None) => (), // Surface or compressed batch exceeds the desktop limit.
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == WouldBlock) => {
+                    state.detail.defer_readback(Instant::now());
+                    return Ok(None);
+                }
                 Err(error) => log::debug!("Idle desktop repair unavailable: {error}"),
             }
         }
+        state.detail = resource_policy::IdleDetail::Disabled;
         return Ok(None);
     }
     if matches!(plan, StaticEncode::Skip) {
@@ -2054,10 +2267,20 @@ fn on_static_frame(
             width,
             height,
             state.latest_desktop.as_mut(),
+            #[cfg(all(windows, feature = "vram"))]
+            state.feedback.as_mut(),
         )
     };
-    let (conn_ids, bytes) =
-        with_resource_quality(encoder, &mut state.encoder_quality, quality, &plan, encode)?;
+    let (conn_ids, bytes) = match with_resource_quality(
+        encoder, &mut state.encoder_quality, quality, &plan, encode,
+    )? {
+        EncodeOutcome::Sent(ids, bytes) => (ids, bytes),
+        EncodeOutcome::RateLimited => {
+            state.defer_vpx_retry(Instant::now());
+            return Ok(None);
+        }
+        EncodeOutcome::Failed => return Ok(None),
+    };
     VIDEO_QOS.lock().unwrap().qf_report_encode(&sp.name(), encode_start.elapsed(), None);
     if pending {
         state.pending_frame = bytes == 0;
@@ -2072,7 +2295,7 @@ fn on_static_frame(
 
 #[cfg(all(windows, feature = "vram"))]
 fn idle_snapshot(
-    width: usize, height: usize, ms: i64, display: usize, latest: bool,
+    width: usize, height: usize, ms: i64, display: usize, latest: bool, byte_limit: usize, regions: bool,
     read_bgra: impl FnOnce(&mut dyn FnMut(&[u8], usize)) -> std::io::Result<()>,
 ) -> ResultType<Option<Message>> {
     let Some(blocks) = crate::desktop_blocks::Encoder::new(width, height) else {
@@ -2082,13 +2305,23 @@ fn idle_snapshot(
     let mut snapshot = Ok(None);
     read_bgra(&mut |pixels, pitch| {
         if let Some(blocks) = encoder.take() {
-            snapshot = blocks.snapshot_bgra(pixels, pitch, ms);
+            // A single legacy message gets one 50 ms budget. Per-batch receipts
+            // let idle refinement span up to twenty such budgets, with at most
+            // one in flight. The surface also has a hard 8 MiB cap.
+            snapshot = if regions {
+                blocks.idle_regions_bgra(pixels, pitch, ms, byte_limit.saturating_mul(20), &|| INPUT_ACTIVITY.active())
+            } else {
+                blocks.snapshot_bgra(pixels, pitch, ms, byte_limit)
+            };
         }
     })?;
     let Some(update) = snapshot? else { return Ok(None); };
+    if regions && update.blocks.iter().any(|tile| tile.data.len() + 48 + 64 > byte_limit) {
+        return Ok(None);
+    }
     let mut vf = VideoFrame::new();
     vf.display = display as _;
-    vf.latest_desktop = latest;
+    vf.latest_desktop = latest && !regions;
     vf.set_desktop_blocks(update);
     let mut msg = Message::new();
     msg.set_video_frame(vf);
@@ -2393,15 +2626,33 @@ mod tests {
             live_desktop: false,
             #[cfg(all(windows, feature = "vram"))]
             detail: resource_policy::IdleDetail::Disabled,
+            #[cfg(all(windows, feature = "vram"))]
+            feedback: None,
             encoder_quality: resource_policy::EncoderQuality::new(quality),
             window_motion: Default::default(),
             episode_refreshes: 0,
             last_refresh_bytes: 0,
             last_refresh: Instant::now(),
             interval: Duration::ZERO,
-            pending_frame: true,
+            pending_frame: false,
+            vpx_retry_at: None,
             latest_desktop: None,
         };
+        let start = Instant::now();
+        assert!(state.record_capture(EncodeOutcome::Failed, start).is_none());
+        assert!(!state.pending_frame);
+        assert!(state.record_capture(EncodeOutcome::RateLimited, start).is_none());
+        assert!(state.pending_frame);
+        assert_eq!(state.retry_wait(start), Duration::from_millis(16));
+        assert_eq!(state.retry_wait(start + Duration::from_millis(16)), Duration::ZERO);
+        // New pixels supersede the cached retry and can be encoded immediately.
+        state.on_real_frame();
+        assert!(state.retry_wait(start).is_zero());
+        let sent = state.record_capture(EncodeOutcome::Sent(HashSet::from([1]), 123), start);
+        assert_eq!(sent, Some(HashSet::from([1])));
+        assert!(!state.pending_frame);
+        // Let the real idle path deliver the last rate-limited picture below.
+        state.record_capture(EncodeOutcome::RateLimited, start - Duration::from_millis(20));
         let mut failures = 0;
         let mut first = true;
         let mut repeats = 10;
@@ -2417,6 +2668,8 @@ mod tests {
             &mut first,
             width,
             height,
+            None,
+            #[cfg(all(windows, feature = "vram"))]
             None,
         )
         .unwrap();
@@ -2720,6 +2973,55 @@ mod tests {
 
     #[cfg(all(windows, feature = "vram"))]
     #[test]
+    fn large_idle_snapshot_commits_only_after_the_last_bounded_transaction() {
+        use crate::desktop_blocks::{self, regions};
+        use hbb_common::protobuf::Message as _;
+        let (width, height) = (1152, 512);
+        let mut rng = 123u32;
+        let bgra = (0..width * height * 4).map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as u8
+        }).collect::<Vec<_>>();
+        let read = |callback: &mut dyn FnMut(&[u8], usize)| {
+            callback(&bgra, width * 4);
+            Ok(())
+        };
+        assert!(idle_snapshot(width, height, 1, 0, false, usize::MAX, false, read).unwrap().is_none());
+        assert!(idle_snapshot(width, height, 1, 0, false, 48 * 1024, true, read).unwrap().is_none());
+        let result = idle_snapshot(width, height, 1, 0, true, regions::MAX_CREDIT, true, read).unwrap().unwrap();
+        let Some(message::Union::VideoFrame(frame)) = result.union else { panic!("missing frame"); };
+        assert!(!frame.latest_desktop);
+        let update = desktop_blocks::blocks(&frame).unwrap();
+        assert!(update.region_stream);
+        let mut sender = regions::Sender::default();
+        sender.allow_cache = true;
+        let mut decoder = desktop_blocks::Decoder::default();
+        assert!(sender.push(0, update, regions::MAX_CREDIT).unwrap());
+        sender.limit_idle(0, regions::MAX_CREDIT);
+        let mut count = 0;
+        let mut shown = 0;
+        while let Some(batch) = sender.take(0, update.generation, Instant::now()) {
+            count += 1;
+            assert!(batch.compute_size() <= regions::MAX_CREDIT as u64);
+            let publish = decoder.apply(&batch).unwrap();
+            let more = sender.acknowledge(&DesktopRegionReceipt {
+                generation: update.generation, transaction: batch.transaction, ..Default::default()
+            });
+            assert_eq!(publish, !more);
+            shown += usize::from(publish);
+        }
+        assert!(count > 1);
+        assert_eq!(shown, 1);
+        let mut rgba = bgra;
+        for px in rgba.chunks_exact_mut(4) { px.swap(0, 2); }
+        assert!(decoder.image().raw == rgba);
+        println!("large still={} bytes, batches={count}, publications={shown}, differing pixels=0", desktop_blocks::bytes(update));
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    #[test]
     fn idle_snapshot_restores_single_pixel_colour_after_static_vp9() {
         let pitch = TW * 4 + 64;
         let mut bgra = vec![0x55; pitch * TH];
@@ -2744,7 +3046,7 @@ mod tests {
         let blurred = video.rgb.raw.chunks_exact(4).zip(rgba.chunks_exact(4))
             .filter(|(p, q)| p[2].abs_diff(q[0]) > 16 || p[0].abs_diff(q[2]) > 16).count();
         assert!(blurred >= TW * TH / 16);
-        let message = idle_snapshot(TW, TH, 123, 2, true, |read| {
+        let message = idle_snapshot(TW, TH, 123, 2, true, usize::MAX, false, |read| {
             read(&bgra, pitch);
             Ok(())
         }).unwrap().unwrap();
@@ -2758,8 +3060,8 @@ mod tests {
         assert!(viewer.image().raw == rgba);
         println!("VP9 static bytes={bytes}, red/blue error >16 pixels={blurred}, exact repair bytes={}, differing pixels=0",
             crate::desktop_blocks::bytes(update));
-        assert!(idle_snapshot(8192, 8192, 1, 0, false, |_| panic!("oversized read")).unwrap().is_none());
-        assert!(idle_snapshot(TW, TH, 1, 0, false, |_| Err(WouldBlock.into())).is_err());
+        assert!(idle_snapshot(8192, 8192, 1, 0, false, usize::MAX, false, |_| panic!("oversized read")).unwrap().is_none());
+        assert!(idle_snapshot(TW, TH, 1, 0, false, usize::MAX, false, |_| Err(WouldBlock.into())).is_err());
     }
 
     #[test]

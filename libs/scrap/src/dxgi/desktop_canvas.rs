@@ -85,11 +85,15 @@ impl DesktopCanvas {
     }
 
     unsafe fn publish(&mut self) -> io::Result<*mut c_void> {
+        self.publish_with_timeout(1000)
+    }
+
+    unsafe fn publish_with_timeout(&mut self, timeout_ms: u32) -> io::Result<*mut c_void> {
         let ctx = &*self.context.0;
         ctx.Flush();
         let signaled = if let Some((dxgi, event)) = &self.event {
             if (*dxgi.0).EnqueueSetEvent(event.as_raw_handle().cast()) >= 0 {
-                if WaitForSingleObject(event.as_raw_handle().cast(), 1000) != winapi::um::winbase::WAIT_OBJECT_0 {
+                if WaitForSingleObject(event.as_raw_handle().cast(), timeout_ms) != winapi::um::winbase::WAIT_OBJECT_0 {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 true
@@ -105,7 +109,7 @@ impl DesktopCanvas {
             let query = self.query.as_ref().ok_or(io::ErrorKind::NotConnected)?.0.cast();
             ctx.End(query);
             ctx.Flush();
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms.into());
             loop {
                 let hr = ctx.GetData(query, ptr::null_mut(), 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
                 if hr == S_OK { break; }
@@ -174,6 +178,61 @@ impl DesktopCanvas {
     }
 }
 
+/// Scratch surfaces on the decoder's device. An optional preview must never
+/// change the decoder's output texture or any codec reference surface.
+#[derive(Default)]
+pub struct PreviewCanvas(Option<DesktopCanvas>, Option<ComPtr<ID3D11Texture2D>>);
+
+impl PreviewCanvas {
+    pub fn original(&self) -> Option<*mut c_void> { self.1.as_ref().map(|p| p.0.cast()) }
+    pub fn release_original(&mut self) { self.1 = None; }
+
+    /// # Safety
+    /// source must be a live D3D11 texture on this decode thread. No decoder
+    /// calls may overlap the copy. No borrowed texture survives this call.
+    pub unsafe fn overlay(&mut self, source: *mut c_void, [w,h]: [usize;2],
+        [x,y,tw,th]: [usize;4], rgba: &[u8]) -> io::Result<*mut c_void> {
+        let source = source.cast::<ID3D11Texture2D>();
+        if source.is_null() || tw == 0 || th == 0 || tw > 128 || th > 128
+            || w > 8192 || h > 8192 || w*h > 3840*2160 || tw > w || th > h
+            || x > w-tw || y > h-th || rgba.len() != tw*th*4 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut desc = mem::zeroed();
+        (*source).GetDesc(&mut desc);
+        if desc.Width as usize != w || desc.Height as usize != h || desc.MipLevels != 1
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 || desc.ArraySize != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut dev = ptr::null_mut();
+        (*source).GetDevice(&mut dev);
+        if dev.is_null() { return Err(io::ErrorKind::NotConnected.into()); }
+        let device = ComPtr(dev);
+        if self.0.as_ref().is_none_or(|c| c.device.0 != dev || c.width != w || c.height != h) {
+            let mut ctx = ptr::null_mut();
+            (*dev).GetImmediateContext(&mut ctx);
+            if ctx.is_null() { return Err(io::ErrorKind::NotConnected.into()); }
+            self.0 = Some(DesktopCanvas::with_device(device, ComPtr(ctx), w, h)?);
+        }
+        let c = self.0.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        c.tile.resize(rgba.len(), 0);
+        if crate::common::ABGRToARGB(rgba.as_ptr(), (tw*4) as _, c.tile.as_mut_ptr(),
+            (tw*4) as _, tw as _, th as _) != 0 { return Err(io::ErrorKind::InvalidData.into()); }
+        let area = D3D11_BOX { left:x as _, top:y as _, right:(x+tw) as _, bottom:(y+th) as _, front:0, back:1 };
+        (*c.context.0).CopyResource(c.back.0.cast(), source.cast());
+        (*c.context.0).UpdateSubresource(c.back.0.cast(), 0, &area, c.tile.as_ptr().cast(), (tw*4) as _, 0);
+        let result = c.publish_with_timeout(4);
+        // Never reuse a timed-out event for a different GPU submission.
+        if result.is_err() {
+            self.0 = None;
+        } else {
+            (*source).AddRef();
+            self.1 = Some(ComPtr(source));
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +247,10 @@ mod tests {
                 &mut dev, ptr::null_mut(), &mut ctx)).unwrap();
             let mut canvas = DesktopCanvas::with_device(ComPtr(dev), ComPtr(ctx), 2, 1).unwrap();
             let initial = canvas.upload(&[1;8], &[[0,0,2,1]]).unwrap();
+            let mut preview = PreviewCanvas::default();
+            let aux = preview.overlay(initial, [2,1], [1,0,1,1], &[2,3,4,5]).unwrap();
+            assert_eq!(read_shared_bgra(aux.cast()).2, [1,1,1,1,4,3,2,5]);
+            assert!(preview.overlay(initial, [3,1], [1,0,1,1], &[2,3,4,5]).is_err());
             assert_eq!(read_shared_bgra(initial.cast()).2, [1;8]);
             let edited = canvas.upload(&[1,1,1,1,2,3,4,5], &[[1,0,2,1]]).unwrap();
             assert_ne!(initial, edited, "published texture was overwritten");
