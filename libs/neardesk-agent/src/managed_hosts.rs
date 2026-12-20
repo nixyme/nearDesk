@@ -1,4 +1,4 @@
-use crate::lock;
+use crate::{distributed_pc::Policy as DistributedPcPolicy, lock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -6,6 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -150,6 +151,7 @@ pub(crate) struct ManagedPolicy {
     pub control_center: ControlCenter,
     pub hosts: BTreeMap<String, HostRecord>,
     pub retry: RetryPolicy,
+    pub distributed_pc: DistributedPcPolicy,
 }
 
 impl Default for ManagedPolicy {
@@ -159,6 +161,7 @@ impl Default for ManagedPolicy {
             control_center: ControlCenter::default(),
             hosts: BTreeMap::new(),
             retry: RetryPolicy::default(),
+            distributed_pc: DistributedPcPolicy::default(),
         }
     }
 }
@@ -225,12 +228,15 @@ impl Manager {
         lock::acquire(&self.policy_file.with_extension("lock"))
     }
 
-    pub(crate) fn audit(&self, action: &str, host_id: Option<&str>, details: Value) -> Result<(), String> {
+    pub(crate) fn audit_event(&self, action: &str, host_id: Option<&str>, details: Value) -> Result<String, String> {
         ensure_parent(&self.audit_file)?;
         if self.audit_file.exists() && self.audit_file.metadata().map_err(|e| e.to_string())?.len() > AUDIT_MAX_BYTES {
             return Err("managed host audit log exceeds 16 MiB".into());
         }
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let event_id = format!("audit-{}-{}-{}", now_ms(), std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
         let record = json!({
+            "event_id": event_id,
             "at_unix_ms": now_ms(),
             "action": action,
             "host_id": host_id,
@@ -239,7 +245,12 @@ impl Manager {
         let mut line = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
         line.push(b'\n');
         let mut file = OpenOptions::new().create(true).append(true).open(&self.audit_file).map_err(|e| e.to_string())?;
-        file.write_all(&line).and_then(|_| file.flush()).map_err(|e| e.to_string())
+        file.write_all(&line).and_then(|_| file.flush()).map_err(|e| e.to_string())?;
+        Ok(record["event_id"].as_str().unwrap_or_default().into())
+    }
+
+    pub(crate) fn audit(&self, action: &str, host_id: Option<&str>, details: Value) -> Result<(), String> {
+        self.audit_event(action, host_id, details).map(|_| ())
     }
 
     pub(crate) fn set_state(&self, policy: &mut ManagedPolicy, host_id: &str, state: ManagedState, report: Option<Value>, error: Option<String>) -> Result<(), String> {
@@ -344,6 +355,7 @@ fn validate_policy(policy: &ManagedPolicy) -> Result<(), String> {
         if host.profile.source_addresses.len() > 32 { return Err(format!("host {id} has too many source addresses")); }
     }
     if !(1..=32).contains(&policy.retry.max_attempts) || policy.retry.max_concurrent == 0 { return Err("invalid managed host retry policy".into()); }
+    crate::distributed_pc::validate(&policy.distributed_pc)?;
     Ok(())
 }
 

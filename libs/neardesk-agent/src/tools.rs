@@ -196,6 +196,351 @@ impl FileTools {
         Ok(json!({"policy":policy,"paths":self.managed.paths()}))
     }
 
+    fn distributed_group(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            #[serde(default)]
+            include_revoked: bool,
+        }
+        let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let policy = self.managed.read()?;
+        let hosts = policy
+            .distributed_pc
+            .hosts
+            .values()
+            .filter(|host| query.include_revoked || !host.revoked)
+            .map(|host| {
+                json!({
+                    "host_id":host.host_id,
+                    "alias":host.alias,
+                    "mutually_authenticated":host.mutually_authenticated,
+                    "user_confirmed":host.user_confirmed,
+                    "revoked":host.revoked,
+                    "permissions_enabled":host.permissions.values().filter(|enabled| **enabled).count(),
+                    "permissions_total":crate::distributed_pc::PERMISSIONS.len(),
+                    "last_path":host.last_path,
+                })
+            })
+            .collect::<Vec<_>>();
+        let event_id = self.managed.audit_event("distributed_pc_group_read", None, json!({"host_count":hosts.len()}))?;
+        Ok(json!({
+            "product":crate::distributed_pc::PRODUCT_NAME,
+            "trust_group_id":policy.distributed_pc.trust_group_id,
+            "trust_group_name":policy.distributed_pc.trust_group_name,
+            "control_center_id":policy.distributed_pc.control_center_id,
+            "emergency_stopped":policy.distributed_pc.emergency_stopped,
+            "hosts":hosts,
+            "audit_event_id":event_id,
+        }))
+    }
+
+    fn distributed_pair_host(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Pair {
+            host_id: String,
+            alias: Option<String>,
+            device_public_key: String,
+            peer_public_key: String,
+            certificate: Option<String>,
+            #[serde(default)]
+            mutual_auth_verified: bool,
+            mutual_auth_proof: Option<String>,
+            trust_group_id: Option<String>,
+        }
+        let pair: Pair = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        validate_distributed_material(&pair.host_id, &pair.device_public_key, "device_public_key")?;
+        validate_distributed_material(&pair.host_id, &pair.peer_public_key, "peer_public_key")?;
+        if let Some(certificate) = &pair.certificate {
+            validate_distributed_material(&pair.host_id, certificate, "certificate")?;
+        }
+        if pair.mutual_auth_verified && pair.mutual_auth_proof.as_deref().is_none_or(str::is_empty) {
+            return Err("mutual_auth_proof is required when mutual_auth_verified is true".into());
+        }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let group_id = pair.trust_group_id.unwrap_or_else(|| policy.distributed_pc.trust_group_id.clone());
+        if group_id != policy.distributed_pc.trust_group_id {
+            return Err("host belongs to a different private trust group".into());
+        }
+        let host_id = pair.host_id;
+        let alias = pair.alias.unwrap_or_else(|| host_id.clone());
+        validate_distributed_alias(&alias)?;
+        let now = crate::managed_hosts::now_ms_for_tools();
+        let host = policy.distributed_pc.hosts.entry(host_id.clone()).or_insert_with(|| crate::distributed_pc::Host {
+            host_id:host_id.clone(), alias:alias.clone(), trust_group_id:group_id.clone(), device_public_key:pair.device_public_key.clone(), peer_public_key:pair.peer_public_key.clone(), certificate:pair.certificate.clone().unwrap_or_default(), joined_at_ms:now, ..Default::default()
+        });
+        if host.device_public_key != pair.device_public_key || host.peer_public_key != pair.peer_public_key {
+            return Err("identity_mismatch: use neardesk_rotate_host_keys after verifying the new device identity".into());
+        }
+        if host.revoked {
+            return Err("host_revoked: revoke state must be cleared by a new verified pairing".into());
+        }
+        host.alias = alias;
+        if let Some(certificate) = pair.certificate { host.certificate = certificate; }
+        host.mutually_authenticated |= pair.mutual_auth_verified;
+        let response_host = host.clone();
+        drop(host);
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event("distributed_pc_pair_host", Some(&host_id), json!({
+            "mutual_auth_verified":response_host.mutually_authenticated,
+            "user_confirmed":response_host.user_confirmed,
+            "trust_group_id":policy.distributed_pc.trust_group_id,
+        }))?;
+        Ok(json!({
+            "status":if response_host.user_confirmed {"trusted"} else if response_host.mutually_authenticated {"paired_pending_confirmation"} else {"paired_pending_mutual_auth"},
+            "host_id":host_id,
+            "target_host":response_host.alias,
+            "mutual_authentication":"verified_by_pairing_layer",
+            "user_confirmation_required":!response_host.user_confirmed,
+            "permissions":response_host.permissions,
+            "audit_event_id":event_id,
+        }))
+    }
+
+    fn distributed_confirm_host(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Confirm { host_id: String, confirmed_by: String, confirm: bool }
+        let confirm: Confirm = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if !confirm.confirm || confirm.confirmed_by.trim().is_empty() {
+            return Err("confirm=true and a non-empty confirmed_by are required".into());
+        }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &confirm.host_id)?;
+        let host = policy.distributed_pc.hosts.get_mut(&host_id).ok_or("distributed PC host is unknown")?;
+        if !host.mutually_authenticated { return Err("mutual_auth_required: complete device authentication first".into()); }
+        if host.revoked { return Err("host_revoked: the host must be paired again".into()); }
+        let now = crate::managed_hosts::now_ms_for_tools();
+        host.user_confirmed = true;
+        host.confirmed_at_ms = Some(now);
+        host.confirmed_by = Some(confirm.confirmed_by.clone());
+        host.permissions = crate::distributed_pc::default_permissions(true);
+        host.permissions_updated_at_ms = Some(now);
+        host.permissions_updated_by = Some(confirm.confirmed_by.clone());
+        let response_host = host.clone();
+        drop(host);
+        if let Some(managed) = policy.hosts.get_mut(&host_id) {
+            managed.trusted = true;
+            if matches!(managed.state, crate::managed_hosts::ManagedState::Discovered | crate::managed_hosts::ManagedState::Paired | crate::managed_hosts::ManagedState::Suspended) {
+                managed.state = crate::managed_hosts::ManagedState::Trusted;
+            }
+            managed.updated_at_ms = now;
+        }
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event("distributed_pc_confirm_host", Some(&host_id), json!({"confirmed_by":confirm.confirmed_by,"default_permissions_enabled":true}))?;
+        Ok(json!({"status":"trusted","host_id":host_id,"target_host":response_host.alias,"permissions":response_host.permissions,"audit_event_id":event_id}))
+    }
+
+    fn distributed_host_permissions(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query { host_id: String, permission: Option<String> }
+        let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &query.host_id)?;
+        let host = policy.distributed_pc.hosts.get(&host_id).ok_or("distributed PC host is unknown")?;
+        let check = query.permission.as_deref().map(|permission| crate::distributed_pc::permission_check(&policy.distributed_pc, &host_id, permission));
+        let event_id = self.managed.audit_event("distributed_pc_host_permissions_read", Some(&host_id), json!({"permission":query.permission}))?;
+        Ok(json!({"host_id":host_id,"target_host":host.alias,"permissions":host.permissions,"supported_permissions":crate::distributed_pc::PERMISSIONS,"permission_check":check,"audit_event_id":event_id}))
+    }
+
+    fn distributed_set_host_permissions(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Update {
+            host_id: String,
+            preset: Option<String>,
+            permissions: Option<BTreeMap<String, bool>>,
+            permission: Option<String>,
+            enabled: Option<bool>,
+            confirm_all: Option<bool>,
+            changed_by: String,
+            reason: Option<String>,
+        }
+        let update: Update = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if update.changed_by.trim().is_empty() { return Err("changed_by is required".into()); }
+        if update.preset.is_none() && update.permissions.is_none() && update.permission.is_none() { return Err("preset, permissions or permission+enabled is required".into()); }
+        if update.permission.is_some() != update.enabled.is_some() { return Err("permission and enabled must be supplied together".into()); }
+        if update.preset.as_deref() == Some("all") && update.confirm_all != Some(true) { return Err("confirm_all=true is required when enabling all permissions".into()); }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &update.host_id)?;
+        let host = policy.distributed_pc.hosts.get_mut(&host_id).ok_or("distributed PC host is unknown")?;
+        if host.revoked { return Err("host_revoked: permissions cannot be changed for a revoked host".into()); }
+        if let Some(preset) = update.preset.as_deref() { crate::distributed_pc::apply_preset(host, preset)?; }
+        if let Some(permissions) = update.permissions {
+            for (name, enabled) in permissions {
+                if !crate::distributed_pc::PERMISSIONS.contains(&name.as_str()) { return Err(format!("unknown distributed PC permission: {name}")); }
+                host.permissions.insert(name, enabled);
+            }
+        }
+        if let (Some(permission), Some(enabled)) = (update.permission, update.enabled) {
+            if !crate::distributed_pc::PERMISSIONS.contains(&permission.as_str()) { return Err(format!("unknown distributed PC permission: {permission}")); }
+            host.permissions.insert(permission, enabled);
+        }
+        let now = crate::managed_hosts::now_ms_for_tools();
+        host.permissions_updated_at_ms = Some(now);
+        host.permissions_updated_by = Some(update.changed_by.clone());
+        let response_host = host.clone();
+        drop(host);
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event("distributed_pc_set_host_permissions", Some(&host_id), json!({"changed_by":update.changed_by,"reason":update.reason,"enabled":response_host.permissions.values().filter(|enabled| **enabled).count()}))?;
+        Ok(json!({"status":"saved","host_id":host_id,"target_host":response_host.alias,"permissions":response_host.permissions,"audit_event_id":event_id}))
+    }
+
+    fn distributed_emergency_stop(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stop { enabled: bool, actor: String, local_confirmation: Option<bool>, reason: Option<String> }
+        let stop: Stop = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if stop.actor.trim().is_empty() { return Err("actor is required".into()); }
+        if !stop.enabled && stop.local_confirmation != Some(true) { return Err("local_confirmation=true is required to clear emergency stop".into()); }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        policy.distributed_pc.emergency_stopped = stop.enabled;
+        policy.distributed_pc.emergency_stopped_at_ms = Some(crate::managed_hosts::now_ms_for_tools());
+        policy.distributed_pc.emergency_stopped_by = Some(stop.actor.clone());
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event(if stop.enabled {"distributed_pc_emergency_stop"} else {"distributed_pc_emergency_resume"}, None, json!({"actor":stop.actor,"reason":stop.reason,"local_only":true}))?;
+        Ok(json!({"status":if stop.enabled {"emergency_stopped"} else {"running"},"product":crate::distributed_pc::PRODUCT_NAME,"emergency_stopped":stop.enabled,"audit_event_id":event_id,"recovery":"Only a local user-controlled MCP session may clear this state."}))
+    }
+
+    fn distributed_revoke_host(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Revoke { host_id: String, revoked_by: String, reason: Option<String> }
+        let revoke: Revoke = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if revoke.revoked_by.trim().is_empty() { return Err("revoked_by is required".into()); }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &revoke.host_id)?;
+        let host = policy.distributed_pc.hosts.get_mut(&host_id).ok_or("distributed PC host is unknown")?;
+        host.revoked = true;
+        host.user_confirmed = false;
+        host.revoked_at_ms = Some(crate::managed_hosts::now_ms_for_tools());
+        host.permissions = crate::distributed_pc::default_permissions(false);
+        drop(host);
+        if let Some(managed) = policy.hosts.get_mut(&host_id) {
+            managed.trusted = false;
+            managed.state = crate::managed_hosts::ManagedState::Suspended;
+            managed.updated_at_ms = crate::managed_hosts::now_ms_for_tools();
+        }
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event("distributed_pc_revoke_host", Some(&host_id), json!({"revoked_by":revoke.revoked_by,"reason":revoke.reason,"sessions_should_terminate":true}))?;
+        Ok(json!({"status":"revoked","host_id":host_id,"audit_event_id":event_id,"recovery":"Verify the device identity and use neardesk_pair_host to re-enroll it."}))
+    }
+
+    fn distributed_rotate_host_keys(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rotate { host_id: String, new_device_public_key: String, new_peer_public_key: String, certificate: Option<String>, rotated_by: String, grace_period_ms: Option<u64> }
+        let rotate: Rotate = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        validate_distributed_material(&rotate.host_id, &rotate.new_device_public_key, "new_device_public_key")?;
+        validate_distributed_material(&rotate.host_id, &rotate.new_peer_public_key, "new_peer_public_key")?;
+        if rotate.rotated_by.trim().is_empty() { return Err("rotated_by is required".into()); }
+        if let Some(certificate) = &rotate.certificate { validate_distributed_material(&rotate.host_id, certificate, "certificate")?; }
+        let grace = rotate.grace_period_ms.unwrap_or(24 * 60 * 60 * 1000);
+        if grace > 30 * 24 * 60 * 60 * 1000 { return Err("grace_period_ms cannot exceed 30 days".into()); }
+        let _lock = self.managed.lock()?;
+        let mut policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &rotate.host_id)?;
+        let now = crate::managed_hosts::now_ms_for_tools();
+        let host = policy.distributed_pc.hosts.get_mut(&host_id).ok_or("distributed PC host is unknown")?;
+        host.previous_device_public_key = Some(host.device_public_key.clone());
+        host.previous_peer_public_key = Some(host.peer_public_key.clone());
+        host.previous_key_valid_until_ms = Some(now.saturating_add(grace));
+        host.device_public_key = rotate.new_device_public_key;
+        host.peer_public_key = rotate.new_peer_public_key;
+        if let Some(certificate) = rotate.certificate { host.certificate = certificate; }
+        host.last_key_rotation_at_ms = Some(now);
+        host.mutually_authenticated = false;
+        host.user_confirmed = false;
+        host.permissions = crate::distributed_pc::default_permissions(false);
+        host.permissions_updated_at_ms = Some(now);
+        host.permissions_updated_by = Some(rotate.rotated_by.clone());
+        drop(host);
+        if let Some(managed) = policy.hosts.get_mut(&host_id) {
+            managed.trusted = false;
+            managed.state = crate::managed_hosts::ManagedState::Paired;
+            managed.updated_at_ms = now;
+        }
+        self.managed.write(&policy)?;
+        let event_id = self.managed.audit_event("distributed_pc_rotate_host_keys", Some(&host_id), json!({"rotated_by":rotate.rotated_by,"old_key_grace_period_ms":grace,"reconfirmation_required":true}))?;
+        Ok(json!({"status":"key_rotation_pending_confirmation","host_id":host_id,"old_key_valid_until_ms":now.saturating_add(grace),"audit_event_id":event_id,"recovery":"Complete mutual authentication and local confirmation before using the new identity."}))
+    }
+
+    fn distributed_host_routes(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query { host_id: String }
+        let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let policy = self.managed.read()?;
+        let host_id = crate::distributed_pc::resolve_host_id(&policy.distributed_pc, &query.host_id)?;
+        let result = self.distributed_route_report(&policy, &host_id)?;
+        let event_id = self.managed.audit_event("distributed_pc_host_routes", Some(&host_id), json!({"selected":result["selected_path"]}))?;
+        Ok(json!({"host_id":host_id,"route":result,"audit_event_id":event_id}))
+    }
+
+    fn distributed_pc_context(&self, args: &Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query { host_id: Option<String>, permission: Option<String> }
+        let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let policy = self.managed.read()?;
+        let target = query.host_id.as_deref().map(|host_id| crate::distributed_pc::resolve_host_id(&policy.distributed_pc, host_id)).transpose()?;
+        let route = target.as_deref().map(|host_id| self.distributed_route_report(&policy, host_id)).transpose()?;
+        let permission_check = match (target.as_deref(), query.permission.as_deref()) {
+            (Some(host_id), Some(permission)) => Some(crate::distributed_pc::permission_check(&policy.distributed_pc, host_id, permission)),
+            _ => None,
+        };
+        let target_host = target.as_deref().and_then(|host_id| policy.distributed_pc.hosts.get(host_id)).map(|host| json!({"host_id":host.host_id,"alias":host.alias,"mutually_authenticated":host.mutually_authenticated,"user_confirmed":host.user_confirmed,"revoked":host.revoked,"permissions":host.permissions}));
+        let event_id = self.managed.audit_event("distributed_pc_context", target.as_deref(), json!({"permission":query.permission}))?;
+        Ok(json!({
+            "product":crate::distributed_pc::PRODUCT_NAME,
+            "control_center_id":policy.distributed_pc.control_center_id,
+            "trust_group_id":policy.distributed_pc.trust_group_id,
+            "emergency_stopped":policy.distributed_pc.emergency_stopped,
+            "target_host":target_host,
+            "current_working_directory":self.root,
+            "route":route,
+            "permission_check":permission_check,
+            "audit_event_id":event_id,
+        }))
+    }
+
+    fn distributed_route_report(&self, policy: &crate::managed_hosts::ManagedPolicy, host_id: &str) -> Result<Value, String> {
+        let trust = policy.distributed_pc.hosts.get(host_id).ok_or("distributed PC host is unknown")?;
+        let managed = policy.hosts.get(host_id);
+        let mut candidates = Vec::new();
+        if let Some(address) = managed.and_then(|host| host.profile.ssh.lan_address.as_deref()) {
+            candidates.push(json!({"path":"lan_direct","configured":true,"address":address,"status":"candidate"}));
+        } else {
+            candidates.push(json!({"path":"lan_direct","configured":false,"status":"unavailable","reason":"no LAN address configured"}));
+        }
+        if let Some(address) = managed.and_then(|host| host.profile.ssh.tailnet_address.as_deref()) {
+            candidates.push(json!({"path":"overlay_direct","configured":true,"address":address,"status":"candidate"}));
+        } else {
+            candidates.push(json!({"path":"overlay_direct","configured":false,"status":"unavailable","reason":"no overlay address configured"}));
+        }
+        if let Some(peer) = managed.map(|host| host.peer.as_str()).filter(|peer| !peer.is_empty()) {
+            candidates.push(json!({"path":"neardesk_proxy","configured":true,"peer":peer,"status":"candidate"}));
+        } else {
+            candidates.push(json!({"path":"neardesk_proxy","configured":false,"status":"unavailable","reason":"no paired NearDesk peer"}));
+        }
+        candidates.push(json!({"path":"proxy_jump","configured":false,"status":"not_configured","reason":"no user-supplied ProxyJump or ProxyCommand"}));
+        candidates.push(json!({"path":"relay","configured":false,"status":"disabled","reason":"no separate relay service is configured"}));
+        let preferred = trust.selected_route.as_deref().unwrap_or("automatic");
+        let selected = if preferred != "automatic" && candidates.iter().any(|candidate| candidate["path"].as_str() == Some(preferred) && candidate["configured"] == true) {
+            Some(preferred.to_owned())
+        } else {
+            candidates.iter().find(|candidate| candidate["configured"] == true).and_then(|candidate| candidate["path"].as_str()).map(str::to_owned)
+        };
+        Ok(json!({"selection":"configured_route_plan","preferred":preferred,"selected_path":selected,"active_path":trust.last_path,"candidates":candidates,"delivery_confirmation":"not_probed"}))
+    }
+
     fn managed_hosts(&self, args: &Value) -> Result<Value, String> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -213,14 +558,18 @@ impl FileTools {
             let mut row = serde_json::to_value(host).map_err(|e| e.to_string())?;
             row["configured"] = json!(true);
             if query.include_live {
-                row["live"] = match self.development("managed_probe", &json!({"peer":host.peer,"timeout_ms":query.timeout_ms})) {
-                    Ok(value) => value,
-                    Err(error) => json!({"status":"unavailable","error":error}),
+                row["live"] = if policy.distributed_pc.emergency_stopped {
+                    json!({"status":"emergency_stopped","code":"emergency_stopped","recovery":"Clear the local emergency stop before probing a remote host."})
+                } else {
+                    match self.development("managed_probe", &json!({"peer":host.peer,"timeout_ms":query.timeout_ms})) {
+                        Ok(value) => value,
+                        Err(error) => json!({"status":"unavailable","error":error}),
+                    }
                 };
             }
             rows.push(row);
         }
-        Ok(json!({"schema_version":1,"control_center":policy.control_center,"hosts":rows,"retry":policy.retry,"paths":self.managed.paths()}))
+        Ok(json!({"schema_version":1,"product":crate::distributed_pc::PRODUCT_NAME,"control_center":policy.control_center,"distributed_pc":policy.distributed_pc,"hosts":rows,"retry":policy.retry,"paths":self.managed.paths()}))
     }
 
     fn managed_set_policy(&self, args: &Value) -> Result<Value, String> {
@@ -236,6 +585,9 @@ impl FileTools {
         }
         if let Some(value) = patch.get("retry") {
             policy.retry = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        }
+        if let Some(value) = patch.get("distributed_pc") {
+            policy.distributed_pc = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
         }
         if let Some(hosts) = patch.get("hosts").and_then(Value::as_object) {
             for (host_id, value) in hosts {
@@ -281,9 +633,23 @@ impl FileTools {
         if !(100..=600_000).contains(&action.timeout_ms) { return Err("timeout_ms must be between 100 and 600000".into()); }
         let _lock = self.managed.lock()?;
         let mut policy = self.managed.read()?;
+        if policy.distributed_pc.emergency_stopped {
+            return Err("emergency_stopped: local emergency stop blocks Managed Host operations; clear it locally before retrying".into());
+        }
         let host = policy.hosts.get(&action.host_id).cloned().ok_or("managed host is not registered")?;
         if !host.trusted { return Err("managed host is not explicitly trusted".into()); }
         if matches!(host.state, crate::managed_hosts::ManagedState::Suspended) { return Err("managed host is suspended".into()); }
+        let required_permission = match name {
+            "neardesk_bootstrap_host" | "neardesk_rollback_host" => "agent_system",
+            "neardesk_verify_host" => "agent_command",
+            "neardesk_rotate_keys" => "agent_ssh_config",
+            _ => return Err("unknown managed host action".into()),
+        };
+        let distributed_permission_check = if policy.distributed_pc.hosts.contains_key(&action.host_id) {
+            Some(crate::distributed_pc::ensure_permission(&policy.distributed_pc, &action.host_id, required_permission)?)
+        } else {
+            None
+        };
         if name == "neardesk_rollback_host" && action.request_id.is_none() {
             return Err("request_id is required for rollback".into());
         }
@@ -297,6 +663,8 @@ impl FileTools {
             "dry_run":dry_run,
             "allowed_operations":action.allowed_operations,
             "timeout_ms":action.timeout_ms,
+            "distributed_pc_permission":required_permission,
+            "distributed_pc_permission_check":distributed_permission_check,
         });
         let operation = match name {
             "neardesk_bootstrap_host" => "managed_bootstrap",
@@ -744,6 +1112,23 @@ impl FileTools {
     }
 }
 
+fn validate_distributed_material(host_id: &str, value: &str, name: &str) -> Result<(), String> {
+    if host_id.is_empty() || host_id.len() > 128 || !host_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_..".contains(&b)) {
+        return Err("host_id must contain 1..128 simple characters".into());
+    }
+    if value.is_empty() || value.len() > 4096 || value.contains(['\r', '\n']) {
+        return Err(format!("{name} is empty, too long or contains a line break"));
+    }
+    Ok(())
+}
+
+fn validate_distributed_alias(alias: &str) -> Result<(), String> {
+    if alias.is_empty() || alias.len() > 128 || alias.contains(['\r', '\n']) {
+        return Err("host alias must contain 1..128 characters without line breaks".into());
+    }
+    Ok(())
+}
+
 impl AgentTools for FileTools {
     fn definitions(&self) -> Vec<Value> {
         let properties = json!({"peer":{"type":"string"}, "path":{"type":"string"},
@@ -816,6 +1201,26 @@ impl AgentTools for FileTools {
                 "inputSchema":{"type":"object","properties":{"include_live":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":100,"maximum":60000,"default":30000}},"required":[],"additionalProperties":false}}),
             json!({"name":"neardesk_get_policy","description":"Read the AI Managed Host policy and the exact policy, audit and SSH configuration paths. Reading does not create or change files.",
                 "inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
+            json!({"name":"neardesk_trusted_group","description":"Read the private trust group for AI时代的分布式PC, including the 7950 control center, mutual-authentication state, local confirmation and permission counts. This never changes a host.",
+                "inputSchema":{"type":"object","properties":{"include_revoked":{"type":"boolean","default":false}},"required":[],"additionalProperties":false}}),
+            json!({"name":"neardesk_pair_host","description":"Register one device identity in the private trust group. Pairing can remain pending until the pairing layer proves mutual authentication and the local user confirms the host. It never enables permissions by itself.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"alias":{"type":"string"},"device_public_key":{"type":"string"},"peer_public_key":{"type":"string"},"certificate":{"type":"string"},"mutual_auth_verified":{"type":"boolean","default":false},"mutual_auth_proof":{"type":"string"},"trust_group_id":{"type":"string"}},"required":["host_id","device_public_key","peer_public_key"],"additionalProperties":false}}),
+            json!({"name":"neardesk_confirm_host","description":"Confirm a mutually authenticated host on this local control center. Confirmation enables the complete default permission set and is recorded in the audit log.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"confirmed_by":{"type":"string"},"confirm":{"type":"boolean"}},"required":["host_id","confirmed_by","confirm"],"additionalProperties":false}}),
+            json!({"name":"neardesk_host_permissions","description":"Read one trusted-group host's local permission switches and optionally evaluate one permission through emergency stop, trust, confirmation and local switch checks.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"permission":{"type":"string"}},"required":["host_id"],"additionalProperties":false}}),
+            json!({"name":"neardesk_set_host_permissions","description":"Change one host's local permission switches. Presets are all, none, files, command, desktop and diagnostics. Enabling all requires confirm_all=true and every change is audited.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"preset":{"type":"string","enum":["all","none","files","command","desktop","diagnostics"]},"permissions":{"type":"object","additionalProperties":{"type":"boolean"}},"permission":{"type":"string"},"enabled":{"type":"boolean"},"confirm_all":{"type":"boolean"},"changed_by":{"type":"string"},"reason":{"type":"string"}},"required":["host_id","changed_by"],"additionalProperties":false}}),
+            json!({"name":"neardesk_emergency_stop","description":"Set or clear the local highest-priority emergency stop for AI时代的分布式PC. It blocks new remote operations immediately. Clearing requires local_confirmation=true.",
+                "inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"actor":{"type":"string"},"local_confirmation":{"type":"boolean"},"reason":{"type":"string"}},"required":["enabled","actor"],"additionalProperties":false}}),
+            json!({"name":"neardesk_revoke_host","description":"Revoke a trusted-group host, disable its permissions, suspend its Managed Host record and return the recovery path for re-enrollment.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"revoked_by":{"type":"string"},"reason":{"type":"string"}},"required":["host_id","revoked_by"],"additionalProperties":false}}),
+            json!({"name":"neardesk_rotate_host_keys","description":"Rotate a trusted-group host's device and peer keys. The old identity is retained with a bounded grace timestamp, while the new identity must complete mutual authentication and local confirmation before permissions return.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"new_device_public_key":{"type":"string"},"new_peer_public_key":{"type":"string"},"certificate":{"type":"string"},"rotated_by":{"type":"string"},"grace_period_ms":{"type":"integer","minimum":0,"maximum":2592000000}},"required":["host_id","new_device_public_key","new_peer_public_key","rotated_by"],"additionalProperties":false}}),
+            json!({"name":"neardesk_host_routes","description":"Report the unified route plan for a trusted-group host. It distinguishes LAN direct, overlay direct, NearDesk proxy, user ProxyJump and the intentionally unconfigured relay path. The result is a route plan until a live operation confirms delivery.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"}},"required":["host_id"],"additionalProperties":false}}),
+            json!({"name":"neardesk_distributed_pc_context","description":"Return the AI时代的分布式PC context for the local control center and an optional target host, including host identity, working directory, route plan, emergency stop and a requested permission check.",
+                "inputSchema":{"type":"object","properties":{"host_id":{"type":"string"},"permission":{"type":"string"}},"required":[],"additionalProperties":false}}),
             json!({"name":"neardesk_set_policy","description":"Apply a small declarative patch to the NearDesk-owned AI Managed Host policy. Host trust changes are explicit and audited. This does not rewrite sshd_config, Codex config or other user files.",
                 "inputSchema":{"type":"object","properties":{"patch":{"type":"object"},"reason":{"type":"string","maxLength":512}},"required":["patch"],"additionalProperties":false}}),
             json!({"name":"neardesk_bootstrap_host","description":"Bootstrap one explicitly trusted Windows Managed Host. dry_run defaults to true. Apply mode requires a non-empty allowed_operations list and a remote grant for each selected operation. The result contains permission checks, actions, backup id, verification and errors.",
@@ -840,6 +1245,16 @@ impl AgentTools for FileTools {
         match name {
             "neardesk_managed_hosts" => Some(self.managed_hosts(args)),
             "neardesk_get_policy" => Some(if args.as_object().is_some_and(|object| object.is_empty()) { self.managed_policy() } else { Err("expected an empty object".into()) }),
+            "neardesk_trusted_group" => Some(self.distributed_group(args)),
+            "neardesk_pair_host" => Some(self.distributed_pair_host(args)),
+            "neardesk_confirm_host" => Some(self.distributed_confirm_host(args)),
+            "neardesk_host_permissions" => Some(self.distributed_host_permissions(args)),
+            "neardesk_set_host_permissions" => Some(self.distributed_set_host_permissions(args)),
+            "neardesk_emergency_stop" => Some(self.distributed_emergency_stop(args)),
+            "neardesk_revoke_host" => Some(self.distributed_revoke_host(args)),
+            "neardesk_rotate_host_keys" => Some(self.distributed_rotate_host_keys(args)),
+            "neardesk_host_routes" => Some(self.distributed_host_routes(args)),
+            "neardesk_distributed_pc_context" => Some(self.distributed_pc_context(args)),
             "neardesk_set_policy" => Some(self.managed_set_policy(args)),
             "neardesk_bootstrap_host" | "neardesk_verify_host" | "neardesk_rollback_host" | "neardesk_rotate_keys" => Some(self.managed_action(name, args)),
             "fleet_device_logs" => Some(device_logs::collect(self, args)),

@@ -19,6 +19,7 @@ mod tool_contract;
 mod interop_tests;
 mod embedded;
 mod managed_hosts;
+mod distributed_pc;
 mod host_tools;
 mod endpoints;
 mod diagnostics;

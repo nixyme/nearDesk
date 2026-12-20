@@ -35,7 +35,7 @@ const AREAS: &[(&str, &str, &str)] = &[
 
 fn area(name: &str) -> &'static str {
     match name {
-        "neardesk_catalog" | "neardesk_ssh" | "neardesk_contacts" | "neardesk_host_status" | "neardesk_managed_hosts" | "neardesk_get_policy" | "fleet_peers" | "fleet_hosts"
+        "neardesk_catalog" | "neardesk_ssh" | "neardesk_contacts" | "neardesk_host_status" | "neardesk_managed_hosts" | "neardesk_get_policy" | "neardesk_trusted_group" | "neardesk_pair_host" | "neardesk_host_permissions" | "neardesk_host_routes" | "fleet_peers" | "fleet_hosts"
         | "fleet_devices" | "fleet_projects" | "fleet_workflows" => "discovery",
         "neardesk_network_diagnosis" | "neardesk_sync_status"
         | "neardesk_inbox"
@@ -61,7 +61,8 @@ fn area(name: &str) -> &'static str {
         | "fleet_capabilities"
         | "fleet_update_state"
         | "fleet_release_status" | "neardesk_verify_host" => "metadata",
-        "neardesk_set_policy" | "neardesk_bootstrap_host" | "neardesk_rollback_host" | "neardesk_rotate_keys" => "action",
+        "neardesk_set_policy" | "neardesk_bootstrap_host" | "neardesk_confirm_host" | "neardesk_set_host_permissions" | "neardesk_emergency_stop" | "neardesk_revoke_host" | "neardesk_rotate_host_keys" | "neardesk_rollback_host" | "neardesk_rotate_keys" => "action",
+        "neardesk_distributed_pc_context" => "metadata",
         _ => "action",
     }
 }
@@ -152,7 +153,7 @@ impl Surface {
             "id": id, "label": label, "description":description,
             "tools":definitions.iter().filter(|t| t["_meta"]["neardesk/category"] == *id).map(|t| t["name"].clone()).collect::<Vec<_>>()
         })).collect();
-        json!({"schema_version":1,"areas":groups,"client_history":self.client.is_some(),
+        json!({"schema_version":1,"product":"AI时代的分布式PC","areas":groups,"client_history":self.client.is_some(),
             "reading":{"inbox":"neardesk_inbox: local client's retained conversations, file receipts and events; independent caller-owned cursors",
                 "output":"fleet_observe: existing remote command/serial/device sessions; byte cursors",
                 "notifications":self.events.is_some(),"wait_tool":self.events.as_ref().map(|_| "neardesk_wait"),
@@ -163,7 +164,8 @@ impl Surface {
                 "manual_reservations":false,"wait_queue":false,"external_process_occupancy":"detected when opening the device"},
             "completion":"Submitted, transferred, installed, running and verified are distinct. Query the original task after timeout; never replay a side effect merely because its reply was lost.",
             "scope":"Tools retain their existing grants and host selection. Local conversation reads do not mark the human UI as read. No extra confirmation layer is added.",
-            "topology":"Only explicit device-to-serial and shared-resource configuration is available from fleet_resources; physical probe/power wiring is not inferred."})
+            "topology":"Only explicit device-to-serial and shared-resource configuration is available from fleet_resources; physical probe/power wiring is not inferred.",
+            "distributed_pc":{"control_center_default":"7950","trust":"pair, mutually authenticate and confirm before default permissions open","permissions":"host-local switches are evaluated after the local emergency stop","routes":"use neardesk_distributed_pc_context and neardesk_host_routes for target and path state"}})
     }
 
     fn status(&self) -> Value {
