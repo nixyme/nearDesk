@@ -73,6 +73,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   late final StreamSubscription<bool> keyboardSubscription;
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
+  bool _orientationLocked = false;
+  Timer? _orientationTimer;
+
+  Future<void> _rotateSession({bool automatic = false}) async {
+    final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
+    try {
+      await SystemChrome.setPreferredOrientations(automatic
+          ? const []
+          : portrait
+              ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+              : const [DeviceOrientation.portraitUp]);
+      if (mounted) setState(() => _orientationLocked = !automatic);
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('当前设备无法切换屏幕方向，请检查旋转锁定或分屏模式。')));
+    }
+  }
+
   var _showEdit = false; // use soft keyboard
 
   Worker? _waylandKeyboardGateWorker;
@@ -142,6 +161,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    _orientationTimer?.cancel();
+    if (isAndroid || isIOS) {
+      unawaited(SystemChrome.setPreferredOrientations(const []));
+    }
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
@@ -508,10 +531,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             child:
                                 OrientationBuilder(builder: (ctx, orientation) {
                               if (_currentOrientation != orientation) {
-                                Timer(const Duration(milliseconds: 200), () {
+                                _currentOrientation = orientation;
+                                _orientationTimer?.cancel();
+                                _orientationTimer = Timer(const Duration(milliseconds: 200), () {
+                                  if (!mounted) return;
                                   gFFI.dialogManager
                                       .resetMobileActionsOverlay(ffi: gFFI);
-                                  _currentOrientation = orientation;
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
@@ -559,7 +584,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
-          Row(
+          Flexible(child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
               children: <Widget>[
                     IconButton(
                       color: Colors.white,
@@ -568,6 +595,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         clientClose(sessionId, gFFI);
                       },
                     ),
+                    if (isAndroid || isIOS)
+                      Tooltip(
+                        message: _orientationLocked
+                            ? '旋转 90° · 长按恢复自动旋转'
+                            : '旋转 90°',
+                        triggerMode: TooltipTriggerMode.manual,
+                        child: GestureDetector(
+                          onLongPress: () => _rotateSession(automatic: true),
+                          child: IconButton(
+                            color: Colors.white,
+                            icon: const Icon(Icons.screen_rotation_outlined),
+                            onPressed: () => _rotateSession(),
+                          ),
+                        ),
+                      ),
                     IconButton(
                       color: Colors.white,
                       icon: Icon(Icons.tv),
@@ -634,7 +676,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         showActions(widget.id);
                       },
                     ),
-                  ]),
+                  ]))),
           Obx(() => IconButton(
                 color: Colors.white,
                 icon: Icon(Icons.expand_more),

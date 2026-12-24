@@ -3853,8 +3853,11 @@ impl LoginConfigHandler {
             _ => {}
         }
 
-        lr.ssh_pair = self.remember && (self.pending_password_choice.is_some()
-            || !self.config.password.is_empty() || crate::agent_bridge::ssh_trust::saved_pin(&self.config).is_some());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            lr.ssh_pair = self.remember && (self.pending_password_choice.is_some()
+                || !self.config.password.is_empty() || crate::agent_bridge::ssh_trust::saved_pin(&self.config).is_some());
+        }
         lr.ssh_login = self.ssh_login;
         if self.conn_type == ConnType::PORT_FORWARD && self.port_forward_multiplex {
             lr.ssh_login_key = self.ssh_login_key.clone();
