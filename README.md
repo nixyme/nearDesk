@@ -12,6 +12,26 @@ Agent 操作和协作是围绕同一开发闭环组织的工具箱。
 安装、配对与授权、驱动/工具准备是不同步骤；当前不宣称安装后即自动支持所有硬件。
 执行端无需 AI 或源码仓库。近端和远端能力受相同授权约束，连接失败与任务结果未知如实报告。
 
+## 团队使用反馈
+
+当前开源客户端可自建使用。远程桌面、文件传输、目录同步、终端和基础 Agent 功能无需订阅，
+不按付费状态限制时长、画质、帧率或传输速度。
+
+如果你们要管理多台电脑、给外部工程师临时授权，或核对一次批量更新的结果，欢迎
+[描述团队的实际操作](https://github.com/taoge1900/nearDesk/issues/new?template=team.yml)。
+我们正在评估部署和维护服务。请说明哪些步骤最耗时，以及怎样判断问题已经解决。
+反馈在 GitHub 公开，请勿填写客户资料、设备标识或凭据。
+
+## 源码与许可
+
+NearDesk 基于 [RustDesk](https://github.com/rustdesk/rustdesk) 开发，沿用 [GNU AGPL 第 3 版](LICENCE)。
+自 [2026-09-16 导入上游快照](https://github.com/taoge1900/nearDesk/commit/f39f0daf5655aca13f21851a7e98b9053414448e) 以来，
+NearDesk 修改了直连传输、桌面工作区和更新流程，并增加了目录同步与 Agent 协作。
+
+从源码构建时，请把 [nearDesk](https://github.com/taoge1900/nearDesk) 和 [nearLink](https://github.com/taoge1900/nearLink)
+放在同一父目录下，保留这两个目录名。构建会读取 `../nearLink/crates/` 中的源码。
+分发修改版时，请保留上游声明，并按所用版本的许可提供对应源码，包括构建所需的 NearLink 版本及脚本。
+
 <details>
 <summary>上游 RustDesk 参考文档（保留署名、构建资料及许可证信息）</summary>
 

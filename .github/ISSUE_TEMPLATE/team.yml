@@ -1,0 +1,31 @@
+name: 团队使用反馈 · Team use
+description: 描述一个团队正在处理的远程协作或设备管理问题。
+title: "[Team] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是一条公开反馈。请勿提交身份信息、客户名称、设备 ID、地址、凭据或原始日志。
+        这里只收集需求。提交反馈不会订购服务，也不代表相关功能已经上线。
+  - type: textarea
+    id: workflow
+    attributes:
+      label: 上一次做这件事，哪个步骤最费时间或最容易漏？
+      description: 请用大致人数、设备数、频率和耗时说明，估算即可。
+      placeholder: 上周外包人员结束工作，管理员花了半天逐台检查 20 台电脑，还有两台离线，无法确认权限是否已收回。
+    validations:
+      required: true
+  - type: input
+    id: outcome
+    attributes:
+      label: 可以用什么结果判断问题已解决？
+      placeholder: 在线设备给出撤权回执，离线设备单列，重新上线后可以核对结果。
+  - type: dropdown
+    id: next_step
+    attributes:
+      label: 团队愿意尝试哪种方式？
+      options:
+        - 自己部署并参与测试
+        - 评估付费部署或维护支持
+        - 评估按年付费的团队管理服务
+        - 目前只想反馈需求

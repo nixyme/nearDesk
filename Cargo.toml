@@ -2,6 +2,7 @@
 name = "rustdesk"
 version = "1.5.0"
 authors = ["rustdesk <info@rustdesk.com>"]
+license-file = "LICENCE"
 edition = "2021"
 build= "build.rs"
 description = "RustDesk Remote Desktop"
