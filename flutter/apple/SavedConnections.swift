@@ -25,8 +25,8 @@ enum SavedConnections {
     private static func failure(_ status: OSStatus) -> FlutterError {
         let message: String
         switch status {
-        case errSecItemNotFound: message = "记录已不存在，请刷新列表。"
-        case errSecDuplicateItem: message = "这个编号已保存，请在已保存列表中编辑。"
+        case errSecItemNotFound: message = "这条连接已被删除，请重新保存。"
+        case errSecDuplicateItem: message = "这个编号已有记录，请确认备注和密码后再保存。"
         case errSecInteractionNotAllowed: message = "请解锁设备后再试。"
         case errSecMissingEntitlement: message = "当前签名无权使用共享钥匙串。"
         default: message = "无法访问 Apple 钥匙串（\(status)）。"

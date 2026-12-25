@@ -31,7 +31,7 @@ enum WorkspaceAction { desktop, files, terminal }
 class WorkspaceHost {
   final String id, name, hostname, addresses, platform;
   final bool? online;
-  final bool favorite, requiresVerification;
+  final bool favorite, requiresVerification, hasSavedConnection;
   final String standbyTransport;
   const WorkspaceHost(
       {required this.id,
@@ -41,6 +41,7 @@ class WorkspaceHost {
       this.platform = '',
       this.online,
       this.favorite = false,
+      this.hasSavedConnection = false,
       this.standbyTransport = '',
       this.requiresVerification = false});
 
@@ -54,6 +55,7 @@ class WorkspaceHost {
         platform: platform,
         online: value,
         favorite: favorite,
+        hasSavedConnection: hasSavedConnection,
         standbyTransport: standbyTransport,
         requiresVerification: requiresVerification,
       );

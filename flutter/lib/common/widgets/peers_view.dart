@@ -16,6 +16,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../common.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
+import 'apple_connections.dart';
 import 'peer_card.dart';
 
 typedef PeerFilter = bool Function(Peer peer);
@@ -116,10 +117,25 @@ class _PeersViewState extends State<_PeersView>
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
     super.initState();
+    if (_showSaved) {
+      appleConnections.addListener(_savedChanged);
+      _refreshSaved();
+    }
+  }
+
+  bool get _showSaved => isIOS && widget.peerTabIndex == PeerTabIndex.recent;
+
+  void _savedChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _refreshSaved() async {
+    await appleConnections.refresh(await bind.mainGetMyId());
   }
 
   @override
   void dispose() {
+    appleConnections.removeListener(_savedChanged);
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     _exit = true;
@@ -170,6 +186,7 @@ class _PeersViewState extends State<_PeersView>
     super.didChangeAppLifecycleState(state);
     if (isDesktop || isWebDesktop) return;
     if (state == AppLifecycleState.resumed) {
+      if (_showSaved) _refreshSaved();
       _isActive = true;
       _queryCount = 0;
     } else if (state == AppLifecycleState.inactive) {
@@ -185,7 +202,8 @@ class _PeersViewState extends State<_PeersView>
     return ChangeNotifierProvider<Peers>.value(
       value: widget.peers,
       child: Consumer<Peers>(builder: (context, peers, child) {
-        if (peers.peers.isEmpty) {
+        final rows = _showSaved ? appleConnections.mergeRecent(peers.peers) : peers.peers;
+        if (rows.isEmpty) {
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
           return Center(
             child: Column(
@@ -209,7 +227,7 @@ class _PeersViewState extends State<_PeersView>
             ),
           );
         } else {
-          return _buildPeersView(peers);
+          return _buildPeersView(peers, rows);
         }
       }),
     );
@@ -228,7 +246,7 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
   String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
-  Widget _buildPeersView(Peers peers) {
+  Widget _buildPeersView(Peers peers, List<Peer> rows) {
     final updateEvent = peers.event;
     final body = ObxValue<RxList>((filters) {
       return FutureBuilder<List<Peer>>(
@@ -303,7 +321,7 @@ class _PeersViewState extends State<_PeersView>
             );
           }
         },
-        future: matchPeers(filters[0].value, filters[1].value, peers.peers),
+        future: matchPeers(filters[0].value, filters[1].value, rows),
       );
     }, obslist);
 

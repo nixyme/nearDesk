@@ -10,7 +10,7 @@ import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
 import '../../common/widgets/apple_connections.dart';
-import '../../desktop/pages/contact_pair_dialog.dart' show ContactCredentials;
+import '../widgets/apple_connection_editor.dart';
 import '../../desktop/pages/workspace_data.dart' show contactConnectionCode;
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
@@ -86,12 +86,6 @@ class _ConnectionPageState extends State<ConnectionPage> {
         SliverList(
             delegate: SliverChildListDelegate([
           _buildRemoteIDTextField(),
-          if (isIOS)
-            TextButton.icon(
-              onPressed: () => _appleConnections(showSaved: true),
-              icon: const Icon(Icons.bookmarks_outlined),
-              label: const Text('已保存连接'),
-            ),
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
@@ -106,28 +100,11 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void onConnect() {
     var id = _idController.id;
     if (isIOS && contactConnectionCode(id) != null) {
-      _appleConnections();
+      _idFocusNode.unfocus();
+      showMobileConnectionEditor(context, id);
     } else {
       connect(context, id);
     }
-  }
-
-  Future<void> _appleConnections({bool showSaved = false}) async {
-    _idFocusNode.unfocus();
-    final localId = await bind.mainGetMyId();
-    if (!mounted) return;
-    final entry = await showDialog<ContactCredentials>(
-      context: context,
-      builder: (_) => AppleConnections(
-        localId: localId,
-        initialId: _idController.id,
-        showSaved: showSaved,
-        allowPrompt: true,
-      ),
-    );
-    if (!mounted || entry == null || entry.id == localId) return;
-    connect(context, entry.id,
-        password: entry.password.isEmpty ? null : entry.password);
   }
 
   void onFocusChanged() {
@@ -195,7 +172,10 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         }
                         String textToFind = textEditingValue.text.toLowerCase();
 
-                        _autocompleteOpts = _allPeersLoader.peers
+                        final peers = isIOS
+                            ? appleConnections.mergeRecent(_allPeersLoader.peers)
+                            : _allPeersLoader.peers;
+                        _autocompleteOpts = peers
                             .where((peer) =>
                                 peer.id.toLowerCase().contains(textToFind) ||
                                 peer.username

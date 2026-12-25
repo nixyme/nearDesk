@@ -55,6 +55,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   static const _listener = 'neardesk-workspace';
   static const _onlineError = '暂时无法更新在线状态，请稍后刷新。';
   final _online = WorkspacePresence();
+  final _workspaceKey = GlobalKey<WorkspaceViewState>();
   late final _localVersion = bind.mainGetVersion();
   final _restoredOutboxes = <String>{};
   final _peerListeners = <Peers, VoidCallback>{};
@@ -78,6 +79,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   @override
   void initState() {
     super.initState();
+    if (isMacOS) appleConnections.addListener(_contactChanged);
     _groups = ContactGroupsStore(
         read: () async => bind.mainGetLocalOption(key: contactGroupsOption),
         write: (value) =>
@@ -293,6 +295,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   Future<void> _refresh() async {
     if (_refreshing) return;
+    if (isMacOS) {
+      unawaited(appleConnections.refresh(gFFI.serverModel.deviceId));
+    }
     setState(() {
       _refreshing = true;
       _error = null;
@@ -362,9 +367,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     await _open(host, WorkspaceAction.files, remoteFolder: absolutePath);
   }
 
-  List<WorkspaceHost> get _visibleContacts => visibleWorkspaceContacts(
+  List<WorkspaceHost> get _visibleContacts => _withSaved(visibleWorkspaceContacts(
       _folderSync.deviceId, _hosts, _folderSync.folders.expand((f) => f.participants),
-      FolderSyncAccess.instance.reasonFor);
+      FolderSyncAccess.instance.reasonFor));
+
+  List<WorkspaceHost> _withSaved(List<WorkspaceHost> hosts) => isMacOS
+      ? appleConnections.mergeHosts(hosts, gFFI.serverModel.deviceId)
+      : hosts;
 
   Future<void> _verifySyncAccess(String peer, [String? root]) async {
     final path = root ?? _folderSync.folders.expand((f) => f.participants)
@@ -379,7 +388,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   Future<void> _open(WorkspaceHost host, WorkspaceAction action,
       {String? remoteFolder}) async {
-    if (host.requiresVerification) {
+    if (host.requiresVerification ||
+        (isMacOS && action == WorkspaceAction.desktop &&
+            appleConnections.value.containsKey(host.id))) {
       await _addContact(host.id);
       return;
     }
@@ -442,20 +453,26 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
   }
 
-  Future<void> _addContact(String id, {bool showSaved = false}) async {
+  Future<void> _addContact(String id, {bool editSaved = false}) async {
     if (_addingContact || !mounted || (id.isNotEmpty && contactConnectionCode(id) == _folderSync.deviceId)) return;
     _addingContact = true;
     try {
       final target = _visibleContacts.where((host) => host.id == id).firstOrNull;
       final name = target == null || contactConnectionCode(id) == null
           ? null : peerAuthLabel(id, hostname: target.hostname);
-      final credentials = await showDialog<ContactCredentials>(
-          context: context,
-          builder: (_) => isMacOS
-              ? AppleConnections(initialId: id, localId: _folderSync.deviceId,
-                  showSaved: showSaved, targetName: name)
-              : ContactPairDialog(initialId: id, localId: _folderSync.deviceId,
-                  targetName: name));
+      if (isMacOS) {
+        await appleConnections.refresh(_folderSync.deviceId);
+        if (!mounted) return;
+      }
+      final credentials = isMacOS && !editSaved && appleConnections.value.containsKey(id)
+          ? await appleConnections.read(id)
+          : await showDialog<ContactCredentials>(
+              context: context,
+              builder: (_) => isMacOS
+                  ? AppleConnections(initialId: id, localId: _folderSync.deviceId,
+                      targetName: name, onSaved: _showSavedNotice)
+                  : ContactPairDialog(initialId: id, localId: _folderSync.deviceId,
+                      targetName: name));
       if (credentials == null || !mounted || credentials.id == _folderSync.deviceId) return;
       // Native authentication stores the password hash only after a successful
       // login. A discovery reply or a failed password never makes a contact ready.
@@ -465,6 +482,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text('当前连接继续使用；本窗口下次重连时验证并保存新密码。')));
       }
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _error = e.message ?? '无法读取保存的连接，请编辑后重试。');
     } catch (_) {
       if (mounted) setState(() => _error = '无法打开验证连接，请重试。');
     } finally {
@@ -472,9 +491,19 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
   }
 
+  void _showSavedNotice(String id) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('已保存到「电脑」，点击设备旁的铅笔可编辑。'),
+        action: SnackBarAction(
+            label: '查看',
+            onPressed: () => _workspaceKey.currentState?.revealConnection(id))));
+  }
+
   Future<void> _contactAction(
       WorkspaceHost host, ContactListAction action) async {
-    final local = action == ContactListAction.copyId || action == ContactListAction.copyName ||
+    final local = action == ContactListAction.editSaved ||
+        action == ContactListAction.copyId || action == ContactListAction.copyName ||
         action == ContactListAction.conversation || action == ContactListAction.permissions ||
         action == ContactListAction.favorite || action == ContactListAction.remove;
     if (host.requiresVerification && !local && action != ContactListAction.ssh && action != ContactListAction.devices) {
@@ -483,6 +512,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     try {
       switch (action) {
+        case ContactListAction.editSaved:
+          await _addContact(host.id, editSaved: true);
+          break;
         case ContactListAction.devices:
           await showDialog<void>(context: context, builder: (_) => ContactDevices(host: host));
           break;
@@ -546,7 +578,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         builder: (context) => AlertDialog(
             title: const Text('删除联系人'),
             content: Text('将从本机移除“${host.name}”，并删除与它的会话记录和分组信息。'
-                '对方设备不会受到影响。'),
+                '对方设备不会受到影响。'
+                '${host.hasSavedConnection ? "钥匙串中的连接仍会显示，可在「编辑连接」中单独删除。" : ""}'),
             actions: [
               TextButton(
                   onPressed: () => Navigator.pop(context, false),
@@ -589,6 +622,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   Widget build(BuildContext context) => AnimatedBuilder(
       animation: gFFI.serverModel,
       builder: (context, _) => Obx(() => WorkspaceView(
+            key: isMacOS ? _workspaceKey : null,
             hosts: _visibleContacts,
             syncAccessReason: FolderSyncAccess.instance.reasonFor,
             onVerifySyncAccess: _verifySyncAccess,
@@ -633,11 +667,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     open: _openRemoteFolder)),
             startOnOverview: true,
             sessionsPage: WorkspaceSessions(
-                clients: gFFI.serverModel.clients, hosts: _hosts,
+                clients: gFFI.serverModel.clients, hosts: _withSaved(_hosts),
                 localId: gFFI.serverModel.deviceId,
                 localReady: stateGlobal.svcStatus.value == SvcStatus.ready,
                 onNew: () => _addContact(''), onLocal: _localAccess,
-                onSaved: isMacOS ? () => _addContact('', showSaved: true) : null,
                 onAction: _contactAction,
                 onViewOnly: bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) == 'N'
                     ? null : gFFI.serverModel.viewOnly,
@@ -664,6 +697,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   @override
   void dispose() {
+    if (isMacOS) appleConnections.removeListener(_contactChanged);
     FolderSyncAccess.instance.removeListener(_contactChanged);
     _groups.removeListener(_contactChanged);
     _groups.dispose();

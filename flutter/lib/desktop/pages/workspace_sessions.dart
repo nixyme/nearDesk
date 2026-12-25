@@ -30,7 +30,7 @@ class WorkspaceSessions extends StatelessWidget {
   final Iterable<SyncTarget> folderPeers;
   final String localId;
   final bool localReady, allowApproval;
-  final VoidCallback? onNew, onLocal, onSaved;
+  final VoidCallback? onNew, onLocal;
   final void Function(WorkspaceHost, ContactListAction)? onAction;
   final Future<void> Function(Client)? onViewOnly;
   final CmFileModel? fileModel;
@@ -42,7 +42,6 @@ class WorkspaceSessions extends StatelessWidget {
       this.localId = '',
       this.localReady = false,
       this.onNew,
-      this.onSaved,
       this.onLocal,
       this.onAction,
       this.onViewOnly,
@@ -376,12 +375,6 @@ class WorkspaceSessions extends StatelessWidget {
                                       fontSize: 13,
                                       color: Color(0xffcedbec)))))),
               ]),
-              if (onSaved != null)
-                IconButton(
-                    tooltip: '已保存连接',
-                    onPressed: onSaved,
-                    color: ink,
-                    icon: const Icon(Icons.bookmarks_outlined)),
               if (onNew != null)
                 FilledButton.icon(
                     onPressed: onNew,
@@ -544,13 +537,14 @@ class WorkspaceSessions extends StatelessWidget {
   Widget _shortcuts(WorkspaceHost host) {
     final choices = [
       if (host.requiresVerification)
-        (ContactListAction.verify, '验证连接')
+        (ContactListAction.verify, host.hasSavedConnection ? '连接' : '验证连接')
       else ...[
         (ContactListAction.desktop, '桌面'),
         (ContactListAction.files, '文件'),
         (ContactListAction.terminal, '终端'),
       ],
       (ContactListAction.conversation, '聊天'),
+      if (host.hasSavedConnection) (ContactListAction.editSaved, '编辑连接'),
     ];
     return Wrap(spacing: 4, runSpacing: 5, children: [
       for (final (action, label) in choices)

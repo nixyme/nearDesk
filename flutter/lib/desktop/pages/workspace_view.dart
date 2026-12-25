@@ -17,7 +17,7 @@ import 'workspace_file_drop.dart';
 /// The selected contact shares the conversation UI with detached windows.
 class WorkspaceView extends StatefulWidget {
   static VoidCallback? openSessionsAction(BuildContext context) {
-    final view = context.findAncestorStateOfType<_WorkspaceViewState>();
+    final view = context.findAncestorStateOfType<WorkspaceViewState>();
     return view == null || view._section == 2 ? null : view._openSessions;
   }
 
@@ -77,10 +77,10 @@ class WorkspaceView extends StatefulWidget {
       this.error,
       super.key});
   @override
-  State<WorkspaceView> createState() => _WorkspaceViewState();
+  State<WorkspaceView> createState() => WorkspaceViewState();
 }
 
-class _WorkspaceViewState extends State<WorkspaceView> {
+class WorkspaceViewState extends State<WorkspaceView> {
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   String? _selected;
@@ -201,6 +201,16 @@ class _WorkspaceViewState extends State<WorkspaceView> {
       }));
 
   void _openSessions() => setState(() => _visited.add(_section = 2));
+
+  void revealConnection(String id) {
+    setState(() {
+      _visited.add(_section = 0);
+      _showCompactDetail = false;
+      _selected = id;
+      _filter = 0;
+      _search.text = id;
+    });
+  }
 
   void _focusSearch() {
     setState(() {
@@ -829,7 +839,9 @@ class _WorkspaceViewState extends State<WorkspaceView> {
         selected = activeId == host.id;
     final authReason = widget.syncAccessReason?.call(host.id);
     final previewText = note.latest?.preview ??
-        (host.requiresVerification
+        (host.hasSavedConnection
+            ? '已保存 · ${host.id}'
+            : host.requiresVerification
             ? '可直接聊天 · 高级功能需验证'
             : (host.standbyTransport.isEmpty ? host.address : '双击打开会话'));
     return _drop(
@@ -914,6 +926,17 @@ class _WorkspaceViewState extends State<WorkspaceView> {
                                     ),
                                   ),
                                 ),
+                                if (host.hasSavedConnection)
+                                  IconButton(
+                                    tooltip: '编辑连接',
+                                    icon: Icon(Icons.edit_outlined,
+                                        size: 16, color: p.accent),
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                        minWidth: 28, minHeight: 28),
+                                    onPressed: () => widget.onContactAction
+                                        ?.call(host, ContactListAction.editSaved),
+                                  ),
                                 if (authReason != null)
                                   IconButton(
                                     key: ValueKey('verify-sync-${host.id}'),

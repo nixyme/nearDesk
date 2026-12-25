@@ -5,6 +5,7 @@ import 'workspace_data.dart';
 enum ContactListAction {
   conversation,
   verify,
+  editSaved,
   desktop,
   files,
   sendFiles,
@@ -33,15 +34,17 @@ Future<void> showContactMenu(
       position: RelativeRect.fromRect(
           Rect.fromLTWH(point.dx, point.dy, 0, 0), Offset.zero & overlay.size),
       items: [
+        if (host.hasSavedConnection)
+          const PopupMenuItem(value: ContactListAction.editSaved, child: Text('编辑连接')),
         const PopupMenuItem(value: ContactListAction.conversation, child: Text('打开会话')),
         const PopupMenuItem(value: ContactListAction.devices,
             child: Row(children: [Icon(Icons.usb_outlined, size: 18), SizedBox(width: 12), Text('设备与日志')])),
         if (host.platform.isEmpty || host.platform.toLowerCase() == 'windows')
           const PopupMenuItem(value: ContactListAction.ssh, child: Text('SSH 终端')),
         if (host.requiresVerification)
-          const PopupMenuItem(
+          PopupMenuItem(
               value: ContactListAction.verify,
-              child: Text('验证并添加联系人')),
+              child: Text(host.hasSavedConnection ? '使用保存的密码连接' : '验证并添加联系人')),
         if (host.canExchange) ...[
         for (final item in [
           (ContactListAction.desktop, Icons.desktop_windows_outlined, '远程控制'),

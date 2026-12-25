@@ -19,6 +19,8 @@ import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
 import 'dart:math' as math;
 import 'peer_avatar_button.dart';
+import 'apple_connections.dart';
+import '../../mobile/widgets/apple_connection_editor.dart';
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
     Function(BuildContext);
@@ -163,6 +165,8 @@ class _PeerCardState extends State<_PeerCard>
 
   makeChild(bool isPortrait, Peer peer) {
     final name = peer.displayName;
+    final saved = isIOS && widget.tab == PeerTabIndex.recent &&
+        appleConnections.value.containsKey(peer.id);
     final greyStyle = TextStyle(
         fontSize: 11,
         color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
@@ -186,7 +190,9 @@ class _PeerCardState extends State<_PeerCard>
             height: isPortrait ? 50 : null,
             child: Stack(
               children: [
-                getPlatformImage(peer.platform, size: isPortrait ? 38 : 30)
+                (saved && peer.platform.isEmpty
+                    ? Icon(Icons.computer_outlined, size: isPortrait ? 38 : 30)
+                    : getPlatformImage(peer.platform, size: isPortrait ? 38 : 30))
                     .paddingAll(6),
                 if (_shouldBuildPasswordIcon(peer))
                   Positioned(
@@ -228,7 +234,7 @@ class _PeerCardState extends State<_PeerCard>
                               child: Align(
                                 alignment: Alignment.centerLeft,
                                 child: Text(
-                                  peer.addressLabel,
+                                  saved ? '已保存 · ${formatID(peer.id)}' : peer.addressLabel,
                                   style: isPortrait ? null : greyStyle,
                                   textAlign: TextAlign.start,
                                   overflow: TextOverflow.ellipsis,
@@ -261,6 +267,12 @@ class _PeerCardState extends State<_PeerCard>
                     ],
                   ).marginOnly(top: 2),
                 ),
+                if (isPortrait && saved && !gFFI.peerTabModel.multiSelectionMode)
+                  IconButton(
+                    tooltip: '编辑连接',
+                    icon: const Icon(Icons.edit_outlined, size: 20),
+                    onPressed: () => showMobileConnectionEditor(context, peer.id),
+                  ),
                 isPortrait
                     ? checkBoxOrActionMorePortrait(peer)
                     : checkBoxOrActionMoreLandscape(peer, isTile: true),
@@ -1022,8 +1034,16 @@ class RecentPeerCard extends BasePeerCard {
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
+    final saved = isIOS && appleConnections.value.containsKey(peer.id);
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
+      if (saved)
+        MenuEntryButton<String>(
+          childBuilder: (style) => Text('编辑连接', style: style),
+          proc: () => showMobileConnectionEditor(context, peer.id),
+          padding: menuPadding,
+          dismissOnClicked: true,
+        ),
       _transferFileAction(context),
       _conversationAction(context),
       _viewCameraAction(context),
@@ -1050,7 +1070,7 @@ class RecentPeerCard extends BasePeerCard {
       menuItems.add(_createShortCutAction(peer.id));
     }
     menuItems.add(MenuEntryDivider());
-    if (isMobile || isDesktop || isWebDesktop) {
+    if (!saved && (isMobile || isDesktop || isWebDesktop)) {
       menuItems.add(_renameAction(peer.id));
     }
     if (await bind.mainPeerHasPassword(id: peer.id)) {
@@ -1607,6 +1627,16 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     bool isTerminal = false}) async {
   var password = '';
   bool isSharedPassword = false;
+  if (isIOS && tab == PeerTabIndex.recent && appleConnections.value.containsKey(peer.id) &&
+      !isFileTransfer && !isViewCamera && !isTcpTunneling && !isRDP && !isTerminal) {
+    try {
+      password = (await appleConnections.read(peer.id)).password;
+    } on PlatformException {
+      if (context.mounted) await showMobileConnectionEditor(context, peer.id);
+      return;
+    }
+    if (!context.mounted) return;
+  }
   if (tab == PeerTabIndex.ab) {
     // If recent peer's alias is empty, set it to ab's alias
     // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
