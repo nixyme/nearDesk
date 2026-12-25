@@ -1430,7 +1430,9 @@ class FfiModel with ChangeNotifier {
       } else {
         final optSession = await bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
-        _touchMode = optSession != '';
+        // nearDesk fork: on iPhone, tap and drag the Mac desktop under the finger.
+        _touchMode = optSession != '' ||
+            (isIOS && _pi.platform == kPeerPlatformMacOS);
       }
     }
     if (isMobile) {
