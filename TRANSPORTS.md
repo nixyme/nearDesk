@@ -10,7 +10,7 @@
 | `udp-punch` | UDP 打洞：两侧互探直到一方抵达 | `enable-udp-punch` |
 | `tcp-punch` | TCP 打洞：给过 TCP、丢 UDP 的网络 | `enable-tcp-punch` |
 | `ipv6-punch` | 优先走可用的公网 IPv6 路径 | `enable-ipv6-punch` |
-| `webrtc` | WebRTC：仅接受可建立直连的 ICE/STUN 路径，排除 TURN 中继 | `enable-webrtc` |
+| `webrtc` | WebRTC 默认仅允许直连。单独配对的 iPhone 和 Mac 可用专属 TURN/TCP | `enable-webrtc` |
 | `nearlink` | nearlink 链路：打洞路径 + 引擎自身认证加密 | 复用 `enable-udp-punch`（它本质就是一条 UDP 打洞直连；无独立开关） |
 
 ## 组成文件
@@ -38,7 +38,8 @@
 ## nearlink 传输的开关
 
 `NEARDESK_TRANSPORT` 环境变量是**策略**，**默认（未设置）= nearLink 优先**：nearLink 与老传输
-**并行竞速**、先通者胜，既有直连传输仍可参与竞速。没有服务器中继回退。
+**并行竞速**、先通者胜，既有直连传输仍可参与竞速。默认没有服务器中继回退。
+
 要偏离默认才设这个变量：
 
 - `nearlink` = 显式钉住默认；
@@ -48,6 +49,14 @@
 
 **结构**答案（这台机器有没有 nearlink）先问组成面。组成面没挂 nearlink 时，即使用户设了变量，
 `mode()` 也返回 `Off` **并打一条 warn**——一个什么都不做的开关比没有开关更糟。
+
+### nearDesk fork 的 Apple 专用配对
+
+两端均需单独配置 `NearDesk_pair.json`，Mac 使用本机配置目录，iPhone 使用应用容器的 Library。文件包含指定 Mac 的设备编号、TURN 主机和凭据、独立配对密钥。禁止提交、打包或分享这个文件。
+
+只有在 iPhone 开启蜂窝直连选项、通过蜂窝网络拨打已配置的 Mac 编号时，WebRTC 分支才改为专属 TURN/TCP。两端核对带时间戳的配对证明，继续执行原有远控认证。其他可用直连传输仍参与竞争并享有优先窗口。中继连接遵循系统路由，服务端能看到双方地址和流量大小。
+
+两端各自通过 TCP 3478 接入同一个隔离的 coturn 容器，UDP 61000–61031 仅在容器内部转发。关闭 iPhone 蜂窝直连选项即可恢复普通拨号。
 
 ## 使用自己的电脑协助连接
 

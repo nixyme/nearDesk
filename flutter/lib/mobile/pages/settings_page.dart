@@ -785,6 +785,18 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       });
                     },
             ),
+          if (isIOS && !incomingOnly)
+            SettingsTile.switchTile(
+              title: const Text('允许使用蜂窝网络直连'),
+              description: const Text('关闭 Wi-Fi 后，按编号连接时，官方信令和公网直连可能绕过 VPN，服务器和对端可看到实际公网地址。仅影响此设备的新连接。'),
+              initialValue: mainGetLocalBoolOptionSync(kOptionAllowIosCellularPunch),
+              onToggle: isOptionFixed(kOptionAllowIosCellularPunch)
+                  ? null
+                  : (v) async {
+                      await mainSetLocalBoolOption(kOptionAllowIosCellularPunch, v);
+                      if (mounted) setState(() {});
+                    },
+            ),
           if (!incomingOnly)
             SettingsTile.switchTile(
               title: Text(translate('Enable TCP hole punching')),

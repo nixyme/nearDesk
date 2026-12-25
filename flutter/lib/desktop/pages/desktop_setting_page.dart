@@ -514,6 +514,19 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb && !(isWindows && appName == 'NearDesk')) service(),
+        if (isMacOS && !bind.isOutgoingOnly())
+          _Card(title: '公网连接', children: [
+            _OptionCheckBox(
+              context,
+              '允许公网回连使用信令服务器所在的网卡',
+              kOptionAllowMacPunchInterface,
+              isServer: false,
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(12, 4, 12, 8),
+              child: Text('当 VPN 与信令使用不同网卡时，此 Mac 接受的公网直连可能绕过 VPN，对端可看到实际公网地址。只影响 NearDesk 的新连接。'),
+            ),
+          ]),
         if (!isWeb) const McpRegistrationCard(),
         theme(),
         _Card(title: 'Language', children: [language()]),

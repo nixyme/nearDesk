@@ -77,7 +77,7 @@ impl Restart {
 
 impl WebRTCStream {
     pub fn supports_restart(&self) -> bool {
-        self.ice_policy == IcePolicy::Direct && self.is_secured()
+        self.ice_policy.is_direct() && self.is_secured()
             && self.restart.supported.load(Ordering::Acquire)
     }
 

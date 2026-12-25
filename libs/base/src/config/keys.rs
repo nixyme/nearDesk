@@ -125,6 +125,8 @@ pub const OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED: &str =
 
 // Connection punch-through / port-forward options
 pub const OPTION_ENABLE_TCP_PUNCH: &str = "enable-tcp-punch";
+pub const OPTION_ALLOW_MAC_PUNCH_INTERFACE: &str = "allow-mac-punch-interface";
+pub const OPTION_ALLOW_IOS_CELLULAR_PUNCH: &str = "allow-ios-cellular-punch";
 pub const OPTION_ENABLE_UDP_PUNCH: &str = "enable-udp-punch";
 pub const OPTION_ENABLE_IPV6_PUNCH: &str = "enable-ipv6-punch";
 pub const OPTION_ENABLE_PORT_FORWARD_MUX: &str = "enable-port-forward-mux";
@@ -260,6 +262,8 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_HIDE_RECORDING_BUTTON,
     OPTION_VIDEO_SAVE_DIRECTORY,
     OPTION_ENABLE_TCP_PUNCH,
+    OPTION_ALLOW_MAC_PUNCH_INTERFACE,
+    OPTION_ALLOW_IOS_CELLULAR_PUNCH,
     OPTION_ENABLE_UDP_PUNCH,
     OPTION_ENABLE_IPV6_PUNCH,
     OPTION_ENABLE_PORT_FORWARD_MUX,

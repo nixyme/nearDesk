@@ -19,9 +19,30 @@ pub(super) enum IcePolicy {
     All,
     Relay,
     Direct,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    DirectOn(u32),
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Paired,
 }
 
 impl IcePolicy {
+    pub(super) fn paired(self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        { self == Self::Paired }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        { false }
+    }
+    pub(super) fn is_direct(self) -> bool {
+        match self {
+            Self::Direct => true,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::DirectOn(_) => true,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Paired => false,
+            Self::All | Self::Relay => false,
+        }
+    }
+
     pub(super) fn from_relay_flag(relay: bool) -> Self {
         if relay {
             Self::Relay
@@ -31,7 +52,7 @@ impl IcePolicy {
     }
 
     pub(super) fn servers(self, mut servers: Vec<RTCIceServer>) -> Vec<RTCIceServer> {
-        if self == Self::Direct {
+        if self.is_direct() {
             for server in &mut servers {
                 server
                     .urls
@@ -43,7 +64,7 @@ impl IcePolicy {
     }
 
     pub(super) async fn excluded_local_ips(self) -> Vec<IpAddr> {
-        if self != Self::Direct {
+        if !self.is_direct() {
             return Vec::new();
         }
         #[cfg(windows)]
@@ -72,7 +93,13 @@ impl IcePolicy {
     }
 
     pub(super) fn candidate_allowed(self, candidate: &str) -> ResultType<bool> {
-        if self != Self::Direct || candidate.is_empty() {
+        if self.paired() && !candidate.is_empty() {
+            let c = unmarshal_candidate(candidate.strip_prefix("candidate:").unwrap_or(candidate))?;
+            return Ok(c.candidate_type() == CandidateType::Relay
+                && (61000..=61031).contains(&c.port())
+                && c.address().parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private()));
+        }
+        if !self.is_direct() || candidate.is_empty() {
             return Ok(true);
         }
         let candidate =
@@ -92,7 +119,7 @@ impl IcePolicy {
         // Deserialize first: its private parsed cache is empty, so filtering the text also
         // filters what set_remote_description parses. Never mutate an already-parsed SDP.
         let mut description: RTCSessionDescription = serde_json::from_str(json)?;
-        if self == Self::Direct {
+        if self.is_direct() || self.paired() {
             let mut sdp = String::with_capacity(description.sdp.len());
             for line in description.sdp.lines() {
                 if let Some(candidate) = line.strip_prefix("a=candidate:") {

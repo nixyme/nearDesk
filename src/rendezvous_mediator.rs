@@ -36,6 +36,8 @@ use crate::{
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
+#[cfg(target_os = "macos")]
+mod mac_punch;
 mod udp_replies;
 
 type Message = RendezvousMessage;
@@ -711,6 +713,12 @@ impl RendezvousMediator {
         peer_addr: SocketAddr,
         meta: ConnectionMeta,
     ) -> ResultType<String> {
+        #[cfg(target_os = "macos")]
+        let mut stream = WebRTCStream::new_apple_session(
+            &ph.webrtc_sdp_offer, CONNECT_TIMEOUT, mac_punch::interface(peer_addr, None).await,
+            &Config::get_id(),
+        ).await?;
+        #[cfg(not(target_os = "macos"))]
         let mut stream =
             WebRTCStream::new_direct(&ph.webrtc_sdp_offer, CONNECT_TIMEOUT).await?;
         let answer = stream.rendezvous_endpoint().await.to_owned();
@@ -831,7 +839,9 @@ impl RendezvousMediator {
                 stream.close().await;
                 return;
             }
-            if stream.is_relayed().await != Some(false) {
+            if stream.is_paired_turn() {
+                log::info!("Paired TURN/TCP connected");
+            } else if stream.is_relayed().await != Some(false) {
                 log::warn!("{}", crate::connection_policy::DIRECT_UNAVAILABLE);
                 stream.close().await;
                 return;
@@ -1020,6 +1030,10 @@ impl RendezvousMediator {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        #[cfg(target_os = "macos")]
+        if let Some(interface) = mac_punch::interface(peer_addr, None).await {
+            mac_punch::apply(&*socket, interface)?;
+        }
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         if let Some(pending) = pending {
@@ -1257,14 +1271,22 @@ async fn send_tcp_punch(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let local_addr = socket.local_addr();
+    #[cfg(target_os = "macos")]
+    let interface = mac_punch::interface(peer_addr, Some(local_addr)).await;
     // Open the mapping before announcing it. The listener and subsequent simultaneous
     // opens must reuse the same socket address that the rendezvous observed.
+    #[cfg(target_os = "macos")]
+    allow_err!(mac_punch::connect(peer_addr, local_addr, interface, 30).await);
+    #[cfg(not(target_os = "macos"))]
     allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
     let mut message = Message::new();
     message.set_punch_hole_sent(reply);
     socket.send(&message).await?;
     drop(socket);
-    punch_tcp_until_connected(server, peer_addr, local_addr, meta).await;
+    punch_tcp_until_connected(server, peer_addr, local_addr, meta,
+        #[cfg(target_os = "macos")]
+        interface,
+    ).await;
     Ok(())
 }
 
@@ -1370,6 +1392,7 @@ async fn punch_tcp_until_connected(
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     meta: ConnectionMeta,
+    #[cfg(target_os = "macos")] interface: Option<u32>,
 ) {
     use hbb_common::tcp::new_listener;
     // Shadows the module's `std::time::Instant`: the deadline is held against tokio's sleeps and
@@ -1378,7 +1401,15 @@ async fn punch_tcp_until_connected(
 
     // Not fatal on its own - the punch below can still meet the controller's SYN without it, and
     // that half is the one a listener the OS refused to bind could not have covered anyway.
-    let listener = match new_listener(local_addr, true).await {
+    let listener = new_listener(local_addr, true).await;
+    #[cfg(target_os = "macos")]
+    let listener = listener.and_then(|listener| {
+        if let Some(index) = interface {
+            mac_punch::apply(&listener, index)?;
+        }
+        Ok(listener)
+    });
+    let listener = match listener {
         Ok(listener) => {
             log::info!("Server listening on: {local_addr}");
             Some(listener)
@@ -1392,6 +1423,9 @@ async fn punch_tcp_until_connected(
     // willing to take a connection through it.
     let until = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT);
     let punch = punch_until(until, peer_addr, |ms| {
+        #[cfg(target_os = "macos")]
+        return mac_punch::connect(peer_addr, local_addr, interface, ms);
+        #[cfg(not(target_os = "macos"))]
         socket_client::connect_tcp_local(peer_addr, Some(local_addr), ms)
     });
     let Some(listener) = listener else {

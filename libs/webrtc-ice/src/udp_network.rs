@@ -3,10 +3,16 @@ use std::sync::Arc;
 use super::udp_mux::UDPMux;
 use super::Error;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub type StunBinding = Arc<dyn Fn(&str) -> Option<std::io::Result<(std::net::SocketAddr, tokio::net::UdpSocket)>> + Send + Sync>;
+
 #[derive(Default, Clone)]
 pub struct EphemeralUDP {
     port_min: u16,
     port_max: u16,
+    /// Optional per-agent socket factory for a selected IPv4 STUN endpoint.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub stun_binding: Option<StunBinding>,
 }
 
 impl EphemeralUDP {

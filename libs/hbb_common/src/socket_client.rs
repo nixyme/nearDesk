@@ -238,6 +238,35 @@ pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, Soc
     Ok((Arc::new(socket), peer_addr))
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn bind_ipv4_interface(socket: &impl std::os::fd::AsRawFd, index: u32) -> std::io::Result<()> {
+    if index == 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the borrowed descriptor and u32 live through the synchronous call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            std::ptr::from_ref(&index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "webrtc", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn scoped_stun_socket(index: u32) -> std::io::Result<(SocketAddr, UdpSocket)> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    bind_ipv4_interface(&socket, index)?;
+    socket.set_nonblocking(true)?;
+    Ok((SocketAddr::from(([162, 159, 207, 0], 3478)), UdpSocket::from_std(socket)?))
+}
+
 #[inline]
 pub async fn new_udp_for(
     target: &str,

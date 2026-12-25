@@ -11,9 +11,17 @@ pub(super) async fn punch(
     peer: SocketAddr,
     local: SocketAddr,
     budget_ms: u64,
+    #[cfg(target_os = "ios")] cellular_index: Option<u32>,
 ) -> ResultType<Stream> {
+    let dial = |ms| async move {
+        #[cfg(target_os = "ios")]
+        if let Some(index) = cellular_index {
+            return super::cellular::connect(peer, Some(local), index, ms).await;
+        }
+        connect_tcp_local(peer, Some(local), ms).await
+    };
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
-    let mut result = connect_tcp_local(peer, Some(local), budget_ms).await;
+    let mut result = dial(budget_ms).await;
     for delay in [150, 300, 600, 1200] {
         let delay = Duration::from_millis(delay);
         if result.is_ok() || Instant::now() + delay >= deadline {
@@ -26,7 +34,7 @@ pub(super) async fn punch(
         if left == 0 {
             break;
         }
-        result = connect_tcp_local(peer, Some(local), left).await;
+        result = dial(left).await;
     }
     result
 }

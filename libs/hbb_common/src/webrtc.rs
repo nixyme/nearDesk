@@ -17,6 +17,8 @@
 //!   candidates private. 0.17+ exposes them; switch and delete the parse.
 
 mod ice_policy;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod paired_turn;
 #[cfg(windows)]
 pub use ice_policy::windows::tailscale_ips;
 mod rendezvous_endpoint;
@@ -269,6 +271,10 @@ impl Clone for WebRTCStream {
 }
 
 impl WebRTCStream {
+    pub fn is_paired_turn(&self) -> bool {
+        self.ice_policy.paired()
+    }
+
     #[inline]
     fn get_remote_offer(endpoint: &str) -> ResultType<String> {
         // Ensure the endpoint starts with the "webrtc://" prefix
@@ -593,6 +599,20 @@ impl WebRTCStream {
         Self::new_with_policy(remote_endpoint, IcePolicy::Direct, ms_timeout).await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub async fn new_direct_on_interface(
+        remote_endpoint: &str,
+        ms_timeout: u64,
+        index: Option<u32>,
+    ) -> ResultType<Self> {
+        match index {
+            Some(i) if i != 0 => {
+                Self::new_with_policy(remote_endpoint, IcePolicy::DirectOn(i), ms_timeout).await
+            }
+            _ => Self::new_direct(remote_endpoint, ms_timeout).await,
+        }
+    }
+
     async fn new_with_policy(
         remote_endpoint: &str,
         policy: IcePolicy,
@@ -655,6 +675,20 @@ impl WebRTCStream {
         }
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let IcePolicy::DirectOn(index) = policy {
+            use webrtc::ice::udp_network::{EphemeralUDP, UDPNetwork};
+            let mut udp = EphemeralUDP::default();
+            udp.stun_binding = Some(Arc::new(move |host| {
+                // The built-in Cloudflare STUN service can resolve to a tunnel-only
+                // synthetic address. Keep its scoped socket for subsequent ICE checks.
+                if host != "stun.cloudflare.com:3478" {
+                    return None;
+                }
+                Some(crate::socket_client::scoped_stun_socket(index))
+            }));
+            s.set_udp_network(UDPNetwork::Ephemeral(udp));
+        }
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
@@ -683,8 +717,17 @@ impl WebRTCStream {
 
         // Prepare the configuration, get ICE servers from config
         let config = RTCConfiguration {
-            ice_servers: policy.servers(Self::get_ice_servers()),
-            ice_transport_policy: if policy == IcePolicy::Relay {
+            ice_servers: {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                if policy.paired() {
+                    vec![paired_turn::server()?]
+                } else {
+                    policy.servers(Self::get_ice_servers())
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                { policy.servers(Self::get_ice_servers()) }
+            },
+            ice_transport_policy: if policy == IcePolicy::Relay || policy.paired() {
                 RTCIceTransportPolicy::Relay
             } else {
                 RTCIceTransportPolicy::All
@@ -703,7 +746,7 @@ impl WebRTCStream {
         // there rather than with the session; the terminal-state handler below drops this closure
         // for a pc that dies before it gets that far.
         let rendezvous_endpoint =
-            (policy == IcePolicy::Direct).then(|| Arc::new(RendezvousEndpoint::new()));
+            policy.is_direct().then(|| Arc::new(RendezvousEndpoint::new()));
         let initial_candidates = rendezvous_endpoint.clone();
         let mut local_ice_tx = Some(ice_tx);
         pc.on_ice_candidate(Box::new(move |candidate| {
@@ -894,7 +937,9 @@ impl WebRTCStream {
         let offer_answer: ResultType<(String, String)> = async {
             if start_local_offer {
                 let sdp = pc.create_offer(None).await?;
-                let endpoint = Self::trickle_endpoint(&sdp, policy == IcePolicy::Relay, true)?;
+                let endpoint = Self::trickle_endpoint(&sdp, policy == IcePolicy::Relay || policy.paired(), true)?;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let endpoint = if policy.paired() { paired_turn::sign(&endpoint)? } else { endpoint };
                 pc.set_local_description(sdp.clone()).await?;
                 // SDP carries host/srflx IPs and ICE ufrag/pwd; log only its size, not the body.
                 log::debug!(
@@ -910,7 +955,9 @@ impl WebRTCStream {
                 lanes.negotiate(&pc, &remote_offer).await?;
                 pc.set_remote_description(sdp.clone()).await?;
                 let answer = pc.create_answer(None).await?;
-                let endpoint = Self::trickle_endpoint(&answer, policy == IcePolicy::Relay, lanes.active())?;
+                let endpoint = Self::trickle_endpoint(&answer, policy == IcePolicy::Relay || policy.paired(), lanes.active())?;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let endpoint = if policy.paired() { paired_turn::sign(&endpoint)? } else { endpoint };
                 pc.set_local_description(answer).await?;
                 log::debug!(
                     "remote offer SDP received ({} bytes), local answer endpoint {} bytes",
@@ -1112,6 +1159,10 @@ impl WebRTCStream {
     #[inline]
     pub async fn set_remote_endpoint(&self, endpoint: &str) -> ResultType<()> {
         let offer = Self::get_remote_offer(endpoint)?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if self.is_paired_turn() {
+            paired_turn::verify_answer(&offer)?;
+        }
         log::debug!("WebRTC set remote sdp ({} bytes)", offer.len());
         let sdp = self.ice_policy.description(&offer)?;
         self.lanes.negotiate(&self.pc, &offer).await?;

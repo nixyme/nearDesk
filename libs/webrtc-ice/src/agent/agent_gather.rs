@@ -72,6 +72,8 @@ struct GatherCandidatesSrflxMappedParasm {
 
 struct GatherCandidatesSrflxParams {
     urls: Vec<Url>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    stun_binding: Option<crate::udp_network::StunBinding>,
     network_types: Vec<NetworkType>,
     port_max: u16,
     port_min: u16,
@@ -122,6 +124,8 @@ impl Agent {
 
                     let srflx_params = GatherCandidatesSrflxParams {
                         urls: params.urls.clone(),
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
+                        stun_binding: ephemeral_config.stun_binding.clone(),
                         network_types: params.network_types.clone(),
                         port_max: ephemeral_config.port_max(),
                         port_min: ephemeral_config.port_min(),
@@ -606,6 +610,8 @@ impl Agent {
     async fn gather_candidates_srflx(params: GatherCandidatesSrflxParams) {
         let GatherCandidatesSrflxParams {
             urls,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            stun_binding,
             network_types,
             port_max,
             port_min,
@@ -622,6 +628,8 @@ impl Agent {
             for url in &urls {
                 let network = network_type.to_string();
                 let is_ipv4 = network_type.is_ipv4();
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let stun_binding = stun_binding.clone();
                 let url = url.clone();
                 let net2 = Arc::clone(&net);
                 let agent_internal2 = Arc::clone(&agent_internal);
@@ -636,48 +644,70 @@ impl Agent {
                     };
                     tokio::pin!(shutdown);
                     let host_port = format!("{}:{}", url.host, url.port);
-                    let address = tokio::select! {
-                        biased;
-                        _ = &mut shutdown => return Ok(()),
-                        address = net2.resolve_addr(is_ipv4, &host_port) => address,
-                    };
-                    let server_addr = match address {
-                        Ok(addr) => addr,
-                        Err(err) => {
-                            log::warn!(
-                                "[{}]: failed to resolve stun host: {}: {}",
-                                agent_internal2.get_name(),
-                                host_port,
-                                err
-                            );
-                            return Ok(());
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    let scoped = if is_ipv4 && url.scheme == SchemeType::Stun {
+                        match stun_binding.and_then(|bind| bind(&host_port)) {
+                            Some(Err(error)) => {
+                                log::warn!("Cannot bind scoped ICE socket: {error}");
+                                return Ok(());
+                            }
+                            Some(Ok(pair)) => Some(pair),
+                            None => None,
                         }
+                    } else {
+                        None
                     };
-
-                    let conn: Arc<dyn Conn + Send + Sync> = match listen_udp_in_port_range(
-                        &net2,
-                        port_max,
-                        port_min,
-                        if is_ipv4 {
-                            SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
+                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                    let scoped: Option<(SocketAddr, tokio::net::UdpSocket)> = None;
+                    let is_scoped = scoped.is_some();
+                    let (server_addr, conn): (SocketAddr, Arc<dyn Conn + Send + Sync>) =
+                        if let Some((server, socket)) = scoped {
+                            (server, Arc::new(socket))
                         } else {
-                            SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
-                        },
-                    )
-                    .await
-                    {
-                        Ok(conn) => conn,
-                        Err(err) => {
-                            log::warn!(
-                                "[{}]: Failed to listen for {}: {}",
-                                agent_internal2.get_name(),
-                                server_addr,
-                                err
-                            );
-                            return Ok(());
-                        }
-                    };
+                            let address = tokio::select! {
+                                biased;
+                                _ = &mut shutdown => return Ok(()),
+                                address = net2.resolve_addr(is_ipv4, &host_port) => address,
+                            };
+                            let server_addr = match address {
+                                Ok(addr) => addr,
+                                Err(err) => {
+                                    log::warn!(
+                                        "[{}]: failed to resolve stun host: {}: {}",
+                                        agent_internal2.get_name(),
+                                        host_port,
+                                        err
+                                    );
+                                    return Ok(());
+                                }
+                            };
 
+                            let conn: Arc<dyn Conn + Send + Sync> = match listen_udp_in_port_range(
+                                &net2,
+                                port_max,
+                                port_min,
+                                if is_ipv4 {
+                                    SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
+                                } else {
+                                    SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
+                                },
+                            )
+                            .await
+                            {
+                                Ok(conn) => conn,
+                                Err(err) => {
+                                    log::warn!(
+                                        "[{}]: Failed to listen for {}: {}",
+                                        agent_internal2.get_name(),
+                                        server_addr,
+                                        err
+                                    );
+                                    return Ok(());
+                                }
+                            };
+
+                            (server_addr, conn)
+                        };
                     let mapped = tokio::select! {
                         biased;
                         _ = &mut shutdown => {
@@ -701,6 +731,10 @@ impl Agent {
                         }
                     };
 
+                    if is_scoped {
+                        log::info!("Scoped ICE IPv4 mapping obtained, port preserved: {}",
+                            conn.local_addr()?.port() == xoraddr.port);
+                    }
                     let (ip, port) = (xoraddr.ip, xoraddr.port);
 
                     let laddr = match conn.local_addr() {
@@ -821,6 +855,16 @@ impl Agent {
                         let rel_addr = local_addr.ip().to_string();
                         let rel_port = local_addr.port();
                         (loc_conn, rel_addr, rel_port)
+                    } else if cfg!(any(target_os = "ios", target_os = "macos"))
+                        && url.proto == ProtoType::Tcp && url.scheme == SchemeType::Turn {
+                        #[cfg(any(target_os = "ios", target_os = "macos"))]
+                        {
+                            let conn = crate::turn_tcp::open(SocketAddr::from_str(&turn_server_addr)?).await?;
+                            let addr = conn.local_addr()?;
+                            (conn, addr.ip().to_string(), addr.port())
+                        }
+                        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+                        return Ok(());
                     /*TODO: case url.proto == ProtoType::UDP && url.scheme == SchemeType::TURNS{
                     case a.proxyDialer != nil && url.Proto == ProtoTypeTCP && (url.Scheme == SchemeTypeTURN || url.Scheme == SchemeTypeTURNS):
                     case url.Proto == ProtoTypeTCP && url.Scheme == SchemeTypeTURN:

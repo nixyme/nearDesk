@@ -94,6 +94,8 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod candidates;
+#[cfg(target_os = "ios")]
+mod cellular;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod mobile_tcp;
 
@@ -564,12 +566,22 @@ impl Client {
             crate::test_ipv6().await;
         }
 
+        #[cfg(target_os = "ios")]
+        let cellular_index = if other_server.is_empty() && !interface.is_force_relay() {
+            cellular::select(peer, &rendezvous_server).await
+        } else {
+            None
+        };
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
         if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for(&rendezvous_server).await {
+                #[cfg(target_os = "ios")]
+                if let Some(index) = cellular_index {
+                    cellular::bind(&*socket, index)?;
+                }
                 let (port_tx, port_rx) = tokio::sync::watch::channel(0);
                 let socket_cloned = socket.clone();
                 let func = async move {
@@ -604,7 +616,11 @@ impl Client {
             // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
             let webrtc_offerer = if try_webrtc {
                 // WebSocket transports signaling; the session still requires direct ICE.
-                match WebRTCStream::new_direct("", CONNECT_TIMEOUT).await {
+                #[cfg(target_os = "ios")]
+                let offer = WebRTCStream::new_apple_session("", CONNECT_TIMEOUT, cellular_index, peer);
+                #[cfg(not(target_os = "ios"))]
+                let offer = WebRTCStream::new_direct("", CONNECT_TIMEOUT);
+                match offer.await {
                     Ok(stream) => Some(OffererGuard::new(stream)),
                     Err(err) => {
                         log::warn!("webrtc offerer setup failed: {}", err);
@@ -640,6 +656,8 @@ impl Client {
                 primary_server,
                 primary_servers,
                 contained,
+                #[cfg(target_os = "ios")]
+                cellular_index,
             ).await
         };
         if !race_tcp {
@@ -664,6 +682,8 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            #[cfg(target_os = "ios")]
+            cellular_index,
         )
         .boxed();
         if prefer_ipv6 {
@@ -907,6 +927,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        #[cfg(target_os = "ios")] cellular_index: Option<u32>,
     ) -> ResultType<(
         (
             Stream,
@@ -919,6 +940,13 @@ impl Client {
         bool,
     )> {
         let mut start = Instant::now();
+        #[cfg(target_os = "ios")]
+        let mut socket = if let Some(index) = cellular_index {
+            cellular::connect(rendezvous_server.parse()?, None, index, CONNECT_TIMEOUT).await
+        } else {
+            connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await
+        };
+        #[cfg(not(target_os = "ios"))]
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
@@ -1211,7 +1239,7 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
-                                if relayed {
+                                if relayed && !raced.is_paired_turn() {
                                     bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
                                 }
                                 Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
@@ -1251,7 +1279,7 @@ impl Client {
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
                         let (mut conn, kcp, typ, direct) = race_result?;
-                        if !direct {
+                        if !direct && !matches!(&conn, Stream::WebRTC(s) if s.is_paired_turn()) {
                             bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
                         }
                         feedback = rr.feedback;
@@ -1408,6 +1436,8 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                #[cfg(target_os = "ios")]
+                cellular_index,
             )
             .await?;
         webrtc_restart::arm(&connected.0, &rendezvous_server, &request);
@@ -1433,6 +1463,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        #[cfg(target_os = "ios")] cellular_index: Option<u32>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1560,7 +1591,11 @@ impl Client {
                 if !is_local && !use_ws() && !Config::is_proxy() && local_addr.is_ipv4()
                     && crate::common::udp_candidates::needs_candidate_search(peer)
                 {
-                    mobile_tcp::punch(peer, local_addr, connect_timeout).await
+                    mobile_tcp::punch(
+                        peer, local_addr, connect_timeout,
+                        #[cfg(target_os = "ios")]
+                        cellular_index,
+                    ).await
                 } else {
                     fut.await
                 }
@@ -1619,7 +1654,7 @@ impl Client {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Check the nominated pair before authentication or other session payloads.
                     let relayed = raced.is_relayed().await.unwrap_or(true);
-                    if relayed {
+                    if relayed && !raced.is_paired_turn() {
                         bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
                     }
                     Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed))
@@ -1673,7 +1708,7 @@ impl Client {
                 conn.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
             );
         }
-        if !direct && conn.is_ok() {
+        if !direct && conn.is_ok() && !matches!(&conn, Ok(Stream::WebRTC(s)) if s.is_paired_turn()) {
             bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
         }
         let conn = conn.map_err(|e| anyhow!("{}: {}", crate::connection_policy::DIRECT_UNAVAILABLE, e));
@@ -1697,7 +1732,7 @@ impl Client {
         };
         if typ == TransportKind::WebRtc {
             // Fail closed if the nominated pair cannot be confirmed as direct.
-            if conn.webrtc_relayed().await.unwrap_or(true) {
+            if conn.webrtc_relayed().await.unwrap_or(true) && !matches!(&conn, Stream::WebRTC(s) if s.is_paired_turn()) {
                 bail!(crate::connection_policy::DIRECT_UNAVAILABLE);
             }
             // Secured: disarm so the returned conn keeps the pc alive.

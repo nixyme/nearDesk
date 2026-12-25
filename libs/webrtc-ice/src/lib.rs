@@ -13,6 +13,8 @@ pub mod rand;
 pub mod state;
 pub mod stats;
 pub mod tcp_type;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod turn_tcp;
 pub mod udp_mux;
 pub mod udp_network;
 pub mod url;
